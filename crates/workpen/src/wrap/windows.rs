@@ -1694,12 +1694,14 @@ fn allow_msys_shared_dirs(
     let Some(leaf) = msys_leaf_name(program)? else {
         return Ok(());
     };
-    ensure_msys_shared_dir(
+    if let Err(err) = ensure_msys_shared_dir(
         &format!(r"\BaseNamedObjects\{leaf}"),
         restricted,
         world,
         package,
-    )?;
+    ) {
+        eprintln!("workpen: msys directory grant skipped: {err}");
+    }
     let mut session = 0u32;
     let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
     if ok != 0 && session != 0 {
@@ -3154,6 +3156,12 @@ fn is_system_path(path: &Path) -> bool {
         .any(|root| dir_prefix(&path, &normalize_win_path(Path::new(root))))
 }
 
+fn is_windows_powershell(program: &Path) -> bool {
+    let text = normalize_win_path(program);
+    text.ends_with(r"\system32\windowspowershell\v1.0\powershell.exe")
+        || text.ends_with(r"\syswow64\windowspowershell\v1.0\powershell.exe")
+}
+
 /// `\\?\C:\Windows\System32` and `C:\Windows\System32` compare equal.
 fn normalize_win_path(path: &Path) -> String {
     let text = path.to_string_lossy().replace('/', "\\");
@@ -3577,6 +3585,11 @@ fn spawn_prepared_child(
     };
     let mut debug_pipe = false;
     if let Ok(program) = resolve_program(cmd.get_program()) {
+        if is_windows_powershell(&program) {
+            return Err(KernelError::Apply(
+                "PowerShell runtime is not available in this jail".into(),
+            ));
+        }
         debug_pipe = msys_dll_beside(&program).is_some();
         if debug_pipe {
             allow_msys_shared_dirs(

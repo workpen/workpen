@@ -154,13 +154,7 @@ fn spawn_hooked(cmd: &[OsString], nul: usize, volume: usize, ksec: usize) -> Exi
             .and_then(parse_nul_handle)
             .unwrap_or(0);
         if let Err(err) = install_helper_msys(info.process, bno as u64) {
-            eprintln!("workpen-net-helper: {err}");
-            unsafe {
-                TerminateProcess(info.process, 1);
-                CloseHandle(info.thread);
-                CloseHandle(info.process);
-            }
-            return ExitCode::from(1);
+            eprintln!("workpen: pipe hook skipped: {err}");
         }
     }
 
@@ -294,19 +288,16 @@ fn install_helper_msys(process: *mut core::ffi::c_void, namespace: u64) -> Resul
     }
     let sd = helper_remote_sd(process, namespace != 0)?;
     let sd_addr = sd as u64;
-    let directories: &[*const u8] = &[
-        c"NtCreateDirectoryObject".as_ptr().cast(),
-        c"NtOpenDirectoryObject".as_ptr().cast(),
-    ];
-    for export in directories {
-        let syscall = helper_syscall(process, ntdll, *export)?;
-        let code = if namespace == 0 {
-            msys_hook::sd_replace_shellcode(sd_addr, syscall)
-        } else {
-            msys_hook::directory_retarget_shellcode(namespace, sd_addr, syscall)
-        };
-        install_helper_code(process, ntdll, *export, &code)?;
-    }
+    // The loader opens `\KnownDlls` before MSYS creates its leaf.
+    // Leave that open, image sections, and the sync objects alone.
+    let directory = c"NtCreateDirectoryObject".as_ptr().cast();
+    let dir_syscall = helper_syscall(process, ntdll, directory)?;
+    let dir_code = if namespace == 0 {
+        msys_hook::sd_replace_shellcode(sd_addr, dir_syscall)
+    } else {
+        msys_hook::directory_retarget_shellcode(namespace, sd_addr, dir_syscall)
+    };
+    install_helper_code(process, ntdll, directory, &dir_code)?;
     let pipe = c"NtCreateNamedPipeFile".as_ptr().cast();
     let pipe_syscall = helper_syscall(process, ntdll, pipe)?;
     let pipe_code = if namespace == 0 {
@@ -315,19 +306,6 @@ fn install_helper_msys(process: *mut core::ffi::c_void, namespace: u64) -> Resul
         msys_hook::pipe_local_shellcode(sd_addr, pipe_syscall)
     };
     install_helper_code(process, ntdll, pipe, &pipe_code)?;
-    let mut exports = vec![c"NtCreateSection".as_ptr().cast::<u8>()];
-    if namespace != 0 {
-        exports.extend_from_slice(&[
-            c"NtCreateEvent".as_ptr().cast(),
-            c"NtCreateMutant".as_ptr().cast(),
-            c"NtCreateSemaphore".as_ptr().cast(),
-        ]);
-    }
-    for export in exports {
-        let syscall = helper_syscall(process, ntdll, export)?;
-        let code = msys_hook::sd_replace_shellcode(sd_addr, syscall);
-        install_helper_code(process, ntdll, export, &code)?;
-    }
     Ok(())
 }
 

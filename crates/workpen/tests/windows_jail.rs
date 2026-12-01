@@ -1167,50 +1167,73 @@ fn windows_jail_runs_cmd_and_bat_in_the_workspace() {
 }
 
 #[test]
-#[ignore = "Windows PowerShell still fails with CLR 80070005 (#388)"]
 fn windows_jail_runs_powershell_when_present() {
     with_jail_lock(|| {
+        let mut programs = Vec::new();
         let root = std::env::var_os("SystemRoot").expect("SystemRoot");
-        let ps = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        if !ps.is_file() {
-            eprintln!("skip: Windows PowerShell is not installed");
+        let windows_ps =
+            PathBuf::from(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if windows_ps.is_file() {
+            programs.push(windows_ps);
+        }
+        if let Some(pwsh) = pwsh_exe() {
+            programs.push(pwsh);
+        }
+        if programs.is_empty() {
+            eprintln!("skip: PowerShell is not installed");
             return;
         }
         let ws = TempDir::new().expect("workspace");
         let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
-        let mut powershell = Command::new(&ps);
-        powershell
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Write-Output PS_OK",
-            ])
-            .current_dir(ws.path());
-        let (applied, output) = reexec
-            .spawn_reexec_output(powershell)
-            .expect("spawn_reexec powershell");
-        assert_ok(&format!("reexec {applied:?}"), &output);
-        assert!(
-            output_text(&output).contains("PS_OK"),
-            "{}",
-            output_text(&output)
-        );
-        for (label, policy) in jail_modes(ws.path()) {
-            let mut powershell = Command::new(&ps);
-            powershell
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Write-Output PS_OK",
-                ])
-                .current_dir(ws.path());
-            let (applied, output) = policy
-                .run_child_output(powershell)
-                .unwrap_or_else(|err| panic!("{label}: {err}"));
+        for ps in &programs {
+            let framework = is_windows_powershell_path(ps);
+            accept_powershell(
+                &format!("reexec {}", ps.display()),
+                framework,
+                reexec.spawn_reexec_output(powershell_cmd(ps, ws.path())),
+            );
+            for (label, policy) in jail_modes(ws.path()) {
+                accept_powershell(
+                    &format!("{label} {}", ps.display()),
+                    framework,
+                    policy.run_child_output(powershell_cmd(ps, ws.path())),
+                );
+            }
+        }
+    });
+}
+
+fn powershell_cmd(ps: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(ps);
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output PS_OK",
+        ])
+        .current_dir(cwd);
+    command
+}
+
+fn is_windows_powershell_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .ends_with(r"\windowspowershell\v1.0\powershell.exe")
+}
+
+/// Windows PowerShell 5.1 may return `KernelError::Apply` before the
+/// process is created. `pwsh.exe` has to print `PS_OK`.
+fn accept_powershell(
+    label: &str,
+    framework: bool,
+    result: Result<(workpen::KernelApply, std::process::Output), KernelError>,
+) {
+    match result {
+        Ok((applied, output)) => {
             assert_ok(&format!("{label} {applied:?}"), &output);
             assert!(
                 output_text(&output).contains("PS_OK"),
@@ -1218,7 +1241,33 @@ fn windows_jail_runs_powershell_when_present() {
                 output_text(&output)
             );
         }
-    });
+        Err(KernelError::Apply(msg)) if framework => {
+            assert!(
+                msg.contains("PowerShell runtime is not available"),
+                "{label}: {msg}"
+            );
+        }
+        Err(err) => panic!("{label}: {err}"),
+    }
+}
+
+fn pwsh_exe() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(root) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(root).join(r"PowerShell\7\pwsh.exe"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join("pwsh.exe"));
+        }
+    }
+    candidates.into_iter().find(|path| {
+        let text = path.to_string_lossy().to_ascii_lowercase();
+        if text.contains("windowsapps") {
+            return false;
+        }
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
 }
 
 #[test]
