@@ -1391,6 +1391,12 @@ fn remove_created(created: &CreatedGrant) {
     }
 }
 
+enum ReexecIo {
+    Inherit,
+    Collect,
+    Forward,
+}
+
 impl KernelPolicy {
     pub fn grants(&self) -> &[KernelGrant] {
         &self.grants
@@ -2077,11 +2083,12 @@ impl KernelPolicy {
     ///
     /// Unix returns [`KernelError::Apply`] and does not start `cmd`.
     /// Windows does the same when the container cannot be created.
-    /// The corpus test accepts a loopback connect to the parent, or
-    /// TCP to `1.1.1.1` port 443, as proof that outbound network works.
+    /// Outbound TCP to a public address is not proof that the child can
+    /// connect to `127.0.0.1`. The package is on the loopback exemption
+    /// list for this process. `ping.exe` is refused before it starts.
     pub fn spawn_reexec(&self, cmd: Command) -> Result<(KernelApply, ExitStatus), KernelError> {
-        self.spawn_reexec_io(cmd, false)
-            .map(|(applied, status, _)| (applied, status))
+        self.spawn_reexec_dispatch(cmd, ReexecIo::Inherit, None)
+            .map(|(applied, status, _, _)| (applied, status))
     }
 
     /// [`Self::spawn_reexec`] with stdout and stderr collected.
@@ -2089,8 +2096,8 @@ impl KernelPolicy {
         &self,
         cmd: Command,
     ) -> Result<(KernelApply, std::process::Output), KernelError> {
-        self.spawn_reexec_io(cmd, true)
-            .and_then(|(applied, status, output)| {
+        self.spawn_reexec_dispatch(cmd, ReexecIo::Collect, None)
+            .and_then(|(applied, status, output, _)| {
                 output.map(|output| (applied, output)).ok_or_else(|| {
                     KernelError::Apply(format!(
                         "re-exec child produced no output (status {status})"
@@ -2099,11 +2106,75 @@ impl KernelPolicy {
             })
     }
 
-    fn spawn_reexec_io(
+    /// [`Self::spawn_reexec`] with a deadline.
+    ///
+    /// The child is killed when `timeout` elapses and this returns
+    /// [`KernelError::Timeout`]. Unix still returns [`KernelError::Apply`]
+    /// and does not start `cmd`.
+    pub fn spawn_reexec_timeout(
         &self,
         cmd: Command,
-        capture: bool,
-    ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>), KernelError> {
+        timeout: Duration,
+    ) -> Result<(KernelApply, ExitStatus), KernelError> {
+        let (applied, status, _, timed_out) =
+            self.spawn_reexec_dispatch(cmd, ReexecIo::Inherit, Some(timeout))?;
+        if timed_out {
+            return Err(KernelError::Timeout);
+        }
+        Ok((applied, status))
+    }
+
+    /// [`Self::spawn_reexec_output`] with a deadline.
+    ///
+    /// On the deadline this returns [`KernelError::Timeout`] and drops
+    /// whatever the child had written. Unix returns [`KernelError::Apply`].
+    pub fn spawn_reexec_timeout_output(
+        &self,
+        cmd: Command,
+        timeout: Duration,
+    ) -> Result<(KernelApply, std::process::Output), KernelError> {
+        let (applied, status, output, timed_out) =
+            self.spawn_reexec_dispatch(cmd, ReexecIo::Collect, Some(timeout))?;
+        if timed_out {
+            return Err(KernelError::Timeout);
+        }
+        output.map(|output| (applied, output)).ok_or_else(|| {
+            KernelError::Apply(format!(
+                "re-exec child produced no output (status {status})"
+            ))
+        })
+    }
+
+    /// [`Self::spawn_reexec`] copying stdout and stderr to this process
+    /// as they arrive. Unix returns [`KernelError::Apply`].
+    pub fn spawn_reexec_forward(
+        &self,
+        cmd: Command,
+    ) -> Result<(KernelApply, ExitStatus), KernelError> {
+        self.spawn_reexec_dispatch(cmd, ReexecIo::Forward, None)
+            .map(|(applied, status, _, _)| (applied, status))
+    }
+
+    /// [`Self::spawn_reexec_forward`] with a deadline.
+    ///
+    /// Returns `(applied, status, timed_out)`. [`KernelError::Timeout`]
+    /// stays on [`Self::spawn_reexec_timeout`]. Unix returns
+    /// [`KernelError::Apply`].
+    pub fn spawn_reexec_timeout_forward(
+        &self,
+        cmd: Command,
+        timeout: Duration,
+    ) -> Result<(KernelApply, ExitStatus, bool), KernelError> {
+        self.spawn_reexec_dispatch(cmd, ReexecIo::Forward, Some(timeout))
+            .map(|(applied, status, _, timed_out)| (applied, status, timed_out))
+    }
+
+    fn spawn_reexec_dispatch(
+        &self,
+        cmd: Command,
+        io: ReexecIo,
+        timeout: Option<Duration>,
+    ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
         self.dest_deny_command(&cmd)?;
         #[cfg(windows)]
         {
@@ -2114,17 +2185,26 @@ impl KernelPolicy {
             }
             let mut cmd = cmd;
             scrub_child_command(&mut cmd);
-            if capture {
-                windows::spawn_reexec_output(self, &mut cmd)
-                    .map(|(applied, output)| (applied, output.status, Some(output)))
-            } else {
-                windows::spawn_reexec(self, &mut cmd)
-                    .map(|(applied, status)| (applied, status, None))
-            }
+            return match (io, timeout) {
+                (ReexecIo::Inherit, None) => windows::spawn_reexec(self, &mut cmd)
+                    .map(|(applied, status)| (applied, status, None, false)),
+                (ReexecIo::Inherit, Some(limit)) => {
+                    windows::spawn_reexec_timeout(self, &mut cmd, limit)
+                        .map(|(applied, status)| (applied, status, None, false))
+                }
+                (ReexecIo::Collect, None) => windows::spawn_reexec_output(self, &mut cmd)
+                    .map(|(applied, output)| (applied, output.status, Some(output), false)),
+                (ReexecIo::Collect, Some(limit)) => {
+                    windows::spawn_reexec_timeout_output(self, &mut cmd, limit)
+                        .map(|(applied, output)| (applied, output.status, Some(output), false))
+                }
+                (ReexecIo::Forward, limit) => windows::spawn_reexec_forward(self, &mut cmd, limit)
+                    .map(|(applied, status, timed_out)| (applied, status, None, timed_out)),
+            };
         }
         #[cfg(not(windows))]
         {
-            let _ = (cmd, capture);
+            let _ = (cmd, io, timeout);
             Err(KernelError::Apply(
                 "long-lived re-exec jail is Windows-only; child was not started".into(),
             ))

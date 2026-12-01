@@ -88,9 +88,14 @@ The parent is trusted. The child is not.
 - `DISABLE_MAX_PRIVILEGE` removed `SeChangeNotifyPrivilege`. That
   flag keeps traverse checking and drops `SeDebugPrivilege`,
   `SeBackupPrivilege`, `SeRestorePrivilege`, `SeTakeOwnershipPrivilege`,
-  `SeLoadDriverPrivilege`, and `SeTcbPrivilege`. Git `usr\bin` tools
-  run. MSYS opens `\BaseNamedObjects\msys-2.0S<n>-<install key>` with
-  `OBJ_OPENIF`. The jail grants the restricted SID on that directory.
+  `SeLoadDriverPrivilege`, and `SeTcbPrivilege`. A normal user does
+  not have `SeTakeOwnershipPrivilege`, so the jail does not take
+  ownership of an MSYS object directory. It creates or opens
+  `\BaseNamedObjects\msys-2.0S<n>-<install key>` and grants the
+  restricted SID. If that grant fails, the child still starts.
+  Git `usr\bin\ls.exe` still exits `0xC0000142`.
+  MSYS opens that directory with `OBJ_OPENIF`. The jail grants the
+  restricted SID on that directory.
   The key is the MSYS hash of `msys-2.0.dll`, not a fixed id. The same
   grant is applied under `\Sessions\BNOLINKS\<session>` when the
   process is not in session 0. MSYS creates the per-user section `SID.1`
@@ -122,8 +127,13 @@ The parent is trusted. The child is not.
 - `spawn_reexec` blocked the network. That call keeps outbound network
   open (internet client capability, no WFP BLOCK) and reuses one
   AppContainer in the process. `Applied` there means the container is
-  up. A denied open of `\BaseNamedObjects` skips that ACE and is not
-  printed. `run_child` is unchanged.
+  up. The package is added to the per-user loopback exemption list
+  until this process drops the profile, so a TCP connect to
+  `127.0.0.1` is the network proof. A connect to a public address is
+  not a substitute. `ping.exe` returns `KernelError::Apply` because
+  ICMP is not available. `spawn_reexec_timeout` and
+  `spawn_reexec_timeout_output` stop the child and return
+  `KernelError::Timeout`. `run_child` is unchanged.
 - Renaming the dest-deny parent is in scope. Parent-rename is out of
   scope. Leaf `mv .env leaked` is a macOS last-match contract.
 - Windows `Stdio::piped` on `run_child` does not capture stdout.
@@ -143,14 +153,19 @@ The parent is trusted. The child is not.
 - Argv dest-deny includes attached `--flag=.env` and GNU glued shorts
   (`-a.env`, clustered `-la.env`).
 - Wrapper skip is `timeout`, `nohup`, `nice`, `time`, and `stdbuf`.
-- The child environment removes `TMPDIR`, `TEMP`, and `TMP`. The child
-  uses the platform default temp directory.
+- The child environment removes `TMPDIR`, `TEMP`, and `TMP`. On Windows
+  the jail creates a directory under the platform default temp directory,
+  sets `TEMP` and `TMP` to that directory, and allows new files only
+  there. It does not change the access list of the platform default temp
+  directory, so files that were already there stay unread.
 - On Windows, `check_dest` and `explain` treat `CON`, `PRN`, `AUX`,
   `NUL`, `COM1` through `COM9`, `LPT1` through `LPT9`, `CONIN$`, and
   `CONOUT$` as devices. That includes the `\\.\` and `\\?\` device
   forms and a normal path whose final component is one of those names.
   A trailing colon, `::`, and `CON: :` still count. `NUL` stays allowed,
-  the same null-device grant as `/dev/null`.
+  the same null-device grant as `/dev/null`. A normal user cannot add
+  an allow entry on that device. The parent opens it, and the child
+  receives a duplicate handle when it opens `NUL` or `\Device\Null`.
   `explain` reports `allowed`. The other names are
   `CheckDestError::SpecialFile` and `Why::SpecialFile`. `NUL.txt` stays
   an ordinary path. An extended `\\?\` path with a drive or UNC prefix

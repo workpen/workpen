@@ -87,6 +87,9 @@ const MSYS_SECTION_ACCESS: Dword = 0x000F_001F;
 const MSYS_INHERIT_ACCESS: Dword = MSYS_DIR_ACCESS | MSYS_SECTION_ACCESS;
 /// `FILE_ALL_ACCESS`. Named-pipe create needs `FILE_CREATE_PIPE_INSTANCE`.
 const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
+/// `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`. An AppContainer check does
+/// not treat `GENERIC_READ` as list or execute.
+const FILE_READ_EXECUTE: Dword = 0x0012_00A9;
 const FILE_SHARE_DELETE: Dword = 0x4;
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore reopens `\Device\NamedPipe`.
@@ -95,6 +98,8 @@ const NPFS_RESTORE: u32 = 0x4E50_4653;
 /// directory. `SetNamedSecurityInfo` would propagate inheritable ACEs
 /// through every child, including `sessions`.
 const FILE_NO_PROPAGATE: u32 = 0x4E50_4631;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore deletes the jail temp directory.
+const JAIL_TEMP_REMOVE: u32 = 0x4E50_4654;
 const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_OPENIF: u32 = 0x80;
@@ -103,7 +108,6 @@ const CONTAINER_INHERIT_ACE: Dword = 0x2;
 const INHERIT_ONLY_ACE: Dword = 0x8;
 const FILE_ADD_FILE: Dword = 0x0002;
 const FILE_WRITE_ATTRIBUTES: Dword = 0x0100;
-const DELETE_ACCESS: Dword = 0x0001_0000;
 const WRITE_DAC: Dword = 0x0004_0000;
 const READ_CONTROL: Dword = 0x0002_0000;
 const CREATE_NEW: Dword = 1;
@@ -113,7 +117,11 @@ const FILE_FLAG_OPEN_REPARSE_POINT: Dword = 0x0020_0000;
 const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
 const CREATE_IN_DIR: Dword =
     FILE_ADD_FILE | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
-const NEW_FILE_RIGHTS: Dword = GENERIC_READ | GENERIC_WRITE | DELETE_ACCESS;
+const FILE_LIST_DIRECTORY: Dword = 0x0000_0001;
+/// List and create a new file in the jail's own temp directory.
+/// Not `FILE_ADD_SUBDIRECTORY` and not `FILE_DELETE_CHILD`.
+const TEMP_DIR_RIGHTS: Dword = CREATE_IN_DIR | FILE_LIST_DIRECTORY;
+const NEW_FILE_RIGHTS: Dword = FILE_ALL_ACCESS;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32 as i32;
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
@@ -136,7 +144,6 @@ const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
 const DUPLICATE_SAME_ACCESS: Dword = 0x0000_0002;
 const GENERIC_READ: Dword = 0x8000_0000;
 const GENERIC_WRITE: Dword = 0x4000_0000;
-const GENERIC_EXECUTE: Dword = 0x2000_0000;
 const FILE_SHARE_READ: Dword = 0x0001;
 const FILE_SHARE_WRITE: Dword = 0x0002;
 const OPEN_EXISTING: Dword = 3;
@@ -671,6 +678,24 @@ impl AclRestore {
         if self.restored {
             return Ok(());
         }
+        if self.object_type == JAIL_TEMP_REMOVE {
+            let units: Vec<u16> = self
+                .path
+                .iter()
+                .copied()
+                .take_while(|unit| *unit != 0)
+                .collect();
+            let path = PathBuf::from(OsString::from_wide(&units));
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(KernelError::Restore(format!("{}: {err}", path.display())));
+                }
+            }
+            self.restored = true;
+            return Ok(());
+        }
         let err = if self.object_type == NPFS_RESTORE {
             let Ok(file) = open_nt_file(r"\Device\NamedPipe", 0x0006_0000, FILE_DIRECTORY_FILE)
             else {
@@ -926,7 +951,7 @@ fn grant_create_dirs(
     guards: &mut Vec<AclRestore>,
 ) -> Result<(), KernelError> {
     for grant in policy.create_files() {
-        guards.push(set_create_dir_aces(&grant.directory, sid)?);
+        guards.push(set_create_dir_aces(&grant.directory, sid, CREATE_IN_DIR)?);
     }
     Ok(())
 }
@@ -937,7 +962,11 @@ fn grant_create_dirs(
 /// already exist, which would open `notes.txt` and walk `sessions`.
 /// `SetKernelObjectSecurity` changes this directory only. A file created
 /// afterwards still inherits the ACE.
-fn set_create_dir_aces(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
+fn set_create_dir_aces(
+    dir: &Path,
+    sid: Handle,
+    dir_rights: Dword,
+) -> Result<AclRestore, KernelError> {
     let wide = wide_path(dir);
     let file = open_create_files_dir(&wide)?;
     let mut owner = ptr::null_mut();
@@ -970,7 +999,7 @@ fn set_create_dir_aces(dir: &Path, sid: Handle) -> Result<AclRestore, KernelErro
     };
     let mut entries = [
         ExplicitAccessW {
-            grf_access_permissions: CREATE_IN_DIR,
+            grf_access_permissions: dir_rights,
             grf_access_mode: GRANT_ACCESS,
             grf_inheritance: NO_INHERITANCE,
             trustee,
@@ -1111,6 +1140,10 @@ fn wide_os(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+mod nul_hook {
+    include!("../../nul_hook_bytes.rs");
+}
+
 pub(super) fn write_restricted_supported() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(probe_write_restricted)
@@ -1129,9 +1162,20 @@ struct Prepared {
     acl_guards: Vec<AclRestore>,
     _sid: RestrictedSid,
     _world: WorldSid,
+    /// Inherited `NUL` handle. Not closed until the child has exited.
+    nul: CloseOnDrop,
+    /// Inherited volume-root handle so `dir` can query free space.
+    volume: CloseOnDrop,
+    /// Inherited `\Device\KsecDD` handle. `bcrypt.dll` opens it from
+    /// `DllMain`, and an AppContainer is denied.
+    ksec: CloseOnDrop,
+    /// AppContainer package SID. Not owned. Null when this spawn has no container.
+    package: Handle,
     helper: Option<PathBuf>,
     _net: Option<NetGuards>,
     wfp_skipped: bool,
+    /// Directory the child may create files in. Removed after the child exits.
+    jail_temp: PathBuf,
 }
 
 struct NetGuards {
@@ -1209,23 +1253,34 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     }
     let sid = RestrictedSid::new()?;
     let world = WorldSid::new()?;
-    let mut acl_guards = grant_write_aces(&rw_paths, sid.0)?;
+    let jail_temp = create_jail_temp()?;
+    let mut acl_guards = vec![jail_temp_remove_guard(&jail_temp)];
+    acl_guards.extend(grant_write_aces(&rw_paths, sid.0)?);
     grant_traverse_dirs(policy, sid.0, &mut acl_guards)?;
     grant_create_dirs(policy, sid.0, &mut acl_guards)?;
     acl_guards.extend(deny_dest_aces(&dest_deny_paths(policy), world.0)?);
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
+    grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
     let token = create_write_restricted_token(sid.0).map_err(prefix_apply("token setup"))?;
     let job = create_kill_job().map_err(prefix_apply("job setup"))?;
+    let nul = open_nul_rw()?;
+    let volume = open_volume_query();
+    let ksec = open_ksec();
     Ok(Prepared {
         token,
         job,
         acl_guards,
         _sid: sid,
         _world: world,
+        nul,
+        volume,
+        ksec,
+        package: ptr::null_mut(),
         helper: None,
         _net: None,
         wfp_skipped: false,
+        jail_temp,
     })
 }
 
@@ -1256,6 +1311,9 @@ fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelErro
         GRANT_ACCESS,
         NO_INHERITANCE,
     )?);
+    let jail_temp = prepared.jail_temp.clone();
+    grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
+    prepared.package = package_sid;
     prepared.wfp_skipped = wfp_skipped;
     prepared.token = wrap_appcontainer_token(prepared.token, package_sid)?;
     prepared.helper = Some(helper.path().to_path_buf());
@@ -1553,6 +1611,8 @@ struct UnicodeString {
     buffer: *mut u16,
 }
 
+const _: () = assert!(std::mem::offset_of!(UnicodeString, buffer) == 8);
+
 #[repr(C)]
 struct ObjectAttributes {
     length: u32,
@@ -1562,6 +1622,10 @@ struct ObjectAttributes {
     security_descriptor: *mut core::ffi::c_void,
     security_quality_of_service: *mut core::ffi::c_void,
 }
+
+const _: () = assert!(std::mem::offset_of!(ObjectAttributes, root_directory) == 8);
+const _: () = assert!(std::mem::offset_of!(ObjectAttributes, object_name) == 0x10);
+const _: () = assert!(std::mem::offset_of!(ObjectAttributes, security_descriptor) == 0x20);
 
 #[repr(C)]
 struct IoStatusBlock {
@@ -1610,38 +1674,46 @@ fn open_object_directory(name: &str) -> Result<Handle, KernelError> {
 /// Checkout's git has usually created that leaf already, with an
 /// Everyone ACE that does not name the restricted SID, so a grant on
 /// the parent directory still returns `0xC0000022`.
+fn msys_leaf_name(program: &Path) -> Result<Option<String>, KernelError> {
+    let Some(dll) = msys_dll_beside(program) else {
+        return Ok(None);
+    };
+    let nt_path = msys_install_nt_path(&dll)?;
+    let hash = hash_path_name(0, &nt_path);
+    let shared_id = msys_shared_id(&dll).unwrap_or_else(|| "msys-2.0S5".to_string());
+    Ok(Some(format!("{shared_id}-{hash:016x}")))
+}
+
 fn allow_msys_shared_dirs(
     program: &Path,
     restricted: Handle,
     world: Handle,
+    package: Handle,
     guards: &mut Vec<AclRestore>,
-) {
-    let Some(dll) = msys_dll_beside(program) else {
-        return;
+) -> Result<(), KernelError> {
+    let Some(leaf) = msys_leaf_name(program)? else {
+        return Ok(());
     };
-    let nt_path = match msys_install_nt_path(&dll) {
-        Ok(path) => path,
-        Err(err) => {
-            eprintln!("workpen: msys dll path skipped: {err}");
-            return;
-        }
-    };
-    let hash = hash_path_name(0, &nt_path);
-    let shared_id = msys_shared_id(&dll).unwrap_or_else(|| "msys-2.0S5".to_string());
-    let leaf = format!("{shared_id}-{hash:016x}");
-    ensure_msys_shared_dir(&format!(r"\BaseNamedObjects\{leaf}"), restricted, world);
+    ensure_msys_shared_dir(
+        &format!(r"\BaseNamedObjects\{leaf}"),
+        restricted,
+        world,
+        package,
+    )?;
     let mut session = 0u32;
     let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
     if ok != 0 && session != 0 {
-        ensure_msys_shared_dir(
+        // The session link may be absent. The global leaf above is the grant.
+        let _ = ensure_msys_shared_dir(
             &format!(r"\Sessions\BNOLINKS\{session}\{leaf}"),
             restricted,
             world,
+            package,
         );
     }
     // `SID.1` is created in the leaf above. `Restricted` is unrelated.
     // Nulling `\BaseNamedObjects` itself breaks AppContainer tests.
-    ensure_msys_shared_dir(r"\BaseNamedObjects\Restricted", restricted, world);
+    let _ = ensure_msys_shared_dir(r"\BaseNamedObjects\Restricted", restricted, world, package);
     // `Restricted` only. Restored after the child exits.
     // Do not null `\BaseNamedObjects`.
     // `sigproc_init` creates the signal pipe with `sec_user`, which
@@ -1655,6 +1727,7 @@ fn allow_msys_shared_dirs(
             Err(err) => eprintln!("workpen: msys restricted dir skipped: {name}: {err}"),
         }
     }
+    Ok(())
 }
 
 fn allow_signal_pipe(restricted: Handle, guards: &mut Vec<AclRestore>) {
@@ -1796,10 +1869,112 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
     }))
 }
 
-/// `sec_user` does not name `S-1-5-12`, and the write end of the signal
-/// pipe is opened with `GENERIC_WRITE`. Replace the descriptor on every
-/// `NtCreateNamedPipeFile` in this process. ntdll is mapped before
-/// `DllMain`, so the patch is visible to `sigproc_init`.
+fn install_nul_create_hook(
+    process: Handle,
+    nul: Handle,
+    volume: Handle,
+    ksec: Handle,
+) -> Result<(), KernelError> {
+    let module_name = wide_os(OsStr::new("kernel32.dll"));
+    let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+    if module.is_null() {
+        return Err(last_error("GetModuleHandleW kernel32.dll"));
+    }
+    let duplicate = unsafe { GetProcAddress(module, c"DuplicateHandle".as_ptr().cast()) };
+    if duplicate.is_null() {
+        return Err(last_error("GetProcAddress DuplicateHandle"));
+    }
+    let mut patterns = volume_nt_patterns();
+    let volume_count = patterns.len();
+    if !ksec.is_null() {
+        patterns.push(r"\Device\KsecDD".encode_utf16().collect());
+    }
+    let volume_id = if volume.is_null() { 0 } else { volume as u64 };
+    let mut pairs: Vec<(u64, &[u16])> = if volume_id == 0 {
+        Vec::new()
+    } else {
+        patterns[..volume_count]
+            .iter()
+            .map(|pat| (volume_id, pat.as_slice()))
+            .collect()
+    };
+    if !ksec.is_null() {
+        pairs.push((ksec as u64, patterns[volume_count].as_slice()));
+    }
+    // `dir` asks for the volume label and free space. Those open `C:\`
+    // through NtOpenFile, which an AppContainer cannot do. NtCreateFile
+    // still has to catch `NUL`.
+    for export in [b"NtCreateFile\0".as_slice(), b"NtOpenFile\0".as_slice()] {
+        install_file_syscall_hook(process, export, duplicate, nul, &pairs)?;
+    }
+    Ok(())
+}
+
+fn install_file_syscall_hook(
+    process: Handle,
+    export: &[u8],
+    duplicate: *mut core::ffi::c_void,
+    nul: Handle,
+    pairs: &[(u64, &[u16])],
+) -> Result<(), KernelError> {
+    let stub = ntdll_export(export)?;
+    let mut head = [0u8; 8];
+    let read = unsafe {
+        ReadProcessMemory(
+            process,
+            stub.cast(),
+            head.as_mut_ptr(),
+            head.len(),
+            ptr::null_mut(),
+        )
+    };
+    let name = String::from_utf8_lossy(export.split(|b| *b == 0).next().unwrap_or(export));
+    if read == 0 {
+        return Err(last_error(&format!("ReadProcessMemory {name}")));
+    }
+    if head[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
+        return Err(KernelError::Apply(format!(
+            "{name} stub {:02x?}",
+            &head[..]
+        )));
+    }
+    let syscall = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    let code = nul_hook::nul_hook_bytes_for(duplicate as u64, nul as u64, pairs, syscall);
+    let cave = alloc_hook_cave(process, stub as usize);
+    if cave.is_null() {
+        return Err(last_error(&format!("VirtualAllocEx {name} hook")));
+    }
+    if !write_remote(process, cave, &code) {
+        return Err(last_error(&format!("WriteProcessMemory {name} hook")));
+    }
+    let rel = (cave as isize).wrapping_sub(stub as isize + 5);
+    let rel = i32::try_from(rel)
+        .map_err(|_| KernelError::Apply(format!("{name} hook cave is out of rel32 range")))?;
+    let mut patch = vec![0xE9];
+    patch.extend_from_slice(&rel.to_le_bytes());
+    if !write_remote(process, stub.cast(), &patch) {
+        return Err(last_error(&format!("WriteProcessMemory {name}")));
+    }
+    Ok(())
+}
+
+fn pipe_hook_shellcode(sd: u64, syscall: u32) -> Vec<u8> {
+    let mut code = vec![
+        0x4D, 0x85, 0xC0, // test r8, r8
+        0x74, 0x0E, // jz to the syscall setup
+        0x48, 0xB8, // mov rax, imm64
+    ];
+    code.extend_from_slice(&sd.to_le_bytes());
+    code.extend_from_slice(&[
+        0x49, 0x89, 0x40, 0x20, // mov [r8+20h], rax
+        0x4C, 0x8B, 0xD1, // mov r10, rcx
+        0xB8, // mov eax, imm32
+    ]);
+    code.extend_from_slice(&syscall.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05, 0xC3]); // syscall; ret
+    code
+}
+
 fn install_ntdll_pipe_hook(process: Handle, restricted: Handle) -> Result<(), KernelError> {
     let stub = ntdll_export(b"NtCreateNamedPipeFile\0")?;
     let mut head = [0u8; 8];
@@ -1841,7 +2016,6 @@ fn install_ntdll_pipe_hook(process: Handle, restricted: Handle) -> Result<(), Ke
     }
     Ok(())
 }
-
 fn ntdll_export(name: &[u8]) -> Result<*mut u8, KernelError> {
     let module_name = wide_os(OsStr::new("ntdll.dll"));
     let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
@@ -1853,23 +2027,6 @@ fn ntdll_export(name: &[u8]) -> Result<*mut u8, KernelError> {
         return Err(last_error("GetProcAddress NtCreateNamedPipeFile"));
     }
     Ok(addr.cast())
-}
-
-fn pipe_hook_shellcode(sd: u64, syscall: u32) -> Vec<u8> {
-    let mut code = vec![
-        0x4D, 0x85, 0xC0, // test r8, r8
-        0x74, 0x0E, // jz to the syscall setup
-        0x48, 0xB8, // mov rax, imm64
-    ];
-    code.extend_from_slice(&sd.to_le_bytes());
-    code.extend_from_slice(&[
-        0x49, 0x89, 0x40, 0x20, // mov [r8+20h], rax
-        0x4C, 0x8B, 0xD1, // mov r10, rcx
-        0xB8, // mov eax, imm32
-    ]);
-    code.extend_from_slice(&syscall.to_le_bytes());
-    code.extend_from_slice(&[0x0F, 0x05, 0xC3]); // syscall; ret
-    code
 }
 
 fn remote_user_and_restricted_sd(
@@ -2070,40 +2227,40 @@ fn upcase_path(name: &[u16]) -> Vec<u16> {
     out
 }
 
-fn ensure_msys_shared_dir(name: &str, restricted: Handle, world: Handle) {
+fn ensure_msys_shared_dir(
+    name: &str,
+    restricted: Handle,
+    world: Handle,
+    package: Handle,
+) -> Result<(), KernelError> {
     let dir = match open_directory_status(name, 0x0006_0000) {
         Ok(dir) => dir,
         Err(status)
             if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND =>
         {
-            match create_msys_directory(name, restricted, world) {
+            match create_msys_directory(name, restricted, world, package) {
                 Ok(dir) => dir,
                 Err(status) => {
-                    eprintln!("workpen: msys shared create skipped: {name} (ntstatus {status:#x})");
-                    return;
+                    return Err(KernelError::Apply(format!(
+                        "msys shared create {name} failed (ntstatus {status:#x})"
+                    )));
                 }
             }
         }
         Err(status) if status == STATUS_ACCESS_DENIED => {
-            // The leaf exists, but its DACL does not grant WRITE_DAC.
-            if let Err(err) = take_directory_ownership(name) {
-                eprintln!("workpen: msys shared owner skipped: {name}: {err}");
-                return;
-            }
-            match open_directory_status(name, 0x0006_0000) {
-                Ok(dir) => dir,
-                Err(status) => {
-                    eprintln!("workpen: msys shared open skipped: {name} (ntstatus {status:#x})");
-                    return;
-                }
-            }
+            // A normal user does not have SeTakeOwnershipPrivilege.
+            // Owning the directory is not how the grant is applied.
+            return Err(KernelError::Apply(format!(
+                "msys shared directory {name} is not writable (ntstatus {status:#x})"
+            )));
         }
         Err(status) => {
-            eprintln!("workpen: msys shared open skipped: {name} (ntstatus {status:#x})");
-            return;
+            return Err(KernelError::Apply(format!(
+                "msys shared open {name} failed (ntstatus {status:#x})"
+            )));
         }
     };
-    secure_msys_directory(dir, name, restricted);
+    secure_msys_directory(dir, name, restricted, package)
 }
 
 fn take_directory_ownership(name: &str) -> Result<(), KernelError> {
@@ -2246,19 +2403,27 @@ fn open_directory_status(name: &str, access: u32) -> Result<Handle, i32> {
     Ok(handle)
 }
 
-fn create_msys_directory(name: &str, restricted: Handle, world: Handle) -> Result<Handle, i32> {
+fn create_msys_directory(
+    name: &str,
+    restricted: Handle,
+    world: Handle,
+    package: Handle,
+) -> Result<Handle, i32> {
     let mut sd = [0u64; 8];
     let sd_ptr = sd.as_mut_ptr().cast::<u8>();
     // ACLs must be DWORD-aligned. A `Vec<u8>` is not.
     let mut acl_words = vec![0u32; 64];
     let acl = acl_words.as_mut_ptr().cast::<u8>();
-    let ready = unsafe {
+    let mut ready = unsafe {
         InitializeSecurityDescriptor(sd_ptr, 1) != 0
             && InitializeAcl(acl, acl_words.len() as Dword * 4, 2) != 0
             && AddAccessAllowedAce(acl, 2, MSYS_DIR_WRITE_DAC, world) != 0
             && AddAccessAllowedAce(acl, 2, MSYS_DIR_ACCESS, restricted) != 0
-            && SetSecurityDescriptorDacl(sd_ptr, 1, acl, 0) != 0
     };
+    if ready && !package.is_null() {
+        ready = unsafe { AddAccessAllowedAce(acl, 2, MSYS_DIR_ACCESS, package) != 0 };
+    }
+    ready = ready && unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl, 0) != 0 };
     if !ready {
         return Err(STATUS_OBJECT_PATH_NOT_FOUND);
     }
@@ -2339,37 +2504,48 @@ fn grant_sid_on_directory(dir: Handle, sid: Handle, rights: Dword) -> Result<(),
 /// `sec_none` passes a null descriptor, so `SID.1` inherits this
 /// directory. The directory-open ACE is not inheritable. Children need
 /// an allow for the user and for `S-1-5-12`.
-fn secure_msys_directory(dir: Handle, name: &str, restricted: Handle) {
+fn secure_msys_directory(
+    dir: Handle,
+    name: &str,
+    restricted: Handle,
+    package: Handle,
+) -> Result<(), KernelError> {
     let granted = grant_sid_on_directory(dir, restricted, MSYS_DIR_ACCESS);
-    let inherited = append_inheritable_section_allows(dir, restricted);
+    let packaged = if package.is_null() {
+        Ok(())
+    } else {
+        grant_sid_on_directory(dir, package, MSYS_DIR_ACCESS)
+    };
+    let inherited = append_inheritable_section_allows(dir, restricted, package);
     // `Restricted` is not the parent of `SID.1`.
     let existing = if name.contains("msys-") {
-        grant_existing_user_section(name, restricted)
+        grant_existing_user_section(name, restricted, package)
     } else {
         Ok(())
     };
     unsafe { CloseHandle(dir) };
-    if let Err(err) = granted {
-        eprintln!("workpen: msys shared ACE skipped: {name}: {err}");
-    }
-    if let Err(err) = inherited {
-        eprintln!("workpen: msys inherit skipped: {name}: {err}");
-    }
+    granted.map_err(|err| KernelError::Apply(format!("msys shared ACE {name}: {err}")))?;
+    packaged.map_err(|err| KernelError::Apply(format!("msys package ACE {name}: {err}")))?;
+    inherited.map_err(|err| KernelError::Apply(format!("msys inherit {name}: {err}")))?;
     if let Err(err) = existing {
         eprintln!("workpen: msys user section skipped: {name}: {err}");
     }
+    Ok(())
 }
 
 fn append_inheritable_section_allows(
     object: Handle,
     restricted: Handle,
+    package: Handle,
 ) -> Result<(), KernelError> {
     let user = current_user_sid()?;
     let user_sid = user.as_ptr().cast_mut().cast();
     let (dacl, _sd) = object_dacl(object)?;
     let have_user = acl_has_inherit_allow(dacl, user_sid, MSYS_INHERIT_ACCESS);
     let have_restricted = acl_has_inherit_allow(dacl, restricted, MSYS_INHERIT_ACCESS);
-    if have_user && have_restricted {
+    let have_package =
+        package.is_null() || acl_has_inherit_allow(dacl, package, MSYS_INHERIT_ACCESS);
+    if have_user && have_restricted && have_package {
         return Ok(());
     }
     let mut words = vec![0u32; 1024];
@@ -2391,6 +2567,12 @@ fn append_inheritable_section_allows(
         && unsafe { AddAccessAllowedAceEx(acl, 2, flags, MSYS_INHERIT_ACCESS, restricted) } == 0
     {
         return Err(last_error("AddAccessAllowedAceEx restricted"));
+    }
+    if !package.is_null()
+        && !have_package
+        && unsafe { AddAccessAllowedAceEx(acl, 2, flags, MSYS_INHERIT_ACCESS, package) } == 0
+    {
+        return Err(last_error("AddAccessAllowedAceEx package"));
     }
     let applied = unsafe {
         SetSecurityInfo(
@@ -2492,15 +2674,25 @@ fn acl_has_inherit_allow(acl: Handle, sid: Handle, mask: Dword) -> bool {
 
 /// MSYS `user_info::create` opens `SID.1` with `OBJ_OPENIF`. An existing
 /// section does not inherit a directory ACE added later.
-fn grant_existing_user_section(dir_name: &str, restricted: Handle) -> Result<(), KernelError> {
+fn grant_existing_user_section(
+    dir_name: &str,
+    restricted: Handle,
+    package: Handle,
+) -> Result<(), KernelError> {
     let user = current_user_sid()?;
     let text = sid_to_string(&user)?;
     let path = format!(r"{dir_name}\{text}.1");
     match open_section_status(&path, 0x0006_0000) {
         Ok(section) => {
-            let result = append_inheritable_section_allows(section, restricted);
+            let inherited = append_inheritable_section_allows(section, restricted, package);
+            let packaged = if package.is_null() {
+                Ok(())
+            } else {
+                grant_sid_on_directory(section, package, MSYS_SECTION_ACCESS)
+            };
             unsafe { CloseHandle(section) };
-            result
+            inherited?;
+            packaged
         }
         Err(status)
             if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND =>
@@ -2585,20 +2777,29 @@ struct TokenDefaultDacl {
     default_dacl: *mut u8,
 }
 
-fn grant_token_default_dacl(token: Handle, sid: Handle) -> Result<(), KernelError> {
+fn grant_token_default_dacl(
+    token: Handle,
+    sid: Handle,
+    package: Handle,
+) -> Result<(), KernelError> {
     // A null token default does not become a null object DACL.
-    // `sec_none` needs an allow that names `S-1-5-12` and the user.
+    // `sec_none` needs an allow that names `S-1-5-12`, the user, and,
+    // for an AppContainer, the package SID. Everyone does not satisfy
+    // that last check, so a new temp file was access denied.
     let user = token_user_sid(token)?;
     let world = WorldSid::new().map_err(|_| KernelError::Apply("world SID".into()))?;
-    let mut acl_words = vec![0u32; 64];
+    let mut acl_words = vec![0u32; 128];
     let acl = acl_words.as_mut_ptr().cast::<u8>();
     let mask = GENERIC_ALL | 0x001F_FFFF;
-    let ready = unsafe {
+    let mut ready = unsafe {
         InitializeAcl(acl, (acl_words.len() * 4) as Dword, 2) != 0
             && AddAccessAllowedAce(acl, 2, mask, world.0) != 0
             && AddAccessAllowedAce(acl, 2, mask, user.as_ptr().cast_mut().cast()) != 0
             && AddAccessAllowedAce(acl, 2, mask, sid) != 0
     };
+    if ready && !package.is_null() {
+        ready = unsafe { AddAccessAllowedAce(acl, 2, mask, package) != 0 };
+    }
     if !ready {
         return Err(last_error("default DACL"));
     }
@@ -2627,6 +2828,7 @@ struct ReexecSlot {
     capability: Handle,
     _profile: windows_net::AppContainerProfile,
     _capability: CapabilitySid,
+    _loopback: windows_net::LoopbackExempt,
 }
 
 // SAFETY: both SIDs are owned by this slot and freed only when the slot
@@ -2689,6 +2891,8 @@ fn cached_reexec() -> Result<(Handle, Handle), KernelError> {
     let profile = windows_net::AppContainerProfile::create_network_open(&attrs)
         .map_err(prefix_apply("AppContainer profile"))?;
     let package = profile.sid();
+    let loopback = windows_net::exempt_package_loopback(package)
+        .map_err(prefix_apply("loopback exemption"))?;
     let cap_sid = capability.0;
     REEXEC_CREATES.fetch_add(1, Ordering::Relaxed);
     *slot = Some(ReexecSlot {
@@ -2696,6 +2900,7 @@ fn cached_reexec() -> Result<(Handle, Handle), KernelError> {
         capability: cap_sid,
         _profile: profile,
         _capability: capability,
+        _loopback: loopback,
     });
     Ok((package, cap_sid))
 }
@@ -2738,8 +2943,59 @@ fn spawn_reexec_io(
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
     let program = resolve_program(cmd.get_program())?;
+    if program
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("ping.exe"))
+    {
+        return Err(KernelError::Apply(
+            "ICMP is not available in the re-exec jail".into(),
+        ));
+    }
     let prepared = prepare_reexec(policy, &program)?;
     spawn_prepared(prepared, cmd, timeout, capture)
+}
+
+pub(super) fn spawn_reexec_timeout(
+    policy: &super::KernelPolicy,
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<(KernelApply, ExitStatus), KernelError> {
+    let (applied, status, _, timed_out) =
+        spawn_reexec_io(policy, cmd, Some(timeout), StdioCapture::Inherit)?;
+    if timed_out {
+        return Err(KernelError::Timeout);
+    }
+    Ok((applied, status))
+}
+
+pub(super) fn spawn_reexec_timeout_output(
+    policy: &super::KernelPolicy,
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<(KernelApply, std::process::Output), KernelError> {
+    let (applied, status, output, timed_out) =
+        spawn_reexec_io(policy, cmd, Some(timeout), StdioCapture::Collect)?;
+    if timed_out {
+        return Err(KernelError::Timeout);
+    }
+    Ok((
+        applied,
+        output.unwrap_or_else(|| std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }),
+    ))
+}
+
+pub(super) fn spawn_reexec_forward(
+    policy: &super::KernelPolicy,
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+) -> Result<(KernelApply, ExitStatus, bool), KernelError> {
+    let (applied, status, _, timed_out) =
+        spawn_reexec_io(policy, cmd, timeout, StdioCapture::Forward)?;
+    Ok((applied, status, timed_out))
 }
 
 /// AppContainer with outbound network and no WFP BLOCK.
@@ -2768,6 +3024,9 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
     }
     grant_program_execute(program, package_sid, &mut prepared.acl_guards)
         .map_err(|err| annotate_path(program, err))?;
+    let jail_temp = prepared.jail_temp.clone();
+    grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
+    prepared.package = package_sid;
     let attrs = [windows_net::SidAndAttributes {
         sid: cap_sid,
         attributes: windows_net::SE_GROUP_ENABLED,
@@ -2803,18 +3062,19 @@ fn grant_package_read(
     if is_system_root_grant(path) {
         return Ok(());
     }
-    let inherit = if path.is_dir() {
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    let result = if path.is_dir() {
+        set_grant_aces(
+            path,
+            sid,
+            &[
+                (FILE_READ_EXECUTE, NO_INHERITANCE),
+                (FILE_READ_EXECUTE, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
+            ],
+        )
     } else {
-        NO_INHERITANCE
+        set_grant_aces(path, sid, &[(FILE_READ_EXECUTE, NO_INHERITANCE)])
     };
-    match set_acl_entry(
-        path,
-        sid,
-        GENERIC_READ | GENERIC_EXECUTE,
-        GRANT_ACCESS,
-        inherit,
-    ) {
+    match result {
         Ok(guard) => guards.push(guard),
         // System directories are already readable by ALL APPLICATION
         // PACKAGES. Editing System32's DACL is not required.
@@ -2832,7 +3092,7 @@ fn grant_program_execute(
     match set_acl_entry(
         program,
         sid,
-        GENERIC_READ | GENERIC_EXECUTE,
+        FILE_READ_EXECUTE,
         GRANT_ACCESS,
         NO_INHERITANCE,
     ) {
@@ -2988,19 +3248,132 @@ fn grant_package_root(
     let meta = std::fs::symlink_metadata(root)
         .map_err(|e| KernelError::Apply(format!("package ACE {}: {e}", root.display())))?;
     let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
-    let inherit = if is_dir {
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT
-    } else {
-        NO_INHERITANCE
-    };
+    if is_dir {
+        // One `SetEntriesInAcl` call. A second call for this SID replaces
+        // the direct ACE. `GENERIC_ALL` is not `FILE_LIST_DIRECTORY` to an
+        // AppContainer, so `dir` was denied while create still worked.
+        guards.push(set_grant_aces(
+            root,
+            sid,
+            &[
+                (FILE_ALL_ACCESS, NO_INHERITANCE),
+                (FILE_ALL_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
+            ],
+        )?);
+        debug_acl(root);
+        return Ok(());
+    }
     guards.push(set_acl_entry(
         root,
         sid,
-        GENERIC_ALL,
+        FILE_ALL_ACCESS,
         GRANT_ACCESS,
-        inherit,
+        NO_INHERITANCE,
     )?);
     Ok(())
+}
+
+/// Parent of the per-jail temp directory. This path is not modified.
+fn platform_temp_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let path = PathBuf::from(local).join("Temp");
+        if path.is_dir() {
+            return path;
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let path = PathBuf::from(profile)
+            .join("AppData")
+            .join("Local")
+            .join("Temp");
+        if path.is_dir() {
+            return path;
+        }
+    }
+    std::env::temp_dir()
+}
+
+static JAIL_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_jail_temp() -> Result<PathBuf, KernelError> {
+    let parent = platform_temp_dir();
+    for _ in 0..16 {
+        let dir = parent.join(format!(
+            "workpen-{}-{}",
+            std::process::id(),
+            JAIL_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(KernelError::Apply(format!(
+                    "jail temp {}: {err}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Err(KernelError::Apply(format!(
+        "jail temp {}: could not create a directory",
+        parent.display()
+    )))
+}
+
+fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
+    AclRestore {
+        path: wide_path(dir),
+        object_type: JAIL_TEMP_REMOVE,
+        _sd: LocalMem(ptr::null_mut()),
+        dacl: ptr::null_mut(),
+        restored: false,
+    }
+}
+
+/// Allow new files in `dir` for `sid`.
+///
+/// `dir` is created for this jail. The platform temp directory keeps its
+/// old access list, so a file that already exists there does not gain
+/// this allow, including while another jail is running.
+fn grant_default_temp(
+    sid: Handle,
+    dir: &Path,
+    guards: &mut Vec<AclRestore>,
+) -> Result<(), KernelError> {
+    guards.push(
+        set_create_dir_aces(dir, sid, TEMP_DIR_RIGHTS).map_err(|err| annotate_path(dir, err))?,
+    );
+    debug_acl(dir);
+    Ok(())
+}
+
+fn debug_acl(path: &Path) {
+    if std::env::var_os("WORKPEN_DEBUG_ACL").is_none() {
+        return;
+    }
+    let wide = wide_path(path);
+    let mut dacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if got != 0 || dacl.is_null() {
+        eprintln!("workpen acl mask {} err {got}", path.display());
+        return;
+    }
+    let sd = LocalMem(sd);
+    let count = ace_count(dacl);
+    eprintln!("workpen acl {} aces={count}", path.display());
+    drop(sd);
 }
 
 fn prefix_apply(kind: &'static str) -> impl FnOnce(KernelError) -> KernelError {
@@ -3034,6 +3407,113 @@ fn inheritable_std_handle(std_id: Dword, write: bool) -> Result<CloseOnDrop, Ker
         return Ok(CloseOnDrop(dup));
     }
     open_nul(write)
+}
+
+fn open_ksec() -> CloseOnDrop {
+    let mut units: Vec<u16> = r"\Device\KsecDD".encode_utf16().collect();
+    let mut name = UnicodeString {
+        length: (units.len() * 2) as u16,
+        maximum_length: (units.len() * 2) as u16,
+        buffer: units.as_mut_ptr(),
+    };
+    let mut attrs = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: ptr::null_mut(),
+        object_name: &mut name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: ptr::null_mut(),
+        security_quality_of_service: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut ios = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA. This is the access
+    // a normal user gets on the CNG device.
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            0x0010_0003,
+            &mut attrs,
+            &mut ios,
+            FILE_SHARE_ALL,
+            0,
+        )
+    };
+    if status != 0 || handle.is_null() {
+        return CloseOnDrop(ptr::null_mut());
+    }
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        unsafe { CloseHandle(handle) };
+        return CloseOnDrop(ptr::null_mut());
+    }
+    CloseOnDrop(handle)
+}
+
+fn open_volume_query() -> CloseOnDrop {
+    let root = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let path = format!("{root}\\");
+    let name = wide_os(OsStr::new(&path));
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            TRAVERSE_ONLY | 0x1,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return CloseOnDrop(ptr::null_mut());
+    }
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        unsafe { CloseHandle(handle) };
+        return CloseOnDrop(ptr::null_mut());
+    }
+    CloseOnDrop(handle)
+}
+
+fn volume_nt_patterns() -> Vec<Vec<u16>> {
+    let letter = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|text| text.chars().next())
+        .unwrap_or('C') as u16;
+    let slash = '\\' as u16;
+    let question = '?' as u16;
+    let colon = ':' as u16;
+    vec![
+        vec![slash, question, question, slash, letter, colon, slash],
+        vec![slash, question, question, slash, letter, colon],
+    ]
+}
+
+fn open_nul_rw() -> Result<CloseOnDrop, KernelError> {
+    let name = wide_os(OsStr::new(r"\\.\NUL"));
+    // SAFETY: `name` is NUL-terminated. READ and WRITE together, which is
+    // the access Git requests for `/dev/null`.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(last_error("CreateFileW NUL"));
+    }
+    let marked = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    if marked == 0 {
+        unsafe { CloseHandle(handle) };
+        return Err(last_error("SetHandleInformation NUL"));
+    }
+    Ok(CloseOnDrop(handle))
 }
 
 fn open_nul(write: bool) -> Result<CloseOnDrop, KernelError> {
@@ -3098,13 +3578,29 @@ fn spawn_prepared_child(
     let mut debug_pipe = false;
     if let Ok(program) = resolve_program(cmd.get_program()) {
         debug_pipe = msys_dll_beside(&program).is_some();
-        allow_msys_shared_dirs(
-            &program,
-            prepared._sid.0,
-            prepared._world.0,
-            &mut prepared.acl_guards,
-        );
+        if debug_pipe {
+            allow_msys_shared_dirs(
+                &program,
+                prepared._sid.0,
+                prepared._world.0,
+                prepared.package,
+                &mut prepared.acl_guards,
+            )?;
+        }
     }
+    if prepared.helper.is_some() {
+        cmd.env("WORKPEN_NUL", (prepared.nul.0 as usize).to_string());
+        if !prepared.volume.0.is_null() {
+            cmd.env("WORKPEN_VOLUME", (prepared.volume.0 as usize).to_string());
+        }
+        if !prepared.ksec.0.is_null() {
+            cmd.env("WORKPEN_KSEC", (prepared.ksec.0 as usize).to_string());
+        }
+    }
+    // Parent TEMP and TMP were scrubbed. Point them at this jail's
+    // directory, not at the parent's temp path.
+    cmd.env("TEMP", &prepared.jail_temp);
+    cmd.env("TMP", &prepared.jail_temp);
     let mut env_block = environment_block(cmd);
     let std_in = inheritable_std_handle(STD_INPUT_HANDLE, false)?;
     let piped = matches!(capture, StdioCapture::Collect | StdioCapture::Forward);
@@ -3173,6 +3669,17 @@ fn spawn_prepared_child(
     if created == 0 {
         return Err(last_error("CreateProcessAsUserW"));
     }
+    // The child already inherited the device handle. Later parent
+    // spawns must not inherit it too.
+    unsafe {
+        SetHandleInformation(prepared.nul.0, HANDLE_FLAG_INHERIT, 0);
+        if !prepared.volume.0.is_null() {
+            SetHandleInformation(prepared.volume.0, HANDLE_FLAG_INHERIT, 0);
+        }
+        if !prepared.ksec.0.is_null() {
+            SetHandleInformation(prepared.ksec.0, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
     drop((std_in, std_out, std_err));
     let process = CloseOnDrop(info.h_process);
     let thread = CloseOnDrop(info.h_thread);
@@ -3225,7 +3732,7 @@ fn spawn_prepared_child(
     relax_child_bno(process.0, prepared._sid.0, prepared._world.0);
     // CreateProcessAsUser duplicates the token. Lock that copy, not the
     // handle we passed in, or MSYS still replaces the default DACL.
-    if let Err(err) = lock_suspended_token(process.0, prepared._sid.0) {
+    if let Err(err) = lock_suspended_token(process.0, prepared._sid.0, prepared.package) {
         unsafe {
             TerminateProcess(process.0, 1);
         }
@@ -3251,6 +3758,21 @@ fn spawn_prepared_child(
         if let Err(err) = install_ntdll_pipe_hook(process.0, prepared._sid.0) {
             eprintln!("workpen: pipe hook skipped: {err}");
         }
+    }
+    if let Err(err) = install_nul_create_hook(
+        process.0,
+        prepared.nul.0,
+        prepared.volume.0,
+        prepared.ksec.0,
+    ) {
+        unsafe {
+            TerminateProcess(process.0, 1);
+        }
+        let _ = join_drain(stdout_drain);
+        let _ = join_drain(stderr_drain);
+        join_copy(stdout_fwd);
+        join_copy(stderr_fwd);
+        return Err(err);
     }
     // SAFETY: thread is the primary thread of the suspended process.
     let resumed = unsafe { ResumeThread(thread.0) };
@@ -3701,6 +4223,18 @@ fn set_acl_entry(
     )
 }
 
+fn set_grant_aces(
+    path: &Path,
+    sid: Handle,
+    entries: &[(Dword, Dword)],
+) -> Result<AclRestore, KernelError> {
+    let full: Vec<(Dword, u32, Dword)> = entries
+        .iter()
+        .map(|(permissions, inheritance)| (*permissions, GRANT_ACCESS, *inheritance))
+        .collect();
+    set_security_aces(&wide_path(path), SE_FILE_OBJECT, sid, &full)
+}
+
 fn set_named_ace(
     wide: &[u16],
     object_type: u32,
@@ -3708,6 +4242,15 @@ fn set_named_ace(
     permissions: Dword,
     mode: u32,
     inheritance: Dword,
+) -> Result<AclRestore, KernelError> {
+    set_security_aces(wide, object_type, sid, &[(permissions, mode, inheritance)])
+}
+
+fn set_security_aces(
+    wide: &[u16],
+    object_type: u32,
+    sid: Handle,
+    entries: &[(Dword, u32, Dword)],
 ) -> Result<AclRestore, KernelError> {
     let mut wide = wide.to_vec();
     let mut owner = ptr::null_mut();
@@ -3732,21 +4275,24 @@ fn set_named_ace(
         return Err(win32_error("GetNamedSecurityInfoW", got));
     }
     let sd = LocalMem(sd);
-    let mut entry = ExplicitAccessW {
-        grf_access_permissions: permissions,
-        grf_access_mode: mode,
-        grf_inheritance: inheritance,
-        trustee: TrusteeW {
-            p_multiple_trustee: ptr::null_mut(),
-            multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
-            trustee_form: TRUSTEE_IS_SID,
-            trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
-            ptstr_name: sid,
-        },
-    };
+    let mut raw: Vec<ExplicitAccessW> = entries
+        .iter()
+        .map(|(permissions, mode, inheritance)| ExplicitAccessW {
+            grf_access_permissions: *permissions,
+            grf_access_mode: *mode,
+            grf_inheritance: *inheritance,
+            trustee: TrusteeW {
+                p_multiple_trustee: ptr::null_mut(),
+                multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                ptstr_name: sid,
+            },
+        })
+        .collect();
     let mut new_acl = ptr::null_mut();
-    // SAFETY: `entry` lives for the call; `dacl` is the current DACL inside `sd`.
-    let set = unsafe { SetEntriesInAclW(1, &mut entry, dacl, &mut new_acl) };
+    // SAFETY: `raw` lives for the call; `dacl` is the current DACL inside `sd`.
+    let set = unsafe { SetEntriesInAclW(raw.len() as u32, raw.as_mut_ptr(), dacl, &mut new_acl) };
     if set != 0 {
         return Err(win32_error("SetEntriesInAclW", set));
     }
@@ -3832,13 +4378,17 @@ fn create_write_restricted_token(sid: Handle) -> Result<CloseOnDrop, KernelError
     let process_token = open_current_process_token()?;
     let restricted = create_restricted_token(process_token.0, sid)?;
     let primary = duplicate_primary_token(restricted.0)?;
-    if let Err(err) = grant_token_default_dacl(primary.0, sid) {
+    if let Err(err) = grant_token_default_dacl(primary.0, sid, ptr::null_mut()) {
         eprintln!("workpen: token default DACL skipped: {err}");
     }
     Ok(primary)
 }
 
-fn lock_suspended_token(process: Handle, restricted: Handle) -> Result<(), KernelError> {
+fn lock_suspended_token(
+    process: Handle,
+    restricted: Handle,
+    package: Handle,
+) -> Result<(), KernelError> {
     let mut raw = ptr::null_mut();
     // READ_CONTROL | WRITE_DAC, plus the rights SetTokenInformation needs.
     // The child has not run, so this open still sees the kernel's default
@@ -3854,7 +4404,7 @@ fn lock_suspended_token(process: Handle, restricted: Handle) -> Result<(), Kerne
         return Err(last_error("OpenProcessToken child"));
     }
     let token = CloseOnDrop(raw);
-    grant_token_default_dacl(token.0, restricted)?;
+    grant_token_default_dacl(token.0, restricted, package)?;
     deny_token_adjust_default(token.0)
 }
 

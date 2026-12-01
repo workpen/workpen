@@ -1,9 +1,8 @@
 //! Windows long-lived re-exec jail.
 //!
 //! The child writes inside the read-write root, fails to write outside
-//! it, fails to read a file outside it, and opens a socket. Loopback to
-//! the parent listener is tried first. If Windows blocks AppContainer
-//! loopback, TCP to 1.1.1.1 port 443 is the connect this test accepts.
+//! it, fails to read a file outside it, and connects to the parent on
+//! 127.0.0.1. A connect to 1.1.1.1 is not a substitute.
 //! The failure text names which connect succeeded.
 //!
 //! Unix `spawn_reexec` returns [`workpen::KernelError::Apply`] and does
@@ -66,9 +65,8 @@ fn unix_parent() -> Result<(), String> {
 
 #[cfg(windows)]
 fn windows_parent() -> Result<(), String> {
-    if reexec_profile_creates() != 0 {
-        return Err("reexec profile was created before the test".into());
-    }
+    // Other tests in this process may already have created the profile.
+    let before = reexec_profile_creates();
     let rw = tempfile::tempdir().map_err(|err| err.to_string())?;
     let fast = jail(rw.path())?.with_network(false);
     let mut cmd = Command::new(comspec());
@@ -80,7 +78,7 @@ fn windows_parent() -> Result<(), String> {
     if !text.contains("hi") {
         return Err(format!("workspace run_child did not echo hi: {text:?}"));
     }
-    if reexec_profile_creates() != 0 {
+    if reexec_profile_creates() != before {
         return Err("run_child created the re-exec profile".into());
     }
     stage("missing workspace");
@@ -98,7 +96,7 @@ fn windows_parent() -> Result<(), String> {
     if marker.exists() {
         return Err("missing workspace child wrote a marker".into());
     }
-    if reexec_profile_creates() != 0 {
+    if reexec_profile_creates() != before {
         return Err("failed re-exec still created a profile".into());
     }
 
@@ -114,8 +112,13 @@ fn windows_parent() -> Result<(), String> {
     stage("first probe done");
     assert_probe(&first, rw.path(), outside.path(), &hidden)?;
     let created = reexec_profile_creates();
-    if created == 0 {
+    if before == 0 && created == 0 {
         return Err("first re-exec did not create a profile".into());
+    }
+    if before > 0 && created != before {
+        return Err(format!(
+            "first re-exec created another profile ({before} then {created})"
+        ));
     }
     let second = run_probe(rw.path(), outside.path(), &hidden, &sys, port, &policy)?;
     assert_probe(&second, rw.path(), outside.path(), &hidden)?;
@@ -200,9 +203,9 @@ fn assert_probe(stdout: &str, rw: &Path, outside: &Path, hidden: &Path) -> Resul
     if has_line(stdout, "SSH=read") {
         return Err(format!("child read the profile .ssh directory\n{stdout}"));
     }
-    if !has_line(stdout, "LOOPBACK=ok") && !has_line(stdout, "OUTBOUND=ok") {
+    if !has_line(stdout, "LOOPBACK=ok") {
         return Err(format!(
-            "no connect succeeded (loopback or 1.1.1.1:443)\n{stdout}"
+            "loopback connect to the parent did not succeed\n{stdout}"
         ));
     }
     Ok(())

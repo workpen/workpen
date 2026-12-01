@@ -1,0 +1,359 @@
+// Machine code for the child `NtCreateFile` hook.
+//
+// `\\.\NUL` already allows the restricting SID to read, not to write.
+// A normal user cannot add that write (`WRITE_DAC` is denied). The parent
+// opens the device, the child inherits the handle, and this hook returns
+// a duplicate when the path names that device.
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn names_nul_device(units: &[u16]) -> bool {
+    if suffix_is(units, &['\\', 'N', 'U', 'L']) {
+        return true;
+    }
+    // `\Device\Null` and the same spelling with any case.
+    suffix_is(units, &['\\', 'N', 'U', 'L', 'L'])
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn suffix_is(units: &[u16], want: &[char]) -> bool {
+    if units.len() < want.len() {
+        return false;
+    }
+    let tail = &units[units.len() - want.len()..];
+    tail.iter().zip(want.iter()).all(|(unit, letter)| {
+        if *letter == '\\' {
+            *unit == u16::from(b'\\')
+        } else {
+            let upper = if (u16::from(b'a')..=u16::from(b'z')).contains(unit) {
+                unit - 0x20
+            } else {
+                *unit
+            };
+            upper == u16::from(*letter as u8)
+        }
+    })
+}
+
+/// `NtCreateFile` stub replacement. `duplicate` is `DuplicateHandle` in
+/// the child. `nul` is the inherited device handle. `syscall` is the
+/// immediate from the child's `NtCreateFile` stub.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn nul_hook_bytes(duplicate: u64, nul: u64, syscall: u32) -> Vec<u8> {
+    nul_hook_bytes_for(duplicate, nul, &[], syscall)
+}
+
+/// `volume` entries are NT paths, such as `\??\C:\`, and the handle to
+/// duplicate for them. Empty means only `NUL` is recognized.
+pub(crate) fn nul_hook_bytes_for(
+    duplicate: u64,
+    nul: u64,
+    volume: &[(u64, &[u16])],
+    syscall: u32,
+) -> Vec<u8> {
+    let mut code = Vec::with_capacity(256);
+    let mut jumps: Vec<(usize, Jump)> = Vec::new();
+    let jz = |code: &mut Vec<u8>, jumps: &mut Vec<(usize, Jump)>| {
+        code.extend_from_slice(&[0x0F, 0x84]);
+        let at = code.len();
+        code.extend_from_slice(&[0, 0, 0, 0]);
+        jumps.push((at, Jump::Original));
+    };
+    let jb = |code: &mut Vec<u8>, jumps: &mut Vec<(usize, Jump)>| {
+        code.extend_from_slice(&[0x0F, 0x82]);
+        let at = code.len();
+        code.extend_from_slice(&[0, 0, 0, 0]);
+        jumps.push((at, Jump::Original));
+    };
+    let jne = |code: &mut Vec<u8>, jumps: &mut Vec<(usize, Jump)>| {
+        code.extend_from_slice(&[0x0F, 0x85]);
+        let at = code.len();
+        code.extend_from_slice(&[0, 0, 0, 0]);
+        jumps.push((at, Jump::Original));
+    };
+
+    code.extend_from_slice(&[
+        0x53, // push rbx
+        0x56, // push rsi
+        0x57, // push rdi
+        0x41, 0x54, // push r12
+        0x48, 0x89, 0xCB, // mov rbx, rcx
+        0x48, 0x89, 0xD6, // mov rsi, rdx
+        0x4C, 0x89, 0xC7, // mov rdi, r8
+        0x4D, 0x89, 0xCC, // mov r12, r9
+        0x48, 0x85, 0xFF, // test rdi, rdi
+    ]);
+    jz(&mut code, &mut jumps);
+    code.extend_from_slice(&[
+        0x4C, 0x8B, 0x57, 0x10, // mov r10, [rdi+10h]
+        0x4D, 0x85, 0xD2, // test r10, r10
+    ]);
+    jz(&mut code, &mut jumps);
+    code.extend_from_slice(&[
+        0x45, 0x0F, 0xB7, 0x1A, // movzx r11d, word ptr [r10]
+        0x41, 0x83, 0xFB, 0x08, // cmp r11d, 8
+    ]);
+    jb(&mut code, &mut jumps);
+    code.extend_from_slice(&[
+        0x4D, 0x8B, 0x52, 0x08, // mov r10, [r10+8]
+        0x4D, 0x85, 0xD2, // test r10, r10
+    ]);
+    jz(&mut code, &mut jumps);
+    let mut volume_jumps = Vec::new();
+    for (handle, pattern) in volume {
+        if *handle != 0 && !pattern.is_empty() {
+            if let Some(site) = emit_volume_match(&mut code, *handle, pattern) {
+                volume_jumps.push(site);
+            }
+        }
+    }
+    // Last four UTF-16 units, case-folded, compared with `\NUL`.
+    code.extend_from_slice(&[
+        0x4B, 0x8D, 0x04, 0x1A, // lea rax, [r10+r11]
+        0x48, 0x83, 0xE8, 0x08, // sub rax, 8
+        0x48, 0x8B, 0x00, // mov rax, [rax]
+        0x48, 0xB9,
+    ]);
+    code.extend_from_slice(&NUL_FOLD_MASK.to_le_bytes());
+    code.extend_from_slice(&[
+        0x48, 0x21, 0xC8, // and rax, rcx
+        0x48, 0xBA,
+    ]);
+    code.extend_from_slice(&NUL_SUFFIX.to_le_bytes());
+    code.extend_from_slice(&[
+        0x48, 0x39, 0xD0, // cmp rax, rdx
+        0x0F, 0x84,
+    ]);
+    let je_nul = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    jumps.push((je_nul, Jump::Match));
+    code.extend_from_slice(&[
+        0x41, 0x83, 0xFB, 0x0A, // cmp r11d, 10
+    ]);
+    jb(&mut code, &mut jumps);
+    // `\Null`: ten bytes ending at the name, first eight fold to `\NUL`,
+    // and the last unit is `L`.
+    code.extend_from_slice(&[
+        0x4B, 0x8D, 0x04, 0x1A, // lea rax, [r10+r11]
+        0x48, 0x83, 0xE8, 0x0A, // sub rax, 10
+        0x48, 0x8B, 0x08, // mov rcx, [rax]
+        0x48, 0xBA,
+    ]);
+    code.extend_from_slice(&NUL_FOLD_MASK.to_le_bytes());
+    code.extend_from_slice(&[
+        0x48, 0x21, 0xCA, // and rcx, rdx
+        0x48, 0xB8,
+    ]);
+    code.extend_from_slice(&NUL_SUFFIX.to_le_bytes());
+    code.extend_from_slice(&[
+        0x48, 0x39, 0xC1, // cmp rcx, rax
+    ]);
+    jne(&mut code, &mut jumps);
+    code.extend_from_slice(&[
+        0x4B, 0x8D, 0x04, 0x1A, // lea rax, [r10+r11]
+        0x48, 0x83, 0xE8, 0x02, // sub rax, 2
+        0x0F, 0xB7, 0x00, // movzx eax, word ptr [rax]
+        0x0C, 0x20, // or al, 0x20
+        0x3C, b'l', // cmp al, 'l'
+    ]);
+    jne(&mut code, &mut jumps);
+
+    let match_at = code.len();
+    code.extend_from_slice(&[0x48, 0xBA]);
+    code.extend_from_slice(&nul.to_le_bytes());
+    let dup_body = code.len();
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xEC, 0x40, // sub rsp, 0x40
+        0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, // mov rcx, -1
+    ]);
+    code.extend_from_slice(&[
+        0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, // mov r8, -1
+        0x49, 0x89, 0xD9, // mov r9, rbx
+        0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00, // desired access 0
+        0x48, 0xC7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00, // inherit 0
+        0x48, 0xC7, 0x44, 0x24, 0x30, 0x02, 0x00, 0x00, 0x00, // DUPLICATE_SAME_ACCESS
+        0x48, 0xB8,
+    ]);
+    code.extend_from_slice(&duplicate.to_le_bytes());
+    code.extend_from_slice(&[
+        0xFF, 0xD0, // call rax
+        0x85, 0xC0, // test eax, eax
+        0x0F, 0x84,
+    ]);
+    let je_fail = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    jumps.push((je_fail, Jump::DupFail));
+    code.extend_from_slice(&[
+        0x4D, 0x85, 0xE4, // test r12, r12
+        0x0F, 0x84,
+    ]);
+    let je_no_ios = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    jumps.push((je_no_ios, Jump::NoIos));
+    code.extend_from_slice(&[
+        0x49, 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00, // mov qword [r12], 0
+        0x49, 0xC7, 0x44, 0x24, 0x08, 0x01, 0x00, 0x00, 0x00, // information = FILE_OPENED
+    ]);
+    let no_ios = code.len();
+    code.extend_from_slice(&[
+        0x31, 0xC0, // xor eax, eax
+        0x48, 0x83, 0xC4, 0x40, // add rsp, 0x40
+        0x41, 0x5C, // pop r12
+        0x5F, // pop rdi
+        0x5E, // pop rsi
+        0x5B, // pop rbx
+        0xC3, // ret
+    ]);
+    let dup_fail = code.len();
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xC4, 0x40, // add rsp, 0x40
+    ]);
+    let original = code.len();
+    code.extend_from_slice(&[
+        0x48, 0x89, 0xD9, // mov rcx, rbx
+        0x48, 0x89, 0xF2, // mov rdx, rsi
+        0x49, 0x89, 0xF8, // mov r8, rdi
+        0x4D, 0x89, 0xE1, // mov r9, r12
+        0x41, 0x5C, // pop r12
+        0x5F, // pop rdi
+        0x5E, // pop rsi
+        0x5B, // pop rbx
+        0x4C, 0x8B, 0xD1, // mov r10, rcx
+        0xB8,
+    ]);
+    code.extend_from_slice(&syscall.to_le_bytes());
+    code.extend_from_slice(&[
+        0x0F, 0x05, // syscall
+        0xC3, // ret
+    ]);
+
+    for (at, target) in jumps {
+        let dest = match target {
+            Jump::Original => original,
+            Jump::Match => match_at,
+            Jump::DupFail => dup_fail,
+            Jump::NoIos => no_ios,
+        };
+        let rel = i32::try_from(dest as isize - (at as isize + 4)).expect("hook jump");
+        code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    for at in volume_jumps {
+        let rel = i32::try_from(dup_body as isize - (at as isize + 4)).expect("volume jump");
+        code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    code
+}
+
+/// Compare `r11d` and `[r10]` with `pattern`. On a match, `rdx` is the
+/// volume handle and the returned site is a `jmp rel32` to the duplicate body.
+fn emit_volume_match(code: &mut Vec<u8>, handle: u64, pattern: &[u16]) -> Option<usize> {
+    let raw: Vec<u8> = pattern.iter().copied().flat_map(u16::to_le_bytes).collect();
+    if raw.is_empty() || raw.len() > 32 {
+        return None;
+    }
+    let mut skips = Vec::new();
+    code.extend_from_slice(&[0x41, 0x81, 0xFB]);
+    code.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85]);
+    skips.push(code.len());
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    let mut off = 0usize;
+    while off + 8 <= raw.len() {
+        if off == 0 {
+            code.extend_from_slice(&[0x49, 0x8B, 0x02]);
+        } else {
+            code.extend_from_slice(&[0x49, 0x8B, 0x42, off as u8]);
+        }
+        code.extend_from_slice(&[0x48, 0xB9]);
+        code.extend_from_slice(&raw[off..off + 8]);
+        code.extend_from_slice(&[0x48, 0x39, 0xC8, 0x0F, 0x85]);
+        skips.push(code.len());
+        code.extend_from_slice(&[0, 0, 0, 0]);
+        off += 8;
+    }
+    let rest = &raw[off..];
+    if rest.len() >= 4 {
+        code.extend_from_slice(&[0x41, 0x8B, 0x42, off as u8, 0x3D]);
+        code.extend_from_slice(&rest[..4]);
+        code.extend_from_slice(&[0x0F, 0x85]);
+        skips.push(code.len());
+        code.extend_from_slice(&[0, 0, 0, 0]);
+        off += 4;
+    }
+    if raw.len() - off == 2 {
+        code.extend_from_slice(&[0x41, 0x0F, 0xB7, 0x42, off as u8, 0x66, 0x3D]);
+        code.extend_from_slice(&raw[off..off + 2]);
+        code.extend_from_slice(&[0x0F, 0x85]);
+        skips.push(code.len());
+        code.extend_from_slice(&[0, 0, 0, 0]);
+    }
+    code.extend_from_slice(&[0x48, 0xBA]);
+    code.extend_from_slice(&handle.to_le_bytes());
+    code.extend_from_slice(&[0xE9]);
+    let jmp_dup = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    let skip = code.len();
+    for at in skips {
+        let rel = i32::try_from(skip as isize - (at as isize + 4)).expect("volume skip");
+        code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    Some(jmp_dup)
+}
+
+const NUL_FOLD_MASK: u64 = 0xFFDF_FFDF_FFDF_FFFF;
+const NUL_SUFFIX: u64 = 0x004C_0055_004E_005C;
+
+enum Jump {
+    Original,
+    Match,
+    DupFail,
+    NoIos,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn nul_suffix_matches_win32_and_nt_names() {
+        assert!(names_nul_device(&units(r"\??\NUL")));
+        assert!(names_nul_device(&units(r"\??\nul")));
+        assert!(names_nul_device(&units(r"\Device\Null")));
+        assert!(names_nul_device(&units(r"\Device\null")));
+        assert!(names_nul_device(&units(r"\??\C:\NUL")));
+        assert!(!names_nul_device(&units(r"\??\C:\temp\file.txt")));
+        assert!(!names_nul_device(&units(r"\??\NU")));
+        assert!(!names_nul_device(&[]));
+    }
+
+    #[test]
+    fn nul_hook_embeds_the_handle_and_syscall() {
+        let handle = 0x1111_2222_3333_4444_u64;
+        let duplicate = 0x5555_6666_7777_8888_u64;
+        let syscall = 0x55u32;
+        let code = nul_hook_bytes(duplicate, handle, syscall);
+        assert!(code.len() > 64, "{}", code.len());
+        assert!(
+            code.windows(8).any(|window| window == handle.to_le_bytes()),
+            "handle immediate missing"
+        );
+        assert!(
+            code.windows(8)
+                .any(|window| window == duplicate.to_le_bytes()),
+            "DuplicateHandle immediate missing"
+        );
+        assert!(
+            code.windows(4)
+                .any(|window| window == syscall.to_le_bytes()),
+            "syscall immediate missing"
+        );
+        assert!(
+            code.windows(8)
+                .any(|window| window == NUL_SUFFIX.to_le_bytes()),
+            "NUL suffix immediate missing"
+        );
+    }
+}

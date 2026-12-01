@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use workpen::{
-    process_jail, reset_windows_appcontainer_creates, shutdown_process_jail,
+    KernelError, process_jail, reset_windows_appcontainer_creates, shutdown_process_jail,
     windows_appcontainer_creates,
 };
 
@@ -915,4 +915,276 @@ fn read_clipboard_text() -> Option<String> {
         CloseClipboard();
     }
     Some(String::from_utf16_lossy(&units))
+}
+
+fn jail_modes(ws: &Path) -> Vec<(&'static str, workpen::KernelPolicy)> {
+    let open = process_jail(ws, std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_network(false);
+    let blocked = process_jail(ws, std::iter::empty::<&Path>()).expect("blocked jail");
+    vec![("run-open", open), ("run-blocked", blocked)]
+}
+
+fn assert_ok(label: &str, output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{label} status {:?}\n{}",
+        output.status,
+        output_text(output)
+    );
+}
+
+#[test]
+fn windows_jail_lists_the_workspace_on_every_jail() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        fs::write(ws.path().join("inside.txt"), b"INSIDE\n").expect("inside");
+        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        let (applied, output) = reexec
+            .spawn_reexec_output(com(|command| {
+                command.args(["/d", "/c", "dir /b"]).current_dir(ws.path());
+            }))
+            .expect("spawn_reexec dir");
+        assert_ok(&format!("reexec {applied:?}"), &output);
+        let text = output_text(&output);
+        assert!(
+            text.contains("inside.txt"),
+            "reexec dir missing the name: {text}"
+        );
+        for (label, policy) in jail_modes(ws.path()) {
+            let (applied, output) = policy
+                .run_child_output(com(|command| {
+                    command.args(["/d", "/c", "dir /b"]).current_dir(ws.path());
+                }))
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+            assert_ok(&format!("{label} {applied:?}"), &output);
+            let text = output_text(&output);
+            assert!(text.contains("inside.txt"), "{label} dir: {text}");
+        }
+    });
+}
+
+#[test]
+fn windows_jail_writes_nul_on_every_jail() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        let (applied, output) = reexec
+            .spawn_reexec_output(com(|command| {
+                command
+                    .args(["/d", "/c", "echo hi>NUL& echo AFTER"])
+                    .current_dir(ws.path());
+            }))
+            .expect("spawn_reexec nul");
+        assert_ok(&format!("reexec {applied:?}"), &output);
+        let text = output_text(&output);
+        assert!(text.contains("AFTER"), "{text}");
+        assert!(
+            !text.to_ascii_lowercase().contains("access is denied"),
+            "{text}"
+        );
+        for (label, policy) in jail_modes(ws.path()) {
+            let (applied, output) = policy
+                .run_child_output(com(|command| {
+                    command
+                        .args(["/d", "/c", "echo hi>NUL& echo AFTER"])
+                        .current_dir(ws.path());
+                }))
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+            assert_ok(&format!("{label} {applied:?}"), &output);
+            let text = output_text(&output);
+            assert!(text.contains("AFTER"), "{label}: {text}");
+            assert!(
+                !text.to_ascii_lowercase().contains("access is denied"),
+                "{label}: {text}"
+            );
+        }
+    });
+}
+
+/// The child creates a file through `TEMP`, which the jail sets to its
+/// own directory. The shared temp root is not granted.
+#[test]
+fn windows_jail_creates_a_file_in_the_default_temp() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let name = format!("workpen-jail-temp-{}.txt", std::process::id());
+        let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA");
+        let shared = PathBuf::from(local).join("Temp").join(&name);
+        let _ = fs::remove_file(&shared);
+        let script = format!(
+            "echo TEMPOK>%TEMP%\\{name} & type %TEMP%\\{name} & echo NO>%LOCALAPPDATA%\\Temp\\{name} & exit /b 0"
+        );
+        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        let (applied, output) = reexec
+            .spawn_reexec_output(com(|command| {
+                command.args(["/d", "/c", &script]).current_dir(ws.path());
+            }))
+            .expect("spawn_reexec temp");
+        assert_ok(&format!("reexec {applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("TEMPOK"),
+            "{}",
+            output_text(&output)
+        );
+        assert!(
+            !shared.exists(),
+            "reexec wrote the shared temp root {}",
+            shared.display()
+        );
+        for (label, policy) in jail_modes(ws.path()) {
+            let (applied, output) = policy
+                .run_child_output(com(|command| {
+                    command.args(["/d", "/c", &script]).current_dir(ws.path());
+                }))
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+            assert_ok(&format!("{label} {applied:?}"), &output);
+            assert!(
+                output_text(&output).contains("TEMPOK"),
+                "{label}: {}",
+                output_text(&output)
+            );
+            assert!(
+                !shared.exists(),
+                "{label} wrote the shared temp root {}",
+                shared.display()
+            );
+        }
+    });
+}
+
+#[test]
+fn windows_jail_reexec_timeout_kills_a_loop() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let started = Instant::now();
+        let err = policy
+            .spawn_reexec_timeout_output(
+                com(|command| {
+                    command
+                        .args(["/d", "/c", "for /l %a in (1,1,100000000) do rem"])
+                        .current_dir(ws.path());
+                }),
+                Duration::from_secs(2),
+            )
+            .expect_err("the loop must hit the deadline");
+        assert!(
+            matches!(err, KernelError::Timeout),
+            "expected Timeout, got {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+        let (applied, output) = policy
+            .spawn_reexec_timeout_output(
+                com(|command| {
+                    command
+                        .args(["/d", "/c", "echo FAST"])
+                        .current_dir(ws.path());
+                }),
+                Duration::from_secs(10),
+            )
+            .expect("fast command");
+        assert_ok(&format!("{applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("FAST"),
+            "{}",
+            output_text(&output)
+        );
+    });
+}
+
+#[test]
+fn windows_jail_reexec_refuses_ping() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let mut ping = Command::new("ping.exe");
+        ping.args(["-n", "1", "127.0.0.1"]);
+        let err = policy
+            .spawn_reexec_output(ping)
+            .expect_err("ping must not start");
+        let text = err.to_string();
+        assert!(
+            text.contains("ICMP is not available in the re-exec jail"),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn windows_jail_runs_user_programs_when_present() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        fs::write(ws.path().join("inside.txt"), b"x\n").expect("inside");
+        let mut programs = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let core = PathBuf::from(&local).join(r"Programs\coreutils\ls.exe");
+            if core.is_file() {
+                programs.push((core, vec!["inside.txt".to_string()], "inside.txt"));
+            }
+            let python = PathBuf::from(local).join(r"Programs\Python\Python311\python.exe");
+            if python.is_file() {
+                programs.push((python, vec!["-c".into(), "print('PY_OK')".into()], "PY_OK"));
+            }
+        }
+        if programs.is_empty() {
+            eprintln!("skip: coreutils and Python 3.11 are not installed");
+            return;
+        }
+        for (program, args, expect) in &programs {
+            let dir = program.parent().expect("program directory");
+            let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+                .expect("reexec")
+                .with_network(false)
+                .with_read_root(dir)
+                .expect("read root");
+            let mut command = Command::new(program);
+            command.args(args).current_dir(ws.path());
+            let (applied, output) = reexec
+                .spawn_reexec_output(command)
+                .unwrap_or_else(|err| panic!("{}: {err}", program.display()));
+            assert_ok(
+                &format!("reexec {} {applied:?}", program.display()),
+                &output,
+            );
+            assert!(
+                output_text(&output).contains(expect),
+                "{}: {}",
+                program.display(),
+                output_text(&output)
+            );
+            for (label, policy) in jail_modes(ws.path()) {
+                let policy = policy.with_read_root(dir).expect("read root");
+                let mut command = Command::new(program);
+                command.args(args).current_dir(ws.path());
+                let (applied, output) = policy
+                    .run_child_output(command)
+                    .unwrap_or_else(|err| panic!("{label} {}: {err}", program.display()));
+                assert_ok(
+                    &format!("{label} {} {applied:?}", program.display()),
+                    &output,
+                );
+                assert!(
+                    output_text(&output).contains(expect),
+                    "{label} {}: {}",
+                    program.display(),
+                    output_text(&output)
+                );
+            }
+        }
+    });
 }
