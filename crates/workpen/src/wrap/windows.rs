@@ -98,6 +98,8 @@ const NPFS_RESTORE: u32 = 0x4E50_4653;
 /// directory. `SetNamedSecurityInfo` would propagate inheritable ACEs
 /// through every child, including `sessions`.
 const FILE_NO_PROPAGATE: u32 = 0x4E50_4631;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore deletes the jail temp directory.
+const JAIL_TEMP_REMOVE: u32 = 0x4E50_4654;
 const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_OPENIF: u32 = 0x80;
@@ -116,7 +118,7 @@ const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
 const CREATE_IN_DIR: Dword =
     FILE_ADD_FILE | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
 const FILE_LIST_DIRECTORY: Dword = 0x0000_0001;
-/// List and create a new file in the platform temp directory.
+/// List and create a new file in the jail's own temp directory.
 /// Not `FILE_ADD_SUBDIRECTORY` and not `FILE_DELETE_CHILD`.
 const TEMP_DIR_RIGHTS: Dword = CREATE_IN_DIR | FILE_LIST_DIRECTORY;
 const NEW_FILE_RIGHTS: Dword = FILE_ALL_ACCESS;
@@ -676,6 +678,24 @@ impl AclRestore {
         if self.restored {
             return Ok(());
         }
+        if self.object_type == JAIL_TEMP_REMOVE {
+            let units: Vec<u16> = self
+                .path
+                .iter()
+                .copied()
+                .take_while(|unit| *unit != 0)
+                .collect();
+            let path = PathBuf::from(OsString::from_wide(&units));
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(KernelError::Restore(format!("{}: {err}", path.display())));
+                }
+            }
+            self.restored = true;
+            return Ok(());
+        }
         let err = if self.object_type == NPFS_RESTORE {
             let Ok(file) = open_nt_file(r"\Device\NamedPipe", 0x0006_0000, FILE_DIRECTORY_FILE)
             else {
@@ -1154,6 +1174,8 @@ struct Prepared {
     helper: Option<PathBuf>,
     _net: Option<NetGuards>,
     wfp_skipped: bool,
+    /// Directory the child may create files in. Removed after the child exits.
+    jail_temp: PathBuf,
 }
 
 struct NetGuards {
@@ -1231,13 +1253,15 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     }
     let sid = RestrictedSid::new()?;
     let world = WorldSid::new()?;
-    let mut acl_guards = grant_write_aces(&rw_paths, sid.0)?;
+    let jail_temp = create_jail_temp()?;
+    let mut acl_guards = vec![jail_temp_remove_guard(&jail_temp)];
+    acl_guards.extend(grant_write_aces(&rw_paths, sid.0)?);
     grant_traverse_dirs(policy, sid.0, &mut acl_guards)?;
     grant_create_dirs(policy, sid.0, &mut acl_guards)?;
     acl_guards.extend(deny_dest_aces(&dest_deny_paths(policy), world.0)?);
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
-    grant_default_temp(sid.0, &mut acl_guards)?;
+    grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
     let token = create_write_restricted_token(sid.0).map_err(prefix_apply("token setup"))?;
     let job = create_kill_job().map_err(prefix_apply("job setup"))?;
     let nul = open_nul_rw()?;
@@ -1256,6 +1280,7 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
         helper: None,
         _net: None,
         wfp_skipped: false,
+        jail_temp,
     })
 }
 
@@ -1286,7 +1311,8 @@ fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelErro
         GRANT_ACCESS,
         NO_INHERITANCE,
     )?);
-    grant_default_temp(package_sid, &mut prepared.acl_guards)?;
+    let jail_temp = prepared.jail_temp.clone();
+    grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
     prepared.package = package_sid;
     prepared.wfp_skipped = wfp_skipped;
     prepared.token = wrap_appcontainer_token(prepared.token, package_sid)?;
@@ -2998,7 +3024,8 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
     }
     grant_program_execute(program, package_sid, &mut prepared.acl_guards)
         .map_err(|err| annotate_path(program, err))?;
-    grant_default_temp(package_sid, &mut prepared.acl_guards)?;
+    let jail_temp = prepared.jail_temp.clone();
+    grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
     prepared.package = package_sid;
     let attrs = [windows_net::SidAndAttributes {
         sid: cap_sid,
@@ -3246,8 +3273,7 @@ fn grant_package_root(
     Ok(())
 }
 
-/// New files in the platform temp directory. Does not rewrite files
-/// that are already there. The parent `TEMP` variable stays scrubbed.
+/// Parent of the per-jail temp directory. This path is not modified.
 fn platform_temp_dir() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let path = PathBuf::from(local).join("Temp");
@@ -3267,20 +3293,57 @@ fn platform_temp_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-fn grant_default_temp(sid: Handle, guards: &mut Vec<AclRestore>) -> Result<(), KernelError> {
-    let dir = platform_temp_dir();
-    let meta = std::fs::metadata(&dir)
-        .map_err(|err| KernelError::Apply(format!("default temp {}: {err}", dir.display())))?;
-    if !meta.is_dir() {
-        return Err(KernelError::Apply(format!(
-            "default temp {} is not a directory",
-            dir.display()
-        )));
+static JAIL_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_jail_temp() -> Result<PathBuf, KernelError> {
+    let parent = platform_temp_dir();
+    for _ in 0..16 {
+        let dir = parent.join(format!(
+            "workpen-{}-{}",
+            std::process::id(),
+            JAIL_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(KernelError::Apply(format!(
+                    "jail temp {}: {err}",
+                    dir.display()
+                )));
+            }
+        }
     }
+    Err(KernelError::Apply(format!(
+        "jail temp {}: could not create a directory",
+        parent.display()
+    )))
+}
+
+fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
+    AclRestore {
+        path: wide_path(dir),
+        object_type: JAIL_TEMP_REMOVE,
+        _sd: LocalMem(ptr::null_mut()),
+        dacl: ptr::null_mut(),
+        restored: false,
+    }
+}
+
+/// Allow new files in `dir` for `sid`.
+///
+/// `dir` is created for this jail. The platform temp directory keeps its
+/// old access list, so a file that already exists there does not gain
+/// this allow, including while another jail is running.
+fn grant_default_temp(
+    sid: Handle,
+    dir: &Path,
+    guards: &mut Vec<AclRestore>,
+) -> Result<(), KernelError> {
     guards.push(
-        set_create_dir_aces(&dir, sid, TEMP_DIR_RIGHTS).map_err(|err| annotate_path(&dir, err))?,
+        set_create_dir_aces(dir, sid, TEMP_DIR_RIGHTS).map_err(|err| annotate_path(dir, err))?,
     );
-    debug_acl(&dir);
+    debug_acl(dir);
     Ok(())
 }
 
@@ -3309,22 +3372,7 @@ fn debug_acl(path: &Path) {
     }
     let sd = LocalMem(sd);
     let count = ace_count(dacl);
-    for index in 0..u32::from(count) {
-        let mut ace = ptr::null_mut();
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
-            continue;
-        }
-        let bytes = ace.cast::<u8>();
-        let kind = unsafe { *bytes };
-        let flags = unsafe { *bytes.add(1) };
-        let mask = unsafe {
-            u32::from_le_bytes([*bytes.add(4), *bytes.add(5), *bytes.add(6), *bytes.add(7)])
-        };
-        eprintln!(
-            "workpen ace {} [{index}] type={kind} flags={flags:#x} mask={mask:#x}",
-            path.display()
-        );
-    }
+    eprintln!("workpen acl {} aces={count}", path.display());
     drop(sd);
 }
 
@@ -3549,11 +3597,10 @@ fn spawn_prepared_child(
             cmd.env("WORKPEN_KSEC", (prepared.ksec.0 as usize).to_string());
         }
     }
-    // Scrub removed TEMP and TMP. Put back the directory this jail
-    // granted, not the parent's TEMP value.
-    let temp = platform_temp_dir();
-    cmd.env("TEMP", &temp);
-    cmd.env("TMP", &temp);
+    // Parent TEMP and TMP were scrubbed. Point them at this jail's
+    // directory, not at the parent's temp path.
+    cmd.env("TEMP", &prepared.jail_temp);
+    cmd.env("TMP", &prepared.jail_temp);
     let mut env_block = environment_block(cmd);
     let std_in = inheritable_std_handle(STD_INPUT_HANDLE, false)?;
     let piped = matches!(capture, StdioCapture::Collect | StdioCapture::Forward);

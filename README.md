@@ -145,9 +145,11 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   that re-execs into one long-lived jail, and that package can
   connect to `127.0.0.1`. `ping.exe` is refused. A normal user
   cannot change the `NUL` device DACL, so the child receives a
-  duplicate of a handle the parent opened. New files in the
-  platform temp directory are allowed. Existing temp files are
-  left alone. `TEMP` from the parent is still removed.
+  duplicate of a handle the parent opened. The jail creates a
+  directory under the platform temp directory, sets `TEMP` and
+  `TMP` to it, and allows new files there. It does not change
+  that directory's access list, so existing temp files stay
+  unread. `TEMP` from the parent is still removed.
   Git `usr\bin` tools need the MSYS shared directory. The
   child still starts when that grant does not apply. `ls.exe`
   from that directory still exits `0xC0000142`.

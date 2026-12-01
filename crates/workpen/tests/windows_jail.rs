@@ -1006,16 +1006,19 @@ fn windows_jail_writes_nul_on_every_jail() {
     });
 }
 
+/// The child creates a file through `TEMP`, which the jail sets to its
+/// own directory. The shared temp root is not granted.
 #[test]
 fn windows_jail_creates_a_file_in_the_default_temp() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         let name = format!("workpen-jail-temp-{}.txt", std::process::id());
         let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA");
-        let path = PathBuf::from(local).join("Temp").join(&name);
-        let _ = fs::remove_file(&path);
-        let script =
-            format!("echo TEMPOK>%LOCALAPPDATA%\\Temp\\{name} & type %LOCALAPPDATA%\\Temp\\{name}");
+        let shared = PathBuf::from(local).join("Temp").join(&name);
+        let _ = fs::remove_file(&shared);
+        let script = format!(
+            "echo TEMPOK>%TEMP%\\{name} & type %TEMP%\\{name} & echo NO>%LOCALAPPDATA%\\Temp\\{name} & exit /b 0"
+        );
         let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
@@ -1030,7 +1033,11 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
             "{}",
             output_text(&output)
         );
-        let _ = fs::remove_file(&path);
+        assert!(
+            !shared.exists(),
+            "reexec wrote the shared temp root {}",
+            shared.display()
+        );
         for (label, policy) in jail_modes(ws.path()) {
             let (applied, output) = policy
                 .run_child_output(com(|command| {
@@ -1043,7 +1050,11 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
                 "{label}: {}",
                 output_text(&output)
             );
-            let _ = fs::remove_file(&path);
+            assert!(
+                !shared.exists(),
+                "{label} wrote the shared temp root {}",
+                shared.display()
+            );
         }
     });
 }

@@ -164,10 +164,12 @@
 //!   (`-a.env`, clustered `-la.env`). It does not parse unknown script
 //!   languages.
 //! * Wrapper skip is `timeout`, `nohup`, `nice`, `time`, and `stdbuf`.
-//! * The child environment removes `TMPDIR`, `TEMP`, and `TMP`. The
-//!   child uses the platform default temp directory. On Windows the
-//!   jail allows new files there and does not rewrite files that were
-//!   already there.
+//! * The child environment removes `TMPDIR`, `TEMP`, and `TMP`. On
+//!   Windows the jail creates a directory under the platform default
+//!   temp directory, sets `TEMP` and `TMP` to that directory, and
+//!   allows new files only there. It does not change the access list
+//!   of the platform default temp directory, so files that were
+//!   already there stay unread.
 //! * On Windows, [`crate::check_dest`] and [`crate::explain`] treat
 //!   `CON`, `PRN`, `AUX`, `NUL`, `COM1` through `COM9`, `LPT1` through
 //!   `LPT9`, `CONIN$`, and `CONOUT$` as devices. That includes the
