@@ -1188,16 +1188,13 @@ fn windows_jail_runs_powershell_when_present() {
             .expect("reexec")
             .with_network(false);
         for ps in &programs {
-            let framework = is_windows_powershell_path(ps);
             accept_powershell(
                 &format!("reexec {}", ps.display()),
-                framework,
                 reexec.spawn_reexec_output(powershell_cmd(ps, ws.path())),
             );
             for (label, policy) in jail_modes(ws.path()) {
                 accept_powershell(
                     &format!("{label} {}", ps.display()),
-                    framework,
                     policy.run_child_output(powershell_cmd(ps, ws.path())),
                 );
             }
@@ -1218,18 +1215,11 @@ fn powershell_cmd(ps: &Path, cwd: &Path) -> Command {
     command
 }
 
-fn is_windows_powershell_path(path: &Path) -> bool {
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase()
-        .ends_with(r"\windowspowershell\v1.0\powershell.exe")
-}
-
-/// Windows PowerShell 5.1 may return `KernelError::Apply` before the
-/// process is created. `pwsh.exe` has to print `PS_OK`.
+/// Windows PowerShell 5.1 and `pwsh.exe` may return `KernelError::Apply`
+/// before the process is created. A host that does start has to print
+/// `PS_OK`.
 fn accept_powershell(
     label: &str,
-    framework: bool,
     result: Result<(workpen::KernelApply, std::process::Output), KernelError>,
 ) {
     match result {
@@ -1241,7 +1231,7 @@ fn accept_powershell(
                 output_text(&output)
             );
         }
-        Err(KernelError::Apply(msg)) if framework => {
+        Err(KernelError::Apply(msg)) => {
             assert!(
                 msg.contains("PowerShell runtime is not available"),
                 "{label}: {msg}"

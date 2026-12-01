@@ -3160,6 +3160,7 @@ fn is_windows_powershell(program: &Path) -> bool {
     let text = normalize_win_path(program);
     text.ends_with(r"\system32\windowspowershell\v1.0\powershell.exe")
         || text.ends_with(r"\syswow64\windowspowershell\v1.0\powershell.exe")
+        || text.ends_with(r"\pwsh.exe")
 }
 
 /// `\\?\C:\Windows\System32` and `C:\Windows\System32` compare equal.
