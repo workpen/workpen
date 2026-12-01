@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use super::{KernelAccess, KernelApply, KernelError, KernelPolicy, combine_spawn_restore};
 
+#[path = "acl_journal.rs"]
+mod acl_journal;
 #[path = "windows_net.rs"]
 mod windows_net;
 
@@ -387,6 +389,10 @@ unsafe extern "system" {
         dest: *mut u16,
         dest_len: i32,
     ) -> i32;
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> Bool;
 }
 
 const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
@@ -482,6 +488,13 @@ unsafe extern "system" {
         p_dacl: Handle,
         p_sacl: Handle,
     ) -> Dword;
+    fn GetSecurityDescriptorLength(sd: Handle) -> Dword;
+    fn GetSecurityDescriptorDacl(
+        sd: *const u8,
+        present: *mut i32,
+        dacl: *mut Handle,
+        defaulted: *mut i32,
+    ) -> Bool;
     fn SetKernelObjectSecurity(
         handle: Handle,
         security_info: Dword,
@@ -672,6 +685,8 @@ struct AclRestore {
     _sd: LocalMem,
     dacl: Handle,
     restored: bool,
+    /// Journal file for this edit. Deleted after a successful restore.
+    journal: Option<PathBuf>,
 }
 impl AclRestore {
     fn restore(&mut self) -> Result<(), KernelError> {
@@ -693,79 +708,19 @@ impl AclRestore {
                     return Err(KernelError::Restore(format!("{}: {err}", path.display())));
                 }
             }
-            self.restored = true;
+            self.mark_restored();
             return Ok(());
         }
-        let err = if self.object_type == NPFS_RESTORE {
-            let Ok(file) = open_nt_file(r"\Device\NamedPipe", 0x0006_0000, FILE_DIRECTORY_FILE)
-            else {
-                return Err(KernelError::Apply(
-                    "restore could not reopen the named pipe device".into(),
-                ));
-            };
-            let err = unsafe {
-                SetSecurityInfo(
-                    file,
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    self.dacl,
-                    ptr::null_mut(),
-                )
-            };
-            unsafe { CloseHandle(file) };
-            err
-        } else if self.object_type == FILE_NO_PROPAGATE {
-            let dir = open_create_files_dir(&self.path).map_err(|err| {
-                let shown = String::from_utf16_lossy(
-                    self.path.split(|c| *c == 0).next().unwrap_or(&self.path),
-                );
-                KernelError::Restore(format!("{shown}: {err}"))
-            })?;
-            set_kernel_dacl(dir.0, self.dacl)?;
-            self.restored = true;
-            return Ok(());
-        } else if self.object_type == SE_KERNEL_OBJECT {
-            let name =
-                String::from_utf16_lossy(self.path.split(|c| *c == 0).next().unwrap_or(&self.path));
-            let Ok(dir) = open_object_directory(&name) else {
-                return Err(KernelError::Apply(
-                    "restore could not reopen the object directory".into(),
-                ));
-            };
-            let err = unsafe {
-                SetSecurityInfo(
-                    dir,
-                    SE_KERNEL_OBJECT,
-                    DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    self.dacl,
-                    ptr::null_mut(),
-                )
-            };
-            unsafe { CloseHandle(dir) };
-            err
-        } else {
-            // SAFETY: `path` is a NUL-terminated file path; `dacl` is from the saved SD.
-            unsafe {
-                SetNamedSecurityInfoW(
-                    self.path.as_mut_ptr(),
-                    self.object_type,
-                    DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    self.dacl,
-                    ptr::null_mut(),
-                )
-            }
-        };
-        if err != 0 {
-            return Err(win32_error("restore DACL", err));
-        }
-        self.restored = true;
+        apply_saved_dacl(&self.path, self.object_type, self.dacl)?;
+        self.mark_restored();
         Ok(())
+    }
+
+    fn mark_restored(&mut self) {
+        self.restored = true;
+        if let Some(path) = self.journal.take() {
+            acl_journal::forget(&path);
+        }
     }
 }
 impl Drop for AclRestore {
@@ -774,6 +729,244 @@ impl Drop for AclRestore {
             eprintln!("workpen: {err}");
         }
     }
+}
+
+fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), KernelError> {
+    let err = if object_type == NPFS_RESTORE {
+        let Ok(file) = open_nt_file(r"\Device\NamedPipe", 0x0006_0000, FILE_DIRECTORY_FILE) else {
+            return Err(KernelError::Apply(
+                "restore could not reopen the named pipe device".into(),
+            ));
+        };
+        let err = unsafe {
+            SetSecurityInfo(
+                file,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(file) };
+        err
+    } else if object_type == FILE_NO_PROPAGATE {
+        let dir = open_create_files_dir(path).map_err(|err| {
+            let shown =
+                String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
+            KernelError::Restore(format!("{shown}: {err}"))
+        })?;
+        set_kernel_dacl(dir.0, dacl)?;
+        return Ok(());
+    } else if object_type == SE_KERNEL_OBJECT {
+        let name = String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
+        let Ok(dir) = open_object_directory(&name) else {
+            return Err(KernelError::Apply(
+                "restore could not reopen the object directory".into(),
+            ));
+        };
+        let err = unsafe {
+            SetSecurityInfo(
+                dir,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(dir) };
+        err
+    } else {
+        let mut path = path.to_vec();
+        unsafe {
+            SetNamedSecurityInfoW(
+                path.as_mut_ptr(),
+                object_type,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        }
+    };
+    if err != 0 {
+        return Err(win32_error("restore DACL", err));
+    }
+    Ok(())
+}
+
+fn journal_saved_dacl(
+    path: &[u16],
+    object_type: u32,
+    sd: Handle,
+) -> Result<Option<PathBuf>, KernelError> {
+    if sd.is_null() {
+        return Ok(None);
+    }
+    let bytes = security_descriptor_bytes(sd)?;
+    let record = acl_journal::write(
+        std::process::id(),
+        acl_journal::next_order(),
+        path,
+        object_type,
+        &bytes,
+    )?;
+    Ok(Some(record))
+}
+
+fn security_descriptor_bytes(sd: Handle) -> Result<Vec<u8>, KernelError> {
+    let len = unsafe { GetSecurityDescriptorLength(sd) } as usize;
+    if len == 0 || len > 1_048_576 {
+        return Err(KernelError::Apply(
+            "security descriptor length is not usable".into(),
+        ));
+    }
+    let mut bytes = vec![0u8; len];
+    unsafe {
+        ptr::copy_nonoverlapping(sd.cast::<u8>(), bytes.as_mut_ptr(), len);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+fn file_acl_bytes(path: &Path) -> Result<Vec<u8>, KernelError> {
+    let sd = file_dacl_bytes(path)?;
+    let dacl = dacl_from_bytes(&sd)?;
+    if dacl.is_null() {
+        return Ok(Vec::new());
+    }
+    let size = unsafe { dacl.cast::<u8>().add(2).cast::<u16>().read_unaligned() } as usize;
+    if size > sd.len() {
+        return Err(KernelError::Apply(
+            "saved ACL is larger than its descriptor".into(),
+        ));
+    }
+    let mut bytes = vec![0u8; size];
+    unsafe {
+        ptr::copy_nonoverlapping(dacl.cast::<u8>(), bytes.as_mut_ptr(), size);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+fn file_dacl_bytes(path: &Path) -> Result<Vec<u8>, KernelError> {
+    let wide = wide_path(path);
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if got != 0 {
+        return Err(win32_error("GetNamedSecurityInfoW", got));
+    }
+    let sd = LocalMem(sd);
+    security_descriptor_bytes(sd.0)
+}
+
+fn dacl_from_bytes(sd: &[u8]) -> Result<Handle, KernelError> {
+    let mut present = 0i32;
+    let mut dacl = ptr::null_mut();
+    let mut defaulted = 0i32;
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut dacl, &mut defaulted) };
+    if ok == 0 {
+        return Err(last_error("GetSecurityDescriptorDacl"));
+    }
+    Ok(dacl)
+}
+
+fn apply_journal_record(record: &acl_journal::Record) -> Result<(), KernelError> {
+    let dacl = dacl_from_bytes(&record.sd)?;
+    apply_saved_dacl(&record.path, record.object_type, dacl)
+}
+
+pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
+    acl_journal::replay(false, apply_journal_record)
+}
+
+pub(super) fn acl_journal_directory() -> Result<PathBuf, KernelError> {
+    acl_journal::directory()
+}
+
+fn ensure_acl_journal_dir() -> Result<PathBuf, KernelError> {
+    install_acl_ctrl_handler();
+    let dir = acl_journal::directory()?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| KernelError::Apply(format!("acl journal {}: {err}", dir.display())))?;
+    lock_journal_dir(&dir)?;
+    Ok(dir)
+}
+
+fn lock_journal_dir(dir: &Path) -> Result<(), KernelError> {
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    if LOCKED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let user = current_user_sid()?;
+    let mut entry = ExplicitAccessW {
+        grf_access_permissions: GENERIC_ALL,
+        grf_access_mode: GRANT_ACCESS,
+        grf_inheritance: NO_INHERITANCE,
+        trustee: TrusteeW {
+            p_multiple_trustee: ptr::null_mut(),
+            multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+            trustee_form: TRUSTEE_IS_SID,
+            trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstr_name: user.as_ptr().cast_mut().cast(),
+        },
+    };
+    let mut new_acl = ptr::null_mut();
+    let set = unsafe { SetEntriesInAclW(1, &mut entry, ptr::null_mut(), &mut new_acl) };
+    if set != 0 {
+        return Err(win32_error("SetEntriesInAclW journal", set));
+    }
+    let new_acl = LocalMem(new_acl);
+    let mut wide = wide_path(dir);
+    let applied = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_acl.0,
+            ptr::null_mut(),
+        )
+    };
+    if applied != 0 {
+        return Err(win32_error("SetNamedSecurityInfoW journal", applied));
+    }
+    LOCKED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+fn install_acl_ctrl_handler() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| unsafe {
+        SetConsoleCtrlHandler(Some(acl_ctrl_handler), 1);
+    });
+}
+
+unsafe extern "system" fn acl_ctrl_handler(kind: u32) -> i32 {
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+    if kind == CTRL_CLOSE_EVENT || kind == CTRL_LOGOFF_EVENT || kind == CTRL_SHUTDOWN_EVENT {
+        let _ = acl_journal::replay(true, apply_journal_record);
+    }
+    0
 }
 
 // Unwind in reverse. Two ACEs on one path each saved the DACL from
@@ -1018,12 +1211,20 @@ fn set_create_dir_aces(
     }
     let new_acl = LocalMem(new_acl);
     set_kernel_dacl(file.0, new_acl.0)?;
+    let journal = journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0)?;
+    if let Err(err) = set_kernel_dacl(file.0, new_acl.0) {
+        if let Some(path) = &journal {
+            acl_journal::forget(path);
+        }
+        return Err(err);
+    }
     Ok(AclRestore {
         path: wide,
         object_type: FILE_NO_PROPAGATE,
         _sd: sd,
         dacl,
         restored: false,
+        journal,
     })
 }
 
@@ -1055,6 +1256,7 @@ fn create_files_restore_names_the_path_when_reopen_fails() {
         _sd: LocalMem(ptr::null_mut()),
         dacl: ptr::null_mut(),
         restored: false,
+        journal: None,
     };
     let err = restore.restore().expect_err("missing directory");
     match err {
@@ -1066,6 +1268,218 @@ fn create_files_restore_names_the_path_when_reopen_fails() {
         }
         other => panic!("reopen failure must be Restore, got {other}"),
     }
+}
+
+#[cfg(test)]
+fn user_sid_handle(bytes: &[u8]) -> Handle {
+    bytes.as_ptr().cast_mut().cast()
+}
+
+#[cfg(test)]
+fn dead_cmd_pid() -> u32 {
+    let mut child = Command::new("cmd.exe")
+        .args(["/d", "/c", "exit"])
+        .spawn()
+        .expect("cmd");
+    let pid = child.id();
+    child.wait().expect("cmd wait");
+    pid
+}
+
+#[cfg(test)]
+static JOURNAL_TARGET: Mutex<Option<PathBuf>> = Mutex::new(None);
+#[cfg(test)]
+static JOURNAL_BEFORE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+#[cfg(test)]
+static JOURNAL_SEEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn journal_is_before_the_dacl_call(record: &std::path::Path) {
+    assert!(
+        record.is_file(),
+        "journal record exists before the DACL call"
+    );
+    let target = JOURNAL_TARGET
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+        .expect("target");
+    let expected = JOURNAL_BEFORE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+        .expect("before");
+    let now = file_acl_bytes(&target).expect("acl");
+    assert_eq!(
+        now, expected,
+        "DACL is unchanged while the journal is on disk"
+    );
+    JOURNAL_SEEN.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn acl_journal_record_precedes_the_dacl_and_a_live_pid_is_kept() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let before = file_acl_bytes(dir.path()).expect("before");
+    *JOURNAL_TARGET.lock().unwrap_or_else(|err| err.into_inner()) = Some(dir.path().to_path_buf());
+    *JOURNAL_BEFORE.lock().unwrap_or_else(|err| err.into_inner()) = Some(before.clone());
+    JOURNAL_SEEN.store(false, Ordering::Relaxed);
+    acl_journal::set_before_apply_hook(Some(journal_is_before_the_dacl_call));
+    let user = current_user_sid().expect("user");
+    let guard = set_acl_entry(
+        dir.path(),
+        user_sid_handle(&user),
+        GENERIC_ALL,
+        GRANT_ACCESS,
+        NO_INHERITANCE,
+    )
+    .expect("ace");
+    acl_journal::set_before_apply_hook(None);
+    assert!(JOURNAL_SEEN.load(Ordering::Relaxed));
+    let changed = file_acl_bytes(dir.path()).expect("changed");
+    assert_ne!(before, changed);
+    repair_abandoned_acl_journals().expect("repair live");
+    assert_eq!(file_acl_bytes(dir.path()).expect("still"), changed);
+    let own = format!("{:010}-", std::process::id());
+    assert!(
+        std::fs::read_dir(acl_journal_directory().expect("LOCALAPPDATA"))
+            .expect("journal dir")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(&own))
+    );
+    drop(guard);
+    assert_eq!(file_acl_bytes(dir.path()).expect("restored"), before);
+}
+
+#[cfg(test)]
+#[test]
+fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let original = file_dacl_bytes(dir.path()).expect("original");
+    let original_acl = file_acl_bytes(dir.path()).expect("original acl");
+    let user = current_user_sid().expect("user");
+    let guard = set_acl_entry(
+        dir.path(),
+        user_sid_handle(&user),
+        GENERIC_ALL,
+        GRANT_ACCESS,
+        NO_INHERITANCE,
+    )
+    .expect("ace");
+    let mid = file_dacl_bytes(dir.path()).expect("mid");
+    let mid_acl = file_acl_bytes(dir.path()).expect("mid acl");
+    assert_ne!(original_acl, mid_acl);
+    let dead = dead_cmd_pid();
+    let wide = wide_path(dir.path());
+    acl_journal::write(dead, 1, &wide, SE_FILE_OBJECT, &original).expect("order 1");
+    acl_journal::write(dead, 2, &wide, SE_FILE_OBJECT, &mid).expect("order 2");
+    repair_abandoned_acl_journals().expect("repair dead");
+    assert_eq!(
+        file_acl_bytes(dir.path()).expect("final"),
+        original_acl,
+        "the earlier descriptor is restored last"
+    );
+    let prefix = format!("{dead:010}-");
+    let left = std::fs::read_dir(acl_journal_directory().expect("LOCALAPPDATA"))
+        .expect("journal dir")
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix));
+    assert!(!left, "dead pid records are deleted");
+    drop(guard);
+}
+
+#[cfg(test)]
+#[test]
+fn acl_journal_is_outside_the_workspace_grant() {
+    let ws = tempfile::TempDir::new().expect("workspace");
+    let policy =
+        super::process_jail(ws.path(), std::iter::empty::<&std::path::Path>()).expect("policy");
+    let journal = acl_journal_directory().expect("LOCALAPPDATA");
+    assert!(
+        !journal.starts_with(ws.path()),
+        "journal {} is inside workspace {}",
+        journal.display(),
+        ws.path().display()
+    );
+    for grant in policy.grants() {
+        assert_ne!(grant.path, journal);
+        if grant.access == super::KernelAccess::ReadWrite {
+            assert!(
+                !journal.starts_with(&grant.path),
+                "write grant {} contains the journal",
+                grant.path.display()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "spawned by acl_journal_repairs_after_terminate"]
+fn acl_journal_hold_until_killed() {
+    let Ok(dir) = std::env::var("WORKPEN_ACL_HOLD") else {
+        return;
+    };
+    let user = current_user_sid().expect("user");
+    let guard = set_acl_entry(
+        std::path::Path::new(&dir),
+        user_sid_handle(&user),
+        GENERIC_ALL,
+        GRANT_ACCESS,
+        NO_INHERITANCE,
+    )
+    .expect("ace");
+    std::mem::forget(guard);
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn acl_journal_repairs_after_terminate() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let before = file_acl_bytes(dir.path()).expect("before");
+    let exe = std::env::current_exe().expect("test exe");
+    let mut child = Command::new(exe)
+        .env("WORKPEN_ACL_HOLD", dir.path())
+        .args([
+            "acl_journal_hold_until_killed",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .spawn()
+        .expect("helper");
+    let pid = child.id();
+    let prefix = format!("{pid:010}-");
+    let started = std::time::Instant::now();
+    let mut ready = false;
+    while started.elapsed() < Duration::from_secs(20) {
+        ready = std::fs::read_dir(acl_journal_directory().expect("LOCALAPPDATA"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry.file_name().to_string_lossy().starts_with(&prefix)
+                    && entry.path().extension().and_then(|ext| ext.to_str()) == Some("wpacl")
+            });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "helper did not journal an ACL edit");
+    child.kill().expect("terminate helper");
+    let _ = child.wait();
+    repair_abandoned_acl_journals().expect("repair killed");
+    assert_eq!(file_acl_bytes(dir.path()).expect("after"), before);
+    let left = std::fs::read_dir(acl_journal_directory().expect("LOCALAPPDATA"))
+        .expect("journal dir")
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix));
+    assert!(!left, "killed helper records are deleted");
 }
 
 fn set_kernel_dacl(handle: Handle, dacl: Handle) -> Result<(), KernelError> {
@@ -1449,6 +1863,8 @@ fn grant_directory_object(
         return Err(win32_error("SetEntriesInAclW", set));
     }
     let new_acl = LocalMem(new_acl);
+    let wide = wide_os(OsStr::new(name));
+    let journal = journal_saved_dacl(&wide, SE_KERNEL_OBJECT, sd.0)?;
     let applied = unsafe {
         SetSecurityInfo(
             dir,
@@ -1462,14 +1878,18 @@ fn grant_directory_object(
     };
     unsafe { CloseHandle(dir) };
     if applied != 0 {
+        if let Some(path) = &journal {
+            acl_journal::forget(path);
+        }
         return Err(win32_error("SetSecurityInfo", applied));
     }
     Ok(AclRestore {
-        path: wide_os(OsStr::new(name)),
+        path: wide,
         object_type: SE_KERNEL_OBJECT,
         _sd: sd,
         dacl,
         restored: false,
+        journal,
     })
 }
 
@@ -1580,6 +2000,8 @@ fn null_directory_dacl(
     let sd = LocalMem(sd);
     // DACL_SECURITY_INFORMATION plus a null DACL pointer installs a
     // null DACL. The saved DACL above is restored after the child exits.
+    let wide = wide_os(OsStr::new(name));
+    let journal = journal_saved_dacl(&wide, SE_KERNEL_OBJECT, sd.0)?;
     let applied = unsafe {
         SetSecurityInfo(
             dir,
@@ -1593,14 +2015,18 @@ fn null_directory_dacl(
     };
     unsafe { CloseHandle(dir) };
     if applied != 0 {
+        if let Some(path) = &journal {
+            acl_journal::forget(path);
+        }
         return Err(win32_error("SetSecurityInfo null DACL", applied));
     }
     Ok(Some(AclRestore {
-        path: wide_os(OsStr::new(name)),
+        path: wide,
         object_type: SE_KERNEL_OBJECT,
         _sd: sd,
         dacl,
         restored: false,
+        journal,
     }))
 }
 
@@ -1848,6 +2274,8 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
         return Err(win32_error("SetEntriesInAclW", set));
     }
     let new_acl = LocalMem(new_acl);
+    let wide = wide_os(OsStr::new(r"\Device\NamedPipe"));
+    let journal = journal_saved_dacl(&wide, NPFS_RESTORE, sd.0)?;
     let applied = unsafe {
         SetSecurityInfo(
             file,
@@ -1860,14 +2288,18 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
         )
     };
     if applied != 0 {
+        if let Some(path) = &journal {
+            acl_journal::forget(path);
+        }
         return Err(win32_error("SetSecurityInfo", applied));
     }
     Ok(Some(AclRestore {
-        path: wide_os(OsStr::new(r"\Device\NamedPipe")),
+        path: wide,
         object_type: NPFS_RESTORE,
         _sd: sd,
         dacl,
         restored: false,
+        journal,
     }))
 }
 
@@ -3336,6 +3768,7 @@ fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
         _sd: LocalMem(ptr::null_mut()),
         dacl: ptr::null_mut(),
         restored: false,
+        journal: None,
     }
 }
 
@@ -4311,6 +4744,7 @@ fn set_security_aces(
         return Err(win32_error("SetEntriesInAclW", set));
     }
     let new_acl = LocalMem(new_acl);
+    let journal = journal_saved_dacl(&wide, object_type, sd.0)?;
     // SAFETY: `wide` is a writable NUL-terminated path; `new_acl` is a valid ACL.
     let applied = unsafe {
         SetNamedSecurityInfoW(
@@ -4324,6 +4758,9 @@ fn set_security_aces(
         )
     };
     if applied != 0 {
+        if let Some(path) = &journal {
+            acl_journal::forget(path);
+        }
         return Err(win32_error("SetNamedSecurityInfoW", applied));
     }
     Ok(AclRestore {
@@ -4332,6 +4769,7 @@ fn set_security_aces(
         _sd: sd,
         dacl,
         restored: false,
+        journal,
     })
 }
 

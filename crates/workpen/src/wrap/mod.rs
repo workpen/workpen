@@ -60,6 +60,27 @@ pub struct KernelGrant {
     pub access: KernelAccess,
 }
 
+/// Put back DACL edits whose writer process is not running.
+///
+/// Windows only. Other platforms return `Ok`. The journal lives in
+/// `%LOCALAPPDATA%\workpen\acl-journal` and is not a profile scan.
+/// A live writer is left alone. `workpen-cli` calls this before a jail.
+pub fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
+    #[cfg(windows)]
+    {
+        return windows::repair_abandoned_acl_journals();
+    }
+    #[cfg(not(windows))]
+    Ok(())
+}
+
+/// Directory that holds the Windows ACL journal. Not a jail grant.
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn acl_journal_directory() -> Result<PathBuf, KernelError> {
+    windows::acl_journal_directory()
+}
+
 /// Drop the process-wide Windows AppContainer cache.
 ///
 /// Dynamic WFP filters die with the session handle. The profile is
