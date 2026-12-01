@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.3](https://github.com/workpen/workpen/compare/v0.11.2...v0.11.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **windows:** list a workspace, write NUL, and connect to loopback ([#393](https://github.com/workpen/workpen/issues/393)) ([b387fcb](https://github.com/workpen/workpen/commit/b387fcb36375b20437f230d94d9d5f4ed5ba1bd3))
+
 ## [0.11.2](https://github.com/workpen/workpen/compare/v0.11.1...v0.11.2) (2026-11-27)
 
 
