@@ -1126,6 +1126,187 @@ fn windows_jail_reexec_refuses_ping() {
 }
 
 #[test]
+#[ignore = "workspace .cmd and .bat still exit 1 with empty output (#387)"]
+fn windows_jail_runs_cmd_and_bat_in_the_workspace() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        fs::write(ws.path().join("ran.cmd"), b"@echo RANCMD\r\n").expect("cmd");
+        fs::write(ws.path().join("ran.bat"), b"@echo RANBAT\r\n").expect("bat");
+        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        for script in ["ran.cmd", "ran.bat"] {
+            let (applied, output) = reexec
+                .spawn_reexec_output(com(|command| {
+                    command.args(["/d", "/c", script]).current_dir(ws.path());
+                }))
+                .unwrap_or_else(|err| panic!("{script}: {err}"));
+            assert_ok(&format!("reexec {script} {applied:?}"), &output);
+            let expect = if script.ends_with("cmd") {
+                "RANCMD"
+            } else {
+                "RANBAT"
+            };
+            assert!(
+                output_text(&output).contains(expect),
+                "{script}: {}",
+                output_text(&output)
+            );
+        }
+        for (label, policy) in jail_modes(ws.path()) {
+            for script in ["ran.cmd", "ran.bat"] {
+                let (applied, output) = policy
+                    .run_child_output(com(|command| {
+                        command.args(["/d", "/c", script]).current_dir(ws.path());
+                    }))
+                    .unwrap_or_else(|err| panic!("{label} {script}: {err}"));
+                assert_ok(&format!("{label} {script} {applied:?}"), &output);
+            }
+        }
+    });
+}
+
+#[test]
+fn windows_jail_runs_powershell_when_present() {
+    with_jail_lock(|| {
+        let mut programs = Vec::new();
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let windows_ps =
+            PathBuf::from(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if windows_ps.is_file() {
+            programs.push(windows_ps);
+        }
+        if let Some(pwsh) = pwsh_exe() {
+            programs.push(pwsh);
+        }
+        if programs.is_empty() {
+            eprintln!("skip: PowerShell is not installed");
+            return;
+        }
+        let ws = TempDir::new().expect("workspace");
+        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        for ps in &programs {
+            accept_powershell(
+                &format!("reexec {}", ps.display()),
+                reexec.spawn_reexec_output(powershell_cmd(ps, ws.path())),
+            );
+            for (label, policy) in jail_modes(ws.path()) {
+                accept_powershell(
+                    &format!("{label} {}", ps.display()),
+                    policy.run_child_output(powershell_cmd(ps, ws.path())),
+                );
+            }
+        }
+    });
+}
+
+fn powershell_cmd(ps: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(ps);
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output PS_OK",
+        ])
+        .current_dir(cwd);
+    command
+}
+
+/// Windows PowerShell 5.1 and `pwsh.exe` may return `KernelError::Apply`
+/// before the process is created. A host that does start has to print
+/// `PS_OK`.
+fn accept_powershell(
+    label: &str,
+    result: Result<(workpen::KernelApply, std::process::Output), KernelError>,
+) {
+    match result {
+        Ok((applied, output)) => {
+            assert_ok(&format!("{label} {applied:?}"), &output);
+            assert!(
+                output_text(&output).contains("PS_OK"),
+                "{label}: {}",
+                output_text(&output)
+            );
+        }
+        Err(KernelError::Apply(msg)) => {
+            assert!(
+                msg.contains("PowerShell runtime is not available"),
+                "{label}: {msg}"
+            );
+        }
+        Err(err) => panic!("{label}: {err}"),
+    }
+}
+
+fn pwsh_exe() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(root) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(root).join(r"PowerShell\7\pwsh.exe"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join("pwsh.exe"));
+        }
+    }
+    candidates.into_iter().find(|path| {
+        let text = path.to_string_lossy().to_ascii_lowercase();
+        if text.contains("windowsapps") {
+            return false;
+        }
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
+}
+
+#[test]
+#[ignore = "Git usr\\bin\\ls.exe still exits 0xC0000142 (#386)"]
+fn windows_jail_runs_git_usr_bin_ls_when_present() {
+    with_jail_lock(|| {
+        let Some(ls) = git_ls() else {
+            eprintln!("skip: Git usr\\bin\\ls.exe is not installed");
+            return;
+        };
+        let ws = TempDir::new().expect("workspace");
+        fs::write(ws.path().join("inside.txt"), b"x\n").expect("inside");
+        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        let mut list = Command::new(&ls);
+        list.arg("inside.txt").current_dir(ws.path());
+        let (applied, output) = reexec.spawn_reexec_output(list).expect("spawn_reexec ls");
+        assert_ok(&format!("reexec {applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("inside.txt"),
+            "{}",
+            output_text(&output)
+        );
+        for (label, policy) in jail_modes(ws.path()) {
+            let mut list = Command::new(&ls);
+            list.arg("inside.txt").current_dir(ws.path());
+            let (applied, output) = policy
+                .run_child_output(list)
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+            assert_ok(&format!("{label} {applied:?}"), &output);
+            assert!(
+                output_text(&output).contains("inside.txt"),
+                "{label}: {}",
+                output_text(&output)
+            );
+        }
+    });
+}
+
+fn git_ls() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from(r"C:\Program Files\Git\usr\bin\ls.exe")];
+    if let Some(root) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(root).join(r"Git\usr\bin\ls.exe"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+#[test]
 fn windows_jail_runs_user_programs_when_present() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
