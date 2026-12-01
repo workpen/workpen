@@ -6,6 +6,8 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=windows_net_helper.rs");
+    println!("cargo:rerun-if-changed=nul_hook_bytes.rs");
+    println!("cargo:rerun-if-changed=msys_hook_bytes.rs");
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") {
         return;
     }

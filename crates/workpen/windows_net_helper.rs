@@ -4,6 +4,14 @@ use std::env;
 use std::ffi::OsString;
 use std::process::{Command, ExitCode};
 
+mod nul_hook {
+    include!("nul_hook_bytes.rs");
+}
+
+mod msys_hook {
+    include!("msys_hook_bytes.rs");
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os();
     let _argv0 = args.next();
@@ -29,6 +37,20 @@ fn main() -> ExitCode {
         eprintln!("workpen-net-helper: empty command");
         return ExitCode::from(2);
     }
+    #[cfg(windows)]
+    if let Some(raw) = env::var_os("WORKPEN_NUL") {
+        if let Some(handle) = parse_nul_handle(&raw) {
+            let volume = env::var_os("WORKPEN_VOLUME")
+                .as_ref()
+                .and_then(parse_nul_handle)
+                .unwrap_or(0);
+            let ksec = env::var_os("WORKPEN_KSEC")
+                .as_ref()
+                .and_then(parse_nul_handle)
+                .unwrap_or(0);
+            return spawn_hooked(cmd, handle, volume, ksec);
+        }
+    }
     let mut child = Command::new(&cmd[0]);
     if cmd.len() > 1 {
         child.args(&cmd[1..]);
@@ -36,10 +58,566 @@ fn main() -> ExitCode {
     match child.status() {
         Ok(st) => std::process::exit(st.code().unwrap_or(1)),
         Err(e) => {
-            eprintln!("workpen-net-helper: spawn {}: {e}", cmd[0].to_string_lossy());
+            eprintln!(
+                "workpen-net-helper: spawn {}: {e}",
+                cmd[0].to_string_lossy()
+            );
             ExitCode::from(1)
         }
     }
+}
+
+#[cfg(windows)]
+fn parse_nul_handle(raw: &OsString) -> Option<usize> {
+    let text = raw.to_string_lossy();
+    text.trim().parse::<usize>().ok()
+}
+
+#[cfg(windows)]
+fn spawn_hooked(cmd: &[OsString], nul: usize, volume: usize, ksec: usize) -> ExitCode {
+    // The handle from CreateProcess can be written by this token.
+    // OpenProcess on the same child is access denied.
+    let mut cmdline = Vec::<u16>::new();
+    for (index, arg) in cmd.iter().enumerate() {
+        if index > 0 {
+            cmdline.push(u16::from(b' '));
+        }
+        append_quoted(&mut cmdline, arg);
+    }
+    cmdline.push(0);
+    let app = wide_os(cmd[0].as_os_str());
+    let mut startup = StartupInfo {
+        cb: std::mem::size_of::<StartupInfo>() as u32,
+        reserved: core::ptr::null_mut(),
+        desktop: core::ptr::null_mut(),
+        title: core::ptr::null_mut(),
+        x: 0,
+        y: 0,
+        x_size: 0,
+        y_size: 0,
+        x_count: 0,
+        y_count: 0,
+        fill: 0,
+        flags: 0,
+        show: 0,
+        reserved2: 0,
+        lp_reserved2: core::ptr::null_mut(),
+        stdin: core::ptr::null_mut(),
+        stdout: core::ptr::null_mut(),
+        stderr: core::ptr::null_mut(),
+    };
+    let mut info = ProcessInfo {
+        process: core::ptr::null_mut(),
+        thread: core::ptr::null_mut(),
+        pid: 0,
+        tid: 0,
+    };
+    let created = unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            1,
+            0x4,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            &mut startup,
+            &mut info,
+        )
+    };
+    if created == 0 || info.process.is_null() || info.thread.is_null() {
+        eprintln!(
+            "workpen-net-helper: spawn {}: {}",
+            cmd[0].to_string_lossy(),
+            unsafe { GetLastError() }
+        );
+        return ExitCode::from(1);
+    }
+    if let Err(err) = install_helper_nul_hook(
+        info.process,
+        nul as *mut core::ffi::c_void,
+        volume as u64,
+        ksec as u64,
+    ) {
+        eprintln!("workpen-net-helper: {err}");
+        unsafe {
+            TerminateProcess(info.process, 1);
+            CloseHandle(info.thread);
+            CloseHandle(info.process);
+        }
+        return ExitCode::from(1);
+    }
+    if env::var_os("WORKPEN_MSYS").is_some() {
+        let bno = env::var_os("WORKPEN_BNO")
+            .as_ref()
+            .and_then(parse_nul_handle)
+            .unwrap_or(0);
+        if let Err(err) = install_helper_msys(info.process, bno as u64) {
+            eprintln!("workpen-net-helper: {err}");
+            unsafe {
+                TerminateProcess(info.process, 1);
+                CloseHandle(info.thread);
+                CloseHandle(info.process);
+            }
+            return ExitCode::from(1);
+        }
+    }
+
+    let resumed = unsafe { ResumeThread(info.thread) };
+    unsafe { CloseHandle(info.thread) };
+    if resumed == u32::MAX {
+        eprintln!("workpen-net-helper: resume {}", unsafe { GetLastError() });
+        unsafe {
+            TerminateProcess(info.process, 1);
+            CloseHandle(info.process);
+        }
+        return ExitCode::from(1);
+    }
+    let wait = unsafe { WaitForSingleObject(info.process, u32::MAX) };
+    if wait != 0 {
+        eprintln!("workpen-net-helper: wait {wait}");
+        unsafe { CloseHandle(info.process) };
+        return ExitCode::from(1);
+    }
+    let mut code = 1u32;
+    unsafe {
+        GetExitCodeProcess(info.process, &mut code);
+        CloseHandle(info.process);
+    }
+    std::process::exit(code as i32)
+}
+
+#[cfg(windows)]
+fn append_quoted(out: &mut Vec<u16>, arg: &OsString) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = arg.as_os_str().encode_wide().collect();
+    let needs = wide
+        .iter()
+        .any(|unit| *unit == u16::from(b' ') || *unit == u16::from(b'"'));
+    if !needs {
+        out.extend_from_slice(&wide);
+        return;
+    }
+    out.push(u16::from(b'"'));
+    out.extend_from_slice(&wide);
+    out.push(u16::from(b'"'));
+}
+
+#[cfg(windows)]
+fn wide_os(text: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    text.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct StartupInfo {
+    cb: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    x: u32,
+    y: u32,
+    x_size: u32,
+    y_size: u32,
+    x_count: u32,
+    y_count: u32,
+    fill: u32,
+    flags: u32,
+    show: u16,
+    reserved2: u16,
+    lp_reserved2: *mut u8,
+    stdin: *mut core::ffi::c_void,
+    stdout: *mut core::ffi::c_void,
+    stderr: *mut core::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessInfo {
+    process: *mut core::ffi::c_void,
+    thread: *mut core::ffi::c_void,
+    pid: u32,
+    tid: u32,
+}
+
+#[cfg(windows)]
+fn install_helper_nul_hook(
+    process: *mut core::ffi::c_void,
+    nul: *mut core::ffi::c_void,
+    volume: u64,
+    ksec: u64,
+) -> Result<(), String> {
+    let ntdll = wide("ntdll.dll");
+    let kernel = wide("kernel32.dll");
+    let ntdll = unsafe { GetModuleHandleW(ntdll.as_ptr()) };
+    let kernel = unsafe { GetModuleHandleW(kernel.as_ptr()) };
+    if ntdll.is_null() || kernel.is_null() {
+        return Err("hook modules missing".into());
+    }
+    let duplicate = unsafe { GetProcAddress(kernel, c"DuplicateHandle".as_ptr().cast()) };
+    if duplicate.is_null() {
+        return Err("hook export missing".into());
+    }
+    let mut patterns = volume_patterns();
+    let drive_count = patterns.len();
+    if ksec != 0 {
+        patterns.push(r"\Device\KsecDD".encode_utf16().collect());
+    }
+    let mut pairs: Vec<(u64, &[u16])> = if volume == 0 {
+        Vec::new()
+    } else {
+        patterns[..drive_count]
+            .iter()
+            .map(|pat| (volume, pat.as_slice()))
+            .collect()
+    };
+    if ksec != 0 {
+        pairs.push((ksec, patterns[drive_count].as_slice()));
+    }
+    for export in [
+        c"NtCreateFile".as_ptr().cast::<u8>(),
+        c"NtOpenFile".as_ptr().cast::<u8>(),
+    ] {
+        install_helper_file_hook(process, ntdll, export, duplicate, nul, &pairs)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn install_helper_msys(process: *mut core::ffi::c_void, namespace: u64) -> Result<(), String> {
+    let ntdll_name = wide("ntdll.dll");
+    let ntdll = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
+    if ntdll.is_null() {
+        return Err("msys hook modules missing".into());
+    }
+    let sd = helper_remote_sd(process, namespace != 0)?;
+    let sd_addr = sd as u64;
+    let directories: &[*const u8] = &[
+        c"NtCreateDirectoryObject".as_ptr().cast(),
+        c"NtOpenDirectoryObject".as_ptr().cast(),
+    ];
+    for export in directories {
+        let syscall = helper_syscall(process, ntdll, *export)?;
+        let code = if namespace == 0 {
+            msys_hook::sd_replace_shellcode(sd_addr, syscall)
+        } else {
+            msys_hook::directory_retarget_shellcode(namespace, sd_addr, syscall)
+        };
+        install_helper_code(process, ntdll, *export, &code)?;
+    }
+    let pipe = c"NtCreateNamedPipeFile".as_ptr().cast();
+    let pipe_syscall = helper_syscall(process, ntdll, pipe)?;
+    let pipe_code = if namespace == 0 {
+        msys_hook::sd_replace_shellcode(sd_addr, pipe_syscall)
+    } else {
+        msys_hook::pipe_local_shellcode(sd_addr, pipe_syscall)
+    };
+    install_helper_code(process, ntdll, pipe, &pipe_code)?;
+    let mut exports = vec![c"NtCreateSection".as_ptr().cast::<u8>()];
+    if namespace != 0 {
+        exports.extend_from_slice(&[
+            c"NtCreateEvent".as_ptr().cast(),
+            c"NtCreateMutant".as_ptr().cast(),
+            c"NtCreateSemaphore".as_ptr().cast(),
+        ]);
+    }
+    for export in exports {
+        let syscall = helper_syscall(process, ntdll, export)?;
+        let code = msys_hook::sd_replace_shellcode(sd_addr, syscall);
+        install_helper_code(process, ntdll, export, &code)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn helper_syscall(
+    process: *mut core::ffi::c_void,
+    ntdll: *mut core::ffi::c_void,
+    export: *const u8,
+) -> Result<u32, String> {
+    let stub = unsafe { GetProcAddress(ntdll, export) };
+    if stub.is_null() {
+        return Err("msys export missing".into());
+    }
+    let mut head = [0u8; 8];
+    let read = unsafe {
+        ReadProcessMemory(
+            process,
+            stub,
+            head.as_mut_ptr().cast(),
+            head.len(),
+            core::ptr::null_mut(),
+        )
+    };
+    if read == 0 || head[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
+        return Err(format!("msys stub {head:02x?}"));
+    }
+    Ok(u32::from_le_bytes(head[4..8].try_into().unwrap()))
+}
+
+#[cfg(windows)]
+fn install_helper_code(
+    process: *mut core::ffi::c_void,
+    ntdll: *mut core::ffi::c_void,
+    export: *const u8,
+    code: &[u8],
+) -> Result<(), String> {
+    if code.len() > 0x1000 {
+        return Err(format!("msys hook is {} bytes", code.len()));
+    }
+    let stub = unsafe { GetProcAddress(ntdll, export) };
+    if stub.is_null() {
+        return Err("msys export missing".into());
+    }
+    let cave = alloc_cave(process, stub as usize);
+    if cave.is_null() {
+        return Err("msys hook alloc failed".into());
+    }
+    if unsafe {
+        WriteProcessMemory(
+            process,
+            cave,
+            code.as_ptr().cast(),
+            code.len(),
+            core::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err("msys hook write failed".into());
+    }
+    let rel = (cave as isize).wrapping_sub(stub as isize + 5);
+    let rel = i32::try_from(rel).map_err(|_| "msys hook cave is out of range".to_string())?;
+    let mut patch = vec![0xE9];
+    patch.extend_from_slice(&rel.to_le_bytes());
+    if unsafe {
+        WriteProcessMemory(
+            process,
+            stub,
+            patch.as_ptr().cast(),
+            patch.len(),
+            core::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err("msys hook patch failed".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn helper_remote_sd(
+    process: *mut core::ffi::c_void,
+    require_package: bool,
+) -> Result<*mut core::ffi::c_void, String> {
+    let user = helper_token_sid(1)?;
+    let package = match helper_token_sid(31) {
+        Ok(sid) => Some(sid),
+        Err(err) if require_package => return Err(err),
+        Err(_) => None,
+    };
+    let mut nt = SidAuthority {
+        value: [0, 0, 0, 0, 0, 5],
+    };
+    let mut restricted = core::ptr::null_mut();
+    let restricted_ok = unsafe {
+        AllocateAndInitializeSid(&mut nt, 1, 12, 0, 0, 0, 0, 0, 0, 0, &mut restricted)
+    };
+    if restricted_ok == 0 {
+        return Err(format!("restricted sid {}", unsafe { GetLastError() }));
+    }
+    let remote = unsafe { VirtualAllocEx(process, core::ptr::null_mut(), 512, 0x3000, 0x04) };
+    if remote.is_null() {
+        unsafe { FreeSid(restricted) };
+        return Err("msys security descriptor alloc failed".into());
+    }
+    let mut buf = vec![0u8; 512];
+    let sd = buf.as_mut_ptr();
+    let acl = unsafe { sd.add(64) };
+    let mut ready = unsafe {
+        InitializeSecurityDescriptor(sd, 1) != 0
+            && InitializeAcl(acl, 400, 2) != 0
+            && AddAccessAllowedAce(
+                acl,
+                2,
+                msys_hook::OBJECT_ACE_MASK,
+                user.as_ptr().cast_mut().cast(),
+            ) != 0
+            && AddAccessAllowedAce(acl, 2, msys_hook::OBJECT_ACE_MASK, restricted) != 0
+    };
+    if ready && let Some(package) = package.as_ref() {
+        ready = unsafe {
+            AddAccessAllowedAce(
+                acl,
+                2,
+                msys_hook::OBJECT_ACE_MASK,
+                package.as_ptr().cast_mut().cast(),
+            ) != 0
+        };
+    }
+    ready = ready && unsafe { SetSecurityDescriptorDacl(sd, 1, acl, 0) != 0 };
+    unsafe { FreeSid(restricted) };
+    if !ready {
+        return Err(format!("msys security descriptor {}", unsafe { GetLastError() }));
+    }
+    unsafe {
+        sd.add(32)
+            .cast::<*mut core::ffi::c_void>()
+            .write(remote.add(64));
+    }
+    if unsafe {
+        WriteProcessMemory(
+            process,
+            remote,
+            buf.as_ptr().cast(),
+            buf.len(),
+            core::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err("msys security descriptor write failed".into());
+    }
+    Ok(remote)
+}
+
+#[cfg(windows)]
+fn helper_token_sid(class: u32) -> Result<Vec<u8>, String> {
+    let mut token = core::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) } == 0 {
+        return Err(format!("OpenProcessToken {}", unsafe { GetLastError() }));
+    }
+    let mut bytes = 0u32;
+    unsafe { GetTokenInformation(token, class, core::ptr::null_mut(), 0, &mut bytes) };
+    if bytes < 8 || bytes > 1024 {
+        unsafe { CloseHandle(token) };
+        return Err(format!("token class {class} size {bytes}"));
+    }
+    let mut buf = vec![0u8; bytes as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            buf.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return Err(format!("GetTokenInformation {class} {}", unsafe { GetLastError() }));
+    }
+    let sid = unsafe { buf.as_ptr().cast::<*mut core::ffi::c_void>().read() };
+    if sid.is_null() {
+        return Err(format!("token class {class} sid is null"));
+    }
+    let len = unsafe { GetLengthSid(sid) };
+    if len == 0 || len > 256 {
+        return Err(format!("token class {class} sid length {len}"));
+    }
+    let mut copy = vec![0u8; len as usize];
+    if unsafe { CopySid(len, copy.as_mut_ptr(), sid) } == 0 {
+        return Err(format!("CopySid {}", unsafe { GetLastError() }));
+    }
+    Ok(copy)
+}
+
+#[cfg(windows)]
+fn volume_patterns() -> Vec<Vec<u16>> {
+    let letter = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|text| text.chars().next())
+        .map(|ch| ch.to_ascii_uppercase())
+        .unwrap_or('C');
+    [format!(r"\??\{letter}:\"), format!(r"\??\{letter}:")]
+        .into_iter()
+        .map(|text| text.encode_utf16().collect())
+        .collect()
+}
+
+#[cfg(windows)]
+fn install_helper_file_hook(
+    process: *mut core::ffi::c_void,
+    ntdll: *mut core::ffi::c_void,
+    export: *const u8,
+    duplicate: *mut core::ffi::c_void,
+    nul: *mut core::ffi::c_void,
+    pairs: &[(u64, &[u16])],
+) -> Result<(), String> {
+    let stub = unsafe { GetProcAddress(ntdll, export) };
+    if stub.is_null() {
+        return Err("hook export missing".into());
+    }
+    let mut head = [0u8; 8];
+    let read = unsafe {
+        ReadProcessMemory(
+            process,
+            stub,
+            head.as_mut_ptr().cast(),
+            head.len(),
+            core::ptr::null_mut(),
+        )
+    };
+    if read == 0 || head[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
+        return Err(format!("file stub {head:02x?}"));
+    }
+    let syscall = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    let code = nul_hook::nul_hook_bytes_for(duplicate as u64, nul as u64, pairs, syscall);
+    let cave = alloc_cave(process, stub as usize);
+    if cave.is_null() {
+        return Err("hook alloc failed".into());
+    }
+    if unsafe {
+        WriteProcessMemory(
+            process,
+            cave,
+            code.as_ptr().cast(),
+            code.len(),
+            core::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err("hook write failed".into());
+    }
+    let rel = (cave as isize).wrapping_sub(stub as isize + 5);
+    let rel = i32::try_from(rel).map_err(|_| "hook cave is out of range".to_string())?;
+    let mut patch = vec![0xE9];
+    patch.extend_from_slice(&rel.to_le_bytes());
+    if unsafe {
+        WriteProcessMemory(
+            process,
+            stub,
+            patch.as_ptr().cast(),
+            patch.len(),
+            core::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err("hook patch failed".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn alloc_cave(process: *mut core::ffi::c_void, stub: usize) -> *mut core::ffi::c_void {
+    let page = stub & !0xFFFF;
+    for step in 1..512usize {
+        let hint = page.wrapping_sub(step * 0x10000) as *mut core::ffi::c_void;
+        let got = unsafe { VirtualAllocEx(process, hint, 0x1000, 0x3000, 0x40) };
+        if !got.is_null() {
+            return got;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// `CreateFileMappingW` under this process token. `cat` passes
@@ -50,7 +628,12 @@ fn sec_probe(sid_name: Option<&OsString>) -> ExitCode {
     map_shape("null-psa", &format!("wp-null-psa-{pid}"), 0, 4096);
     map_shape("sec-none", &format!("wp-sec-none-{pid}"), 1, 4096);
     map_shape("sec-all", &format!("wp-sec-all-{pid}"), 2, 4096);
-    map_shape("null-psa-64m", &format!("wp-null-64m-{pid}"), 0, 64 * 1024 * 1024);
+    map_shape(
+        "null-psa-64m",
+        &format!("wp-null-64m-{pid}"),
+        0,
+        64 * 1024 * 1024,
+    );
     let _ = sid_name;
     ExitCode::from(0)
 }
@@ -160,20 +743,18 @@ fn map_open(name: &str, mode: u8, size: u32) -> *mut core::ffi::c_void {
 
 #[cfg(windows)]
 fn grant_held_mapping(handle: *mut core::ffi::c_void) -> String {
-    let mut nt = SidAuthority { value: [0, 0, 0, 0, 0, 5] };
-    let mut world_auth = SidAuthority { value: [0, 0, 0, 0, 0, 1] };
+    let mut nt = SidAuthority {
+        value: [0, 0, 0, 0, 0, 5],
+    };
+    let mut world_auth = SidAuthority {
+        value: [0, 0, 0, 0, 0, 1],
+    };
     let mut restricted = std::ptr::null_mut();
     let mut world = std::ptr::null_mut();
-    let restricted_ok = unsafe {
-        AllocateAndInitializeSid(
-            &mut nt, 1, 12, 0, 0, 0, 0, 0, 0, 0, &mut restricted,
-        )
-    };
-    let world_ok = unsafe {
-        AllocateAndInitializeSid(
-            &mut world_auth, 1, 0, 0, 0, 0, 0, 0, 0, 0, &mut world,
-        )
-    };
+    let restricted_ok =
+        unsafe { AllocateAndInitializeSid(&mut nt, 1, 12, 0, 0, 0, 0, 0, 0, 0, &mut restricted) };
+    let world_ok =
+        unsafe { AllocateAndInitializeSid(&mut world_auth, 1, 0, 0, 0, 0, 0, 0, 0, 0, &mut world) };
     if restricted_ok == 0 || world_ok == 0 {
         return format!("sid={}", unsafe { GetLastError() });
     }
@@ -293,10 +874,9 @@ fn hold_map(name: Option<&OsString>) -> ExitCode {
         )
     };
     if handle.is_null() {
-        eprintln!(
-            "workpen-net-helper: CreateFileMapping {}",
-            unsafe { GetLastError() }
-        );
+        eprintln!("workpen-net-helper: CreateFileMapping {}", unsafe {
+            GetLastError()
+        });
         return ExitCode::from(1);
     }
     let mut out = std::io::stdout();
@@ -324,6 +904,51 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateProcessW(
+        app: *const u16,
+        cmdline: *mut u16,
+        process_attrs: *mut core::ffi::c_void,
+        thread_attrs: *mut core::ffi::c_void,
+        inherit: i32,
+        flags: u32,
+        env: *mut core::ffi::c_void,
+        cwd: *const u16,
+        startup: *mut StartupInfo,
+        info: *mut ProcessInfo,
+    ) -> i32;
+    fn ResumeThread(thread: *mut core::ffi::c_void) -> u32;
+    fn WaitForSingleObject(handle: *mut core::ffi::c_void, ms: u32) -> u32;
+    fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
+    fn TerminateProcess(process: *mut core::ffi::c_void, code: u32) -> i32;
+    fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+    fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+    fn ReadProcessMemory(
+        process: *mut core::ffi::c_void,
+        base: *const core::ffi::c_void,
+        buffer: *mut core::ffi::c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> i32;
+    fn WriteProcessMemory(
+        process: *mut core::ffi::c_void,
+        base: *mut core::ffi::c_void,
+        buffer: *const core::ffi::c_void,
+        size: usize,
+        written: *mut usize,
+    ) -> i32;
+    fn VirtualAllocEx(
+        process: *mut core::ffi::c_void,
+        address: *mut core::ffi::c_void,
+        size: usize,
+        alloc: u32,
+        protect: u32,
+    ) -> *mut core::ffi::c_void;
+}
+
+#[cfg(windows)]
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtQueryObject(
@@ -339,12 +964,7 @@ unsafe extern "system" {
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn InitializeSecurityDescriptor(sd: *mut u8, revision: u32) -> i32;
-    fn SetSecurityDescriptorDacl(
-        sd: *mut u8,
-        present: i32,
-        dacl: *mut u8,
-        defaulted: i32,
-    ) -> i32;
+    fn SetSecurityDescriptorDacl(sd: *mut u8, present: i32, dacl: *mut u8, defaulted: i32) -> i32;
     fn AllocateAndInitializeSid(
         authority: *mut SidAuthority,
         sub_count: u8,
@@ -360,8 +980,26 @@ unsafe extern "system" {
     ) -> i32;
     fn FreeSid(sid: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn InitializeAcl(acl: *mut u8, length: u32, revision: u32) -> i32;
-    fn AddAccessAllowedAce(acl: *mut u8, revision: u32, mask: u32, sid: *mut core::ffi::c_void)
-        -> i32;
+    fn AddAccessAllowedAce(
+        acl: *mut u8,
+        revision: u32,
+        mask: u32,
+        sid: *mut core::ffi::c_void,
+    ) -> i32;
+    fn OpenProcessToken(
+        process: *mut core::ffi::c_void,
+        access: u32,
+        token: *mut *mut core::ffi::c_void,
+    ) -> i32;
+    fn GetTokenInformation(
+        token: *mut core::ffi::c_void,
+        class: u32,
+        buffer: *mut core::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn GetLengthSid(sid: *mut core::ffi::c_void) -> u32;
+    fn CopySid(len: u32, dest: *mut u8, src: *mut core::ffi::c_void) -> i32;
     fn SetSecurityInfo(
         handle: *mut core::ffi::c_void,
         object_type: u32,

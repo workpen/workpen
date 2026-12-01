@@ -101,8 +101,12 @@
 //!   That flag keeps traverse checking and drops `SeDebugPrivilege`,
 //!   `SeBackupPrivilege`, `SeRestorePrivilege`,
 //!   `SeTakeOwnershipPrivilege`, `SeLoadDriverPrivilege`, and
-//!   `SeTcbPrivilege`. Git `usr\bin` tools run. MSYS opens
-//!   `\BaseNamedObjects\msys-2.0S<n>-<install key>` with `OBJ_OPENIF`.
+//!   `SeTcbPrivilege`. A normal user does not have
+//!   `SeTakeOwnershipPrivilege`. The jail creates or opens
+//!   `\BaseNamedObjects\msys-2.0S<n>-<install key>` and grants the
+//!   restricted SID. If that grant fails, the child still starts.
+//!   Git `usr\bin\ls.exe` still exits `0xC0000142`.
+//!   MSYS opens that directory with `OBJ_OPENIF`.
 //!   The jail grants the restricted SID on that directory. The key is
 //!   the MSYS hash of `msys-2.0.dll`, not a fixed id. The same grant
 //!   is applied under `\Sessions\BNOLINKS\<session>` when the process
@@ -137,8 +141,12 @@
 //!   call keeps outbound network open (internet client capability, no
 //!   WFP BLOCK) and reuses one AppContainer in the process.
 //!   [`crate::KernelApply::Applied`] there means the container is up.
-//!   A denied open of `\BaseNamedObjects` skips that ACE and is not
-//!   printed. [`crate::KernelPolicy::run_child`] is unchanged.
+//!   The package is on the per-user loopback exemption list until the
+//!   profile drops. A TCP connect to `127.0.0.1` is the network proof.
+//!   `ping.exe` returns [`crate::KernelError::Apply`].
+//!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
+//!   [`crate::KernelError::Timeout`].
+//!   [`crate::KernelPolicy::run_child`] is unchanged.
 //! * Renaming the dest-deny parent is in scope. Parent-rename of a
 //!   dest-deny ancestor (`mv workspace out`) is out of scope. Leaf
 //!   `mv .env leaked` is a Seatbelt last-match contract on macOS.
@@ -157,14 +165,19 @@
 //!   languages.
 //! * Wrapper skip is `timeout`, `nohup`, `nice`, `time`, and `stdbuf`.
 //! * The child environment removes `TMPDIR`, `TEMP`, and `TMP`. The
-//!   child uses the platform default temp directory.
+//!   child uses the platform default temp directory. On Windows the
+//!   jail allows new files there and does not rewrite files that were
+//!   already there.
 //! * On Windows, [`crate::check_dest`] and [`crate::explain`] treat
 //!   `CON`, `PRN`, `AUX`, `NUL`, `COM1` through `COM9`, `LPT1` through
 //!   `LPT9`, `CONIN$`, and `CONOUT$` as devices. That includes the
 //!   `\\.\` and `\\?\` device forms and a normal path whose final
 //!   component is one of those names. A trailing colon, `::`, and
 //!   `CON: :` still count. `NUL` stays allowed, the same
-//!   null-device grant as `/dev/null`. `explain` reports `allowed`.
+//!   null-device grant as `/dev/null`. A normal user cannot add an
+//!   allow entry on that device. The parent opens it, and the child
+//!   receives a duplicate handle when it opens `NUL` or `\Device\Null`.
+//!   `explain` reports `allowed`.
 //!   The other names are [`crate::CheckDestError::SpecialFile`] and
 //!   [`crate::Why::SpecialFile`]. `NUL.txt` stays an ordinary path.
 //!   An extended `\\?\` path with a drive or UNC prefix is a literal

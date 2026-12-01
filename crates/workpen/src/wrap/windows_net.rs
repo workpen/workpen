@@ -506,3 +506,171 @@ fn unique_suffix() -> String {
 fn hresult_error(op: &str, hr: i32) -> KernelError {
     KernelError::Apply(format!("{op} failed (hr {hr:#x})"))
 }
+
+/// Per-user loopback exemption for one package SID.
+///
+/// `NetworkIsolationSetAppContainerConfig` replaces the whole list.
+/// Drop puts the previous list back. Two processes that exempt at the
+/// same time can restore each other's list. The re-exec profile is one
+/// SID for this Windows user, so a second process derives that same SID.
+pub(super) struct LoopbackExempt {
+    previous: Option<Vec<CopiedSid>>,
+}
+
+struct CopiedSid {
+    bytes: Vec<u8>,
+    attributes: Dword,
+}
+
+impl Drop for LoopbackExempt {
+    fn drop(&mut self) {
+        let Some(previous) = self.previous.take() else {
+            return;
+        };
+        if let Err(err) = set_loopback_list(&previous) {
+            eprintln!("workpen: loopback exemption restore failed: {err}");
+        }
+    }
+}
+
+pub(super) fn exempt_package_loopback(package: Handle) -> Result<LoopbackExempt, KernelError> {
+    let (count, list) = get_loopback_list()?;
+    let already = (0..count).any(|index| {
+        let sid = unsafe { (*list.add(index)).sid };
+        !sid.is_null() && unsafe { EqualSid(sid, package) != 0 }
+    });
+    if already {
+        free_loopback_list(count, list);
+        return Ok(LoopbackExempt { previous: None });
+    }
+    let mut previous = Vec::with_capacity(count);
+    for index in 0..count {
+        let entry = unsafe { &*list.add(index) };
+        previous.push(CopiedSid {
+            bytes: copy_sid_bytes(entry.sid)?,
+            attributes: entry.attributes,
+        });
+    }
+    free_loopback_list(count, list);
+    let mut next = previous.clone();
+    next.push(CopiedSid {
+        bytes: copy_sid_bytes(package)?,
+        attributes: 0,
+    });
+    set_loopback_list(&next)?;
+    Ok(LoopbackExempt {
+        previous: Some(previous),
+    })
+}
+
+impl Clone for CopiedSid {
+    fn clone(&self) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            attributes: self.attributes,
+        }
+    }
+}
+
+fn copy_sid_bytes(sid: Handle) -> Result<Vec<u8>, KernelError> {
+    if sid.is_null() {
+        return Err(KernelError::Apply("loopback SID is null".into()));
+    }
+    let len = unsafe { GetLengthSid(sid) };
+    if len == 0 || len > 256 {
+        return Err(last_error("GetLengthSid loopback"));
+    }
+    let mut bytes = vec![0u8; len as usize];
+    let copied = unsafe { CopySid(len, bytes.as_mut_ptr(), sid) };
+    if copied == 0 {
+        return Err(last_error("CopySid loopback"));
+    }
+    Ok(bytes)
+}
+
+fn get_loopback_list() -> Result<(usize, *mut SidAndAttributes), KernelError> {
+    let get = loopback_get()?;
+    let mut count = 0u32;
+    let mut list = ptr::null_mut();
+    let err = unsafe { get(&mut count, &mut list) };
+    if err != 0 {
+        return Err(win32_error("NetworkIsolationGetAppContainerConfig", err));
+    }
+    Ok((count as usize, list))
+}
+
+fn set_loopback_list(entries: &[CopiedSid]) -> Result<(), KernelError> {
+    let set = loopback_set()?;
+    let raw: Vec<SidAndAttributes> = entries
+        .iter()
+        .map(|entry| SidAndAttributes {
+            sid: entry.bytes.as_ptr().cast_mut().cast(),
+            attributes: entry.attributes,
+        })
+        .collect();
+    let ptr = if raw.is_empty() {
+        ptr::null()
+    } else {
+        raw.as_ptr()
+    };
+    let err = unsafe { set(raw.len() as u32, ptr) };
+    if err != 0 {
+        return Err(win32_error("NetworkIsolationSetAppContainerConfig", err));
+    }
+    Ok(())
+}
+
+fn free_loopback_list(count: usize, list: *mut SidAndAttributes) {
+    if list.is_null() {
+        return;
+    }
+    let heap = unsafe { GetProcessHeap() };
+    for index in 0..count {
+        let sid = unsafe { (*list.add(index)).sid };
+        if !sid.is_null() {
+            unsafe { HeapFree(heap, 0, sid.cast()) };
+        }
+    }
+    unsafe { HeapFree(heap, 0, list.cast()) };
+}
+
+type GetLoopbackFn = unsafe extern "system" fn(*mut u32, *mut *mut SidAndAttributes) -> u32;
+type SetLoopbackFn = unsafe extern "system" fn(u32, *const SidAndAttributes) -> u32;
+
+fn loopback_get() -> Result<GetLoopbackFn, KernelError> {
+    let proc = firewall_proc(c"NetworkIsolationGetAppContainerConfig")?;
+    Ok(unsafe { mem::transmute::<_, GetLoopbackFn>(proc) })
+}
+
+fn loopback_set() -> Result<SetLoopbackFn, KernelError> {
+    let proc = firewall_proc(c"NetworkIsolationSetAppContainerConfig")?;
+    Ok(unsafe { mem::transmute::<_, SetLoopbackFn>(proc) })
+}
+
+fn firewall_proc(name: &std::ffi::CStr) -> Result<*mut core::ffi::c_void, KernelError> {
+    let module_name = wide_os(OsStr::new("firewallapi.dll"));
+    let module = unsafe { LoadLibraryW(module_name.as_ptr()) };
+    if module.is_null() {
+        return Err(last_error("LoadLibraryW firewallapi.dll"));
+    }
+    let proc = unsafe { GetProcAddress(module, name.as_ptr().cast()) };
+    if proc.is_null() {
+        return Err(last_error("GetProcAddress firewallapi"));
+    }
+    Ok(proc)
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *mut core::ffi::c_void;
+    fn GetProcessHeap() -> Handle;
+    fn HeapFree(heap: Handle, flags: u32, mem: *mut core::ffi::c_void) -> i32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn EqualSid(a: Handle, b: Handle) -> Bool;
+    fn GetLengthSid(sid: Handle) -> Dword;
+    fn CopySid(len: Dword, dest: *mut u8, src: Handle) -> Bool;
+}
