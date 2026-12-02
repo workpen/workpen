@@ -1310,15 +1310,17 @@ fn user_sid_handle(bytes: &[u8]) -> Handle {
     bytes.as_ptr().cast_mut().cast()
 }
 
+/// Spawned `cmd` has exited. The `Child` stays open so Windows does
+/// not reuse the pid before repair decides it is dead.
 #[cfg(test)]
-fn dead_cmd_pid() -> u32 {
+fn dead_cmd_pid() -> (u32, std::process::Child) {
     let mut child = Command::new("cmd.exe")
         .args(["/d", "/c", "exit"])
         .spawn()
         .expect("cmd");
     let pid = child.id();
     child.wait().expect("cmd wait");
-    pid
+    (pid, child)
 }
 
 #[cfg(test)]
@@ -1405,7 +1407,7 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
     let mid = file_dacl_bytes(dir.path()).expect("mid");
     let mid_acl = file_acl_bytes(dir.path()).expect("mid acl");
     assert_ne!(original_acl, mid_acl);
-    let dead = dead_cmd_pid();
+    let (dead, _cmd) = dead_cmd_pid();
     let wide = wide_path(dir.path());
     acl_journal::write(dead, 1, &wide, SE_FILE_OBJECT, &original).expect("order 1");
     acl_journal::write(dead, 2, &wide, SE_FILE_OBJECT, &mid).expect("order 2");

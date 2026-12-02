@@ -588,7 +588,9 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
                 .expect("jail")
                 .with_network(blocked);
             assert!(
-                set_clipboard_sentinel("workpen-sentinel"),
+                wait_until(Duration::from_secs(20), || {
+                    set_clipboard_sentinel("workpen-sentinel")
+                }),
                 "blocked={blocked} clipboard is not available; a skip would not prove the deny"
             );
             let (_applied, output) = policy
@@ -608,8 +610,9 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
                 report.contains("clip-fail"),
                 "blocked={blocked} child clipboard open must fail, report={report}"
             );
+            let parent = wait_clipboard_text(Duration::from_secs(20));
             assert_eq!(
-                read_clipboard_text().as_deref(),
+                parent.as_deref(),
                 Some("workpen-sentinel"),
                 "blocked={blocked} parent clipboard must be unchanged"
             );
@@ -839,6 +842,34 @@ fn set_console_title(title: &str) {
     }
     let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { SetConsoleTitleW(wide.as_ptr()) };
+}
+
+/// Another jail in this session can hold the window-station deny.
+/// Wait until this process can open the clipboard again.
+fn wait_until(limit: Duration, mut op: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if op() {
+            return true;
+        }
+        if started.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_clipboard_text(limit: Duration) -> Option<String> {
+    let started = Instant::now();
+    loop {
+        if let Some(text) = read_clipboard_text() {
+            return Some(text);
+        }
+        if started.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn set_clipboard_sentinel(text: &str) -> bool {
