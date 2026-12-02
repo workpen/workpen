@@ -1136,7 +1136,6 @@ fn windows_jail_reexec_refuses_ping() {
 }
 
 #[test]
-#[ignore = "workspace .cmd and .bat still exit 1 with empty output (#387)"]
 fn windows_jail_runs_cmd_and_bat_in_the_workspace() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");

@@ -16,6 +16,9 @@ use super::{KernelAccess, KernelApply, KernelError, KernelPolicy, combine_spawn_
 mod acl_journal;
 #[path = "windows_net.rs"]
 mod windows_net;
+mod msys_hook {
+    include!("../../msys_hook_bytes.rs");
+}
 
 type Handle = *mut core::ffi::c_void;
 type Dword = u32;
@@ -278,6 +281,13 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentProcessId() -> u32;
     fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+    fn GetAppContainerNamedObjectPath(
+        token: Handle,
+        app_container_sid: Handle,
+        object_path_length: u32,
+        object_path: *mut u16,
+        return_length: *mut u32,
+    ) -> Bool;
     fn GetCurrentThread() -> Handle;
     fn CancelSynchronousIo(h_thread: Handle) -> Bool;
     fn CloseHandle(h_object: Handle) -> Bool;
@@ -537,22 +547,8 @@ unsafe extern "system" {
     fn InitializeSecurityDescriptor(sd: *mut u8, revision: u32) -> Bool;
     fn InitializeAcl(acl: *mut u8, length: Dword, revision: u32) -> Bool;
     fn AddAccessAllowedAce(acl: *mut u8, revision: u32, mask: Dword, sid: Handle) -> Bool;
-    fn AddAccessAllowedAceEx(
-        acl: *mut u8,
-        revision: u32,
-        flags: u32,
-        mask: Dword,
-        sid: Handle,
-    ) -> Bool;
     fn AddAccessDeniedAce(acl: *mut u8, revision: u32, mask: Dword, sid: Handle) -> Bool;
     fn GetAce(acl: Handle, index: Dword, ace: *mut Handle) -> Bool;
-    fn AddAce(
-        acl: *mut u8,
-        revision: u32,
-        index: Dword,
-        ace_list: *const u8,
-        ace_list_bytes: Dword,
-    ) -> Bool;
     fn EqualSid(a: Handle, b: Handle) -> Bool;
     fn ConvertSidToStringSidW(sid: Handle, string_sid: *mut *mut u16) -> Bool;
     fn SetSecurityDescriptorDacl(
@@ -2538,25 +2534,253 @@ fn install_file_syscall_hook(
     Ok(())
 }
 
-fn pipe_hook_shellcode(sd: u64, syscall: u32) -> Vec<u8> {
-    let mut code = vec![
-        0x4D, 0x85, 0xC0, // test r8, r8
-        0x74, 0x0E, // jz to the syscall setup
-        0x48, 0xB8, // mov rax, imm64
-    ];
-    code.extend_from_slice(&sd.to_le_bytes());
-    code.extend_from_slice(&[
-        0x49, 0x89, 0x40, 0x20, // mov [r8+20h], rax
-        0x4C, 0x8B, 0xD1, // mov r10, rcx
-        0xB8, // mov eax, imm32
-    ]);
-    code.extend_from_slice(&syscall.to_le_bytes());
-    code.extend_from_slice(&[0x0F, 0x05, 0xC3]); // syscall; ret
-    code
+fn grant_isolated_msys(
+    process: Handle,
+    leaf: &str,
+    restricted: Handle,
+    world: Handle,
+    package: Handle,
+) -> Result<(), KernelError> {
+    if let Some(prefix) = child_bno_prefix(process)? {
+        let mut session = 0u32;
+        let session_ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+        let mut paths = vec![format!(r"\BaseNamedObjects\{prefix}\{leaf}")];
+        if session_ok != 0 && session != 0 {
+            paths.push(format!(
+                r"\Sessions\{session}\BaseNamedObjects\{prefix}\{leaf}"
+            ));
+        }
+        let mut last = None;
+        let mut granted = false;
+        for path in &paths {
+            match ensure_msys_shared_dir(path, restricted, world, package) {
+                Ok(()) => {
+                    granted = true;
+                    break;
+                }
+                Err(err) => last = Some(err),
+            }
+        }
+        if !granted {
+            return Err(last.unwrap_or_else(|| {
+                KernelError::Apply("msys isolated directory was not granted".into())
+            }));
+        }
+    }
+    if package.is_null() {
+        return Ok(());
+    }
+    // An AppContainer does not see the global leaf. Its object directory
+    // is `\Sessions\<n>\AppContainerNamedObjects\<package SID>`.
+    grant_appcontainer_msys(leaf, restricted, world, package)
 }
 
-fn install_ntdll_pipe_hook(process: Handle, restricted: Handle) -> Result<(), KernelError> {
-    let stub = ntdll_export(b"NtCreateNamedPipeFile\0")?;
+fn grant_appcontainer_msys(
+    leaf: &str,
+    restricted: Handle,
+    world: Handle,
+    package: Handle,
+) -> Result<(), KernelError> {
+    let text = sid_handle_string(package)?;
+    let mut session = 0u32;
+    let session_ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+    let mut paths = Vec::new();
+    if session_ok != 0 && session != 0 {
+        paths.push(format!(
+            r"\Sessions\{session}\AppContainerNamedObjects\{text}\{leaf}"
+        ));
+    }
+    paths.push(format!(
+        r"\BaseNamedObjects\AppContainerNamedObjects\{text}\{leaf}"
+    ));
+    let mut last = None;
+    for path in &paths {
+        match ensure_msys_shared_dir(path, restricted, world, package) {
+            Ok(()) => return Ok(()),
+            Err(err) => last = Some(err),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        KernelError::Apply("appcontainer msys directory was not granted".into())
+    }))
+}
+
+fn sid_handle_string(sid: Handle) -> Result<String, KernelError> {
+    let len = unsafe { GetLengthSid(sid) };
+    if len == 0 || len > 256 {
+        return Err(last_error("GetLengthSid package"));
+    }
+    let mut copy = vec![0u8; len as usize];
+    let copied = unsafe { CopySid(len, copy.as_mut_ptr(), sid) };
+    if copied == 0 {
+        return Err(last_error("CopySid package"));
+    }
+    sid_to_string(&copy)
+}
+
+fn child_bno_prefix(process: Handle) -> Result<Option<String>, KernelError> {
+    let mut token = ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+    if opened == 0 {
+        return Err(last_error("OpenProcessToken BNO"));
+    }
+    let token = CloseOnDrop(token);
+    let mut bytes = 0u32;
+    unsafe {
+        GetTokenInformation(token.0, 44, ptr::null_mut(), 0, &mut bytes);
+    }
+    if bytes < 16 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; bytes as usize];
+    let ok =
+        unsafe { GetTokenInformation(token.0, 44, buf.as_mut_ptr().cast(), bytes, &mut bytes) };
+    if ok == 0 {
+        return Err(last_error("GetTokenInformation TokenBnoIsolation"));
+    }
+    let prefix = unsafe { buf.as_ptr().cast::<*mut u16>().read() };
+    let enabled = unsafe { *buf.as_ptr().add(8) };
+    if prefix.is_null() || enabled == 0 {
+        return Ok(None);
+    }
+    let mut len = 0usize;
+    while unsafe { *prefix.add(len) } != 0 && len < 512 {
+        len += 1;
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(prefix, len)
+    })))
+}
+
+/// Open the AppContainer named-object directory for inheritance.
+/// `GetAppContainerNamedObjectPath` returns that directory. The hook
+/// creates a relative MSYS leaf under the returned handle.
+fn open_appcontainer_namespace(token: Handle, package: Handle) -> CloseOnDrop {
+    let Some(path) = appcontainer_namespace_path(token, package) else {
+        eprintln!("workpen: appcontainer named object path unavailable");
+        return CloseOnDrop(ptr::null_mut());
+    };
+    match open_directory_status(&path, MSYS_DIR_ACCESS) {
+        Ok(handle) => {
+            let marked =
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+            if marked == 0 {
+                unsafe { CloseHandle(handle) };
+                eprintln!("workpen: appcontainer named object inherit failed");
+                return CloseOnDrop(ptr::null_mut());
+            }
+            CloseOnDrop(handle)
+        }
+        Err(status) => {
+            eprintln!(
+                "workpen: appcontainer named objects skipped ntstatus {status:#x} path {path}"
+            );
+            CloseOnDrop(ptr::null_mut())
+        }
+    }
+}
+
+fn appcontainer_namespace_path(token: Handle, package: Handle) -> Option<String> {
+    let mut wide = vec![0u16; 512];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        GetAppContainerNamedObjectPath(
+            token,
+            ptr::null_mut(),
+            wide.len() as u32,
+            wide.as_mut_ptr(),
+            &mut returned,
+        )
+    };
+    if ok != 0 {
+        let end = wide
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(wide.len());
+        if end > 0 {
+            let mut text = String::from_utf16_lossy(&wide[..end]);
+            if !text.starts_with('\\') {
+                let mut session = 0u32;
+                let session_ok =
+                    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+                if session_ok == 0 {
+                    return None;
+                }
+                text = format!(r"\Sessions\{session}\{text}");
+            }
+            return Some(text);
+        }
+    }
+    let text = sid_handle_string(package).ok()?;
+    let mut session = 0u32;
+    let session_ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+    if session_ok == 0 {
+        return None;
+    }
+    Some(format!(
+        r"\Sessions\{session}\AppContainerNamedObjects\{text}"
+    ))
+}
+
+fn duplicate_into(process: Handle, source: Handle) -> Handle {
+    if source.is_null() || process.is_null() {
+        return ptr::null_mut();
+    }
+    let mut remote = ptr::null_mut();
+    // DUPLICATE_SAME_ACCESS is 2. The child uses the handle in its own
+    // syscall, so it must not depend on the parent's handle value.
+    let ok = unsafe { DuplicateHandle(GetCurrentProcess(), source, process, &mut remote, 0, 0, 2) };
+    if ok == 0 {
+        eprintln!(
+            "workpen: msys namespace duplicate skipped: {}",
+            last_error("DuplicateHandle")
+        );
+        return ptr::null_mut();
+    }
+    remote
+}
+
+/// Stock MSYS creates its shared directory in `\BaseNamedObjects`. An
+/// AppContainer is denied that path. `namespace` is a handle in the
+/// child. The hook turns the absolute name into a relative leaf.
+/// A null namespace only replaces the security descriptor.
+///
+/// Directory create and the named pipe are the calls MSYS makes from
+/// `DllMain`. `NtCreateSection` stays on the real stub: the loader
+/// opens `\KnownDlls` and maps the image before that leaf exists.
+fn install_msys_creator_hooks(
+    process: Handle,
+    restricted: Handle,
+    package: Handle,
+    namespace: Handle,
+) -> Result<(), KernelError> {
+    let sd = remote_user_and_restricted_sd(process, restricted, package)?;
+    let root = namespace as u64;
+    let sd_addr = sd as u64;
+    let directory = &b"NtCreateDirectoryObject\0"[..];
+    let dir_syscall = ntdll_syscall(process, directory)?;
+    let dir_code = if root == 0 {
+        msys_hook::sd_replace_shellcode(sd_addr, dir_syscall)
+    } else {
+        msys_hook::directory_retarget_shellcode(root, sd_addr, dir_syscall)
+    };
+    install_ntdll_hook(process, directory, &dir_code)?;
+    let pipe_export = &b"NtCreateNamedPipeFile\0"[..];
+    let pipe_syscall = ntdll_syscall(process, pipe_export)?;
+    let pipe_code = if root == 0 {
+        msys_hook::sd_replace_shellcode(sd_addr, pipe_syscall)
+    } else {
+        msys_hook::pipe_local_shellcode(sd_addr, pipe_syscall)
+    };
+    install_ntdll_hook(process, pipe_export, &pipe_code)?;
+    Ok(())
+}
+
+fn ntdll_syscall(process: Handle, export: &[u8]) -> Result<u32, KernelError> {
+    let stub = ntdll_export(export)?;
     let mut head = [0u8; 8];
     let read = unsafe {
         ReadProcessMemory(
@@ -2571,24 +2795,33 @@ fn install_ntdll_pipe_hook(process: Handle, restricted: Handle) -> Result<(), Ke
         return Err(last_error("ReadProcessMemory ntdll"));
     }
     if head[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
+        let name = String::from_utf8_lossy(export);
         return Err(KernelError::Apply(format!(
-            "NtCreateNamedPipeFile stub {:02x?}",
+            "{name} stub {:02x?}",
             &head[..]
         )));
     }
-    let syscall = u32::from_le_bytes(head[4..8].try_into().unwrap());
-    let sd = remote_user_and_restricted_sd(process, restricted)?;
+    Ok(u32::from_le_bytes(head[4..8].try_into().unwrap()))
+}
+
+fn install_ntdll_hook(process: Handle, export: &[u8], code: &[u8]) -> Result<(), KernelError> {
+    if code.len() > 0x1000 {
+        return Err(KernelError::Apply(format!(
+            "msys hook is {} bytes",
+            code.len()
+        )));
+    }
+    let stub = ntdll_export(export)?;
     let cave = alloc_hook_cave(process, stub as usize);
     if cave.is_null() {
         return Err(last_error("VirtualAllocEx near ntdll"));
     }
-    let code = pipe_hook_shellcode(sd as u64, syscall);
-    if !write_remote(process, cave, &code) {
+    if !write_remote(process, cave, code) {
         return Err(last_error("WriteProcessMemory shellcode"));
     }
     let rel = (cave as isize).wrapping_sub(stub as isize + 5);
     let rel = i32::try_from(rel)
-        .map_err(|_| KernelError::Apply("pipe hook cave is out of rel32 range".to_string()))?;
+        .map_err(|_| KernelError::Apply("msys hook cave is out of rel32 range".to_string()))?;
     let mut patch = vec![0xE9];
     patch.extend_from_slice(&rel.to_le_bytes());
     if !write_remote(process, stub.cast(), &patch) {
@@ -2612,6 +2845,7 @@ fn ntdll_export(name: &[u8]) -> Result<*mut u8, KernelError> {
 fn remote_user_and_restricted_sd(
     process: Handle,
     restricted: Handle,
+    package: Handle,
 ) -> Result<*mut core::ffi::c_void, KernelError> {
     let user = current_user_sid()?;
     let remote = unsafe { VirtualAllocEx(process, ptr::null_mut(), 512, 0x3000, 0x04) };
@@ -2621,18 +2855,21 @@ fn remote_user_and_restricted_sd(
     let mut buf = vec![0u8; 512];
     let sd = buf.as_mut_ptr();
     let acl = unsafe { sd.add(64) };
-    let ready = unsafe {
+    let mut ready = unsafe {
         InitializeSecurityDescriptor(sd, 1) != 0
-            && InitializeAcl(acl, 360, 2) != 0
+            && InitializeAcl(acl, 400, 2) != 0
             && AddAccessAllowedAce(
                 acl,
                 2,
-                GENERIC_ALL | FILE_ALL_ACCESS,
+                msys_hook::OBJECT_ACE_MASK,
                 user.as_ptr().cast_mut().cast(),
             ) != 0
-            && AddAccessAllowedAce(acl, 2, GENERIC_ALL | FILE_ALL_ACCESS, restricted) != 0
-            && SetSecurityDescriptorDacl(sd, 1, acl, 0) != 0
+            && AddAccessAllowedAce(acl, 2, msys_hook::OBJECT_ACE_MASK, restricted) != 0
     };
+    if ready && !package.is_null() {
+        ready = unsafe { AddAccessAllowedAce(acl, 2, msys_hook::OBJECT_ACE_MASK, package) != 0 };
+    }
+    ready = ready && unsafe { SetSecurityDescriptorDacl(sd, 1, acl, 0) != 0 };
     if !ready {
         return Err(last_error("pipe security descriptor"));
     }
@@ -3128,32 +3365,55 @@ fn append_inheritable_section_allows(
     if have_user && have_restricted && have_package {
         return Ok(());
     }
-    let mut words = vec![0u32; 1024];
-    let acl = words.as_mut_ptr().cast::<u8>();
-    let bytes = (words.len() * 4) as Dword;
-    if unsafe { InitializeAcl(acl, bytes, 2) } == 0 {
-        return Err(last_error("InitializeAcl"));
-    }
-    if !dacl.is_null() {
-        copy_aces(dacl, acl)?;
-    }
+    // Copying the existing ACL into a fixed buffer returns win32 1344
+    // (`ERROR_ALLOTTED_SPACE_EXCEEDED`) on the Git MSYS leaf. Build the
+    // merged ACL with `SetEntriesInAclW`, which sizes the result.
     let flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
-    if !have_user
-        && unsafe { AddAccessAllowedAceEx(acl, 2, flags, MSYS_INHERIT_ACCESS, user_sid) } == 0
-    {
-        return Err(last_error("AddAccessAllowedAceEx user"));
+    let trustee = |sid| TrusteeW {
+        p_multiple_trustee: ptr::null_mut(),
+        multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+        trustee_form: TRUSTEE_IS_SID,
+        trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+        ptstr_name: sid,
+    };
+    let mut entries = Vec::new();
+    if !have_user {
+        entries.push(ExplicitAccessW {
+            grf_access_permissions: MSYS_INHERIT_ACCESS,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: flags,
+            trustee: trustee(user_sid),
+        });
     }
-    if !have_restricted
-        && unsafe { AddAccessAllowedAceEx(acl, 2, flags, MSYS_INHERIT_ACCESS, restricted) } == 0
-    {
-        return Err(last_error("AddAccessAllowedAceEx restricted"));
+    if !have_restricted {
+        entries.push(ExplicitAccessW {
+            grf_access_permissions: MSYS_INHERIT_ACCESS,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: flags,
+            trustee: trustee(restricted),
+        });
     }
-    if !package.is_null()
-        && !have_package
-        && unsafe { AddAccessAllowedAceEx(acl, 2, flags, MSYS_INHERIT_ACCESS, package) } == 0
-    {
-        return Err(last_error("AddAccessAllowedAceEx package"));
+    if !package.is_null() && !have_package {
+        entries.push(ExplicitAccessW {
+            grf_access_permissions: MSYS_INHERIT_ACCESS,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: flags,
+            trustee: trustee(package),
+        });
     }
+    let mut new_acl = ptr::null_mut();
+    let set = unsafe {
+        SetEntriesInAclW(
+            entries.len() as u32,
+            entries.as_mut_ptr(),
+            dacl,
+            &mut new_acl,
+        )
+    };
+    if set != 0 {
+        return Err(win32_error("SetEntriesInAclW", set));
+    }
+    let new_acl = LocalMem(new_acl);
     let applied = unsafe {
         SetSecurityInfo(
             object,
@@ -3161,7 +3421,7 @@ fn append_inheritable_section_allows(
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
-            acl.cast(),
+            new_acl.0,
             ptr::null_mut(),
         )
     };
@@ -3193,22 +3453,6 @@ fn object_dacl(object: Handle) -> Result<(Handle, LocalMem), KernelError> {
         return Err(win32_error("GetSecurityInfo", got));
     }
     Ok((dacl, LocalMem(sd)))
-}
-
-fn copy_aces(from: Handle, to: *mut u8) -> Result<(), KernelError> {
-    let count = u32::from(ace_count(from));
-    for index in 0..count {
-        let mut ace = ptr::null_mut();
-        if unsafe { GetAce(from, index, &mut ace) } == 0 || ace.is_null() {
-            return Err(last_error("GetAce"));
-        }
-        let bytes = ace.cast::<u8>();
-        let size = unsafe { u16::from_le_bytes([*bytes.add(2), *bytes.add(3)]) };
-        if unsafe { AddAce(to, 2, Dword::MAX, bytes, u32::from(size)) } == 0 {
-            return Err(last_error("AddAce"));
-        }
-    }
-    Ok(())
 }
 
 fn ace_count(acl: Handle) -> u16 {
@@ -4167,6 +4411,7 @@ fn spawn_prepared_child(
         None => command_line(cmd)?,
     };
     let mut debug_pipe = false;
+    let mut msys_leaf = None;
     if let Ok(program) = resolve_program(cmd.get_program()) {
         if is_windows_powershell(&program) {
             return Err(KernelError::Apply(
@@ -4175,6 +4420,7 @@ fn spawn_prepared_child(
         }
         debug_pipe = msys_dll_beside(&program).is_some();
         if debug_pipe {
+            msys_leaf = msys_leaf_name(&program)?;
             allow_msys_shared_dirs(
                 &program,
                 prepared._sid.0,
@@ -4184,6 +4430,11 @@ fn spawn_prepared_child(
             )?;
         }
     }
+    let namespace = if debug_pipe && !prepared.package.is_null() {
+        open_appcontainer_namespace(prepared.token.0, prepared.package)
+    } else {
+        CloseOnDrop(ptr::null_mut())
+    };
     if prepared.helper.is_some() {
         cmd.env("WORKPEN_NUL", (prepared.nul.0 as usize).to_string());
         if !prepared.volume.0.is_null() {
@@ -4191,6 +4442,12 @@ fn spawn_prepared_child(
         }
         if !prepared.ksec.0.is_null() {
             cmd.env("WORKPEN_KSEC", (prepared.ksec.0 as usize).to_string());
+        }
+        if debug_pipe {
+            cmd.env("WORKPEN_MSYS", "1");
+            if !namespace.0.is_null() {
+                cmd.env("WORKPEN_BNO", (namespace.0 as usize).to_string());
+            }
         }
     }
     // Parent TEMP and TMP were scrubbed. Point them at this jail's
@@ -4275,6 +4532,9 @@ fn spawn_prepared_child(
         if !prepared.ksec.0.is_null() {
             SetHandleInformation(prepared.ksec.0, HANDLE_FLAG_INHERIT, 0);
         }
+        if !namespace.0.is_null() {
+            SetHandleInformation(namespace.0, HANDLE_FLAG_INHERIT, 0);
+        }
     }
     drop((std_in, std_out, std_err));
     let process = CloseOnDrop(info.h_process);
@@ -4328,31 +4588,54 @@ fn spawn_prepared_child(
     relax_child_bno(process.0, prepared._sid.0, prepared._world.0);
     // CreateProcessAsUser duplicates the token. Lock that copy, not the
     // handle we passed in, or MSYS still replaces the default DACL.
-    if let Err(err) = lock_suspended_token(process.0, prepared._sid.0, prepared.package) {
-        unsafe {
-            TerminateProcess(process.0, 1);
+    // A non-MSYS image, including `cmd.exe` running a workspace `.cmd`,
+    // exits 1 with empty pipes when this lock is applied to the
+    // AppContainer token. MSYS still needs it.
+    if debug_pipe {
+        if let Err(err) = lock_suspended_token(process.0, prepared._sid.0, prepared.package) {
+            unsafe {
+                TerminateProcess(process.0, 1);
+            }
+            let _ = join_drain(stdout_drain);
+            let _ = join_drain(stderr_drain);
+            join_copy(stdout_fwd);
+            join_copy(stderr_fwd);
+            return Err(err);
         }
-        let _ = join_drain(stdout_drain);
-        let _ = join_drain(stderr_drain);
-        join_copy(stdout_fwd);
-        join_copy(stderr_fwd);
-        return Err(err);
-    }
-    if let Err(err) = deny_process_write_dac(process.0) {
-        unsafe {
-            TerminateProcess(process.0, 1);
+        if let Err(err) = deny_process_write_dac(process.0, prepared.package) {
+            unsafe {
+                TerminateProcess(process.0, 1);
+            }
+            let _ = join_drain(stdout_drain);
+            let _ = join_drain(stderr_drain);
+            join_copy(stdout_fwd);
+            join_copy(stderr_fwd);
+            return Err(err);
         }
-        let _ = join_drain(stdout_drain);
-        let _ = join_drain(stderr_drain);
-        join_copy(stdout_fwd);
-        join_copy(stderr_fwd);
-        return Err(err);
     }
     // `sigproc_init` runs from the MSYS `DllMain`, before the entry point.
-    // Patch `NtCreateNamedPipeFile` while the process is still suspended.
-    if debug_pipe {
-        if let Err(err) = install_ntdll_pipe_hook(process.0, prepared._sid.0) {
+    // The helper installs the same hooks when `WORKPEN_MSYS` is set.
+    // A hook miss is logged. The child still starts. NUL hook failure
+    // below still terminates the suspended process.
+    if debug_pipe && prepared.helper.is_none() {
+        // The shellcode stores a handle value from the child. Duplicate
+        // after create so that value is not the parent's.
+        let remote_ns = duplicate_into(process.0, namespace.0);
+        if let Err(err) =
+            install_msys_creator_hooks(process.0, prepared._sid.0, prepared.package, remote_ns)
+        {
             eprintln!("workpen: pipe hook skipped: {err}");
+        }
+        if let Some(leaf) = msys_leaf.as_deref() {
+            if let Err(err) = grant_isolated_msys(
+                process.0,
+                leaf,
+                prepared._sid.0,
+                prepared._world.0,
+                prepared.package,
+            ) {
+                eprintln!("workpen: msys directory grant skipped: {err}");
+            }
         }
     }
     if let Err(err) = install_nul_create_hook(
@@ -5006,23 +5289,29 @@ fn lock_suspended_token(
     }
     let token = CloseOnDrop(raw);
     grant_token_default_dacl(token.0, restricted, package)?;
-    deny_token_adjust_default(token.0)
+    deny_token_adjust_default(token.0, package)
 }
 
-fn deny_token_adjust_default(token: Handle) -> Result<(), KernelError> {
+fn deny_token_adjust_default(token: Handle, package: Handle) -> Result<(), KernelError> {
     let user = token_user_sid(token)?;
     let world = WorldSid::new().map_err(|_| KernelError::Apply("world SID".into()))?;
     let mut acl_words = vec![0u32; 64];
     let acl = acl_words.as_mut_ptr().cast::<u8>();
     // Deny the rights MSYS uses to replace the default DACL, and the
     // rights that would put TOKEN_ADJUST_DEFAULT back on this token.
+    // An AppContainer checks the package SID as well as the user. The
+    // allow has to name that package or `NtOpenProcessToken` fails in
+    // `DllMain` and the image exits `0xC0000142`.
     let deny_mask = TOKEN_ADJUST_DEFAULT | 0x0004_0000 | 0x0008_0000;
     let allow_mask = 0x000F_01FF & !deny_mask;
-    let ready = unsafe {
+    let mut ready = unsafe {
         InitializeAcl(acl, (acl_words.len() * 4) as Dword, 2) != 0
             && AddAccessDeniedAce(acl, 2, deny_mask, world.0) != 0
             && AddAccessAllowedAce(acl, 2, allow_mask, user.as_ptr().cast_mut().cast()) != 0
     };
+    if ready && !package.is_null() {
+        ready = unsafe { AddAccessAllowedAce(acl, 2, allow_mask, package) != 0 };
+    }
     if !ready {
         return Err(last_error("token DACL"));
     }
@@ -5043,7 +5332,7 @@ fn deny_token_adjust_default(token: Handle) -> Result<(), KernelError> {
     Ok(())
 }
 
-fn deny_process_write_dac(process: Handle) -> Result<(), KernelError> {
+fn deny_process_write_dac(process: Handle, package: Handle) -> Result<(), KernelError> {
     // MSYS replaces the process DACL with `sec_user`, which has no
     // S-1-5-12. `shared.5` still opens because that call passes an
     // explicit null DACL. `sec_none` does not. Deny WRITE_DAC so the
@@ -5054,11 +5343,14 @@ fn deny_process_write_dac(process: Handle) -> Result<(), KernelError> {
     let acl = acl_words.as_mut_ptr().cast::<u8>();
     let deny = 0x0004_0000u32;
     let allow = 0x001F_FFFF & !deny;
-    let ready = unsafe {
+    let mut ready = unsafe {
         InitializeAcl(acl, (acl_words.len() * 4) as Dword, 2) != 0
             && AddAccessDeniedAce(acl, 2, deny, world.0) != 0
             && AddAccessAllowedAce(acl, 2, allow, user.as_ptr().cast_mut().cast()) != 0
     };
+    if ready && !package.is_null() {
+        ready = unsafe { AddAccessAllowedAce(acl, 2, allow, package) != 0 };
+    }
     if !ready {
         return Err(last_error("process DACL"));
     }

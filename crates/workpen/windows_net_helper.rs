@@ -280,12 +280,39 @@ fn install_helper_nul_hook(
 }
 
 #[cfg(windows)]
+fn duplicate_namespace(process: *mut core::ffi::c_void, namespace: u64) -> u64 {
+    if namespace == 0 {
+        return 0;
+    }
+    let mut remote = core::ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            namespace as *mut core::ffi::c_void,
+            process,
+            &mut remote,
+            0,
+            0,
+            2,
+        )
+    };
+    if ok == 0 {
+        eprintln!(
+            "workpen: msys namespace duplicate skipped: {}",
+            unsafe { GetLastError() }
+        );
+        return 0;
+    }
+    remote as u64
+}
+
 fn install_helper_msys(process: *mut core::ffi::c_void, namespace: u64) -> Result<(), String> {
     let ntdll_name = wide("ntdll.dll");
     let ntdll = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
     if ntdll.is_null() {
         return Err("msys hook modules missing".into());
     }
+    let namespace = duplicate_namespace(process, namespace);
     let sd = helper_remote_sd(process, namespace != 0)?;
     let sd_addr = sd as u64;
     // The loader opens `\KnownDlls` before MSYS creates its leaf.
@@ -901,6 +928,15 @@ unsafe extern "system" {
     fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
     fn TerminateProcess(process: *mut core::ffi::c_void, code: u32) -> i32;
     fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    fn DuplicateHandle(
+        source_process: *mut core::ffi::c_void,
+        source: *mut core::ffi::c_void,
+        target_process: *mut core::ffi::c_void,
+        target: *mut *mut core::ffi::c_void,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
     fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
     fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
     fn ReadProcessMemory(
