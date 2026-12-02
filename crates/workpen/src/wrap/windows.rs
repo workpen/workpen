@@ -5878,8 +5878,67 @@ fn command_line(cmd: &Command) -> Result<(Vec<u16>, Vec<u16>, Option<Vec<u16>>),
         append_quoted(&mut line, arg);
     }
     line.push(0);
-    let cwd = cmd.get_current_dir().map(wide_path);
+    let cwd = cmd.get_current_dir().map(child_cwd_wide);
     Ok((wide_path(Path::new(&program)), line, cwd))
+}
+
+/// Git resolves the cwd with `GetFinalPathNameByHandleW` and then
+/// `GetLongPathNameW`. An AppContainer often cannot, and Git reports
+/// that as "Function not implemented". The parent is not in the
+/// container, so it resolves the directory and the child starts there.
+fn child_cwd_wide(path: &Path) -> Vec<u16> {
+    let original = wide_path(path);
+    let file = unsafe {
+        CreateFileW(
+            original.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if file.is_null() || file == INVALID_HANDLE_VALUE {
+        return original;
+    }
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { GetFinalPathNameByHandleW(file, buf.as_mut_ptr(), buf.len() as Dword, 0) };
+    unsafe { CloseHandle(file) };
+    if n == 0 || n as usize >= buf.len() {
+        return original;
+    }
+    buf.truncate(n as usize);
+    let mut resolved = strip_dos_prefix(&buf);
+    if resolved.is_empty() {
+        return original;
+    }
+    resolved.push(0);
+    resolved
+}
+
+fn strip_dos_prefix(path: &[u16]) -> Vec<u16> {
+    let prefix = [
+        u16::from(b'\\'),
+        u16::from(b'\\'),
+        u16::from(b'?'),
+        u16::from(b'\\'),
+    ];
+    let unc = [
+        u16::from(b'U'),
+        u16::from(b'N'),
+        u16::from(b'C'),
+        u16::from(b'\\'),
+    ];
+    if let Some(rest) = path.strip_prefix(&prefix) {
+        if let Some(share) = rest.strip_prefix(&unc) {
+            let mut out = vec![u16::from(b'\\'), u16::from(b'\\')];
+            out.extend_from_slice(share);
+            return out;
+        }
+        return rest.to_vec();
+    }
+    path.to_vec()
 }
 
 fn resolve_program(program: &OsStr) -> Result<PathBuf, KernelError> {
