@@ -59,6 +59,20 @@ const SE_FILE_OBJECT: u32 = 1;
 const DACL_SECURITY_INFORMATION: Dword = 0x4;
 const CREATE_SUSPENDED: Dword = 0x0000_0004;
 const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
+/// Debug this process and every process it starts. The debugger
+/// thread is the one that called `CreateProcessAsUserW`.
+const DEBUG_PROCESS: Dword = 0x0000_0001;
+const EXCEPTION_DEBUG_EVENT: u32 = 1;
+const CREATE_THREAD_DEBUG_EVENT: u32 = 2;
+const CREATE_PROCESS_DEBUG_EVENT: u32 = 3;
+const EXIT_PROCESS_DEBUG_EVENT: u32 = 5;
+const LOAD_DLL_DEBUG_EVENT: u32 = 6;
+const DBG_CONTINUE: u32 = 0x0001_0002;
+const DBG_EXCEPTION_NOT_HANDLED: u32 = 0x8001_0001;
+const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+const STATUS_SINGLE_STEP: u32 = 0x8000_0004;
+/// `WaitForDebugEvent` timeout. Not `WaitForSingleObject`'s 258.
+const ERROR_SEM_TIMEOUT: Dword = 121;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x2000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
 const JOB_OBJECT_BASIC_UI_RESTRICTIONS: u32 = 4;
@@ -140,9 +154,6 @@ const TOKEN_DEFAULT_DACL: u32 = 6;
 const TOKEN_PRIMARY: u32 = 1;
 const SECURITY_IMPERSONATION: u32 = 2;
 const INFINITE: Dword = 0xFFFF_FFFF;
-const WAIT_OBJECT_0: Dword = 0;
-const WAIT_TIMEOUT: Dword = 0x0000_0102;
-const WAIT_FAILED: Dword = 0xFFFF_FFFF;
 const STD_INPUT_HANDLE: Dword = -10i32 as Dword;
 const STD_OUTPUT_HANDLE: Dword = -11i32 as Dword;
 const STD_ERROR_HANDLE: Dword = -12i32 as Dword;
@@ -310,6 +321,8 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
     fn ResumeThread(h_thread: Handle) -> Dword;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
+    fn WaitForDebugEvent(event: *mut DebugEvent, milliseconds: Dword) -> Bool;
+    fn ContinueDebugEvent(process_id: u32, thread_id: u32, continue_status: u32) -> Bool;
     fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: Bool, name: *const u16)
     -> Handle;
     fn ReleaseMutex(mutex: Handle) -> Bool;
@@ -2445,12 +2458,44 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
     }))
 }
 
+/// `DEBUG_EVENT` with room past the 160-byte x64 union.
+#[repr(C)]
+struct DebugEvent {
+    code: u32,
+    pid: u32,
+    tid: u32,
+    /// Aligns the union to 8 bytes on x64. `WaitForDebugEvent` writes it.
+    #[allow(dead_code)]
+    pad: u32,
+    words: [u64; 32],
+}
+
+/// Handle value that is valid in `process`. A grandchild does not
+/// inherit the parent's numeric value unless every `CreateProcess`
+/// in between kept the handle inheritable. The duplicate is that
+/// value. `local` is the fallback when this process already inherited it.
+fn handle_for_child(process: Handle, local: Handle) -> Handle {
+    if local.is_null() || process.is_null() {
+        return local;
+    }
+    let mut remote = ptr::null_mut();
+    let ok = unsafe { DuplicateHandle(GetCurrentProcess(), local, process, &mut remote, 0, 0, 2) };
+    if ok == 0 || remote.is_null() {
+        local
+    } else {
+        remote
+    }
+}
+
 fn install_nul_create_hook(
     process: Handle,
     nul: Handle,
     volume: Handle,
     ksec: Handle,
 ) -> Result<(), KernelError> {
+    let nul = handle_for_child(process, nul);
+    let volume = handle_for_child(process, volume);
+    let ksec = handle_for_child(process, ksec);
     let module_name = wide_os(OsStr::new("kernel32.dll"));
     let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
     if module.is_null() {
@@ -2484,6 +2529,199 @@ fn install_nul_create_hook(
         install_file_syscall_hook(process, export, duplicate, nul, &pairs)?;
     }
     Ok(())
+}
+
+fn close_debug_handle(handle: Handle) {
+    if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+        unsafe { CloseHandle(handle) };
+    }
+}
+
+fn debug_image_is_conhost(file: Handle) -> bool {
+    if file.is_null() || file == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetFinalPathNameByHandleW(file, buf.as_mut_ptr(), buf.len() as Dword, 0) };
+    if n == 0 || n as usize >= buf.len() {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buf[..n as usize]);
+    path.rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe"))
+}
+
+fn hook_debugged_process(process: Handle, prepared: &Prepared) {
+    if process.is_null() {
+        return;
+    }
+    if let Err(err) =
+        install_nul_create_hook(process, prepared.nul.0, prepared.volume.0, prepared.ksec.0)
+    {
+        let text = err.to_string();
+        // A jump means this process was hooked earlier. That is not
+        // a failed apply, and it must not kill the child.
+        if text.contains("stub [e9") {
+            return;
+        }
+        eprintln!("workpen: nul hook skipped: {err}");
+    }
+}
+
+fn continue_debug(event: &DebugEvent, status: u32) -> Result<(), KernelError> {
+    let continued = unsafe { ContinueDebugEvent(event.pid, event.tid, status) };
+    if continued == 0 {
+        return Err(last_error("ContinueDebugEvent"));
+    }
+    Ok(())
+}
+
+struct DebugChild {
+    pid: u32,
+    process: Handle,
+    thread: Handle,
+}
+
+/// `git.exe` under `Git\cmd` is a launcher. It starts `git-core\git.exe`,
+/// and that process opens `/dev/null`. The NUL hook has to be installed
+/// there before the entry point. `DEBUG_PROCESS` reports the new process
+/// while it is still stopped.
+fn wait_debugged_root(
+    root_process: Handle,
+    root_pid: u32,
+    prepared: &mut Prepared,
+    timeout: Option<Duration>,
+    started: std::time::Instant,
+) -> Result<bool, KernelError> {
+    let mut children: Vec<DebugChild> = Vec::new();
+    loop {
+        let slice = match timeout {
+            None => INFINITE,
+            Some(limit) => {
+                let elapsed = started.elapsed();
+                if elapsed >= limit {
+                    break;
+                }
+                (limit - elapsed).as_millis().min(u32::MAX as u128 - 1) as Dword
+            }
+        };
+        let mut event: DebugEvent = unsafe { std::mem::zeroed() };
+        let ok = unsafe { WaitForDebugEvent(&mut event, slice) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_SEM_TIMEOUT {
+                break;
+            }
+            unsafe { TerminateProcess(root_process, 1) };
+            close_debug_children(&mut children, root_process);
+            return Err(last_error("WaitForDebugEvent"));
+        }
+        let mut status = DBG_CONTINUE;
+        if event.code == EXCEPTION_DEBUG_EVENT {
+            let code = event.words[0] as u32;
+            if code != STATUS_BREAKPOINT && code != STATUS_SINGLE_STEP {
+                status = DBG_EXCEPTION_NOT_HANDLED;
+            }
+        } else if event.code == CREATE_PROCESS_DEBUG_EVENT {
+            let file = event.words[0] as usize as Handle;
+            let process = event.words[1] as usize as Handle;
+            let thread = event.words[2] as usize as Handle;
+            if event.pid != root_pid && !debug_image_is_conhost(file) {
+                hook_debugged_process(process, prepared);
+            }
+            close_debug_handle(file);
+            children.push(DebugChild {
+                pid: event.pid,
+                process,
+                thread,
+            });
+        } else if event.code == LOAD_DLL_DEBUG_EVENT {
+            close_debug_handle(event.words[0] as usize as Handle);
+        } else if event.code == CREATE_THREAD_DEBUG_EVENT {
+            close_debug_handle(event.words[0] as usize as Handle);
+        } else if event.code == EXIT_PROCESS_DEBUG_EVENT
+            && let Some(index) = children.iter().position(|child| child.pid == event.pid)
+        {
+            let child = children.swap_remove(index);
+            if child.process != root_process {
+                close_debug_handle(child.process);
+            }
+            close_debug_handle(child.thread);
+        }
+        continue_debug(&event, status)?;
+        if event.code == EXIT_PROCESS_DEBUG_EVENT && event.pid == root_pid {
+            close_debug_children(&mut children, root_process);
+            return Ok(false);
+        }
+    }
+    drop(std::mem::replace(
+        &mut prepared.job,
+        CloseOnDrop(ptr::null_mut()),
+    ));
+    let killed = reap_debugged_root(root_process, root_pid, &mut children);
+    if !killed {
+        unsafe { TerminateProcess(root_process, 1) };
+        if !reap_debugged_root(root_process, root_pid, &mut children) {
+            close_debug_children(&mut children, root_process);
+            return Err(KernelError::Timeout);
+        }
+    }
+    close_debug_children(&mut children, root_process);
+    Ok(true)
+}
+
+fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<DebugChild>) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let slice = left.as_millis().min(u32::MAX as u128 - 1) as Dword;
+        let mut event: DebugEvent = unsafe { std::mem::zeroed() };
+        let ok = unsafe { WaitForDebugEvent(&mut event, slice.max(1)) };
+        if ok == 0 {
+            return false;
+        }
+        let status = if event.code == EXCEPTION_DEBUG_EVENT {
+            let code = event.words[0] as u32;
+            if code == STATUS_BREAKPOINT || code == STATUS_SINGLE_STEP {
+                DBG_CONTINUE
+            } else {
+                DBG_EXCEPTION_NOT_HANDLED
+            }
+        } else {
+            DBG_CONTINUE
+        };
+        if event.code == CREATE_PROCESS_DEBUG_EVENT || event.code == LOAD_DLL_DEBUG_EVENT {
+            close_debug_handle(event.words[0] as usize as Handle);
+        }
+        if event.code == EXIT_PROCESS_DEBUG_EVENT
+            && let Some(index) = children.iter().position(|child| child.pid == event.pid)
+        {
+            let child = children.swap_remove(index);
+            if child.process != root_process {
+                close_debug_handle(child.process);
+            }
+            close_debug_handle(child.thread);
+        }
+        if continue_debug(&event, status).is_err() {
+            return false;
+        }
+        if event.code == EXIT_PROCESS_DEBUG_EVENT && event.pid == root_pid {
+            return true;
+        }
+    }
+}
+
+fn close_debug_children(children: &mut Vec<DebugChild>, root_process: Handle) {
+    for child in children.drain(..) {
+        if child.process != root_process {
+            close_debug_handle(child.process);
+        }
+        close_debug_handle(child.thread);
+    }
 }
 
 fn install_file_syscall_hook(
@@ -4512,7 +4750,11 @@ fn spawn_prepared_child(
             ptr::null_mut(),
             ptr::null_mut(),
             1,
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            // DEBUG_PROCESS stops a process this child starts before
+            // its entry point, so the NUL hook can be installed there.
+            // `Git\cmd\git.exe` is a launcher. `git-core\git.exe` opens
+            // `/dev/null`.
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | DEBUG_PROCESS,
             env_block.as_mut_ptr().cast(),
             cwd_ptr,
             &mut startup,
@@ -4665,34 +4907,18 @@ fn spawn_prepared_child(
         join_copy(stderr_fwd);
         return Err(last_error("ResumeThread"));
     }
-    // INFINITE is 0xFFFF_FFFF. Cap finite waits one below that.
-    let wait_ms = match timeout {
-        None => INFINITE,
-        Some(d) => d.as_millis().min(u32::MAX as u128 - 1) as Dword,
-    };
-    // SAFETY: process handle stays valid until we return.
     let started = std::time::Instant::now();
-    let wait = unsafe { WaitForSingleObject(process.0, wait_ms) };
-    let mut timed_out = wait == WAIT_TIMEOUT;
-    if timed_out {
-        drop(std::mem::replace(
-            &mut prepared.job,
-            CloseOnDrop(ptr::null_mut()),
-        ));
-        // SAFETY: job close requests KILL_ON_JOB_CLOSE.
-        let mut reap = unsafe { WaitForSingleObject(process.0, 5_000) };
-        if reap != WAIT_OBJECT_0 {
-            unsafe {
-                TerminateProcess(process.0, 1);
+    let mut timed_out =
+        match wait_debugged_root(process.0, info.dw_process_id, prepared, timeout, started) {
+            Ok(fired) => fired,
+            Err(err) => {
+                let _ = join_drain(stdout_drain);
+                let _ = join_drain(stderr_drain);
+                join_copy(stdout_fwd);
+                join_copy(stderr_fwd);
+                return Err(err);
             }
-            reap = unsafe { WaitForSingleObject(process.0, 5_000) };
-        }
-        if reap != WAIT_OBJECT_0 {
-            return Err(KernelError::Timeout);
-        }
-    } else if wait == WAIT_FAILED || wait != WAIT_OBJECT_0 {
-        return Err(last_error("WaitForSingleObject"));
-    }
+        };
     let mut code: Dword = 1;
     // SAFETY: process has exited; exit code pointer is valid.
     let got = unsafe { GetExitCodeProcess(process.0, &mut code) };

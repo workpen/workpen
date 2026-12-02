@@ -564,7 +564,16 @@ fn install_helper_file_hook(
             core::ptr::null_mut(),
         )
     };
-    if read == 0 || head[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
+    if read == 0 {
+        return Err(format!("file stub read {head:02x?}"));
+    }
+    // The parent debugger installs this hook before `CreateProcessW`
+    // returns. The stub is already a jump. Installing again would
+    // replace that jump.
+    if head[0] == 0xE9 {
+        return Ok(());
+    }
+    if head[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
         return Err(format!("file stub {head:02x?}"));
     }
     let syscall = u32::from_le_bytes(head[4..8].try_into().unwrap());
