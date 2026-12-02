@@ -1326,6 +1326,9 @@ fn seal_existing_temp(path: &Path) {
         .arg(path)
         .args(["/inheritance:r", "/grant:r"])
         .arg(format!("{user}:(R)"))
+        .args(["/deny", &format!("{user}:(WD,AD)")])
+        .args(["/deny", "BUILTIN\\Administrators:(WD,AD)"])
+        .args(["/deny", "Everyone:(WD,AD)"])
         .output()
         .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
     assert!(
