@@ -2769,10 +2769,6 @@ fn wait_debugged_root(
     Ok(true)
 }
 
-fn process_has_exited(process: Handle) -> bool {
-    !process.is_null() && unsafe { WaitForSingleObject(process, 0) } == 0
-}
-
 fn terminate_debugged(root_process: Handle, children: &[DebugChild]) {
     if !root_process.is_null() {
         unsafe { TerminateProcess(root_process, 1) };
@@ -2798,7 +2794,10 @@ fn finish_debugged_timeout(
         terminate_debugged(root_process, children);
         saw_exit = reap_debugged_root(root_process, root_pid, children);
     }
-    saw_exit && process_has_exited(root_process)
+    // The exit event was continued. The process handle can still look
+    // unsignaled for a moment. Returning false here becomes `Err` and
+    // drops stdout that the caller must keep.
+    saw_exit
 }
 
 fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<DebugChild>) -> bool {
