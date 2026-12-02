@@ -2538,6 +2538,49 @@ fn handle_for_child(process: Handle, local: Handle) -> Handle {
     }
 }
 
+fn duplicate_handle_addr() -> Result<u64, KernelError> {
+    let module_name = wide_os(OsStr::new("kernel32.dll"));
+    let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+    if module.is_null() {
+        return Err(last_error("GetModuleHandleW kernel32.dll"));
+    }
+    let duplicate = unsafe { GetProcAddress(module, c"DuplicateHandle".as_ptr().cast()) };
+    if duplicate.is_null() {
+        return Err(last_error("GetProcAddress DuplicateHandle"));
+    }
+    Ok(duplicate as u64)
+}
+
+/// Pipe-name rewrite followed by the real file syscall, after the NUL
+/// duplicate check. The inherited handle values are valid in the child.
+fn pipe_and_nul_hook(
+    prefix: &str,
+    syscall: u32,
+    duplicate: u64,
+    nul: u64,
+    volume: u64,
+    ksec: u64,
+) -> Vec<u8> {
+    let pipe = msys_hook::pipe_open_shellcode(prefix, syscall);
+    let mut patterns = volume_nt_patterns();
+    let drive_count = patterns.len();
+    if ksec != 0 {
+        patterns.push(r"\Device\KsecDD".encode_utf16().collect());
+    }
+    let mut pairs: Vec<(u64, &[u16])> = if volume == 0 {
+        Vec::new()
+    } else {
+        patterns[..drive_count]
+            .iter()
+            .map(|pat| (volume, pat.as_slice()))
+            .collect()
+    };
+    if ksec != 0 {
+        pairs.push((ksec, patterns[drive_count].as_slice()));
+    }
+    nul_hook::nul_hook_then(duplicate, nul, &pairs, &pipe)
+}
+
 fn install_nul_create_hook(
     process: Handle,
     nul: Handle,
@@ -3355,6 +3398,17 @@ fn duplicate_into(process: Handle, source: Handle) -> Handle {
 /// Directory create and the named pipe are the calls MSYS makes from
 /// `DllMain`. `NtCreateSection` stays on the real stub: the loader
 /// opens `\KnownDlls` and maps the image before that leaf exists.
+fn pipe_prefix_for(package: Handle) -> String {
+    let Ok(text) = sid_handle_string(package) else {
+        return r"LOCAL\".to_string();
+    };
+    let mut session = 0u32;
+    unsafe {
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut session);
+    }
+    msys_hook::appcontainer_pipe_prefix(&format!(r"AppContainerNamedObjects\{text}"), session)
+}
+
 fn install_msys_creator_hooks(
     process: Handle,
     restricted: Handle,
@@ -3377,9 +3431,52 @@ fn install_msys_creator_hooks(
     let pipe_code = if root == 0 {
         msys_hook::sd_replace_shellcode(sd_addr, pipe_syscall)
     } else {
-        msys_hook::pipe_local_shellcode(sd_addr, pipe_syscall)
+        // Keep MSYS's create arguments and this descriptor. A null
+        // descriptor makes the write-end open return access denied.
+        msys_hook::pipe_local_shellcode(&pipe_prefix_for(package), sd_addr, pipe_syscall)
     };
     install_ntdll_hook(process, pipe_export, &pipe_code)?;
+    Ok(())
+}
+
+fn host_syscall(export: &[u8]) -> Result<u32, KernelError> {
+    let stub = ntdll_export(export)?;
+    let mut head = [0u8; 8];
+    unsafe { std::ptr::copy_nonoverlapping(stub, head.as_mut_ptr(), 8) };
+    if head[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
+        let name = String::from_utf8_lossy(export);
+        return Err(KernelError::Apply(format!(
+            "{name} host stub {:02x?}",
+            &head[..]
+        )));
+    }
+    Ok(u32::from_le_bytes(head[4..8].try_into().unwrap()))
+}
+
+fn retarget_ntdll_hook(process: Handle, export: &[u8], code: &[u8]) -> Result<(), KernelError> {
+    if code.len() > msys_hook::HOOK_CAVE_BYTES {
+        return Err(KernelError::Apply(format!(
+            "msys hook is {} bytes",
+            code.len()
+        )));
+    }
+    let stub = ntdll_export(export)?;
+    let cave = alloc_hook_cave(process, stub as usize);
+    if cave.is_null() {
+        return Err(last_error("VirtualAllocEx pipe open hook"));
+    }
+    if !write_remote(process, cave, code) {
+        return Err(last_error("WriteProcessMemory pipe open hook"));
+    }
+    let rel = (cave as isize).wrapping_sub(stub as isize + 5);
+    let rel = i32::try_from(rel)
+        .map_err(|_| KernelError::Apply("pipe open hook cave is out of rel32 range".to_string()))?;
+    let mut patch = vec![0xE9];
+    patch.extend_from_slice(&rel.to_le_bytes());
+    if !write_remote(process, stub.cast(), &patch) {
+        return Err(last_error("WriteProcessMemory pipe open stub"));
+    }
+    unsafe { FlushInstructionCache(process, stub.cast(), patch.len()) };
     Ok(())
 }
 
@@ -3409,7 +3506,7 @@ fn ntdll_syscall(process: Handle, export: &[u8]) -> Result<u32, KernelError> {
 }
 
 fn install_ntdll_hook(process: Handle, export: &[u8], code: &[u8]) -> Result<(), KernelError> {
-    if code.len() > 0x1000 {
+    if code.len() > msys_hook::HOOK_CAVE_BYTES {
         return Err(KernelError::Apply(format!(
             "msys hook is {} bytes",
             code.len()
@@ -3431,6 +3528,9 @@ fn install_ntdll_hook(process: Handle, export: &[u8], code: &[u8]) -> Result<(),
     if !write_remote(process, stub.cast(), &patch) {
         return Err(last_error("WriteProcessMemory ntdll stub"));
     }
+    // The loader has already executed ntdll. Without this flush the
+    // child can run the old stub, or a torn one, and MSYS dies in DllMain.
+    unsafe { FlushInstructionCache(process, stub.cast(), patch.len()) };
     Ok(())
 }
 fn ntdll_export(name: &[u8]) -> Result<*mut u8, KernelError> {
@@ -3492,7 +3592,8 @@ fn alloc_hook_cave(process: Handle, stub: usize) -> *mut core::ffi::c_void {
     let page = stub & !0xFFFF;
     for step in 1..512usize {
         let hint = page.wrapping_sub(step * 0x10000) as *mut core::ffi::c_void;
-        let got = unsafe { VirtualAllocEx(process, hint, 0x1000, 0x3000, 0x40) };
+        let got =
+            unsafe { VirtualAllocEx(process, hint, msys_hook::HOOK_CAVE_BYTES, 0x3000, 0x40) };
         if !got.is_null() {
             return got;
         }
@@ -5016,13 +5117,15 @@ fn spawn_prepared_child(
     };
     let mut debug_pipe = false;
     let mut msys_leaf = None;
+    let mut msys_dll = None;
     if let Ok(program) = resolve_program(cmd.get_program()) {
         if is_windows_powershell(&program) {
             return Err(KernelError::Apply(
                 "PowerShell runtime is not available in this jail".into(),
             ));
         }
-        debug_pipe = msys_dll_beside(&program).is_some();
+        msys_dll = msys_dll_beside(&program);
+        debug_pipe = msys_dll.is_some();
         if debug_pipe {
             msys_leaf = msys_leaf_name(&program)?;
             allow_msys_shared_dirs(
@@ -5049,6 +5152,12 @@ fn spawn_prepared_child(
         }
         if debug_pipe {
             cmd.env("WORKPEN_MSYS", "1");
+            if let Ok(syscall) = host_syscall(b"NtCreateFile\0") {
+                cmd.env("WORKPEN_NTCREATE", syscall.to_string());
+            }
+            if let Ok(syscall) = host_syscall(b"NtOpenFile\0") {
+                cmd.env("WORKPEN_NTOPEN", syscall.to_string());
+            }
             if !namespace.0.is_null() {
                 cmd.env("WORKPEN_BNO", (namespace.0 as usize).to_string());
             }
@@ -5099,6 +5208,11 @@ fn spawn_prepared_child(
         h_std_output: std_out.0,
         h_std_error: std_err.0,
     };
+    // No helper on this call, so the MSYS image is the process created
+    // below. The network helper applies the same hooks when it starts
+    // that image. AppContainer still force-relocates msys-2.0.dll. The
+    // preferred-image mirror below is what keeps the shared section valid.
+    let flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | DEBUG_PROCESS;
     let mut info = ProcessInformation {
         h_process: ptr::null_mut(),
         h_thread: ptr::null_mut(),
@@ -5120,7 +5234,7 @@ fn spawn_prepared_child(
             // its entry point, so the NUL hook can be installed there.
             // `Git\cmd\git.exe` is a launcher. `git-core\git.exe` opens
             // `/dev/null`.
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | DEBUG_PROCESS,
+            flags,
             env_block.as_mut_ptr().cast(),
             cwd_ptr,
             &mut startup,
@@ -5147,6 +5261,18 @@ fn spawn_prepared_child(
     drop((std_in, std_out, std_err));
     let process = CloseOnDrop(info.h_process);
     let thread = CloseOnDrop(info.h_thread);
+    if debug_pipe && prepared.helper.is_none() && msys_hook::force_relocate_images(process.0) {
+        if let Some(dll) = &msys_dll {
+            match std::fs::read(dll) {
+                Ok(bytes) => {
+                    if let Err(err) = msys_hook::map_preferred_image(process.0, &bytes) {
+                        eprintln!("workpen: msys preferred image skipped: {err}");
+                    }
+                }
+                Err(err) => eprintln!("workpen: msys preferred image skipped: {err}"),
+            }
+        }
+    }
     // Drain capture pipes before the child runs so a large write cannot
     // fill the pipe and block WaitForSingleObject.
     let forward_stop = Arc::new(AtomicBool::new(false));
@@ -5260,6 +5386,31 @@ fn spawn_prepared_child(
         join_copy(stdout_fwd);
         join_copy(stderr_fwd);
         return Err(err);
+    }
+    // NUL is installed on a clean stub above. The AppContainer pipe
+    // open has to use the same namespace as the create, so replace the
+    // file hooks after that install. The replacement still duplicates
+    // NUL. Replacing with the pipe rewrite alone would drop that.
+    if debug_pipe && prepared.helper.is_none() && !namespace.0.is_null() {
+        match duplicate_handle_addr() {
+            Ok(duplicate) => {
+                let prefix = pipe_prefix_for(prepared.package);
+                let nul = prepared.nul.0 as u64;
+                let volume = prepared.volume.0 as u64;
+                let ksec = prepared.ksec.0 as u64;
+                for export in [&b"NtCreateFile\0"[..], &b"NtOpenFile\0"[..]] {
+                    let Ok(syscall) = host_syscall(export) else {
+                        eprintln!("workpen: pipe open hook skipped: host syscall");
+                        continue;
+                    };
+                    let code = pipe_and_nul_hook(&prefix, syscall, duplicate, nul, volume, ksec);
+                    if let Err(err) = retarget_ntdll_hook(process.0, export, &code) {
+                        eprintln!("workpen: pipe open hook skipped: {err}");
+                    }
+                }
+            }
+            Err(err) => eprintln!("workpen: pipe open hook skipped: {err}"),
+        }
     }
     // SAFETY: thread is the primary thread of the suspended process.
     let resumed = unsafe { ResumeThread(thread.0) };

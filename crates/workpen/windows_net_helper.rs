@@ -86,6 +86,7 @@ fn spawn_hooked(cmd: &[OsString], nul: usize, volume: usize, ksec: usize) -> Exi
     }
     cmdline.push(0);
     let app = wide_os(cmd[0].as_os_str());
+    let flags = 0x4u32;
     let mut startup = StartupInfo {
         cb: std::mem::size_of::<StartupInfo>() as u32,
         reserved: core::ptr::null_mut(),
@@ -119,7 +120,7 @@ fn spawn_hooked(cmd: &[OsString], nul: usize, volume: usize, ksec: usize) -> Exi
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             1,
-            0x4,
+            flags,
             core::ptr::null_mut(),
             core::ptr::null(),
             &mut startup,
@@ -153,11 +154,34 @@ fn spawn_hooked(cmd: &[OsString], nul: usize, volume: usize, ksec: usize) -> Exi
             .as_ref()
             .and_then(parse_nul_handle)
             .unwrap_or(0);
-        if let Err(err) = install_helper_msys(info.process, bno as u64) {
+        if let Err(err) = install_helper_msys(
+            info.process,
+            bno as u64,
+            nul as u64,
+            volume as u64,
+            ksec as u64,
+        ) {
             eprintln!("workpen: pipe hook skipped: {err}");
         }
     }
 
+    if env::var_os("WORKPEN_MSYS").is_some() && msys_hook::force_relocate_images(info.process) {
+        if let Some(dll) = std::path::Path::new(&cmd[0])
+            .parent()
+            .map(|dir| dir.join("msys-2.0.dll"))
+        {
+            if dll.is_file() {
+                match std::fs::read(&dll) {
+                    Ok(bytes) => {
+                        if let Err(err) = msys_hook::map_preferred_image(info.process, &bytes) {
+                            eprintln!("workpen: msys preferred image skipped: {err}");
+                        }
+                    }
+                    Err(err) => eprintln!("workpen: msys preferred image skipped: {err}"),
+                }
+            }
+        }
+    }
     let resumed = unsafe { ResumeThread(info.thread) };
     unsafe { CloseHandle(info.thread) };
     if resumed == u32::MAX {
@@ -307,7 +331,77 @@ fn duplicate_namespace(process: *mut core::ffi::c_void, namespace: u64) -> u64 {
 }
 
 #[cfg(windows)]
-fn install_helper_msys(process: *mut core::ffi::c_void, namespace: u64) -> Result<(), String> {
+fn helper_pipe_prefix() -> String {
+    unsafe extern "system" {
+        fn GetAppContainerNamedObjectPath(
+            token: *mut core::ffi::c_void,
+            sid: *mut core::ffi::c_void,
+            len: u32,
+            path: *mut u16,
+            returned: *mut u32,
+        ) -> i32;
+        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+    }
+    let mut wide = [0u16; 400];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        GetAppContainerNamedObjectPath(
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            wide.len() as u32,
+            wide.as_mut_ptr(),
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return r"LOCAL\".to_string();
+    }
+    let end = wide.iter().position(|unit| *unit == 0).unwrap_or(0);
+    let path = String::from_utf16_lossy(&wide[..end]);
+    let mut session = 0u32;
+    unsafe {
+        ProcessIdToSessionId(std::process::id(), &mut session);
+    }
+    msys_hook::appcontainer_pipe_prefix(&path, session)
+}
+
+#[cfg(windows)]
+fn composed_open_hook(
+    prefix: &str,
+    syscall: u32,
+    duplicate: u64,
+    nul: u64,
+    volume: u64,
+    ksec: u64,
+) -> Vec<u8> {
+    let pipe = msys_hook::pipe_open_shellcode(prefix, syscall);
+    let mut patterns = volume_patterns();
+    let drive_count = patterns.len();
+    if ksec != 0 {
+        patterns.push(r"\Device\KsecDD".encode_utf16().collect());
+    }
+    let mut pairs: Vec<(u64, &[u16])> = if volume == 0 {
+        Vec::new()
+    } else {
+        patterns[..drive_count]
+            .iter()
+            .map(|pat| (volume, pat.as_slice()))
+            .collect()
+    };
+    if ksec != 0 {
+        pairs.push((ksec, patterns[drive_count].as_slice()));
+    }
+    nul_hook::nul_hook_then(duplicate, nul, &pairs, &pipe)
+}
+
+#[cfg(windows)]
+fn install_helper_msys(
+    process: *mut core::ffi::c_void,
+    namespace: u64,
+    nul: u64,
+    volume: u64,
+    ksec: u64,
+) -> Result<(), String> {
     let ntdll_name = wide("ntdll.dll");
     let ntdll = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
     if ntdll.is_null() {
@@ -331,9 +425,103 @@ fn install_helper_msys(process: *mut core::ffi::c_void, namespace: u64) -> Resul
     let pipe_code = if namespace == 0 {
         msys_hook::sd_replace_shellcode(sd_addr, pipe_syscall)
     } else {
-        msys_hook::pipe_local_shellcode(sd_addr, pipe_syscall)
+        msys_hook::pipe_local_shellcode(&helper_pipe_prefix(), sd_addr, pipe_syscall)
     };
     install_helper_code(process, ntdll, pipe, &pipe_code)?;
+    if namespace != 0 {
+        let prefix = helper_pipe_prefix();
+        let kernel_name = wide("kernel32.dll");
+        let kernel = unsafe { GetModuleHandleW(kernel_name.as_ptr()) };
+        let duplicate = unsafe { GetProcAddress(kernel, c"DuplicateHandle".as_ptr().cast()) };
+        if kernel.is_null() || duplicate.is_null() {
+            return Err("pipe open duplicate missing".into());
+        }
+        for (export, key) in [
+            (c"NtCreateFile".as_ptr().cast::<u8>(), "WORKPEN_NTCREATE"),
+            (c"NtOpenFile".as_ptr().cast::<u8>(), "WORKPEN_NTOPEN"),
+        ] {
+            let syscall = env::var(key)
+                .ok()
+                .and_then(|text| text.parse::<u32>().ok())
+                .ok_or_else(|| format!("{key} missing"))?;
+            let code = composed_open_hook(
+                &prefix,
+                syscall,
+                duplicate as u64,
+                nul,
+                volume,
+                ksec,
+            );
+            install_jump(process, export, &code)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn install_jump(
+    process: *mut core::ffi::c_void,
+    export: *const u8,
+    code: &[u8],
+) -> Result<(), String> {
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut u8;
+        fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8;
+        fn WriteProcessMemory(
+            process: *mut core::ffi::c_void,
+            dest: *mut u8,
+            src: *const u8,
+            len: usize,
+            written: *mut usize,
+        ) -> i32;
+        fn FlushInstructionCache(
+            process: *mut core::ffi::c_void,
+            addr: *const u8,
+            len: usize,
+        ) -> i32;
+    }
+    if code.len() > msys_hook::HOOK_CAVE_BYTES {
+        return Err(format!("msys hook is {} bytes", code.len()));
+    }
+    let ntdll_name = wide("ntdll.dll");
+    let ntdll = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
+    let stub = unsafe { GetProcAddress(ntdll, export) };
+    if stub.is_null() {
+        return Err("file export missing".into());
+    }
+    let cave = alloc_cave(process, stub as usize);
+    if cave.is_null() {
+        return Err("pipe open alloc failed".into());
+    }
+    if unsafe {
+        WriteProcessMemory(
+            process,
+            cave.cast(),
+            code.as_ptr().cast(),
+            code.len(),
+            core::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err("pipe open write failed".into());
+    }
+    let rel = (cave as isize).wrapping_sub(stub as isize + 5);
+    let rel = i32::try_from(rel).map_err(|_| "pipe open cave is out of range".to_string())?;
+    let mut patch = vec![0xE9];
+    patch.extend_from_slice(&rel.to_le_bytes());
+    if unsafe {
+        WriteProcessMemory(
+            process,
+            stub,
+            patch.as_ptr().cast(),
+            patch.len(),
+            core::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err("pipe open patch failed".into());
+    }
+    unsafe { FlushInstructionCache(process, stub, patch.len()) };
     Ok(())
 }
 
@@ -370,7 +558,7 @@ fn install_helper_code(
     export: *const u8,
     code: &[u8],
 ) -> Result<(), String> {
-    if code.len() > 0x1000 {
+    if code.len() > msys_hook::HOOK_CAVE_BYTES {
         return Err(format!("msys hook is {} bytes", code.len()));
     }
     let stub = unsafe { GetProcAddress(ntdll, export) };
@@ -409,6 +597,9 @@ fn install_helper_code(
     {
         return Err("msys hook patch failed".into());
     }
+    // The loader has already executed ntdll. Flush so the child does
+    // not run the old directory stub.
+    unsafe { FlushInstructionCache(process, stub, patch.len()) };
     Ok(())
 }
 
@@ -618,7 +809,9 @@ fn alloc_cave(process: *mut core::ffi::c_void, stub: usize) -> *mut core::ffi::c
     let page = stub & !0xFFFF;
     for step in 1..512usize {
         let hint = page.wrapping_sub(step * 0x10000) as *mut core::ffi::c_void;
-        let got = unsafe { VirtualAllocEx(process, hint, 0x1000, 0x3000, 0x40) };
+        let got = unsafe {
+            VirtualAllocEx(process, hint, msys_hook::HOOK_CAVE_BYTES, 0x3000, 0x40)
+        };
         if !got.is_null() {
             return got;
         }
@@ -956,10 +1149,15 @@ unsafe extern "system" {
         size: usize,
         read: *mut usize,
     ) -> i32;
+    fn FlushInstructionCache(
+        process: *mut core::ffi::c_void,
+        base: *const core::ffi::c_void,
+        size: usize,
+    ) -> i32;
     fn WriteProcessMemory(
         process: *mut core::ffi::c_void,
         base: *mut core::ffi::c_void,
-        buffer: *const core::ffi::c_void,
+        buffer: *const u8,
         size: usize,
         written: *mut usize,
     ) -> i32;
