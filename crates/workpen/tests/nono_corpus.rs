@@ -2141,6 +2141,15 @@ fn run_child_timeout_kills_sleeper() {
         matches!(err, KernelError::Timeout),
         "expected Timeout, got {err}"
     );
+    let listed = Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq sleep_probe.exe", "/NH"])
+        .output()
+        .expect("tasklist");
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        !text.to_ascii_lowercase().contains("sleep_probe.exe"),
+        "sleeper still running after timeout: {text}"
+    );
 }
 
 #[test]

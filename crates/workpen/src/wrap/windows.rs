@@ -62,6 +62,13 @@ const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
 /// Debug this process and every process it starts. The debugger
 /// thread is the one that called `CreateProcessAsUserW`.
 const DEBUG_PROCESS: Dword = 0x0000_0001;
+/// `WaitForSingleObject` timeout. Not `WaitForDebugEvent`'s 121.
+const WAIT_TIMEOUT: Dword = 258;
+/// Another jail may hold the station mutex for its own child.
+/// This cap is not the child deadline: a 1s stream must still run
+/// after the lock is acquired. Eight seconds stays inside the
+/// caller's short test budget and does not wait forever.
+const CLIPBOARD_LOCK_WAIT: Dword = 8_000;
 const EXCEPTION_DEBUG_EVENT: u32 = 1;
 const CREATE_THREAD_DEBUG_EVENT: u32 = 2;
 const CREATE_PROCESS_DEBUG_EVENT: u32 = 3;
@@ -1902,7 +1909,7 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     acl_guards.extend(deny_dest_aces(&dest_deny_paths(policy), world.0)?);
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
-    let clipboard_lock = lock_clipboard_station()?;
+    let clipboard_lock = lock_clipboard_station_for(CLIPBOARD_LOCK_WAIT)?;
     // A headless child opens WinSta0 by name. Only a deny for the user
     // SID makes that open fail. A process that already holds a station
     // handle is not affected. The restricting SID is not part of that check.
@@ -2805,21 +2812,52 @@ fn wait_debugged_root(
         &mut prepared.job,
         CloseOnDrop(ptr::null_mut()),
     ));
-    let killed = reap_debugged_root(root_process, root_pid, &mut children);
+    let killed = finish_debugged_timeout(root_process, root_pid, &mut children);
+    close_debug_children(&mut children, root_process);
     if !killed {
+        return Err(KernelError::Timeout);
+    }
+    Ok(true)
+}
+
+fn terminate_debugged(root_process: Handle, children: &[DebugChild]) {
+    if !root_process.is_null() {
         unsafe { TerminateProcess(root_process, 1) };
-        if !reap_debugged_root(root_process, root_pid, &mut children) {
-            close_debug_children(&mut children, root_process);
-            return Err(KernelError::Timeout);
+    }
+    for child in children {
+        if child.process != root_process && !child.process.is_null() {
+            unsafe { TerminateProcess(child.process, 1) };
         }
     }
-    close_debug_children(&mut children, root_process);
-    Ok(true)
+}
+
+/// Job close plus `TerminateProcess`, then pump debug events so the
+/// exit can complete. Detach is not used: `DebugActiveProcessStop`
+/// resumes a sleeper that has not finished its exit event.
+fn finish_debugged_timeout(
+    root_process: Handle,
+    root_pid: u32,
+    children: &mut Vec<DebugChild>,
+) -> bool {
+    terminate_debugged(root_process, children);
+    let mut saw_exit = reap_debugged_root(root_process, root_pid, children);
+    if !saw_exit {
+        terminate_debugged(root_process, children);
+        saw_exit = reap_debugged_root(root_process, root_pid, children);
+    }
+    // The exit event was continued. The process handle can still look
+    // unsignaled for a moment. Returning false here becomes `Err` and
+    // drops stdout that the caller must keep.
+    saw_exit
 }
 
 fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<DebugChild>) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut root_done = false;
     loop {
+        if root_done && !children.iter().any(|child| child.pid != root_pid) {
+            return true;
+        }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return false;
@@ -2830,17 +2868,22 @@ fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<De
         if ok == 0 {
             return false;
         }
-        let status = if event.code == EXCEPTION_DEBUG_EVENT {
-            let code = event.words[0] as u32;
-            if code == STATUS_BREAKPOINT || code == STATUS_SINGLE_STEP {
-                DBG_CONTINUE
-            } else {
-                DBG_EXCEPTION_NOT_HANDLED
+        // Continue every event. `DBG_EXCEPTION_NOT_HANDLED` retries a
+        // fault and the terminate never becomes an exit event.
+        if event.code == CREATE_PROCESS_DEBUG_EVENT {
+            let file = event.words[0] as usize as Handle;
+            let process = event.words[1] as usize as Handle;
+            let thread = event.words[2] as usize as Handle;
+            close_debug_handle(file);
+            if !process.is_null() {
+                unsafe { TerminateProcess(process, 1) };
             }
-        } else {
-            DBG_CONTINUE
-        };
-        if event.code == CREATE_PROCESS_DEBUG_EVENT || event.code == LOAD_DLL_DEBUG_EVENT {
+            children.push(DebugChild {
+                pid: event.pid,
+                process,
+                thread,
+            });
+        } else if event.code == LOAD_DLL_DEBUG_EVENT {
             close_debug_handle(event.words[0] as usize as Handle);
         }
         if event.code == EXIT_PROCESS_DEBUG_EVENT
@@ -2852,11 +2895,11 @@ fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<De
             }
             close_debug_handle(child.thread);
         }
-        if continue_debug(&event, status).is_err() {
+        if continue_debug(&event, DBG_CONTINUE).is_err() {
             return false;
         }
         if event.code == EXIT_PROCESS_DEBUG_EVENT && event.pid == root_pid {
-            return true;
+            root_done = true;
         }
     }
 }
@@ -6255,6 +6298,10 @@ impl Drop for ClipboardLock {
 /// Same-thread callers nest. Another process waits until depth is 0,
 /// which is after the DACL restore.
 fn lock_clipboard_station() -> Result<ClipboardLock, KernelError> {
+    lock_clipboard_station_for(u32::MAX)
+}
+
+fn lock_clipboard_station_for(wait_ms: Dword) -> Result<ClipboardLock, KernelError> {
     let tid = unsafe { GetCurrentThreadId() };
     {
         let mut state = CLIPBOARD_STATION
@@ -6272,7 +6319,11 @@ fn lock_clipboard_station() -> Result<ClipboardLock, KernelError> {
     }
     // `WAIT_OBJECT_0` is 0. `WAIT_ABANDONED` is 0x80: the previous
     // owner was killed and this caller now owns the mutex.
-    let wait = unsafe { WaitForSingleObject(mutex, u32::MAX) };
+    let wait = unsafe { WaitForSingleObject(mutex, wait_ms) };
+    if wait == WAIT_TIMEOUT {
+        unsafe { CloseHandle(mutex) };
+        return Err(KernelError::Timeout);
+    }
     if wait != 0 && wait != 0x80 {
         unsafe { CloseHandle(mutex) };
         return Err(KernelError::Apply(format!(
