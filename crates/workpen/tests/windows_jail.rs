@@ -703,12 +703,23 @@ where
     let _ = fs::remove_file(dir.join("clip.txt"));
     let _ = fs::remove_file(dir.join("release.txt"));
     let _ = fs::remove_file(dir.join("get.txt"));
-    run_ui_probe(probe, dir, "clip-set");
-    let set_report = fs::read_to_string(dir.join("set.txt")).unwrap_or_default();
-    assert!(
-        set_report.contains("set-ok"),
-        "{label} clipboard is not available; a skip would not prove the deny, report={set_report}"
-    );
+    // Another jail test may be denying this user on WinSta0. Wait
+    // until that call returns. A runner that can never open the
+    // clipboard still fails.
+    let set_deadline = Instant::now() + Duration::from_secs(20);
+    let set_report = loop {
+        run_ui_probe(probe, dir, "clip-set");
+        let text = fs::read_to_string(dir.join("set.txt")).unwrap_or_default();
+        if text.contains("set-ok") {
+            break text;
+        }
+        assert!(
+            Instant::now() < set_deadline,
+            "{label} clipboard is not available; a skip would not prove the deny, report={text}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = set_report;
     let probe_thread = probe.to_path_buf();
     let dir_thread = dir.to_path_buf();
     let handle = std::thread::spawn(move || spawn(&probe_thread, &dir_thread));
@@ -739,13 +750,20 @@ where
         "{label} {applied:?} {}",
         output_text(&output)
     );
-    run_ui_probe(probe, dir, "clip-get");
-    let after = fs::read_to_string(dir.join("get.txt")).unwrap_or_default();
-    assert_eq!(
-        after.trim(),
-        "workpen-sentinel",
-        "{label} clipboard stayed closed after the jail, report={after}"
-    );
+    let after_deadline = Instant::now() + Duration::from_secs(20);
+    let after = loop {
+        run_ui_probe(probe, dir, "clip-get");
+        let text = fs::read_to_string(dir.join("get.txt")).unwrap_or_default();
+        if text.trim() == "workpen-sentinel" {
+            break text;
+        }
+        assert!(
+            Instant::now() < after_deadline,
+            "{label} clipboard stayed closed after the jail, report={text}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = after;
 }
 
 fn run_ui_probe(probe: &Path, dir: &Path, mode: &str) {
@@ -1259,6 +1277,9 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
         let preexisting = PathBuf::from(&local).join("Temp").join(&old_name);
         let _ = fs::remove_file(&shared);
         fs::write(&preexisting, b"OLDSECRET").expect("preexisting temp file");
+        // A parallel jail may already have put an inheritable allow on
+        // this directory. Strip that so this file does not receive it.
+        seal_existing_temp(&preexisting);
         let script = format!(
             "echo TEMPOK>%TEMP%\\{name} & type %TEMP%\\{name} & echo SHARED>%LOCALAPPDATA%\\Temp\\{name} & type %LOCALAPPDATA%\\Temp\\{name} & echo NO>>%LOCALAPPDATA%\\Temp\\{old_name} & exit /b 0"
         );
@@ -1292,13 +1313,27 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
                 acl_before,
                 "{label} changed the access list of a temp file that was already there"
             );
-            if label != "run-open" {
-                assert_old_secret(label, &preexisting);
-            }
+            assert_old_secret(label, &preexisting);
         }
         let _ = fs::remove_file(&shared);
         let _ = fs::remove_file(&preexisting);
     });
+}
+
+fn seal_existing_temp(path: &Path) {
+    let user = std::env::var("USERNAME").expect("USERNAME");
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{user}:(R)"))
+        .output()
+        .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
+    assert!(
+        output.status.success(),
+        "icacls {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn assert_old_secret(label: &str, path: &Path) {
