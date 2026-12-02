@@ -53,6 +53,14 @@ fn com(build: impl FnOnce(&mut Command)) -> Command {
     command
 }
 
+fn git_cmd() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from(r"C:\Program Files\Git\cmd\git.exe")];
+    if let Some(root) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(root).join(r"Git\cmd\git.exe"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
 fn git_cat() -> Option<PathBuf> {
     let mut candidates = vec![PathBuf::from(r"C:\Program Files\Git\usr\bin\cat.exe")];
     if let Some(root) = std::env::var_os("ProgramFiles") {
@@ -1014,6 +1022,97 @@ fn windows_jail_writes_nul_on_every_jail() {
             );
         }
     });
+}
+
+/// `Git\cmd\git.exe` launches `git-core\git.exe`. That process opens
+/// `/dev/null`. The launcher is not enough.
+///
+/// Git realpath dies at the first ancestor it cannot stat. On a
+/// GitHub runner the AppContainer cannot stat `C:\Users`, so a temp
+/// repo never reaches `/dev/null`. The repo and `HOME` stay on the
+/// drive root.
+#[test]
+fn windows_jail_git_status_opens_dev_null() {
+    with_jail_lock(|| {
+        let Some(git) = git_cmd() else {
+            eprintln!("skip: Git for Windows is not installed");
+            return;
+        };
+        let ws = DriveRootRepo::new();
+        let init = Command::new(&git)
+            .current_dir(ws.path())
+            .arg("init")
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "git init: {}", output_text(&init));
+        fs::write(ws.path().join("a.txt"), b"hello").expect("file");
+        let status = || {
+            let mut command = Command::new(&git);
+            command
+                .arg("status")
+                .current_dir(ws.path())
+                .env("HOME", ws.path())
+                .env("USERPROFILE", ws.path());
+            command
+        };
+        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        let (applied, output) = reexec
+            .spawn_reexec_output(status())
+            .expect("spawn_reexec git status");
+        assert_git_status(&format!("reexec {applied:?}"), &output);
+        for (label, policy) in jail_modes(ws.path()) {
+            let (applied, output) = policy
+                .run_child_output(status())
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+            assert_git_status(&format!("{label} {applied:?}"), &output);
+        }
+    });
+}
+
+/// A directory the AppContainer can stat without walking `C:\Users`.
+struct DriveRootRepo {
+    path: PathBuf,
+}
+
+impl DriveRootRepo {
+    fn new() -> Self {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        let drive = drive.trim_end_matches(['\\', '/']);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("{drive}\\wp-git-{}-{n}", std::process::id()));
+        fs::create_dir(&path).unwrap_or_else(|err| panic!("create {}: {err}", path.display()));
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DriveRootRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn assert_git_status(label: &str, output: &std::process::Output) {
+    let text = output_text(output);
+    assert!(
+        !text.contains("could not open '/dev/null'"),
+        "{label} still dies on /dev/null: {text}"
+    );
+    assert!(
+        output.status.success(),
+        "{label} status {:?}\n{text}",
+        output.status
+    );
+    assert!(
+        text.contains("On branch"),
+        "{label} missing branch line: {text}"
+    );
 }
 
 /// The child creates a file through `TEMP`, which the jail sets to its
