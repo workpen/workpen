@@ -440,14 +440,11 @@ const SE_WINDOW_OBJECT: u32 = 7;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore reopens the window station.
 const WINDOW_STATION_RESTORE: u32 = 0x4E50_4657;
 const WINSTA_ACCESSCLIPBOARD: Dword = 0x0004;
-const WINSTA_ALL_ACCESS: Dword = 0x37F;
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn OpenWindowStationW(name: *const u16, inherit: i32, access: Dword) -> Handle;
     fn CloseWindowStation(station: Handle) -> Bool;
-    fn GetProcessWindowStation() -> Handle;
-    fn SetProcessWindowStation(station: Handle) -> Bool;
 }
 
 #[link(name = "advapi32")]
@@ -1906,9 +1903,11 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
     let clipboard_lock = lock_clipboard_station()?;
-    // S-1-5-12, not the user. A headless child opens WinSta0 with this
-    // token. A process that does not carry the restricting SID still can.
-    acl_guards.push(deny_window_station_sid(sid.0)?);
+    // A headless child opens WinSta0 by name. Only a deny for the user
+    // SID makes that open fail. A process that already holds a station
+    // handle is not affected. The restricting SID is not part of that check.
+    let user = current_user_sid()?;
+    acl_guards.push(deny_window_station_sid(user.as_ptr().cast_mut().cast())?);
     grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
     grant_platform_temp(sid.0, &mut acl_guards)?;
     let token = create_write_restricted_token(sid.0).map_err(prefix_apply("token setup"))?;
@@ -2723,49 +2722,6 @@ struct DebugChild {
     pid: u32,
     process: Handle,
     thread: Handle,
-}
-
-/// Makes `CreateProcess` give the child a `WinSta0` handle with no
-/// clipboard access. Drop puts this process's station back.
-struct ReducedClipboardStation {
-    previous: Handle,
-    reduced: Handle,
-}
-
-impl ReducedClipboardStation {
-    fn enter() -> Result<Self, KernelError> {
-        let wide = wide_os(OsStr::new("WinSta0"));
-        let full = unsafe { OpenWindowStationW(wide.as_ptr(), 0, WINSTA_ALL_ACCESS) };
-        if full.is_null() {
-            return Err(last_error("OpenWindowStationW clipboard"));
-        }
-        let current = unsafe { GetCurrentProcess() };
-        let mut reduced = ptr::null_mut();
-        let access = WINSTA_ALL_ACCESS & !WINSTA_ACCESSCLIPBOARD;
-        let dup = unsafe { DuplicateHandle(current, full, current, &mut reduced, access, 1, 0) };
-        unsafe { CloseWindowStation(full) };
-        if dup == 0 || reduced.is_null() {
-            return Err(last_error("DuplicateHandle station"));
-        }
-        let previous = unsafe { GetProcessWindowStation() };
-        if unsafe { SetProcessWindowStation(reduced) } == 0 {
-            unsafe { CloseWindowStation(reduced) };
-            return Err(last_error("SetProcessWindowStation"));
-        }
-        Ok(Self { previous, reduced })
-    }
-}
-
-impl Drop for ReducedClipboardStation {
-    fn drop(&mut self) {
-        if !self.previous.is_null() {
-            unsafe { SetProcessWindowStation(self.previous) };
-        }
-        if !self.reduced.is_null() {
-            unsafe { CloseWindowStation(self.reduced) };
-            self.reduced = ptr::null_mut();
-        }
-    }
 }
 
 /// `git.exe` under `Git\cmd` is a launcher. It starts `git-core\git.exe`,
@@ -5369,14 +5325,8 @@ fn spawn_prepared_child(
         dw_thread_id: 0,
     };
     let cwd_ptr = cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-    // The child copies this process's window station. Hold the reduced
-    // handle until this call returns. A headless session copies the
-    // station when the child starts, so restoring before resume gives
-    // the child clipboard access. A process that opens WinSta0 itself
-    // is not using this handle.
     // SAFETY: token is a primary write-restricted token; buffers are NUL-terminated
     // and live for the call. cmdline is writable as CreateProcessAsUserW requires.
-    let _clipboard_station = ReducedClipboardStation::enter()?;
     let created = unsafe {
         CreateProcessAsUserW(
             prepared.token.0,

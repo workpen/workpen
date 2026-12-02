@@ -137,13 +137,10 @@
 //!   profile.
 //! * A jailed Windows child must not take over the parent console.
 //!   The job blocks clipboard read and write, system parameters, and
-//!   ExitWindows. For the duration of the call the parent uses a
-//!   `WinSta0` handle that cannot open the clipboard, and the child
-//!   inherits that handle, so the block holds when the session does
-//!   not enforce the job limit. A process that opens `WinSta0` itself
-//!   can still open the clipboard. The user SID is not denied on that
-//!   station. The restricting SID is denied clipboard access there
-//!   until the call returns. When the jail uses an AppContainer, that package is still denied clipboard
+//!   ExitWindows. The user SID is denied clipboard access on `WinSta0`
+//!   until the call returns. That deny stops the child when the session
+//!   does not enforce the job limit. A new process of this user also
+//!   cannot open the clipboard until the call returns. When the jail uses an AppContainer, that package is still denied clipboard
 //!   access on `WinSta0` until the jail returns. The child still
 //!   inherits the parent console when the parent has one.
 //!   `JOB_OBJECT_UILIMIT_HANDLES`

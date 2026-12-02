@@ -158,12 +158,10 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   Git `usr\bin` tools need the MSYS shared directory. If that
   global grant fails, the child is not started. `ls.exe` from
   that directory lists the workspace.
-  The job blocks clipboard use. For the duration of the call the
-  parent uses a window-station handle that cannot open the
-  clipboard, and the child inherits it, including when the session
-  has no interactive desktop. A process that opens the station
-  itself can still open the clipboard. The restricting SID is
-  denied clipboard access on that station until the call returns.
+  The job blocks clipboard use. The user SID is denied clipboard
+  access on the window station until the call returns, including
+  when the session has no interactive desktop. A new process of
+  this user also cannot open the clipboard during that call.
   The child still inherits the parent
   console when the parent has one.
 
