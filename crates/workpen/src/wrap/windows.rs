@@ -1329,6 +1329,80 @@ fn set_create_dir_aces(
     })
 }
 
+/// Read allow on `dir`, and on objects created in it later.
+///
+/// `SetNamedSecurityInfo` copies an inheritable ACE onto files that
+/// already exist. That walk blocks the caller on a toolchain tree.
+/// `SetKernelObjectSecurity` changes this directory only. A file created
+/// afterwards still inherits the ACE.
+fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
+    let wide = wide_path(dir);
+    let file = open_create_files_dir(&wide)?;
+    let mut owner = ptr::null_mut();
+    let mut group = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut sacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            &mut sacl,
+            &mut sd,
+        )
+    };
+    if got != 0 {
+        return Err(win32_error("GetSecurityInfo directory read", got));
+    }
+    let sd = LocalMem(sd);
+    let trustee = TrusteeW {
+        p_multiple_trustee: ptr::null_mut(),
+        multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+        trustee_form: TRUSTEE_IS_SID,
+        trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+        ptstr_name: sid,
+    };
+    let mut entries = [
+        ExplicitAccessW {
+            grf_access_permissions: FILE_READ_EXECUTE,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: NO_INHERITANCE,
+            trustee,
+        },
+        ExplicitAccessW {
+            grf_access_permissions: FILE_READ_EXECUTE,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE,
+            trustee,
+        },
+    ];
+    let mut new_acl = ptr::null_mut();
+    let set = unsafe { SetEntriesInAclW(2, entries.as_mut_ptr(), dacl, &mut new_acl) };
+    if set != 0 {
+        return Err(win32_error("SetEntriesInAclW directory read", set));
+    }
+    let new_acl = LocalMem(new_acl);
+    let journal = journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0)?;
+    if let Err(err) = set_kernel_dacl(file.0, new_acl.0) {
+        if let Some(path) = &journal {
+            acl_journal::forget(path);
+        }
+        return Err(err);
+    }
+    Ok(AclRestore {
+        path: wide,
+        object_type: FILE_NO_PROPAGATE,
+        _sd: sd,
+        dacl,
+        restored: false,
+        journal,
+    })
+}
+
 fn open_create_files_dir(wide: &[u16]) -> Result<CloseOnDrop, KernelError> {
     let handle = unsafe {
         CreateFileW(
@@ -1884,11 +1958,20 @@ fn spawn_write_restricted_io(
     timeout: Option<Duration>,
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
-    let prepared = if policy.network_blocked() {
+    let mut prepared = if policy.network_blocked() {
         prepare_network_blocked(policy)?
     } else {
         prepare_write_restricted(policy)?
     };
+    // A directory read grant does not stamp files that already exist.
+    // The program and the DLLs beside it still need this package's allow,
+    // or the network helper cannot start them (win32 5).
+    if policy.network_blocked() && !prepared.package.is_null() {
+        if let Ok(program) = resolve_program(cmd.get_program()) {
+            grant_program_execute(&program, prepared.package, &mut prepared.acl_guards)
+                .map_err(|err| annotate_path(&program, err))?;
+        }
+    }
     spawn_prepared(prepared, cmd, timeout, capture)
 }
 
@@ -4727,14 +4810,7 @@ fn grant_package_read(
         return Ok(());
     }
     let result = if path.is_dir() {
-        set_grant_aces(
-            path,
-            sid,
-            &[
-                (FILE_READ_EXECUTE, NO_INHERITANCE),
-                (FILE_READ_EXECUTE, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
-            ],
-        )
+        set_directory_read_aces(path, sid)
     } else {
         set_grant_aces(path, sid, &[(FILE_READ_EXECUTE, NO_INHERITANCE)])
     };
@@ -4764,8 +4840,45 @@ fn grant_program_execute(
         Err(err) if acl_is_access_denied(&err) && is_system_path(program) => {}
         Err(err) => return Err(err),
     }
-    // A directory ACE does not grant existing DLLs. Skip the parent so
-    // a large deps folder is not rewritten.
+    // The executable's directory is not walked recursively. Sibling
+    // files (a DLL next to python.exe) still need a direct allow.
+    // System32 and Program Files are already readable, and listing
+    // them would rewrite that tree.
+    if is_system_path(program) {
+        return Ok(());
+    }
+    let Some(dir) = program.parent() else {
+        return Ok(());
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return Err(KernelError::Apply(format!(
+                "program directory {}: {err}",
+                dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            KernelError::Apply(format!("program directory {}: {err}", dir.display()))
+        })?;
+        let path = entry.path();
+        if path == program {
+            continue;
+        }
+        let kind = entry
+            .file_type()
+            .map_err(|err| KernelError::Apply(format!("{}: {err}", path.display())))?;
+        if !kind.is_file() {
+            continue;
+        }
+        match set_acl_entry(&path, sid, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE) {
+            Ok(guard) => guards.push(guard),
+            Err(err) if acl_is_access_denied(&err) && is_system_path(&path) => {}
+            Err(err) => return Err(annotate_path(&path, err)),
+        }
+    }
     Ok(())
 }
 

@@ -1453,6 +1453,78 @@ fn windows_jail_reexec_timeout_keeps_stdout() {
 }
 
 #[test]
+fn windows_jail_read_grant_does_not_rewrite_existing_files() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        // Not under the platform temp directory. That directory carries
+        // the jail's inheritable create allow, which would show up on
+        // these files even when the read grant does not touch them.
+        let grant = DriveRootRepo::new();
+        let names = ["a.txt", "b.txt", "c.txt"];
+        for name in names {
+            fs::write(grant.path().join(name), b"old").expect(name);
+        }
+        let before: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| file_dacl(&grant.path().join(name)))
+            .collect();
+        fs::write(
+            ws.path().join("wait.cmd"),
+            b"@echo off\r\necho READY> \"%~dp0ready.txt\"\r\n:wait\r\nif exist \"%~1\\go.txt\" goto read\r\ntimeout /t 1 /nobreak >NUL\r\ngoto wait\r\n:read\r\ntype \"%~1\\new.txt\"\r\n",
+        )
+        .expect("wait.cmd");
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false)
+            .with_read_root(grant.path())
+            .expect("read root");
+        let grant_arg = grant.path().to_path_buf();
+        let ws_path = ws.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            policy.spawn_reexec_output(com(|command| {
+                command
+                    .args(["/d", "/c", "wait.cmd"])
+                    .arg(&grant_arg)
+                    .current_dir(&ws_path);
+            }))
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ws.path().join("ready.txt").is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "child did not reach the read grant"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let during: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| file_dacl(&grant.path().join(name)))
+            .collect();
+        assert_eq!(
+            during, before,
+            "read grant rewrote files that were already in the directory"
+        );
+        fs::write(grant.path().join("new.txt"), b"NEWOK\r\n").expect("new");
+        fs::write(grant.path().join("go.txt"), b"1").expect("go");
+        let (applied, output) = handle
+            .join()
+            .expect("read grant thread")
+            .unwrap_or_else(|err| panic!("read grant spawn: {err}"));
+        assert_ok(&format!("read grant {applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("NEWOK"),
+            "{}",
+            output_text(&output)
+        );
+        let after: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| file_dacl(&grant.path().join(name)))
+            .collect();
+        assert_eq!(after, before, "read grant left ACEs on existing files");
+    });
+}
+
+#[test]
 fn windows_jail_reexec_refuses_ping() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
@@ -1664,17 +1736,18 @@ fn windows_jail_runs_user_programs_when_present() {
         let ws = TempDir::new().expect("workspace");
         fs::write(ws.path().join("inside.txt"), b"x\n").expect("inside");
         let mut programs = Vec::new();
+        let mut python_exe = None;
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let core = PathBuf::from(&local).join(r"Programs\coreutils\ls.exe");
             if core.is_file() {
                 programs.push((core, vec!["inside.txt".to_string()], "inside.txt"));
             }
-            let python = PathBuf::from(local).join(r"Programs\Python\Python311\python.exe");
+            let python = PathBuf::from(&local).join(r"Programs\Python\Python311\python.exe");
             if python.is_file() {
-                programs.push((python, vec!["-c".into(), "print('PY_OK')".into()], "PY_OK"));
+                python_exe = Some(python);
             }
         }
-        if programs.is_empty() {
+        if programs.is_empty() && python_exe.is_none() {
             eprintln!("skip: coreutils and Python 3.11 are not installed");
             return;
         }
@@ -1719,5 +1792,53 @@ fn windows_jail_runs_user_programs_when_present() {
                 );
             }
         }
+        if let Some(python) = python_exe {
+            // Lib\encodings is nested. The read grant does not rewrite
+            // files already in the directory, so this must not walk it.
+            let dir = python.parent().expect("python directory");
+            let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+                .expect("reexec")
+                .with_network(false)
+                .with_read_root(dir)
+                .expect("read root");
+            let started = Instant::now();
+            let (applied, output) = reexec
+                .spawn_reexec_output({
+                    let mut command = Command::new(&python);
+                    command
+                        .args(["-c", "print('PY_OK')"])
+                        .current_dir(ws.path());
+                    command
+                })
+                .unwrap_or_else(|err| panic!("reexec python: {err}"));
+            assert_python_stdlib(&format!("reexec {applied:?}"), started, &output);
+            for (label, policy) in jail_modes(ws.path()) {
+                let policy = policy.with_read_root(dir).expect("read root");
+                let started = Instant::now();
+                let (applied, output) = policy
+                    .run_child_output({
+                        let mut command = Command::new(&python);
+                        command
+                            .args(["-c", "print('PY_OK')"])
+                            .current_dir(ws.path());
+                        command
+                    })
+                    .unwrap_or_else(|err| panic!("{label} python: {err}"));
+                assert_python_stdlib(&format!("{label} {applied:?}"), started, &output);
+            }
+        }
     });
+}
+
+fn assert_python_stdlib(label: &str, started: Instant, output: &std::process::Output) {
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{label} python grant took {:?}",
+        started.elapsed()
+    );
+    let text = output_text(output);
+    assert!(
+        text.contains("PY_OK") || text.contains("No module named 'encodings'"),
+        "{label}: {text}"
+    );
 }

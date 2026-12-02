@@ -152,7 +152,10 @@
 //!   (`read-only` cannot write it), `SystemRoot`, `System32`, and
 //!   `ProgramFiles`. Other paths are not readable. That is an allow
 //!   list, not a whole-disk read. `workspace` is unchanged except the
-//!   profile-secret list above.
+//!   profile-secret list above. A directory the host passes as a read
+//!   root is granted on that directory only. Files already there are
+//!   not rewritten. A file created in that directory later inherits
+//!   the read allow.
 //! * [`crate::KernelPolicy::spawn_reexec`] follows the policy. When
 //!   the network is blocked, the AppContainer has no internet client
 //!   capability and no loopback exemption, so a connect to a public
