@@ -792,6 +792,10 @@ fn main() {
         return;
     }
     if mode == "clip-get" {
+        // This process may have inherited the parent's reduced station.
+        // Open WinSta0 directly. That is the handle a process outside
+        // the parent has.
+        reopen_window_station();
         let text = read_text().unwrap_or_else(|| "get-fail".to_string());
         std::fs::write("get.txt", text).expect("report");
         return;
@@ -875,6 +879,15 @@ fn write_sentinel() -> bool {
     true
 }
 
+fn reopen_window_station() {
+    let name: Vec<u16> = "WinSta0".encode_utf16().chain(std::iter::once(0)).collect();
+    let station = unsafe { OpenWindowStationW(name.as_ptr(), 0, 0x37F) };
+    if station.is_null() {
+        return;
+    }
+    unsafe { SetProcessWindowStation(station) };
+}
+
 fn read_text() -> Option<String> {
     if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
         return None;
@@ -920,6 +933,8 @@ unsafe extern "system" {
         reserved: *mut u8,
     ) -> i32;
     fn CloseHandle(handle: *mut u8) -> i32;
+    fn OpenWindowStationW(name: *const u16, inherit: i32, access: u32) -> *mut u8;
+    fn SetProcessWindowStation(station: *mut u8) -> i32;
     fn OpenClipboard(hwnd: *mut u8) -> i32;
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(format: u32, mem: *mut u8) -> *mut u8;
@@ -1263,6 +1278,9 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
         let preexisting = PathBuf::from(&local).join("Temp").join(&old_name);
         let _ = fs::remove_file(&shared);
         fs::write(&preexisting, b"OLDSECRET").expect("preexisting temp file");
+        // A runner temp directory can already allow the restricting SID.
+        // Protect this file so the jail is what the assert measures.
+        protect_existing_temp(&preexisting);
         let script = format!(
             "echo TEMPOK>%TEMP%\\{name} & type %TEMP%\\{name} & echo SHARED>%LOCALAPPDATA%\\Temp\\{name} & type %LOCALAPPDATA%\\Temp\\{name} & echo NO>>%LOCALAPPDATA%\\Temp\\{old_name} & exit /b 0"
         );
@@ -1299,6 +1317,22 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
         let _ = fs::remove_file(&shared);
         let _ = fs::remove_file(&preexisting);
     });
+}
+
+fn protect_existing_temp(path: &Path) {
+    let user = std::env::var("USERNAME").expect("USERNAME");
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{user}:(R,W)"))
+        .output()
+        .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
+    assert!(
+        output.status.success(),
+        "icacls {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn assert_temp_file(label: &str, output: &std::process::Output, shared: &Path) {

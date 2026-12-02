@@ -137,11 +137,12 @@
 //!   profile.
 //! * A jailed Windows child must not take over the parent console.
 //!   The job blocks clipboard read and write, system parameters, and
-//!   ExitWindows. The child also inherits a `WinSta0` handle that
-//!   cannot open the clipboard, so the block holds when the session
-//!   does not enforce the job limit. A process the user starts outside
-//!   the job keeps its own handle and can open the clipboard. When the
-//!   jail uses an AppContainer, that package is still denied clipboard
+//!   ExitWindows. For the duration of the call the parent uses a
+//!   `WinSta0` handle that cannot open the clipboard, and the child
+//!   inherits that handle, so the block holds when the session does
+//!   not enforce the job limit. A process that opens `WinSta0` itself
+//!   can still open the clipboard. The user SID is not denied on that
+//!   station. When the jail uses an AppContainer, that package is still denied clipboard
 //!   access on `WinSta0` until the jail returns. The child still
 //!   inherits the parent console when the parent has one.
 //!   `JOB_OBJECT_UILIMIT_HANDLES`
@@ -192,7 +193,8 @@
 //!   temp directory and read it back. That allow does not include
 //!   `FILE_DELETE_CHILD`. It is not copied onto files that were already
 //!   there. An AppContainer child cannot read those files. The
-//!   write-restricted token still cannot change them. If the allow
+//!   write-restricted token cannot change a file that does not
+//!   already allow the restricting SID. If the allow
 //!   cannot be set, the child is not started and the error names that
 //!   directory.
 //! * On Windows, [`crate::check_dest`] and [`crate::explain`] treat

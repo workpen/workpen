@@ -5366,34 +5366,32 @@ fn spawn_prepared_child(
         dw_thread_id: 0,
     };
     let cwd_ptr = cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-    // The child copies this process's window station. A handle without
-    // clipboard access stays with the child. Drop restores ours before
-    // any later parent clipboard use. Other processes are not changed.
+    // The child copies this process's window station. Hold the reduced
+    // handle until this call returns. A headless session copies the
+    // station when the child starts, so restoring before resume gives
+    // the child clipboard access. A process that opens WinSta0 itself
+    // is not using this handle.
     // SAFETY: token is a primary write-restricted token; buffers are NUL-terminated
     // and live for the call. cmdline is writable as CreateProcessAsUserW requires.
-    // The station guard drops before this function continues, so later
-    // parent creates are not stuck without the clipboard.
-    let created = {
-        let _clipboard_station = ReducedClipboardStation::enter()?;
-        unsafe {
-            CreateProcessAsUserW(
-                prepared.token.0,
-                app.as_ptr(),
-                cmdline.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                1,
-                // DEBUG_PROCESS stops a process this child starts before
-                // its entry point, so the NUL hook can be installed there.
-                // `Git\cmd\git.exe` is a launcher. `git-core\git.exe` opens
-                // `/dev/null`.
-                flags,
-                env_block.as_mut_ptr().cast(),
-                cwd_ptr,
-                &mut startup,
-                &mut info,
-            )
-        }
+    let _clipboard_station = ReducedClipboardStation::enter()?;
+    let created = unsafe {
+        CreateProcessAsUserW(
+            prepared.token.0,
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            1,
+            // DEBUG_PROCESS stops a process this child starts before
+            // its entry point, so the NUL hook can be installed there.
+            // `Git\cmd\git.exe` is a launcher. `git-core\git.exe` opens
+            // `/dev/null`.
+            flags,
+            env_block.as_mut_ptr().cast(),
+            cwd_ptr,
+            &mut startup,
+            &mut info,
+        )
     };
     if created == 0 {
         return Err(last_error("CreateProcessAsUserW"));
