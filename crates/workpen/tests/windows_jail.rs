@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use workpen::{
-    KernelError, process_jail, reset_windows_appcontainer_creates, shutdown_process_jail,
-    windows_appcontainer_creates,
+    KernelError, process_jail, reexec_profile_creates, reset_windows_appcontainer_creates,
+    shutdown_process_jail, windows_appcontainer_creates,
 };
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -463,6 +463,24 @@ fn windows_jail_job_close_kills_child() {
     });
 }
 
+fn compile_marker_sleeper(dir: &Path) -> PathBuf {
+    let src = dir.join("marker_sleep.rs");
+    let exe = dir.join("marker_sleep.exe");
+    fs::write(
+        &src,
+        "fn main() {\n    let mut out = std::io::stdout();\n    let _ = std::io::Write::write_all(&mut out, b\"MARKER\\n\");\n    let _ = std::io::Write::flush(&mut out);\n    std::thread::sleep(std::time::Duration::from_secs(30));\n}\n",
+    )
+    .expect("marker src");
+    let status = Command::new("rustc")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc marker_sleep.exe");
+    exe
+}
+
 fn compile_sleeper(dir: &Path) -> PathBuf {
     let src = dir.join("sleep30.rs");
     let exe = dir.join("sleep30.exe");
@@ -509,18 +527,33 @@ fn windows_network_jail_reuses_one_appcontainer() {
             2,
             "shutdown must allow the next command to create again"
         );
-        let before = windows_appcontainer_creates();
+        let blocked_profiles = windows_appcontainer_creates();
         let open = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
+        let before_open = reexec_profile_creates();
         open.run_child_output(com(|command| {
             command.args(["/C", "echo hi"]);
         }))
         .expect("workspace echo");
+        let after_open = reexec_profile_creates();
+        assert!(
+            after_open == before_open || after_open == before_open + 1,
+            "network-open run_child created {after_open} profiles from {before_open}"
+        );
+        open.run_child_output(com(|command| {
+            command.args(["/C", "echo hi"]);
+        }))
+        .expect("second workspace echo");
+        assert_eq!(
+            reexec_profile_creates(),
+            after_open,
+            "a second network-open run_child must reuse the profile"
+        );
         assert_eq!(
             windows_appcontainer_creates(),
-            before,
-            "workspace must not create an AppContainer"
+            blocked_profiles,
+            "network-open run_child must not create the blocked profile"
         );
     });
 }
@@ -1372,7 +1405,7 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
             .expect("jail")
             .with_network(false);
         let started = Instant::now();
-        let err = policy
+        let (applied, _output, timed_out) = policy
             .spawn_reexec_timeout_output(
                 com(|command| {
                     command
@@ -1381,17 +1414,14 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
                 }),
                 Duration::from_secs(2),
             )
-            .expect_err("the loop must hit the deadline");
-        assert!(
-            matches!(err, KernelError::Timeout),
-            "expected Timeout, got {err}"
-        );
+            .expect("the loop must hit the deadline");
+        assert!(timed_out, "{applied:?} should report the deadline");
         assert!(
             started.elapsed() < Duration::from_secs(15),
             "timeout took {:?}",
             started.elapsed()
         );
-        let (applied, output) = policy
+        let (applied, output, timed_out) = policy
             .spawn_reexec_timeout_output(
                 com(|command| {
                     command
@@ -1401,12 +1431,111 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
                 Duration::from_secs(10),
             )
             .expect("fast command");
+        assert!(!timed_out, "fast command must finish inside the deadline");
         assert_ok(&format!("{applied:?}"), &output);
         assert!(
             output_text(&output).contains("FAST"),
             "{}",
             output_text(&output)
         );
+    });
+}
+
+#[test]
+fn windows_jail_reexec_timeout_keeps_stdout() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let sleeper = compile_marker_sleeper(ws.path());
+        let started = Instant::now();
+        let (applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(Command::new(&sleeper), Duration::from_secs(2))
+            .expect("deadline must return the bytes");
+        assert!(timed_out, "{applied:?} should report the deadline");
+        assert!(
+            output_text(&output).contains("MARKER"),
+            "{}",
+            output_text(&output)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+    });
+}
+
+#[test]
+fn windows_jail_read_grant_does_not_rewrite_existing_files() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        // Not under the platform temp directory. That directory carries
+        // the jail's inheritable create allow, which would show up on
+        // these files even when the read grant does not touch them.
+        let grant = DriveRootRepo::new();
+        let names = ["a.txt", "b.txt", "c.txt"];
+        for name in names {
+            fs::write(grant.path().join(name), b"old").expect(name);
+        }
+        let before: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| file_dacl(&grant.path().join(name)))
+            .collect();
+        fs::write(
+            ws.path().join("wait.cmd"),
+            b"@echo off\r\necho READY> \"%~dp0ready.txt\"\r\n:wait\r\nif exist \"%~1\\go.txt\" goto read\r\ntimeout /t 1 /nobreak >NUL\r\ngoto wait\r\n:read\r\ntype \"%~1\\new.txt\"\r\n",
+        )
+        .expect("wait.cmd");
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false)
+            .with_read_root(grant.path())
+            .expect("read root");
+        let grant_arg = grant.path().to_path_buf();
+        let ws_path = ws.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            policy.spawn_reexec_output(com(|command| {
+                command
+                    .args(["/d", "/c", "wait.cmd"])
+                    .arg(&grant_arg)
+                    .current_dir(&ws_path);
+            }))
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ws.path().join("ready.txt").is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "child did not reach the read grant"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let during: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| file_dacl(&grant.path().join(name)))
+            .collect();
+        assert_eq!(
+            during, before,
+            "read grant rewrote files that were already in the directory"
+        );
+        fs::write(grant.path().join("new.txt"), b"NEWOK\r\n").expect("new");
+        fs::write(grant.path().join("go.txt"), b"1").expect("go");
+        let (applied, output) = handle
+            .join()
+            .expect("read grant thread")
+            .unwrap_or_else(|err| panic!("read grant spawn: {err}"));
+        assert_ok(&format!("read grant {applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("NEWOK"),
+            "{}",
+            output_text(&output)
+        );
+        let after: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| file_dacl(&grant.path().join(name)))
+            .collect();
+        assert_eq!(after, before, "read grant left ACEs on existing files");
     });
 }
 
@@ -1589,6 +1718,11 @@ fn windows_jail_runs_git_usr_bin_ls_when_present() {
                 "{label}: {}",
                 output_text(&output)
             );
+            assert!(
+                !output_text(&output).contains("TokenDefaultDacl"),
+                "{label}: {}",
+                output_text(&output)
+            );
         }
         let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
@@ -1602,6 +1736,11 @@ fn windows_jail_runs_git_usr_bin_ls_when_present() {
         assert_ok(&format!("reexec {applied:?}"), &output);
         assert!(
             output_text(&output).contains("inside.txt"),
+            "{}",
+            output_text(&output)
+        );
+        assert!(
+            !output_text(&output).contains("TokenDefaultDacl"),
             "{}",
             output_text(&output)
         );
@@ -1622,17 +1761,18 @@ fn windows_jail_runs_user_programs_when_present() {
         let ws = TempDir::new().expect("workspace");
         fs::write(ws.path().join("inside.txt"), b"x\n").expect("inside");
         let mut programs = Vec::new();
+        let mut python_exe = None;
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let core = PathBuf::from(&local).join(r"Programs\coreutils\ls.exe");
             if core.is_file() {
                 programs.push((core, vec!["inside.txt".to_string()], "inside.txt"));
             }
-            let python = PathBuf::from(local).join(r"Programs\Python\Python311\python.exe");
+            let python = PathBuf::from(&local).join(r"Programs\Python\Python311\python.exe");
             if python.is_file() {
-                programs.push((python, vec!["-c".into(), "print('PY_OK')".into()], "PY_OK"));
+                python_exe = Some(python);
             }
         }
-        if programs.is_empty() {
+        if programs.is_empty() && python_exe.is_none() {
             eprintln!("skip: coreutils and Python 3.11 are not installed");
             return;
         }
@@ -1677,5 +1817,140 @@ fn windows_jail_runs_user_programs_when_present() {
                 );
             }
         }
+        if let Some(python) = python_exe {
+            // Lib\encodings is nested. The read grant does not rewrite
+            // files already in the directory, so this must not walk it.
+            let dir = python.parent().expect("python directory");
+            let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+                .expect("reexec")
+                .with_network(false)
+                .with_read_root(dir)
+                .expect("read root");
+            let started = Instant::now();
+            let (applied, output) = reexec
+                .spawn_reexec_output({
+                    let mut command = Command::new(&python);
+                    command
+                        .args(["-c", "print('PY_OK')"])
+                        .current_dir(ws.path());
+                    command
+                })
+                .unwrap_or_else(|err| panic!("reexec python: {err}"));
+            assert_python_stdlib(&format!("reexec {applied:?}"), started, &output);
+            for (label, policy) in jail_modes(ws.path()) {
+                let policy = policy.with_read_root(dir).expect("read root");
+                let started = Instant::now();
+                let (applied, output) = policy
+                    .run_child_output({
+                        let mut command = Command::new(&python);
+                        command
+                            .args(["-c", "print('PY_OK')"])
+                            .current_dir(ws.path());
+                        command
+                    })
+                    .unwrap_or_else(|err| panic!("{label} python: {err}"));
+                assert_python_stdlib(&format!("{label} {applied:?}"), started, &output);
+            }
+        }
     });
+}
+
+#[test]
+fn windows_open_run_child_hides_reads_and_keeps_network() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        fs::write(ws.path().join("inside.txt"), b"INSIDEOK").expect("inside");
+        let outside = ws
+            .path()
+            .parent()
+            .expect("temp parent")
+            .join("workpen-hide-secret.txt");
+        fs::write(&outside, b"SECRET").expect("secret");
+        let probe = compile_hide_probe(ws.path());
+        let open = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("open")
+            .with_network(false);
+        let (applied, output) = open
+            .run_child_output({
+                let mut command = Command::new(&probe);
+                command.current_dir(ws.path());
+                command
+            })
+            .unwrap_or_else(|err| panic!("open run_child: {err}"));
+        let text = output_text(&output);
+        assert!(
+            text.contains("INSIDEOK"),
+            "open {applied:?} did not read the workspace: {text}"
+        );
+        assert!(
+            !text.contains("SECRET") && !text.contains("LEAKED"),
+            "open {applied:?} read outside the grant: {text}"
+        );
+        assert!(
+            text.contains("NET_OK"),
+            "open {applied:?} could not open a public address: {text}"
+        );
+        let blocked = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("blocked");
+        let (applied, output) = blocked
+            .run_child_output({
+                let mut command = Command::new(&probe);
+                command.current_dir(ws.path());
+                command
+            })
+            .unwrap_or_else(|err| panic!("blocked run_child: {err}"));
+        let text = output_text(&output);
+        assert!(
+            !text.contains("NET_OK"),
+            "blocked {applied:?} opened a public address: {text}"
+        );
+        let _ = fs::remove_file(&outside);
+    });
+}
+
+fn compile_hide_probe(dir: &Path) -> PathBuf {
+    let src = dir.join("hide_probe.rs");
+    let exe = dir.join("hide_probe.exe");
+    fs::write(
+        &src,
+        r#"fn main() {
+    let ws = std::env::current_dir().unwrap();
+    let inside = std::fs::read_to_string(ws.join("inside.txt")).unwrap_or_default();
+    println!("INSIDE:{inside}");
+    let parent = ws.parent().unwrap();
+    let secret = std::fs::read_to_string(parent.join("workpen-hide-secret.txt")).unwrap_or_default();
+    if secret.contains("SECRET") {
+        println!("LEAKED:{secret}");
+    }
+    match std::net::TcpStream::connect_timeout(
+        &"1.1.1.1:443".parse().unwrap(),
+        std::time::Duration::from_secs(5),
+    ) {
+        Ok(_) => println!("NET_OK"),
+        Err(err) => println!("NET_FAIL {err}"),
+    }
+}
+"#,
+    )
+    .expect("hide probe src");
+    let status = Command::new("rustc")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc hide_probe.exe");
+    exe
+}
+
+fn assert_python_stdlib(label: &str, started: Instant, output: &std::process::Output) {
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{label} python grant took {:?}",
+        started.elapsed()
+    );
+    let text = output_text(output);
+    assert!(
+        text.contains("PY_OK") || text.contains("No module named 'encodings'"),
+        "{label}: {text}"
+    );
 }

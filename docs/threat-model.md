@@ -83,8 +83,12 @@ The parent is trusted. The child is not.
 - Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still on.
   Network-blocked commands in one process share one AppContainer and
   one dynamic WFP session. `workspace` (`with_network(false)`) does
-  not create either. `shutdown_process_jail` deletes that blocked
-  profile. Dynamic filters die with the session.
+  not create that blocked profile or a WFP session. It reuses the
+  network-open container, which limits reads to the granted roots
+  and still allows a connect to a public address.
+  `shutdown_process_jail` deletes the blocked profile. The open
+  profile lives until the process exits. Dynamic filters die with
+  the session.
 - `DISABLE_MAX_PRIVILEGE` removed `SeChangeNotifyPrivilege`. That
   flag keeps traverse checking and drops `SeDebugPrivilege`,
   `SeBackupPrivilege`, `SeRestorePrivilege`, `SeTakeOwnershipPrivilege`,
@@ -99,7 +103,8 @@ The parent is trusted. The child is not.
   and a failed open of the named-pipe device stay skips. The pipe
   hook is the grant that program uses, and taking ownership of
   `Restricted` needs `SeTakeOwnershipPrivilege` (win32 1300).
-  Git `usr\bin\ls.exe` lists the workspace.
+  Git `usr\bin\ls.exe` lists the workspace. Its stderr does not
+  report `NtSetInformationToken (TokenDefaultDacl)`.
   MSYS opens that directory with `OBJ_OPENIF`. The jail grants the
   restricted SID on that directory.
   The key is the MSYS hash of `msys-2.0.dll`, not a fixed id. The same
@@ -139,7 +144,11 @@ The parent is trusted. The child is not.
   (`read-only` cannot write it), `SystemRoot`, `System32`, and
   `ProgramFiles`. Other paths are not readable. That is an allow
   list, not a whole-disk read. `workspace` is unchanged except the
-  profile-secret list above.
+  profile-secret list above. A directory the host passes as a read
+  root is granted on that directory only. Files already there are
+  not rewritten. A file created in that directory later inherits
+  the read allow. The workspace grant, including a read-only
+  workspace, still includes files that are already in it.
 - `spawn_reexec` follows the policy. When the network is blocked,
   the AppContainer has no internet client capability and no loopback
   exemption, so a connect to a public address fails. `with_network(false)`
@@ -149,8 +158,11 @@ The parent is trusted. The child is not.
   the profile, so a TCP connect to `127.0.0.1` works. A connect to a
   public address is not that proof. `ping.exe` returns
   `KernelError::Apply` because ICMP is not available.
-  `spawn_reexec_timeout` and `spawn_reexec_timeout_output` stop the
-  child and return `KernelError::Timeout`. `run_child` is unchanged.
+  `spawn_reexec_timeout` stops the child and returns
+  `KernelError::Timeout`. `spawn_reexec_timeout_output` stops the
+  child, keeps the stdout and stderr already written, and reports
+  the deadline with its flag. Network-open `run_child` uses that
+  same container.
 - Renaming the dest-deny parent is in scope. Parent-rename is out of
   scope. Leaf `mv .env leaked` is a macOS last-match contract.
 - Windows `Stdio::piped` on `run_child` does not capture stdout.

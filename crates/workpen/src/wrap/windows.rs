@@ -1329,6 +1329,80 @@ fn set_create_dir_aces(
     })
 }
 
+/// Read allow on `dir`, and on objects created in it later.
+///
+/// `SetNamedSecurityInfo` copies an inheritable ACE onto files that
+/// already exist. That walk blocks the caller on a toolchain tree.
+/// `SetKernelObjectSecurity` changes this directory only. A file created
+/// afterwards still inherits the ACE.
+fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
+    let wide = wide_path(dir);
+    let file = open_create_files_dir(&wide)?;
+    let mut owner = ptr::null_mut();
+    let mut group = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut sacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            &mut sacl,
+            &mut sd,
+        )
+    };
+    if got != 0 {
+        return Err(win32_error("GetSecurityInfo directory read", got));
+    }
+    let sd = LocalMem(sd);
+    let trustee = TrusteeW {
+        p_multiple_trustee: ptr::null_mut(),
+        multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+        trustee_form: TRUSTEE_IS_SID,
+        trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+        ptstr_name: sid,
+    };
+    let mut entries = [
+        ExplicitAccessW {
+            grf_access_permissions: FILE_READ_EXECUTE,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: NO_INHERITANCE,
+            trustee,
+        },
+        ExplicitAccessW {
+            grf_access_permissions: FILE_READ_EXECUTE,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE,
+            trustee,
+        },
+    ];
+    let mut new_acl = ptr::null_mut();
+    let set = unsafe { SetEntriesInAclW(2, entries.as_mut_ptr(), dacl, &mut new_acl) };
+    if set != 0 {
+        return Err(win32_error("SetEntriesInAclW directory read", set));
+    }
+    let new_acl = LocalMem(new_acl);
+    let journal = journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0)?;
+    if let Err(err) = set_kernel_dacl(file.0, new_acl.0) {
+        if let Some(path) = &journal {
+            acl_journal::forget(path);
+        }
+        return Err(err);
+    }
+    Ok(AclRestore {
+        path: wide,
+        object_type: FILE_NO_PROPAGATE,
+        _sd: sd,
+        dacl,
+        restored: false,
+        journal,
+    })
+}
+
 fn open_create_files_dir(wide: &[u16]) -> Result<CloseOnDrop, KernelError> {
     let handle = unsafe {
         CreateFileW(
@@ -1884,11 +1958,25 @@ fn spawn_write_restricted_io(
     timeout: Option<Duration>,
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
-    let prepared = if policy.network_blocked() {
+    let mut prepared = if policy.network_blocked() {
         prepare_network_blocked(policy)?
+    } else if let Ok(program) = resolve_program(cmd.get_program()) {
+        // Network-open `run_child` uses the same read-limited container
+        // as `spawn_reexec`. The write-restricted token still allows a
+        // read of any file the user can open.
+        prepare_reexec(policy, &program)?
     } else {
         prepare_write_restricted(policy)?
     };
+    // A directory read grant does not stamp files that already exist.
+    // The program and the DLLs beside it still need this package's allow,
+    // or the network helper cannot start them (win32 5).
+    if policy.network_blocked() && !prepared.package.is_null() {
+        if let Ok(program) = resolve_program(cmd.get_program()) {
+            grant_program_execute(&program, prepared.package, &mut prepared.acl_guards)
+                .map_err(|err| annotate_path(&program, err))?;
+        }
+    }
     spawn_prepared(prepared, cmd, timeout, capture)
 }
 
@@ -1952,7 +2040,7 @@ fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelErro
     grant_traverse_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     grant_create_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     for path in read_grant_paths(policy) {
-        grant_package_read(&path, package_sid, &mut prepared.acl_guards)?;
+        grant_package_read(policy, &path, package_sid, &mut prepared.acl_guards)?;
     }
     prepared
         .acl_guards
@@ -4629,12 +4717,9 @@ pub(super) fn spawn_reexec_timeout_output(
     policy: &super::KernelPolicy,
     cmd: &mut Command,
     timeout: Duration,
-) -> Result<(KernelApply, std::process::Output), KernelError> {
+) -> Result<(KernelApply, std::process::Output, bool), KernelError> {
     let (applied, status, output, timed_out) =
         spawn_reexec_io(policy, cmd, Some(timeout), StdioCapture::Collect)?;
-    if timed_out {
-        return Err(KernelError::Timeout);
-    }
     Ok((
         applied,
         output.unwrap_or_else(|| std::process::Output {
@@ -4642,6 +4727,7 @@ pub(super) fn spawn_reexec_timeout_output(
             stdout: Vec::new(),
             stderr: Vec::new(),
         }),
+        timed_out,
     ))
 }
 
@@ -4671,7 +4757,7 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
     grant_traverse_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     grant_create_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     for path in read_grant_paths(policy) {
-        grant_package_read(&path, package_sid, &mut prepared.acl_guards)
+        grant_package_read(policy, &path, package_sid, &mut prepared.acl_guards)
             .map_err(|err| annotate_path(&path, err))?;
     }
     // Package SID, not Everyone.
@@ -4719,6 +4805,7 @@ fn read_grant_paths(policy: &super::KernelPolicy) -> Vec<PathBuf> {
 }
 
 fn grant_package_read(
+    policy: &super::KernelPolicy,
     path: &Path,
     sid: Handle,
     guards: &mut Vec<AclRestore>,
@@ -4728,7 +4815,16 @@ fn grant_package_read(
     if is_system_root_grant(path) {
         return Ok(());
     }
-    let result = if path.is_dir() {
+    // The workspace is the first grant. read-only turns it into a read
+    // grant, and files already in it must stay readable. A directory the
+    // host passes later is not walked.
+    let anchor = policy
+        .grants()
+        .first()
+        .is_some_and(|grant| grant.path.as_path() == path);
+    let result = if path.is_dir() && !anchor {
+        set_directory_read_aces(path, sid)
+    } else if path.is_dir() {
         set_grant_aces(
             path,
             sid,
@@ -4766,8 +4862,45 @@ fn grant_program_execute(
         Err(err) if acl_is_access_denied(&err) && is_system_path(program) => {}
         Err(err) => return Err(err),
     }
-    // A directory ACE does not grant existing DLLs. Skip the parent so
-    // a large deps folder is not rewritten.
+    // The executable's directory is not walked recursively. Sibling
+    // files (a DLL next to python.exe) still need a direct allow.
+    // System32 and Program Files are already readable, and listing
+    // them would rewrite that tree.
+    if is_system_path(program) {
+        return Ok(());
+    }
+    let Some(dir) = program.parent() else {
+        return Ok(());
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return Err(KernelError::Apply(format!(
+                "program directory {}: {err}",
+                dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            KernelError::Apply(format!("program directory {}: {err}", dir.display()))
+        })?;
+        let path = entry.path();
+        if path == program {
+            continue;
+        }
+        let kind = entry
+            .file_type()
+            .map_err(|err| KernelError::Apply(format!("{}: {err}", path.display())))?;
+        if !kind.is_file() {
+            continue;
+        }
+        match set_acl_entry(&path, sid, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE) {
+            Ok(guard) => guards.push(guard),
+            Err(err) if acl_is_access_denied(&err) && is_system_path(&path) => {}
+            Err(err) => return Err(annotate_path(&path, err)),
+        }
+    }
     Ok(())
 }
 
@@ -6193,26 +6326,34 @@ fn lock_suspended_token(
     }
     let token = CloseOnDrop(raw);
     grant_token_default_dacl(token.0, restricted, package)?;
-    deny_token_adjust_default(token.0, package)
+    deny_token_adjust_default(token.0, restricted, package)
 }
 
-fn deny_token_adjust_default(token: Handle, package: Handle) -> Result<(), KernelError> {
+fn deny_token_adjust_default(
+    token: Handle,
+    restricted: Handle,
+    package: Handle,
+) -> Result<(), KernelError> {
     let user = token_user_sid(token)?;
     let world = WorldSid::new().map_err(|_| KernelError::Apply("world SID".into()))?;
     let mut acl_words = vec![0u32; 64];
     let acl = acl_words.as_mut_ptr().cast::<u8>();
-    // Deny the rights MSYS uses to replace the default DACL, and the
-    // rights that would put TOKEN_ADJUST_DEFAULT back on this token.
-    // An AppContainer checks the package SID as well as the user. The
-    // allow has to name that package or `NtOpenProcessToken` fails in
-    // `DllMain` and the image exits `0xC0000142`.
-    let deny_mask = TOKEN_ADJUST_DEFAULT | 0x0004_0000 | 0x0008_0000;
+    // WRITE_DAC and WRITE_OWNER stay denied. TOKEN_ADJUST_DEFAULT stays
+    // allowed: MSYS calls NtSetInformationToken(TokenDefaultDacl) during
+    // init. Denying that right prints 0xC0000022 and the process still
+    // exits 0. An AppContainer checks the package SID as well as the
+    // user. The allow has to name that package or NtOpenProcessToken
+    // fails in DllMain and the image exits 0xC0000142.
+    let deny_mask = 0x0004_0000 | 0x0008_0000;
     let allow_mask = 0x000F_01FF & !deny_mask;
     let mut ready = unsafe {
         InitializeAcl(acl, (acl_words.len() * 4) as Dword, 2) != 0
             && AddAccessDeniedAce(acl, 2, deny_mask, world.0) != 0
             && AddAccessAllowedAce(acl, 2, allow_mask, user.as_ptr().cast_mut().cast()) != 0
     };
+    if ready && !restricted.is_null() {
+        ready = unsafe { AddAccessAllowedAce(acl, 2, allow_mask, restricted) != 0 };
+    }
     if ready && !package.is_null() {
         ready = unsafe { AddAccessAllowedAce(acl, 2, allow_mask, package) != 0 };
     }

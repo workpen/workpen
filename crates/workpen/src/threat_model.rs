@@ -94,9 +94,12 @@
 //!   the net deny. Do not revert that skip. Network-blocked commands
 //!   in one process share one AppContainer and one dynamic WFP
 //!   session. `workspace` (`with_network(false)`) does not create
-//!   either. [`shutdown_process_jail`](crate::shutdown_process_jail)
-//!   deletes that blocked profile. Dynamic filters die with the
-//!   session.
+//!   that blocked profile or a WFP session. It reuses the
+//!   network-open container, which limits reads to the granted roots
+//!   and still allows a connect to a public address.
+//!   [`shutdown_process_jail`](crate::shutdown_process_jail) deletes
+//!   the blocked profile. The open profile lives until the process
+//!   exits. Dynamic filters die with the session.
 //! * `DISABLE_MAX_PRIVILEGE` removed `SeChangeNotifyPrivilege`.
 //!   That flag keeps traverse checking and drops `SeDebugPrivilege`,
 //!   `SeBackupPrivilege`, `SeRestorePrivilege`,
@@ -112,7 +115,8 @@
 //!   device stay skips. The pipe hook is the grant that program uses,
 //!   and taking ownership of `Restricted` needs
 //!   `SeTakeOwnershipPrivilege` (win32 1300).
-//!   Git `usr\bin\ls.exe` lists the workspace.
+//!   Git `usr\bin\ls.exe` lists the workspace. Its stderr does not
+//!   report `NtSetInformationToken (TokenDefaultDacl)`.
 //!   MSYS opens that directory with `OBJ_OPENIF`.
 //!   The jail grants the restricted SID on that directory. The key is
 //!   the MSYS hash of `msys-2.0.dll`, not a fixed id. The same grant
@@ -152,7 +156,11 @@
 //!   (`read-only` cannot write it), `SystemRoot`, `System32`, and
 //!   `ProgramFiles`. Other paths are not readable. That is an allow
 //!   list, not a whole-disk read. `workspace` is unchanged except the
-//!   profile-secret list above.
+//!   profile-secret list above. A directory the host passes as a read
+//!   root is granted on that directory only. Files already there are
+//!   not rewritten. A file created in that directory later inherits
+//!   the read allow. The workspace grant, including a read-only
+//!   workspace, still includes files that are already in it.
 //! * [`crate::KernelPolicy::spawn_reexec`] follows the policy. When
 //!   the network is blocked, the AppContainer has no internet client
 //!   capability and no loopback exemption, so a connect to a public
@@ -165,7 +173,10 @@
 //!   [`crate::KernelError::Apply`].
 //!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
 //!   [`crate::KernelError::Timeout`].
-//!   [`crate::KernelPolicy::run_child`] is unchanged.
+//!   [`crate::KernelPolicy::spawn_reexec_timeout_output`] keeps the
+//!   stdout and stderr already written and reports the deadline with
+//!   its flag. Network-open [`crate::KernelPolicy::run_child`] uses
+//!   that same container.
 //! * Renaming the dest-deny parent is in scope. Parent-rename of a
 //!   dest-deny ancestor (`mv workspace out`) is out of scope. Leaf
 //!   `mv .env leaked` is a Seatbelt last-match contract on macOS.

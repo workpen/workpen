@@ -136,7 +136,9 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
 - Windows WFP without admin is skipped (`WfpSkipped`). AppContainer
   with no network capabilities is the unelevated net deny.
   `read-only` and `strict` reuse one AppContainer per process.
-  `workspace` does not create one. The workspace jail denies
+  Network-open `run_child` and `spawn_reexec` share one container.
+  That container limits reads to the granted roots and keeps the
+  network open. The workspace jail denies
   `.ssh`, `.aws`, `.gnupg`, `.azure`, `.config\gh`, `.docker`, and
   `.kube` with the restricted SID and restores them when the jail
   drops. `strict` and `read-only` can read the workspace
@@ -157,7 +159,8 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   parent is still removed.
   Git `usr\bin` tools need the MSYS shared directory. If that
   global grant fails, the child is not started. `ls.exe` from
-  that directory lists the workspace.
+  that directory lists the workspace. Its stderr does not report
+  `NtSetInformationToken (TokenDefaultDacl)`.
   The job blocks clipboard use. The user SID is denied clipboard
   access on the window station until the call returns, including
   when the session has no interactive desktop. A new process of
