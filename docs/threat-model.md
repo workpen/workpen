@@ -118,9 +118,12 @@ The parent is trusted. The child is not.
   profile.
 - A jailed Windows child must not take over the parent console.
   The job blocks clipboard read and write, system parameters, and
-  ExitWindows. A session with no window station does not enforce
-  the clipboard limit. The child still inherits the parent console
-  when the parent has one. `JOB_OBJECT_UILIMIT_HANDLES` is not set:
+  ExitWindows. The window station also denies clipboard access to
+  a new process of this user, and to the AppContainer package when
+  the jail uses one, until the jail returns. That deny holds when
+  the session does not enforce the job limit. The child still
+  inherits the parent console when the parent has one.
+  `JOB_OBJECT_UILIMIT_HANDLES` is not set:
   it blocks USER handles owned outside the job, and MSYS init exits
   `0xC0000142`. `CREATE_NO_WINDOW` is not set: it hangs console
   programs such as `cmd`. Captured stdout and stderr are pipes and

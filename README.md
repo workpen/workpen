@@ -153,10 +153,12 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   Git `usr\bin` tools need the MSYS shared directory. The
   child still starts when that grant does not apply. `ls.exe`
   from that directory still exits `0xC0000142`.
-  The job blocks clipboard use.
-  A session with no window station does not
-  enforce that limit. The child still inherits the parent console
-  when the parent has one.
+  The job blocks clipboard use. The window station also denies
+  clipboard access to a new process of this user, and to the
+  AppContainer package when the jail uses one, until the jail
+  returns. That deny holds when the parent session does not
+  enforce the job limit. The child still inherits the parent
+  console when the parent has one.
 
 ## Contributing
 

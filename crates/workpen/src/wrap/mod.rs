@@ -81,6 +81,24 @@ pub fn acl_journal_directory() -> Result<PathBuf, KernelError> {
     windows::acl_journal_directory()
 }
 
+/// Keeps other jails from changing the window-station clipboard deny.
+///
+/// Tests hold this across the parent clipboard read. The jail nests
+/// on the same thread.
+#[doc(hidden)]
+#[cfg(windows)]
+pub struct WindowsClipboardStationLock {
+    _inner: windows::WindowsClipboardStationLock,
+}
+
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn lock_windows_clipboard_station() -> Result<WindowsClipboardStationLock, KernelError> {
+    Ok(WindowsClipboardStationLock {
+        _inner: windows::lock_windows_clipboard_station()?,
+    })
+}
+
 /// Drop the process-wide Windows AppContainer cache.
 ///
 /// Dynamic WFP filters die with the session handle. The profile is

@@ -538,7 +538,6 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
         // console must see con-fail. A parent with a console must keep
         // its title and must not show the marker.
         let have_console = ensure_parent_console();
-        let interactive = have_console;
         let previous = have_console.then(|| console_title()).flatten();
         if have_console {
             set_console_title("workpen-parent");
@@ -584,41 +583,55 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
         if let Some(title) = previous {
             set_console_title(&title);
         }
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
-            .expect("jail")
-            .with_network(false);
-        assert!(
-            set_clipboard_sentinel("workpen-sentinel"),
-            "clipboard is not available; a skip would not prove the deny"
-        );
-        let (_applied, output) = policy
-            .run_child_output({
-                let mut command = Command::new(&probe);
-                command.current_dir(ws.path()).arg("clip");
-                command
-            })
-            .expect("clip probe");
-        assert!(output.status.success(), "{}", output_text(&output));
-        let report = fs::read_to_string(ws.path().join("clip.txt")).unwrap_or_default();
-        if interactive {
+        for blocked in [false, true] {
+            let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+                .expect("jail")
+                .with_network(blocked);
+            let _hold = workpen::lock_windows_clipboard_station().expect("clipboard station");
+            // A new process, while this lock is held, so a jail that
+            // already ran cannot leave this process without clipboard
+            // access. Headless sessions cache that result.
+            run_ui_probe(&probe, ws.path(), "clip-set");
+            let set_report = fs::read_to_string(ws.path().join("set.txt")).unwrap_or_default();
+            assert!(
+                set_report.contains("set-ok"),
+                "blocked={blocked} clipboard is not available; a skip would not prove the deny, report={set_report}"
+            );
+            let (_applied, output) = policy
+                .run_child_output({
+                    let mut command = Command::new(&probe);
+                    command.current_dir(ws.path()).arg("clip");
+                    command
+                })
+                .unwrap_or_else(|err| panic!("blocked={blocked} clip probe: {err}"));
+            assert!(
+                output.status.success(),
+                "blocked={blocked} {}",
+                output_text(&output)
+            );
+            let report = fs::read_to_string(ws.path().join("clip.txt")).unwrap_or_default();
             assert!(
                 report.contains("clip-fail"),
-                "child clipboard open must fail, report={report}"
+                "blocked={blocked} child clipboard open must fail, report={report}"
             );
-        } else {
-            // No window station: the job UI limit is not enforced, and
-            // OpenClipboard can succeed. The sentinel must still survive.
-            assert!(
-                report.contains("clip-fail") || report.contains("clip-ok"),
-                "clipboard probe wrote no report, report={report}"
+            run_ui_probe(&probe, ws.path(), "clip-get");
+            let parent = fs::read_to_string(ws.path().join("get.txt")).unwrap_or_default();
+            assert_eq!(
+                parent.trim(),
+                "workpen-sentinel",
+                "blocked={blocked} parent clipboard must be unchanged, report={parent}"
             );
         }
-        assert_eq!(
-            read_clipboard_text().as_deref(),
-            Some("workpen-sentinel"),
-            "parent clipboard must be unchanged"
-        );
     });
+}
+
+fn run_ui_probe(probe: &Path, dir: &Path, mode: &str) {
+    let status = Command::new(probe)
+        .current_dir(dir)
+        .arg(mode)
+        .status()
+        .unwrap_or_else(|err| panic!("{mode} probe: {err}"));
+    assert!(status.success(), "{mode} probe {status}");
 }
 
 fn compile_ui_probe(dir: &Path) -> PathBuf {
@@ -643,6 +656,16 @@ fn main() {
     if mode == "console-probe" {
         let wrote = write_conout();
         std::fs::write("con.txt", if wrote { "con-write" } else { "con-fail" }).expect("report");
+        return;
+    }
+    if mode == "clip-set" {
+        let ok = write_sentinel();
+        std::fs::write("set.txt", if ok { "set-ok" } else { "set-fail" }).expect("report");
+        return;
+    }
+    if mode == "clip-get" {
+        let text = read_text().unwrap_or_else(|| "get-fail".to_string());
+        std::fs::write("get.txt", text).expect("report");
         return;
     }
     let fail = unsafe { OpenClipboard(std::ptr::null_mut()) } == 0;
@@ -683,6 +706,59 @@ fn write_conout() -> bool {
     ok != 0
 }
 
+fn write_sentinel() -> bool {
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return false;
+    }
+    unsafe { EmptyClipboard() };
+    let wide: Vec<u16> = "workpen-sentinel".encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    let mem = unsafe { GlobalAlloc(0x0002, bytes) };
+    if mem.is_null() {
+        unsafe { CloseClipboard() };
+        return false;
+    }
+    let locked = unsafe { GlobalLock(mem) };
+    if locked.is_null() {
+        unsafe { CloseClipboard() };
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, locked, bytes);
+        GlobalUnlock(mem);
+        SetClipboardData(13, mem);
+        CloseClipboard();
+    }
+    true
+}
+
+fn read_text() -> Option<String> {
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return None;
+    }
+    let mem = unsafe { GetClipboardData(13) };
+    if mem.is_null() {
+        unsafe { CloseClipboard() };
+        return None;
+    }
+    let locked = unsafe { GlobalLock(mem) };
+    if locked.is_null() {
+        unsafe { CloseClipboard() };
+        return None;
+    }
+    let mut units = Vec::new();
+    let mut ptr = locked as *const u16;
+    unsafe {
+        while *ptr != 0 {
+            units.push(*ptr);
+            ptr = ptr.add(1);
+        }
+        GlobalUnlock(mem);
+        CloseClipboard();
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
 unsafe extern "system" {
     fn CreateFileW(
         name: *mut u16,
@@ -702,7 +778,13 @@ unsafe extern "system" {
     ) -> i32;
     fn CloseHandle(handle: *mut u8) -> i32;
     fn OpenClipboard(hwnd: *mut u8) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, mem: *mut u8) -> *mut u8;
+    fn GetClipboardData(format: u32) -> *mut u8;
     fn CloseClipboard() -> i32;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut u8;
+    fn GlobalLock(mem: *mut u8) -> *mut u8;
+    fn GlobalUnlock(mem: *mut u8) -> i32;
 }
 "#;
 
@@ -843,78 +925,6 @@ fn set_console_title(title: &str) {
     }
     let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { SetConsoleTitleW(wide.as_ptr()) };
-}
-
-fn set_clipboard_sentinel(text: &str) -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn OpenClipboard(hwnd: *mut u8) -> i32;
-        fn EmptyClipboard() -> i32;
-        fn SetClipboardData(format: u32, mem: *mut u8) -> *mut u8;
-        fn CloseClipboard() -> i32;
-        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut u8;
-        fn GlobalLock(mem: *mut u8) -> *mut u8;
-        fn GlobalUnlock(mem: *mut u8) -> i32;
-    }
-    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
-        return false;
-    }
-    unsafe { EmptyClipboard() };
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide.len() * 2;
-    let mem = unsafe { GlobalAlloc(0x0002, bytes) };
-    if mem.is_null() {
-        unsafe { CloseClipboard() };
-        return false;
-    }
-    let locked = unsafe { GlobalLock(mem) };
-    if locked.is_null() {
-        unsafe { CloseClipboard() };
-        return false;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, locked, bytes);
-        GlobalUnlock(mem);
-        // CF_UNICODETEXT = 13. The clipboard owns `mem` after this call.
-        SetClipboardData(13, mem);
-        CloseClipboard();
-    }
-    true
-}
-
-fn read_clipboard_text() -> Option<String> {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn OpenClipboard(hwnd: *mut u8) -> i32;
-        fn GetClipboardData(format: u32) -> *mut u8;
-        fn CloseClipboard() -> i32;
-        fn GlobalLock(mem: *mut u8) -> *mut u8;
-        fn GlobalUnlock(mem: *mut u8) -> i32;
-    }
-    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
-        return None;
-    }
-    let mem = unsafe { GetClipboardData(13) };
-    if mem.is_null() {
-        unsafe { CloseClipboard() };
-        return None;
-    }
-    let locked = unsafe { GlobalLock(mem) };
-    if locked.is_null() {
-        unsafe { CloseClipboard() };
-        return None;
-    }
-    let mut units = Vec::new();
-    let mut ptr = locked as *const u16;
-    unsafe {
-        while *ptr != 0 {
-            units.push(*ptr);
-            ptr = ptr.add(1);
-        }
-        GlobalUnlock(mem);
-        CloseClipboard();
-    }
-    Some(String::from_utf16_lossy(&units))
 }
 
 fn jail_modes(ws: &Path) -> Vec<(&'static str, workpen::KernelPolicy)> {

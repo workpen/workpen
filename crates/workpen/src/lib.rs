@@ -61,7 +61,8 @@ pub use wrap::{
 };
 #[cfg(all(feature = "nono", windows))]
 pub use wrap::{
-    acl_journal_directory, reset_windows_appcontainer_creates, windows_appcontainer_creates,
+    WindowsClipboardStationLock, acl_journal_directory, lock_windows_clipboard_station,
+    reset_windows_appcontainer_creates, windows_appcontainer_creates,
 };
 
 /// Crate version from Cargo.toml.
