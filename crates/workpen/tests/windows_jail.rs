@@ -463,6 +463,24 @@ fn windows_jail_job_close_kills_child() {
     });
 }
 
+fn compile_marker_sleeper(dir: &Path) -> PathBuf {
+    let src = dir.join("marker_sleep.rs");
+    let exe = dir.join("marker_sleep.exe");
+    fs::write(
+        &src,
+        "fn main() {\n    let mut out = std::io::stdout();\n    let _ = std::io::Write::write_all(&mut out, b\"MARKER\\n\");\n    let _ = std::io::Write::flush(&mut out);\n    std::thread::sleep(std::time::Duration::from_secs(30));\n}\n",
+    )
+    .expect("marker src");
+    let status = Command::new("rustc")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc marker_sleep.exe");
+    exe
+}
+
 fn compile_sleeper(dir: &Path) -> PathBuf {
     let src = dir.join("sleep30.rs");
     let exe = dir.join("sleep30.exe");
@@ -1415,16 +1433,10 @@ fn windows_jail_reexec_timeout_keeps_stdout() {
         let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
+        let sleeper = compile_marker_sleeper(ws.path());
         let started = Instant::now();
         let (applied, output, timed_out) = policy
-            .spawn_reexec_timeout_output(
-                com(|command| {
-                    command
-                        .args(["/d", "/c", "echo MARKER& timeout /t 30 /nobreak >NUL"])
-                        .current_dir(ws.path());
-                }),
-                Duration::from_secs(2),
-            )
+            .spawn_reexec_timeout_output(Command::new(&sleeper), Duration::from_secs(2))
             .expect("deadline must return the bytes");
         assert!(timed_out, "{applied:?} should report the deadline");
         assert!(
