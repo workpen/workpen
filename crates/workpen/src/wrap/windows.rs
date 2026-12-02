@@ -64,6 +64,11 @@ const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
 const DEBUG_PROCESS: Dword = 0x0000_0001;
 /// `WaitForSingleObject` timeout. Not `WaitForDebugEvent`'s 121.
 const WAIT_TIMEOUT: Dword = 258;
+/// Another jail may hold the station mutex for its own child.
+/// This cap is not the child deadline: a 1s stream must still run
+/// after the lock is acquired. Eight seconds stays inside the
+/// caller's short test budget and does not wait forever.
+const CLIPBOARD_LOCK_WAIT: Dword = 8_000;
 const EXCEPTION_DEBUG_EVENT: u32 = 1;
 const CREATE_THREAD_DEBUG_EVENT: u32 = 2;
 const CREATE_PROCESS_DEBUG_EVENT: u32 = 3;
@@ -1851,7 +1856,6 @@ fn spawn_write_restricted_io(
     timeout: Option<Duration>,
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
-    let _deadline = arm_spawn_deadline(timeout);
     let prepared = if policy.network_blocked() {
         prepare_network_blocked(policy)?
     } else {
@@ -4510,7 +4514,6 @@ fn spawn_reexec_io(
     timeout: Option<Duration>,
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
-    let _deadline = arm_spawn_deadline(timeout);
     let program = resolve_program(cmd.get_program())?;
     if program
         .file_name()
@@ -6174,43 +6177,9 @@ impl Drop for ClipboardLock {
     }
 }
 
-std::thread_local! {
-    static CLIPBOARD_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
-        const { std::cell::Cell::new(None) };
-}
-
-struct SpawnDeadline;
-
-impl Drop for SpawnDeadline {
-    fn drop(&mut self) {
-        CLIPBOARD_DEADLINE.with(|cell| cell.set(None));
-    }
-}
-
-/// The station mutex is process-wide. A 1s jail must not sit behind
-/// another jail that still holds it. `None` waits without a deadline.
-fn arm_spawn_deadline(timeout: Option<Duration>) -> SpawnDeadline {
-    let deadline = timeout.and_then(|limit| std::time::Instant::now().checked_add(limit));
-    CLIPBOARD_DEADLINE.with(|cell| cell.set(deadline));
-    SpawnDeadline
-}
-
-fn clipboard_lock_wait_ms() -> Result<Dword, KernelError> {
-    CLIPBOARD_DEADLINE.with(|cell| match cell.get() {
-        None => Ok(u32::MAX),
-        Some(deadline) => {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                Err(KernelError::Timeout)
-            } else {
-                Ok(left.as_millis().min(u32::MAX as u128 - 1) as Dword)
-            }
-        }
-    })
-}
-
 /// Same-thread callers nest. Another process waits until depth is 0,
-/// which is after the DACL restore. A spawn deadline bounds that wait.
+/// which is after the DACL restore. The wait is capped so a stuck
+/// holder cannot keep the next jail past its test budget.
 fn lock_clipboard_station() -> Result<ClipboardLock, KernelError> {
     let tid = unsafe { GetCurrentThreadId() };
     {
@@ -6222,7 +6191,7 @@ fn lock_clipboard_station() -> Result<ClipboardLock, KernelError> {
             return Ok(ClipboardLock);
         }
     }
-    let wait_ms = clipboard_lock_wait_ms()?;
+    let wait_ms = CLIPBOARD_LOCK_WAIT;
     let name = wide_os(OsStr::new(r"Local\workpen-clipboard-station"));
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
     if mutex.is_null() {
@@ -6317,11 +6286,14 @@ fn run_child_timeout_returns_while_the_station_lock_is_held() {
         let err = policy.run_child_timeout(cmd, Duration::from_secs(1));
         let _ = done_tx.send((started.elapsed(), err));
     });
-    let result = done_rx.recv_timeout(Duration::from_secs(8));
+    let result = done_rx.recv_timeout(Duration::from_secs(15));
     let _ = release_tx.send(());
     let _ = holder.join();
-    let (elapsed, err) = result.expect("deadline ignored while the station lock was held");
-    assert!(elapsed < Duration::from_secs(5), "elapsed {elapsed:?}");
+    let (elapsed, err) = result.expect("station lock wait was not capped");
+    assert!(
+        elapsed >= Duration::from_secs(6) && elapsed < Duration::from_secs(12),
+        "elapsed {elapsed:?}"
+    );
     let err = err.expect_err("timeout");
     assert!(matches!(err, KernelError::Timeout), "{err}");
 }
