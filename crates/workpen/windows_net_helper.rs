@@ -306,6 +306,7 @@ fn duplicate_namespace(process: *mut core::ffi::c_void, namespace: u64) -> u64 {
     remote as u64
 }
 
+#[cfg(windows)]
 fn install_helper_msys(process: *mut core::ffi::c_void, namespace: u64) -> Result<(), String> {
     let ntdll_name = wide("ntdll.dll");
     let ntdll = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
