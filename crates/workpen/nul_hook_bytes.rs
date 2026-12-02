@@ -50,6 +50,28 @@ pub(crate) fn nul_hook_bytes_for(
     volume: &[(u64, &[u16])],
     syscall: u32,
 ) -> Vec<u8> {
+    nul_hook_assemble(duplicate, nul, volume, syscall, &[])
+}
+
+/// A path that is not `NUL`, a volume, or `\Device\KsecDD` restores the
+/// entry registers and runs `next`. A match still returns the duplicate
+/// and does not run `next`.
+pub(crate) fn nul_hook_then(
+    duplicate: u64,
+    nul: u64,
+    volume: &[(u64, &[u16])],
+    next: &[u8],
+) -> Vec<u8> {
+    nul_hook_assemble(duplicate, nul, volume, 0, next)
+}
+
+fn nul_hook_assemble(
+    duplicate: u64,
+    nul: u64,
+    volume: &[(u64, &[u16])],
+    syscall: u32,
+    next: &[u8],
+) -> Vec<u8> {
     let mut code = Vec::with_capacity(256);
     let mut jumps: Vec<(usize, Jump)> = Vec::new();
     let jz = |code: &mut Vec<u8>, jumps: &mut Vec<(usize, Jump)>| {
@@ -217,14 +239,27 @@ pub(crate) fn nul_hook_bytes_for(
         0x5F, // pop rdi
         0x5E, // pop rsi
         0x5B, // pop rbx
-        0x4C, 0x8B, 0xD1, // mov r10, rcx
-        0xB8,
     ]);
-    code.extend_from_slice(&syscall.to_le_bytes());
-    code.extend_from_slice(&[
-        0x0F, 0x05, // syscall
-        0xC3, // ret
-    ]);
+    if next.is_empty() {
+        code.extend_from_slice(&[
+            0x4C, 0x8B, 0xD1, // mov r10, rcx
+            0xB8,
+        ]);
+        code.extend_from_slice(&syscall.to_le_bytes());
+        code.extend_from_slice(&[
+            0x0F, 0x05, // syscall
+            0xC3, // ret
+        ]);
+    } else {
+        // A rel32 of zero lands on the instruction after this jump.
+        // Pad so `next` starts 8-aligned. Its own data is aligned to
+        // its start, and the cave is page-aligned.
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        while !code.len().is_multiple_of(8) {
+            code.push(0x90);
+        }
+        code.extend_from_slice(next);
+    }
 
     for (at, target) in jumps {
         let dest = match target {
@@ -354,6 +389,31 @@ mod tests {
             code.windows(8)
                 .any(|window| window == NUL_SUFFIX.to_le_bytes()),
             "NUL suffix immediate missing"
+        );
+    }
+
+    #[test]
+    fn nul_hook_then_runs_the_follower_for_other_paths() {
+        let marker = b"PIPEBODY!";
+        let code = nul_hook_then(0x1111, 0x2222, &[], marker);
+        let at = code
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .expect("follower missing");
+        assert_eq!(at % 8, 0, "follower is not 8-aligned: {at}");
+        let mut cursor = at;
+        while cursor > 0 && code[cursor - 1] == 0x90 {
+            cursor -= 1;
+        }
+        assert_eq!(&code[cursor - 5..cursor], &[0xE9, 0, 0, 0, 0]);
+        assert!(
+            code.windows(8)
+                .any(|window| window == NUL_SUFFIX.to_le_bytes()),
+            "NUL suffix immediate missing"
+        );
+        assert!(
+            code.windows(8).any(|window| window == 0x2222u64.to_le_bytes()),
+            "NUL handle missing"
         );
     }
 }

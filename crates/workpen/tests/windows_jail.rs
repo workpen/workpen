@@ -1369,30 +1369,20 @@ fn pwsh_exe() -> Option<PathBuf> {
 }
 
 #[test]
-#[ignore = "Git usr\\bin\\ls.exe still exits 0xC0000142 (#386)"]
 fn windows_jail_runs_git_usr_bin_ls_when_present() {
     with_jail_lock(|| {
         let Some(ls) = git_ls() else {
             eprintln!("skip: Git usr\\bin\\ls.exe is not installed");
             return;
         };
-        let ws = TempDir::new().expect("workspace");
+        let ws = DriveRootRepo::new();
         fs::write(ws.path().join("inside.txt"), b"x\n").expect("inside");
-        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
-            .expect("reexec")
-            .with_network(false);
-        let mut list = Command::new(&ls);
-        list.arg("inside.txt").current_dir(ws.path());
-        let (applied, output) = reexec.spawn_reexec_output(list).expect("spawn_reexec ls");
-        assert_ok(&format!("reexec {applied:?}"), &output);
-        assert!(
-            output_text(&output).contains("inside.txt"),
-            "{}",
-            output_text(&output)
-        );
         for (label, policy) in jail_modes(ws.path()) {
             let mut list = Command::new(&ls);
-            list.arg("inside.txt").current_dir(ws.path());
+            list.arg("inside.txt")
+                .current_dir(ws.path())
+                .env("HOME", ws.path())
+                .env("USERPROFILE", ws.path());
             let (applied, output) = policy
                 .run_child_output(list)
                 .unwrap_or_else(|err| panic!("{label}: {err}"));
@@ -1403,6 +1393,21 @@ fn windows_jail_runs_git_usr_bin_ls_when_present() {
                 output_text(&output)
             );
         }
+        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        let mut list = Command::new(&ls);
+        list.arg("inside.txt")
+            .current_dir(ws.path())
+            .env("HOME", ws.path())
+            .env("USERPROFILE", ws.path());
+        let (applied, output) = reexec.spawn_reexec_output(list).expect("spawn_reexec ls");
+        assert_ok(&format!("reexec {applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("inside.txt"),
+            "{}",
+            output_text(&output)
+        );
     });
 }
 
