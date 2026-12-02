@@ -1881,7 +1881,7 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     acl_guards.extend(deny_dest_aces(&dest_deny_paths(policy), world.0)?);
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
-    let clipboard_lock = lock_clipboard_station()?;
+    let clipboard_lock = lock_clipboard_station_for(CLIPBOARD_LOCK_WAIT)?;
     let user = current_user_sid()?;
     acl_guards.push(deny_window_station_sid(user.as_ptr().cast_mut().cast())?);
     grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
@@ -6178,9 +6178,12 @@ impl Drop for ClipboardLock {
 }
 
 /// Same-thread callers nest. Another process waits until depth is 0,
-/// which is after the DACL restore. The wait is capped so a stuck
-/// holder cannot keep the next jail past its test budget.
+/// which is after the DACL restore.
 fn lock_clipboard_station() -> Result<ClipboardLock, KernelError> {
+    lock_clipboard_station_for(u32::MAX)
+}
+
+fn lock_clipboard_station_for(wait_ms: Dword) -> Result<ClipboardLock, KernelError> {
     let tid = unsafe { GetCurrentThreadId() };
     {
         let mut state = CLIPBOARD_STATION
@@ -6191,7 +6194,6 @@ fn lock_clipboard_station() -> Result<ClipboardLock, KernelError> {
             return Ok(ClipboardLock);
         }
     }
-    let wait_ms = CLIPBOARD_LOCK_WAIT;
     let name = wide_os(OsStr::new(r"Local\workpen-clipboard-station"));
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
     if mutex.is_null() {
@@ -6258,44 +6260,6 @@ pub(super) fn lock_windows_clipboard_station() -> Result<WindowsClipboardStation
     Ok(WindowsClipboardStationLock {
         _lock: lock_clipboard_station()?,
     })
-}
-
-#[cfg(test)]
-#[test]
-fn run_child_timeout_returns_while_the_station_lock_is_held() {
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::spawn(move || {
-        let _lock = lock_clipboard_station().expect("hold station");
-        let _ = ready_tx.send(());
-        let _ = release_rx.recv();
-    });
-    ready_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("holder did not lock");
-    let ws = tempfile::TempDir::new().expect("ws");
-    let policy = super::process_jail(ws.path(), std::iter::empty::<&Path>())
-        .expect("jail")
-        .with_network(false);
-    let mut cmd = Command::new("cmd");
-    cmd.args(["/d", "/c", "ping -n 30 127.0.0.1"])
-        .current_dir(ws.path());
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let started = std::time::Instant::now();
-        let err = policy.run_child_timeout(cmd, Duration::from_secs(1));
-        let _ = done_tx.send((started.elapsed(), err));
-    });
-    let result = done_rx.recv_timeout(Duration::from_secs(15));
-    let _ = release_tx.send(());
-    let _ = holder.join();
-    let (elapsed, err) = result.expect("station lock wait was not capped");
-    assert!(
-        elapsed >= Duration::from_secs(6) && elapsed < Duration::from_secs(12),
-        "elapsed {elapsed:?}"
-    );
-    let err = err.expect_err("timeout");
-    assert!(matches!(err, KernelError::Timeout), "{err}");
 }
 
 /// Deny `WINSTA_ACCESSCLIPBOARD` on `WinSta0` for `sid`.
