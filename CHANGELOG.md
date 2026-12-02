@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.4](https://github.com/workpen/workpen/compare/v0.11.3...v0.11.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* **windows:** deny clipboard access when the session has no desktop ([#401](https://github.com/workpen/workpen/issues/401)) ([2f3e87c](https://github.com/workpen/workpen/commit/2f3e87ce08b4789ad772a488ea0c2c20c5429e22))
+* **windows:** journal jail ACL edits so a kill can be repaired ([#400](https://github.com/workpen/workpen/issues/400)) ([c97576a](https://github.com/workpen/workpen/commit/c97576a3f64e12e0b79d82cf570401fd71a058a4))
+* **windows:** refuse Windows PowerShell before the process starts ([#395](https://github.com/workpen/workpen/issues/395)) ([400d46b](https://github.com/workpen/workpen/commit/400d46ba18fb60b16ea4704a444bcb355451f22b))
+
 ## [0.11.3](https://github.com/workpen/workpen/compare/v0.11.2...v0.11.3) (2026-12-01)
 
 
