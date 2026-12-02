@@ -949,7 +949,45 @@ fn apply_journal_record(record: &acl_journal::Record) -> Result<(), KernelError>
 }
 
 pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
+    // Nextest runs the journal tests in other processes. Repair
+    // replays every dead pid. A repair between the two writes
+    // applies the earlier descriptor and deletes it, and the
+    // later descriptor is what remains.
+    #[cfg(test)]
+    let _lock = hold_acl_journal_test_lock()?;
     acl_journal::replay(false, apply_journal_record)
+}
+
+#[cfg(test)]
+struct AclJournalTestLock {
+    mutex: Handle,
+}
+
+#[cfg(test)]
+fn hold_acl_journal_test_lock() -> Result<AclJournalTestLock, KernelError> {
+    let name = wide_os(OsStr::new(r"Local\workpen-acl-journal-test"));
+    let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
+    if mutex.is_null() {
+        return Err(last_error("CreateMutexW acl journal test"));
+    }
+    let wait = unsafe { WaitForSingleObject(mutex, u32::MAX) };
+    if wait != 0 && wait != 0x80 {
+        unsafe { CloseHandle(mutex) };
+        return Err(KernelError::Apply(format!(
+            "acl journal test lock failed ({wait})"
+        )));
+    }
+    Ok(AclJournalTestLock { mutex })
+}
+
+#[cfg(test)]
+impl Drop for AclJournalTestLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.mutex);
+            CloseHandle(self.mutex);
+        }
+    }
 }
 
 pub(super) fn acl_journal_directory() -> Result<PathBuf, KernelError> {
@@ -1430,6 +1468,7 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
     assert_ne!(original_acl, mid_acl);
     let (dead, _cmd) = dead_cmd_pid();
     let wide = wide_path(dir.path());
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
     acl_journal::write(dead, 1, &wide, SE_FILE_OBJECT, &original).expect("order 1");
     acl_journal::write(dead, 2, &wide, SE_FILE_OBJECT, &mid).expect("order 2");
     repair_abandoned_acl_journals().expect("repair dead");
