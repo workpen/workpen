@@ -2040,7 +2040,7 @@ fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelErro
     grant_traverse_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     grant_create_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     for path in read_grant_paths(policy) {
-        grant_package_read(&path, package_sid, &mut prepared.acl_guards)?;
+        grant_package_read(policy, &path, package_sid, &mut prepared.acl_guards)?;
     }
     prepared
         .acl_guards
@@ -4757,7 +4757,7 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
     grant_traverse_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     grant_create_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     for path in read_grant_paths(policy) {
-        grant_package_read(&path, package_sid, &mut prepared.acl_guards)
+        grant_package_read(policy, &path, package_sid, &mut prepared.acl_guards)
             .map_err(|err| annotate_path(&path, err))?;
     }
     // Package SID, not Everyone.
@@ -4805,6 +4805,7 @@ fn read_grant_paths(policy: &super::KernelPolicy) -> Vec<PathBuf> {
 }
 
 fn grant_package_read(
+    policy: &super::KernelPolicy,
     path: &Path,
     sid: Handle,
     guards: &mut Vec<AclRestore>,
@@ -4814,8 +4815,24 @@ fn grant_package_read(
     if is_system_root_grant(path) {
         return Ok(());
     }
-    let result = if path.is_dir() {
+    // The workspace is the first grant. read-only turns it into a read
+    // grant, and files already in it must stay readable. A directory the
+    // host passes later is not walked.
+    let anchor = policy
+        .grants()
+        .first()
+        .is_some_and(|grant| grant.path.as_path() == path);
+    let result = if path.is_dir() && !anchor {
         set_directory_read_aces(path, sid)
+    } else if path.is_dir() {
+        set_grant_aces(
+            path,
+            sid,
+            &[
+                (FILE_READ_EXECUTE, NO_INHERITANCE),
+                (FILE_READ_EXECUTE, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
+            ],
+        )
     } else {
         set_grant_aces(path, sid, &[(FILE_READ_EXECUTE, NO_INHERITANCE)])
     };

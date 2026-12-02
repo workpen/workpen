@@ -78,8 +78,13 @@ fn windows_parent() -> Result<(), String> {
     if !text.contains("hi") {
         return Err(format!("workspace run_child did not echo hi: {text:?}"));
     }
-    if reexec_profile_creates() != before {
-        return Err("run_child created the re-exec profile".into());
+    // Network-open run_child shares the re-exec container, so this
+    // call may create that profile. It must not create a second one.
+    let after_open = reexec_profile_creates();
+    if after_open > before.saturating_add(1) {
+        return Err(format!(
+            "network-open run_child created more than one re-exec profile ({before} then {after_open})"
+        ));
     }
     stage("missing workspace");
 
@@ -96,7 +101,7 @@ fn windows_parent() -> Result<(), String> {
     if marker.exists() {
         return Err("missing workspace child wrote a marker".into());
     }
-    if reexec_profile_creates() != before {
+    if reexec_profile_creates() != after_open {
         return Err("failed re-exec still created a profile".into());
     }
 
