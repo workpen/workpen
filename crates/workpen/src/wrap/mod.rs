@@ -102,8 +102,9 @@ pub fn lock_windows_clipboard_station() -> Result<WindowsClipboardStationLock, K
 /// Drop the process-wide Windows AppContainer cache.
 ///
 /// Dynamic WFP filters die with the session handle. The profile is
-/// deleted here. Other platforms do nothing. `run_child` for a
-/// workspace jail does not create this cache.
+/// deleted here. Other platforms do nothing. This drops the
+/// network-blocked cache only. The network-open re-exec profile lives
+/// until the process exits.
 pub fn shutdown_process_jail() {
     #[cfg(windows)]
     windows::shutdown_jail_cache();
@@ -1155,9 +1156,10 @@ impl Drop for RemoveProbeDir {
 
 /// How many times this process created the Windows re-exec AppContainer.
 ///
-/// A second [`KernelPolicy::spawn_reexec`] in the same process does not
-/// increment this. Other platforms stay at zero. `run_child` does not
-/// increment it.
+/// A second [`KernelPolicy::spawn_reexec`] or network-open
+/// [`KernelPolicy::run_child`] in the same process does not increment
+/// this again. Other platforms stay at zero. A network-blocked
+/// `run_child` uses the blocked-profile counter instead.
 #[must_use]
 pub fn reexec_profile_creates() -> u64 {
     #[cfg(windows)]
@@ -2106,10 +2108,10 @@ impl KernelPolicy {
     /// loopback exemption, so a connect to a public address fails.
     /// `with_network(false)` keeps outbound network open: the container
     /// has the internet client capability and this function does not
-    /// add a WFP BLOCK. [`Self::run_child`] is unchanged: `workspace`
-    /// stays on the write-restricted token when network is left open,
-    /// and `network_blocked` still builds a per-command container with
-    /// no network capability.
+    /// add a WFP BLOCK. [`Self::run_child`] with the network left open
+    /// uses this same container, so a read outside the granted roots
+    /// fails. `network_blocked` still uses the blocked container, which
+    /// has no network capability.
     ///
     /// When `.ssh`, `.aws`, `.gnupg`, `.azure`, `.config\gh`, `.docker`,
     /// or `.kube` exist under the user profile, they get a package-SID

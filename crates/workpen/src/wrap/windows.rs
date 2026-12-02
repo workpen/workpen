@@ -1960,6 +1960,11 @@ fn spawn_write_restricted_io(
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
     let mut prepared = if policy.network_blocked() {
         prepare_network_blocked(policy)?
+    } else if let Ok(program) = resolve_program(cmd.get_program()) {
+        // Network-open `run_child` uses the same read-limited container
+        // as `spawn_reexec`. The write-restricted token still allows a
+        // read of any file the user can open.
+        prepare_reexec(policy, &program)?
     } else {
         prepare_write_restricted(policy)?
     };

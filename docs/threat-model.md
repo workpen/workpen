@@ -83,8 +83,12 @@ The parent is trusted. The child is not.
 - Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still on.
   Network-blocked commands in one process share one AppContainer and
   one dynamic WFP session. `workspace` (`with_network(false)`) does
-  not create either. `shutdown_process_jail` deletes that blocked
-  profile. Dynamic filters die with the session.
+  not create that blocked profile or a WFP session. It reuses the
+  network-open container, which limits reads to the granted roots
+  and still allows a connect to a public address.
+  `shutdown_process_jail` deletes the blocked profile. The open
+  profile lives until the process exits. Dynamic filters die with
+  the session.
 - `DISABLE_MAX_PRIVILEGE` removed `SeChangeNotifyPrivilege`. That
   flag keeps traverse checking and drops `SeDebugPrivilege`,
   `SeBackupPrivilege`, `SeRestorePrivilege`, `SeTakeOwnershipPrivilege`,
@@ -155,7 +159,8 @@ The parent is trusted. The child is not.
   `spawn_reexec_timeout` stops the child and returns
   `KernelError::Timeout`. `spawn_reexec_timeout_output` stops the
   child, keeps the stdout and stderr already written, and reports
-  the deadline with its flag. `run_child` is unchanged.
+  the deadline with its flag. Network-open `run_child` uses that
+  same container.
 - Renaming the dest-deny parent is in scope. Parent-rename is out of
   scope. Leaf `mv .env leaked` is a macOS last-match contract.
 - Windows `Stdio::piped` on `run_child` does not capture stdout.

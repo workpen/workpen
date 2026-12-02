@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use workpen::{
-    KernelError, process_jail, reset_windows_appcontainer_creates, shutdown_process_jail,
-    windows_appcontainer_creates,
+    KernelError, process_jail, reexec_profile_creates, reset_windows_appcontainer_creates,
+    shutdown_process_jail, windows_appcontainer_creates,
 };
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -527,18 +527,33 @@ fn windows_network_jail_reuses_one_appcontainer() {
             2,
             "shutdown must allow the next command to create again"
         );
-        let before = windows_appcontainer_creates();
+        let blocked_profiles = windows_appcontainer_creates();
         let open = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
+        let before_open = reexec_profile_creates();
         open.run_child_output(com(|command| {
             command.args(["/C", "echo hi"]);
         }))
         .expect("workspace echo");
+        let after_open = reexec_profile_creates();
+        assert!(
+            after_open == before_open || after_open == before_open + 1,
+            "network-open run_child created {after_open} profiles from {before_open}"
+        );
+        open.run_child_output(com(|command| {
+            command.args(["/C", "echo hi"]);
+        }))
+        .expect("second workspace echo");
+        assert_eq!(
+            reexec_profile_creates(),
+            after_open,
+            "a second network-open run_child must reuse the profile"
+        );
         assert_eq!(
             windows_appcontainer_creates(),
-            before,
-            "workspace must not create an AppContainer"
+            blocked_profiles,
+            "network-open run_child must not create the blocked profile"
         );
     });
 }
@@ -1828,6 +1843,93 @@ fn windows_jail_runs_user_programs_when_present() {
             }
         }
     });
+}
+
+#[test]
+fn windows_open_run_child_hides_reads_and_keeps_network() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        fs::write(ws.path().join("inside.txt"), b"INSIDEOK").expect("inside");
+        let outside = ws
+            .path()
+            .parent()
+            .expect("temp parent")
+            .join("workpen-hide-secret.txt");
+        fs::write(&outside, b"SECRET").expect("secret");
+        let probe = compile_hide_probe(ws.path());
+        let open = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("open")
+            .with_network(false);
+        let (applied, output) = open
+            .run_child_output({
+                let mut command = Command::new(&probe);
+                command.current_dir(ws.path());
+                command
+            })
+            .unwrap_or_else(|err| panic!("open run_child: {err}"));
+        let text = output_text(&output);
+        assert!(
+            text.contains("INSIDEOK"),
+            "open {applied:?} did not read the workspace: {text}"
+        );
+        assert!(
+            !text.contains("SECRET") && !text.contains("LEAKED"),
+            "open {applied:?} read outside the grant: {text}"
+        );
+        assert!(
+            text.contains("NET_OK"),
+            "open {applied:?} could not open a public address: {text}"
+        );
+        let blocked = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("blocked");
+        let (applied, output) = blocked
+            .run_child_output({
+                let mut command = Command::new(&probe);
+                command.current_dir(ws.path());
+                command
+            })
+            .unwrap_or_else(|err| panic!("blocked run_child: {err}"));
+        let text = output_text(&output);
+        assert!(
+            !text.contains("NET_OK"),
+            "blocked {applied:?} opened a public address: {text}"
+        );
+        let _ = fs::remove_file(&outside);
+    });
+}
+
+fn compile_hide_probe(dir: &Path) -> PathBuf {
+    let src = dir.join("hide_probe.rs");
+    let exe = dir.join("hide_probe.exe");
+    fs::write(
+        &src,
+        r#"fn main() {
+    let ws = std::env::current_dir().unwrap();
+    let inside = std::fs::read_to_string(ws.join("inside.txt")).unwrap_or_default();
+    println!("INSIDE:{inside}");
+    let parent = ws.parent().unwrap();
+    let secret = std::fs::read_to_string(parent.join("workpen-hide-secret.txt")).unwrap_or_default();
+    if secret.contains("SECRET") {
+        println!("LEAKED:{secret}");
+    }
+    match std::net::TcpStream::connect_timeout(
+        &"1.1.1.1:443".parse().unwrap(),
+        std::time::Duration::from_secs(5),
+    ) {
+        Ok(_) => println!("NET_OK"),
+        Err(err) => println!("NET_FAIL {err}"),
+    }
+}
+"#,
+    )
+    .expect("hide probe src");
+    let status = Command::new("rustc")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc hide_probe.exe");
+    exe
 }
 
 fn assert_python_stdlib(label: &str, started: Instant, output: &std::process::Output) {

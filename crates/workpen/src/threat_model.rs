@@ -94,9 +94,12 @@
 //!   the net deny. Do not revert that skip. Network-blocked commands
 //!   in one process share one AppContainer and one dynamic WFP
 //!   session. `workspace` (`with_network(false)`) does not create
-//!   either. [`shutdown_process_jail`](crate::shutdown_process_jail)
-//!   deletes that blocked profile. Dynamic filters die with the
-//!   session.
+//!   that blocked profile or a WFP session. It reuses the
+//!   network-open container, which limits reads to the granted roots
+//!   and still allows a connect to a public address.
+//!   [`shutdown_process_jail`](crate::shutdown_process_jail) deletes
+//!   the blocked profile. The open profile lives until the process
+//!   exits. Dynamic filters die with the session.
 //! * `DISABLE_MAX_PRIVILEGE` removed `SeChangeNotifyPrivilege`.
 //!   That flag keeps traverse checking and drops `SeDebugPrivilege`,
 //!   `SeBackupPrivilege`, `SeRestorePrivilege`,
@@ -170,8 +173,8 @@
 //!   [`crate::KernelError::Timeout`].
 //!   [`crate::KernelPolicy::spawn_reexec_timeout_output`] keeps the
 //!   stdout and stderr already written and reports the deadline with
-//!   its flag.
-//!   [`crate::KernelPolicy::run_child`] is unchanged.
+//!   its flag. Network-open [`crate::KernelPolicy::run_child`] uses
+//!   that same container.
 //! * Renaming the dest-deny parent is in scope. Parent-rename of a
 //!   dest-deny ancestor (`mv workspace out`) is out of scope. Leaf
 //!   `mv .env leaked` is a Seatbelt last-match contract on macOS.
