@@ -6,7 +6,7 @@ use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -48,6 +48,7 @@ const GRANT_ACCESS: u32 = 1;
 const DENY_ACCESS: u32 = 3;
 const NO_INHERITANCE: Dword = 0;
 const TRUSTEE_IS_SID: u32 = 0;
+const TRUSTEE_IS_USER: u32 = 1;
 const TRUSTEE_IS_WELL_KNOWN_GROUP: u32 = 5;
 const NO_MULTIPLE_TRUSTEE: u32 = 0;
 const SUB_CONTAINERS_AND_OBJECTS_INHERIT: Dword = 0x3;
@@ -299,6 +300,9 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
     fn ResumeThread(h_thread: Handle) -> Dword;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
+    fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: Bool, name: *const u16)
+    -> Handle;
+    fn ReleaseMutex(mutex: Handle) -> Bool;
     fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
     fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
     fn GetStdHandle(n_std_handle: Dword) -> Handle;
@@ -396,6 +400,16 @@ unsafe extern "system" {
 }
 
 const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
+const SE_WINDOW_OBJECT: u32 = 7;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore reopens the window station.
+const WINDOW_STATION_RESTORE: u32 = 0x4E50_4657;
+const WINSTA_ACCESSCLIPBOARD: Dword = 0x0004;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenWindowStationW(name: *const u16, inherit: i32, access: Dword) -> Handle;
+    fn CloseWindowStation(station: Handle) -> Bool;
+}
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
@@ -728,11 +742,32 @@ impl Drop for AclRestore {
         if let Err(err) = self.restore() {
             eprintln!("workpen: {err}");
         }
+        release_clipboard_station_if_last(self.object_type);
     }
 }
 
 fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), KernelError> {
-    let err = if object_type == NPFS_RESTORE {
+    let err = if object_type == WINDOW_STATION_RESTORE {
+        let name = String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
+        let wide = wide_os(OsStr::new(&name));
+        let station = unsafe { OpenWindowStationW(wide.as_ptr(), 0, READ_CONTROL | WRITE_DAC) };
+        if station.is_null() {
+            return Err(last_error("OpenWindowStationW"));
+        }
+        let err = unsafe {
+            SetSecurityInfo(
+                station,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        unsafe { CloseWindowStation(station) };
+        err
+    } else if object_type == NPFS_RESTORE {
         let Ok(file) = open_nt_file(r"\Device\NamedPipe", 0x0006_0000, FILE_DIRECTORY_FILE) else {
             return Err(KernelError::Apply(
                 "restore could not reopen the named pipe device".into(),
@@ -1390,6 +1425,103 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
 }
 
 #[cfg(test)]
+fn window_station_dacl_bytes() -> Vec<u8> {
+    let wide = wide_os(OsStr::new("WinSta0"));
+    let station = unsafe { OpenWindowStationW(wide.as_ptr(), 0, READ_CONTROL | WRITE_DAC) };
+    assert!(!station.is_null(), "OpenWindowStationW {}", unsafe {
+        GetLastError()
+    });
+    let mut dacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetSecurityInfo(
+            station,
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    unsafe { CloseWindowStation(station) };
+    assert_eq!(got, 0, "GetSecurityInfo window {got}");
+    let _sd = LocalMem(sd);
+    assert!(!dacl.is_null(), "window station has no DACL");
+    let acl = dacl.cast::<u8>();
+    let size = usize::from(unsafe { u16::from_le_bytes([*acl.add(2), *acl.add(3)]) });
+    let mut bytes = vec![0u8; size];
+    unsafe { ptr::copy_nonoverlapping(acl, bytes.as_mut_ptr(), size) };
+    bytes
+}
+
+#[cfg(test)]
+fn spawn_clipboard_probe() -> i32 {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let out = dir.path().join("opened.txt");
+    let exe = std::env::current_exe().expect("test exe");
+    let status = Command::new(exe)
+        .env("WORKPEN_CLIP_OUT", &out)
+        .args([
+            "user_clipboard_probe_helper",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("clipboard probe");
+    assert!(status.success(), "clipboard probe {status}");
+    let text = std::fs::read_to_string(&out).unwrap_or_default();
+    text.trim().parse().unwrap_or(-1)
+}
+
+#[cfg(test)]
+#[test]
+fn user_cannot_open_clipboard_without_a_job() {
+    let before = window_station_dacl_bytes();
+    let guard = deny_window_station_clipboard().expect("clipboard deny");
+    let during = window_station_dacl_bytes();
+    assert_ne!(before, during, "window station DACL did not change");
+    assert_eq!(
+        spawn_clipboard_probe(),
+        0,
+        "new process opened the clipboard with no job"
+    );
+    drop(guard);
+    assert_eq!(
+        window_station_dacl_bytes(),
+        before,
+        "window station DACL was not restored"
+    );
+    assert_eq!(
+        spawn_clipboard_probe(),
+        1,
+        "clipboard stayed closed after restore"
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "spawned by user_cannot_open_clipboard_without_a_job"]
+fn user_clipboard_probe_helper() {
+    let Ok(path) = std::env::var("WORKPEN_CLIP_OUT") else {
+        return;
+    };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: Handle) -> Bool;
+        fn CloseClipboard() -> Bool;
+    }
+    let opened = unsafe { OpenClipboard(ptr::null_mut()) };
+    if opened != 0 {
+        unsafe { CloseClipboard() };
+    }
+    std::fs::write(path, if opened == 0 { "0" } else { "1" }).expect("probe report");
+}
+
+#[cfg(test)]
 #[test]
 fn acl_journal_is_outside_the_workspace_grant() {
     let ws = tempfile::TempDir::new().expect("workspace");
@@ -1675,6 +1807,7 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     acl_guards.extend(deny_dest_aces(&dest_deny_paths(policy), world.0)?);
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
+    acl_guards.push(deny_window_station_clipboard()?);
     grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
     let token = create_write_restricted_token(sid.0).map_err(prefix_apply("token setup"))?;
     let job = create_kill_job().map_err(prefix_apply("job setup"))?;
@@ -1727,6 +1860,9 @@ fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelErro
     )?);
     let jail_temp = prepared.jail_temp.clone();
     grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
+    prepared
+        .acl_guards
+        .push(deny_window_station_sid(package_sid)?);
     prepared.package = package_sid;
     prepared.wfp_skipped = wfp_skipped;
     prepared.token = wrap_appcontainer_token(prepared.token, package_sid)?;
@@ -3460,6 +3596,9 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
         .map_err(|err| annotate_path(program, err))?;
     let jail_temp = prepared.jail_temp.clone();
     grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
+    prepared
+        .acl_guards
+        .push(deny_window_station_sid(package_sid)?);
     prepared.package = package_sid;
     let attrs = [windows_net::SidAndAttributes {
         sid: cap_sid,
@@ -4928,6 +5067,167 @@ fn deny_process_write_dac(process: Handle) -> Result<(), KernelError> {
         return Err(win32_error("SetSecurityInfo process", set));
     }
     Ok(())
+}
+
+/// Held until the last window-station guard in this process drops.
+static CLIPBOARD_STATION_MUTEX: Mutex<usize> = Mutex::new(0);
+static CLIPBOARD_STATION_GUARDS: AtomicU32 = AtomicU32::new(0);
+
+fn lock_clipboard_station() -> Result<Handle, KernelError> {
+    let name = wide_os(OsStr::new(r"Local\workpen-clipboard-station"));
+    let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
+    if mutex.is_null() {
+        return Err(last_error("CreateMutexW clipboard"));
+    }
+    // `WAIT_OBJECT_0` is 0. `WAIT_ABANDONED` is 0x80, which means the
+    // previous owner was killed and this caller now owns the mutex.
+    let wait = unsafe { WaitForSingleObject(mutex, u32::MAX) };
+    if wait != 0 && wait != 0x80 {
+        unsafe { CloseHandle(mutex) };
+        return Err(KernelError::Apply(format!(
+            "clipboard station lock failed ({wait})"
+        )));
+    }
+    Ok(mutex)
+}
+
+fn release_clipboard_station_if_last(object_type: u32) {
+    if object_type != WINDOW_STATION_RESTORE {
+        return;
+    }
+    let Ok(previous) =
+        CLIPBOARD_STATION_GUARDS.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
+            count.checked_sub(1)
+        })
+    else {
+        return;
+    };
+    if previous != 1 {
+        return;
+    }
+    let mut slot = CLIPBOARD_STATION_MUTEX
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mutex = *slot as Handle;
+    *slot = 0;
+    drop(slot);
+    if mutex.is_null() {
+        return;
+    }
+    unsafe {
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+    }
+}
+
+/// Deny `WINSTA_ACCESSCLIPBOARD` on `WinSta0` for this user.
+///
+/// The job clipboard limit is not enforced when the session has no
+/// interactive desktop. The write-restricted child is this user, so
+/// this ACE is what still makes `OpenClipboard` fail. It is restored
+/// when the jail drops. A second jail waits on
+/// `Local\workpen-clipboard-station` so two restores cannot leave the
+/// deny in place. `JOB_OBJECT_UILIMIT_HANDLES` stays off.
+fn deny_window_station_clipboard() -> Result<AclRestore, KernelError> {
+    let user = current_user_sid()?;
+    let mutex = lock_clipboard_station()?;
+    match deny_window_station_sid(user.as_ptr().cast_mut().cast()) {
+        Ok(guard) => {
+            let mut slot = CLIPBOARD_STATION_MUTEX
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if *slot != 0 {
+                let previous = *slot as Handle;
+                unsafe {
+                    ReleaseMutex(previous);
+                    CloseHandle(previous);
+                }
+            }
+            *slot = mutex as usize;
+            Ok(guard)
+        }
+        Err(err) => {
+            unsafe {
+                ReleaseMutex(mutex);
+                CloseHandle(mutex);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn deny_window_station_sid(sid: Handle) -> Result<AclRestore, KernelError> {
+    let wide = wide_os(OsStr::new("WinSta0"));
+    let station = unsafe { OpenWindowStationW(wide.as_ptr(), 0, READ_CONTROL | WRITE_DAC) };
+    if station.is_null() {
+        return Err(last_error("OpenWindowStationW"));
+    }
+    let mut dacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetSecurityInfo(
+            station,
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if got != 0 {
+        unsafe { CloseWindowStation(station) };
+        return Err(win32_error("GetSecurityInfo window", got));
+    }
+    let sd = LocalMem(sd);
+    let mut entry = ExplicitAccessW {
+        grf_access_permissions: WINSTA_ACCESSCLIPBOARD,
+        grf_access_mode: DENY_ACCESS,
+        grf_inheritance: NO_INHERITANCE,
+        trustee: TrusteeW {
+            p_multiple_trustee: ptr::null_mut(),
+            multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+            trustee_form: TRUSTEE_IS_SID,
+            trustee_type: TRUSTEE_IS_USER,
+            ptstr_name: sid,
+        },
+    };
+    let mut new_acl = ptr::null_mut();
+    let set = unsafe { SetEntriesInAclW(1, &mut entry, dacl, &mut new_acl) };
+    if set != 0 {
+        unsafe { CloseWindowStation(station) };
+        return Err(win32_error("SetEntriesInAclW window", set));
+    }
+    let new_acl = LocalMem(new_acl);
+    let journal = journal_saved_dacl(&wide, WINDOW_STATION_RESTORE, sd.0)?;
+    let applied = unsafe {
+        SetSecurityInfo(
+            station,
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_acl.0,
+            ptr::null_mut(),
+        )
+    };
+    unsafe { CloseWindowStation(station) };
+    if applied != 0 {
+        if let Some(path) = &journal {
+            acl_journal::forget(path);
+        }
+        return Err(win32_error("SetSecurityInfo window", applied));
+    }
+    CLIPBOARD_STATION_GUARDS.fetch_add(1, Ordering::AcqRel);
+    Ok(AclRestore {
+        path: wide,
+        object_type: WINDOW_STATION_RESTORE,
+        _sd: sd,
+        dacl,
+        restored: false,
+        journal,
+    })
 }
 
 fn create_kill_job() -> Result<CloseOnDrop, KernelError> {

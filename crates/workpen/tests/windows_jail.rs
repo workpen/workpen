@@ -538,7 +538,6 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
         // console must see con-fail. A parent with a console must keep
         // its title and must not show the marker.
         let have_console = ensure_parent_console();
-        let interactive = have_console;
         let previous = have_console.then(|| console_title()).flatten();
         if have_console {
             set_console_title("workpen-parent");
@@ -584,40 +583,37 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
         if let Some(title) = previous {
             set_console_title(&title);
         }
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
-            .expect("jail")
-            .with_network(false);
-        assert!(
-            set_clipboard_sentinel("workpen-sentinel"),
-            "clipboard is not available; a skip would not prove the deny"
-        );
-        let (_applied, output) = policy
-            .run_child_output({
-                let mut command = Command::new(&probe);
-                command.current_dir(ws.path()).arg("clip");
-                command
-            })
-            .expect("clip probe");
-        assert!(output.status.success(), "{}", output_text(&output));
-        let report = fs::read_to_string(ws.path().join("clip.txt")).unwrap_or_default();
-        if interactive {
+        for blocked in [false, true] {
+            let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+                .expect("jail")
+                .with_network(blocked);
+            assert!(
+                set_clipboard_sentinel("workpen-sentinel"),
+                "blocked={blocked} clipboard is not available; a skip would not prove the deny"
+            );
+            let (_applied, output) = policy
+                .run_child_output({
+                    let mut command = Command::new(&probe);
+                    command.current_dir(ws.path()).arg("clip");
+                    command
+                })
+                .unwrap_or_else(|err| panic!("blocked={blocked} clip probe: {err}"));
+            assert!(
+                output.status.success(),
+                "blocked={blocked} {}",
+                output_text(&output)
+            );
+            let report = fs::read_to_string(ws.path().join("clip.txt")).unwrap_or_default();
             assert!(
                 report.contains("clip-fail"),
-                "child clipboard open must fail, report={report}"
+                "blocked={blocked} child clipboard open must fail, report={report}"
             );
-        } else {
-            // No window station: the job UI limit is not enforced, and
-            // OpenClipboard can succeed. The sentinel must still survive.
-            assert!(
-                report.contains("clip-fail") || report.contains("clip-ok"),
-                "clipboard probe wrote no report, report={report}"
+            assert_eq!(
+                read_clipboard_text().as_deref(),
+                Some("workpen-sentinel"),
+                "blocked={blocked} parent clipboard must be unchanged"
             );
         }
-        assert_eq!(
-            read_clipboard_text().as_deref(),
-            Some("workpen-sentinel"),
-            "parent clipboard must be unchanged"
-        );
     });
 }
 
