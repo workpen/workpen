@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.6](https://github.com/workpen/workpen/compare/v0.11.5...v0.11.6) (2026-12-02)
+
+
+### Bug Fixes
+
+* **windows:** bound the jail deadline and kill the helper child ([#414](https://github.com/workpen/workpen/issues/414)) ([69d20f2](https://github.com/workpen/workpen/commit/69d20f2c89e9336bc95eaaab40f13d2ce66b52bf))
+* **windows:** honor jail network, temp, clipboard, and MSYS grants ([#413](https://github.com/workpen/workpen/issues/413)) ([2d520e3](https://github.com/workpen/workpen/commit/2d520e3a4bbe553de36cb6cb46c01806215dc936))
+
 ## [0.11.5](https://github.com/workpen/workpen/compare/v0.11.4...v0.11.5) (2026-12-02)
 
 
