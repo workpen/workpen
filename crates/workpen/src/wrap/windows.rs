@@ -6,7 +6,7 @@ use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -303,6 +303,7 @@ unsafe extern "system" {
     fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: Bool, name: *const u16)
     -> Handle;
     fn ReleaseMutex(mutex: Handle) -> Bool;
+    fn GetCurrentThreadId() -> u32;
     fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
     fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
     fn GetStdHandle(n_std_handle: Dword) -> Handle;
@@ -742,7 +743,6 @@ impl Drop for AclRestore {
         if let Err(err) = self.restore() {
             eprintln!("workpen: {err}");
         }
-        release_clipboard_station_if_last(self.object_type);
     }
 }
 
@@ -1483,7 +1483,9 @@ fn spawn_clipboard_probe() -> i32 {
 #[test]
 fn user_cannot_open_clipboard_without_a_job() {
     let before = window_station_dacl_bytes();
-    let guard = deny_window_station_clipboard().expect("clipboard deny");
+    let _lock = lock_clipboard_station().expect("clipboard station");
+    let user = current_user_sid().expect("user");
+    let guard = deny_window_station_sid(user.as_ptr().cast_mut().cast()).expect("clipboard deny");
     let during = window_station_dacl_bytes();
     assert_ne!(before, during, "window station DACL did not change");
     assert_eq!(
@@ -1724,6 +1726,9 @@ struct Prepared {
     wfp_skipped: bool,
     /// Directory the child may create files in. Removed after the child exits.
     jail_temp: PathBuf,
+    /// Drops after `acl_guards`, so the DACL restore finishes before
+    /// another jail can take the window station.
+    _clipboard_lock: ClipboardLock,
 }
 
 struct NetGuards {
@@ -1809,7 +1814,9 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     acl_guards.extend(deny_dest_aces(&dest_deny_paths(policy), world.0)?);
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
-    acl_guards.push(deny_window_station_clipboard()?);
+    let clipboard_lock = lock_clipboard_station()?;
+    let user = current_user_sid()?;
+    acl_guards.push(deny_window_station_sid(user.as_ptr().cast_mut().cast())?);
     grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
     let token = create_write_restricted_token(sid.0).map_err(prefix_apply("token setup"))?;
     let job = create_kill_job().map_err(prefix_apply("job setup"))?;
@@ -1830,6 +1837,7 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
         _net: None,
         wfp_skipped: false,
         jail_temp,
+        _clipboard_lock: clipboard_lock,
     })
 }
 
@@ -5071,18 +5079,46 @@ fn deny_process_write_dac(process: Handle) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Held until the last window-station guard in this process drops.
-static CLIPBOARD_STATION_MUTEX: Mutex<usize> = Mutex::new(0);
-static CLIPBOARD_STATION_GUARDS: AtomicU32 = AtomicU32::new(0);
+struct ClipboardStationState {
+    owner: u32,
+    depth: u32,
+    mutex: usize,
+}
 
-fn lock_clipboard_station() -> Result<Handle, KernelError> {
+static CLIPBOARD_STATION: Mutex<ClipboardStationState> = Mutex::new(ClipboardStationState {
+    owner: 0,
+    depth: 0,
+    mutex: 0,
+});
+
+struct ClipboardLock;
+
+impl Drop for ClipboardLock {
+    fn drop(&mut self) {
+        unlock_clipboard_station();
+    }
+}
+
+/// Same-thread callers nest. Another process waits until depth is 0,
+/// which is after the DACL restore.
+fn lock_clipboard_station() -> Result<ClipboardLock, KernelError> {
+    let tid = unsafe { GetCurrentThreadId() };
+    {
+        let mut state = CLIPBOARD_STATION
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if state.owner == tid && state.depth > 0 {
+            state.depth += 1;
+            return Ok(ClipboardLock);
+        }
+    }
     let name = wide_os(OsStr::new(r"Local\workpen-clipboard-station"));
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
     if mutex.is_null() {
         return Err(last_error("CreateMutexW clipboard"));
     }
-    // `WAIT_OBJECT_0` is 0. `WAIT_ABANDONED` is 0x80, which means the
-    // previous owner was killed and this caller now owns the mutex.
+    // `WAIT_OBJECT_0` is 0. `WAIT_ABANDONED` is 0x80: the previous
+    // owner was killed and this caller now owns the mutex.
     let wait = unsafe { WaitForSingleObject(mutex, u32::MAX) };
     if wait != 0 && wait != 0x80 {
         unsafe { CloseHandle(mutex) };
@@ -5090,29 +5126,37 @@ fn lock_clipboard_station() -> Result<Handle, KernelError> {
             "clipboard station lock failed ({wait})"
         )));
     }
-    Ok(mutex)
-}
-
-fn release_clipboard_station_if_last(object_type: u32) {
-    if object_type != WINDOW_STATION_RESTORE {
-        return;
-    }
-    let Ok(previous) =
-        CLIPBOARD_STATION_GUARDS.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
-            count.checked_sub(1)
-        })
-    else {
-        return;
-    };
-    if previous != 1 {
-        return;
-    }
-    let mut slot = CLIPBOARD_STATION_MUTEX
+    let mut state = CLIPBOARD_STATION
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mutex = *slot as Handle;
-    *slot = 0;
-    drop(slot);
+    if state.mutex != 0 {
+        unsafe {
+            ReleaseMutex(state.mutex as Handle);
+            CloseHandle(state.mutex as Handle);
+        }
+    }
+    state.owner = tid;
+    state.depth = 1;
+    state.mutex = mutex as usize;
+    Ok(ClipboardLock)
+}
+
+fn unlock_clipboard_station() {
+    let tid = unsafe { GetCurrentThreadId() };
+    let mut state = CLIPBOARD_STATION
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if state.owner != tid || state.depth == 0 {
+        return;
+    }
+    state.depth -= 1;
+    if state.depth > 0 {
+        return;
+    }
+    let mutex = state.mutex as Handle;
+    state.mutex = 0;
+    state.owner = 0;
+    drop(state);
     if mutex.is_null() {
         return;
     }
@@ -5122,41 +5166,22 @@ fn release_clipboard_station_if_last(object_type: u32) {
     }
 }
 
-/// Deny `WINSTA_ACCESSCLIPBOARD` on `WinSta0` for this user.
+pub(super) struct WindowsClipboardStationLock {
+    _lock: ClipboardLock,
+}
+
+pub(super) fn lock_windows_clipboard_station() -> Result<WindowsClipboardStationLock, KernelError> {
+    Ok(WindowsClipboardStationLock {
+        _lock: lock_clipboard_station()?,
+    })
+}
+
+/// Deny `WINSTA_ACCESSCLIPBOARD` on `WinSta0` for `sid`.
 ///
 /// The job clipboard limit is not enforced when the session has no
-/// interactive desktop. The write-restricted child is this user, so
-/// this ACE is what still makes `OpenClipboard` fail. It is restored
-/// when the jail drops. A second jail waits on
-/// `Local\workpen-clipboard-station` so two restores cannot leave the
-/// deny in place. `JOB_OBJECT_UILIMIT_HANDLES` stays off.
-fn deny_window_station_clipboard() -> Result<AclRestore, KernelError> {
-    let user = current_user_sid()?;
-    let mutex = lock_clipboard_station()?;
-    match deny_window_station_sid(user.as_ptr().cast_mut().cast()) {
-        Ok(guard) => {
-            let mut slot = CLIPBOARD_STATION_MUTEX
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            if *slot != 0 {
-                let previous = *slot as Handle;
-                unsafe {
-                    ReleaseMutex(previous);
-                    CloseHandle(previous);
-                }
-            }
-            *slot = mutex as usize;
-            Ok(guard)
-        }
-        Err(err) => {
-            unsafe {
-                ReleaseMutex(mutex);
-                CloseHandle(mutex);
-            }
-            Err(err)
-        }
-    }
-}
+/// interactive desktop. Callers hold `lock_clipboard_station` until
+/// after this guard drops, so the restore is not interleaved with
+/// another jail. `JOB_OBJECT_UILIMIT_HANDLES` stays off.
 
 fn deny_window_station_sid(sid: Handle) -> Result<AclRestore, KernelError> {
     let wide = wide_os(OsStr::new("WinSta0"));
@@ -5221,7 +5246,6 @@ fn deny_window_station_sid(sid: Handle) -> Result<AclRestore, KernelError> {
         }
         return Err(win32_error("SetSecurityInfo window", applied));
     }
-    CLIPBOARD_STATION_GUARDS.fetch_add(1, Ordering::AcqRel);
     Ok(AclRestore {
         path: wide,
         object_type: WINDOW_STATION_RESTORE,
