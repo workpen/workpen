@@ -2168,23 +2168,24 @@ impl KernelPolicy {
 
     /// [`Self::spawn_reexec_output`] with a deadline.
     ///
-    /// On the deadline this returns [`KernelError::Timeout`] and drops
-    /// whatever the child had written. Unix returns [`KernelError::Apply`].
+    /// Returns `(applied, output, timed_out)`. When `timed_out` is true,
+    /// `output` still holds the stdout and stderr drained before the
+    /// child was killed. [`KernelError::Timeout`] stays on
+    /// [`Self::spawn_reexec_timeout`]. Unix returns [`KernelError::Apply`]
+    /// and does not start `cmd`.
     pub fn spawn_reexec_timeout_output(
         &self,
         cmd: Command,
         timeout: Duration,
-    ) -> Result<(KernelApply, std::process::Output), KernelError> {
+    ) -> Result<(KernelApply, std::process::Output, bool), KernelError> {
         let (applied, status, output, timed_out) =
             self.spawn_reexec_dispatch(cmd, ReexecIo::Collect, Some(timeout))?;
-        if timed_out {
-            return Err(KernelError::Timeout);
-        }
-        output.map(|output| (applied, output)).ok_or_else(|| {
-            KernelError::Apply(format!(
-                "re-exec child produced no output (status {status})"
-            ))
-        })
+        let output = output.unwrap_or_else(|| std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+        Ok((applied, output, timed_out))
     }
 
     /// [`Self::spawn_reexec`] copying stdout and stderr to this process
@@ -2236,10 +2237,12 @@ impl KernelPolicy {
                 }
                 (ReexecIo::Collect, None) => windows::spawn_reexec_output(self, &mut cmd)
                     .map(|(applied, output)| (applied, output.status, Some(output), false)),
-                (ReexecIo::Collect, Some(limit)) => {
-                    windows::spawn_reexec_timeout_output(self, &mut cmd, limit)
-                        .map(|(applied, output)| (applied, output.status, Some(output), false))
-                }
+                (ReexecIo::Collect, Some(limit)) => windows::spawn_reexec_timeout_output(
+                    self, &mut cmd, limit,
+                )
+                .map(|(applied, output, timed_out)| {
+                    (applied, output.status, Some(output), timed_out)
+                }),
                 (ReexecIo::Forward, limit) => windows::spawn_reexec_forward(self, &mut cmd, limit)
                     .map(|(applied, status, timed_out)| (applied, status, None, timed_out)),
             };

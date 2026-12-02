@@ -149,8 +149,10 @@ The parent is trusted. The child is not.
   the profile, so a TCP connect to `127.0.0.1` works. A connect to a
   public address is not that proof. `ping.exe` returns
   `KernelError::Apply` because ICMP is not available.
-  `spawn_reexec_timeout` and `spawn_reexec_timeout_output` stop the
-  child and return `KernelError::Timeout`. `run_child` is unchanged.
+  `spawn_reexec_timeout` stops the child and returns
+  `KernelError::Timeout`. `spawn_reexec_timeout_output` stops the
+  child, keeps the stdout and stderr already written, and reports
+  the deadline with its flag. `run_child` is unchanged.
 - Renaming the dest-deny parent is in scope. Parent-rename is out of
   scope. Leaf `mv .env leaked` is a macOS last-match contract.
 - Windows `Stdio::piped` on `run_child` does not capture stdout.

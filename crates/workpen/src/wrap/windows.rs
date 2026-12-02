@@ -4629,12 +4629,9 @@ pub(super) fn spawn_reexec_timeout_output(
     policy: &super::KernelPolicy,
     cmd: &mut Command,
     timeout: Duration,
-) -> Result<(KernelApply, std::process::Output), KernelError> {
+) -> Result<(KernelApply, std::process::Output, bool), KernelError> {
     let (applied, status, output, timed_out) =
         spawn_reexec_io(policy, cmd, Some(timeout), StdioCapture::Collect)?;
-    if timed_out {
-        return Err(KernelError::Timeout);
-    }
     Ok((
         applied,
         output.unwrap_or_else(|| std::process::Output {
@@ -4642,6 +4639,7 @@ pub(super) fn spawn_reexec_timeout_output(
             stdout: Vec::new(),
             stderr: Vec::new(),
         }),
+        timed_out,
     ))
 }
 

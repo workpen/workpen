@@ -1372,7 +1372,7 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
             .expect("jail")
             .with_network(false);
         let started = Instant::now();
-        let err = policy
+        let (applied, _output, timed_out) = policy
             .spawn_reexec_timeout_output(
                 com(|command| {
                     command
@@ -1381,17 +1381,14 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
                 }),
                 Duration::from_secs(2),
             )
-            .expect_err("the loop must hit the deadline");
-        assert!(
-            matches!(err, KernelError::Timeout),
-            "expected Timeout, got {err}"
-        );
+            .expect("the loop must hit the deadline");
+        assert!(timed_out, "{applied:?} should report the deadline");
         assert!(
             started.elapsed() < Duration::from_secs(15),
             "timeout took {:?}",
             started.elapsed()
         );
-        let (applied, output) = policy
+        let (applied, output, timed_out) = policy
             .spawn_reexec_timeout_output(
                 com(|command| {
                     command
@@ -1401,11 +1398,44 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
                 Duration::from_secs(10),
             )
             .expect("fast command");
+        assert!(!timed_out, "fast command must finish inside the deadline");
         assert_ok(&format!("{applied:?}"), &output);
         assert!(
             output_text(&output).contains("FAST"),
             "{}",
             output_text(&output)
+        );
+    });
+}
+
+#[test]
+fn windows_jail_reexec_timeout_keeps_stdout() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let started = Instant::now();
+        let (applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(
+                com(|command| {
+                    command
+                        .args(["/d", "/c", "echo MARKER& timeout /t 30 /nobreak >NUL"])
+                        .current_dir(ws.path());
+                }),
+                Duration::from_secs(2),
+            )
+            .expect("deadline must return the bytes");
+        assert!(timed_out, "{applied:?} should report the deadline");
+        assert!(
+            output_text(&output).contains("MARKER"),
+            "{}",
+            output_text(&output)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "timeout took {:?}",
+            started.elapsed()
         );
     });
 }

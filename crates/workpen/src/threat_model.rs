@@ -165,6 +165,9 @@
 //!   [`crate::KernelError::Apply`].
 //!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
 //!   [`crate::KernelError::Timeout`].
+//!   [`crate::KernelPolicy::spawn_reexec_timeout_output`] keeps the
+//!   stdout and stderr already written and reports the deadline with
+//!   its flag.
 //!   [`crate::KernelPolicy::run_child`] is unchanged.
 //! * Renaming the dest-deny parent is in scope. Parent-rename of a
 //!   dest-deny ancestor (`mv workspace out`) is out of scope. Leaf
