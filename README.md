@@ -152,8 +152,8 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   platform temp directory and read that file back. That allow
   is not copied onto files that were already there. An
   AppContainer child cannot read those files. The
-  write-restricted token cannot change a file that does not
-  already allow the restricting SID. `TEMP` from the
+  desktop write-restricted token cannot change a file that does
+  not already allow the restricting SID. `TEMP` from the
   parent is still removed.
   Git `usr\bin` tools need the MSYS shared directory. If that
   global grant fails, the child is not started. `ls.exe` from
@@ -162,7 +162,9 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   parent uses a window-station handle that cannot open the
   clipboard, and the child inherits it, including when the session
   has no interactive desktop. A process that opens the station
-  itself can still open the clipboard. The child still inherits the parent
+  itself can still open the clipboard. The restricting SID is
+  denied clipboard access on that station until the call returns.
+  The child still inherits the parent
   console when the parent has one.
 
 ## Contributing

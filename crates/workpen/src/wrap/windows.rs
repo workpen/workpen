@@ -1906,6 +1906,9 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
     let clipboard_lock = lock_clipboard_station()?;
+    // S-1-5-12, not the user. A headless child opens WinSta0 with this
+    // token. A process that does not carry the restricting SID still can.
+    acl_guards.push(deny_window_station_sid(sid.0)?);
     grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
     grant_platform_temp(sid.0, &mut acl_guards)?;
     let token = create_write_restricted_token(sid.0).map_err(prefix_apply("token setup"))?;

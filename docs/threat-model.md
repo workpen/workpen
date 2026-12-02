@@ -129,7 +129,8 @@ The parent is trusted. The child is not.
   inherits that handle, so the block holds when the session does
   not enforce the job limit. A process that opens `WinSta0` itself
   can still open the clipboard. The user SID is not denied on that
-  station. When the jail uses an AppContainer, that package is still denied clipboard
+  station. The restricting SID is denied clipboard access there
+  until the call returns. When the jail uses an AppContainer, that package is still denied clipboard
   access on `WinSta0` until the jail returns. The child still
   inherits the parent console when the parent has one.
   `JOB_OBJECT_UILIMIT_HANDLES` is not set:
@@ -179,9 +180,9 @@ The parent is trusted. The child is not.
   create a new file in the platform default temp directory and read it
   back. That allow does not include `FILE_DELETE_CHILD`. It is not
   copied onto files that were already there. An AppContainer child
-  cannot read those files. The write-restricted token cannot change
-  a file that does not already allow the restricting SID. If the
-  allow cannot be set, the child is not started and
+  cannot read or change those files. A desktop write-restricted
+  token cannot change a file that does not already allow the
+  restricting SID. If the allow cannot be set, the child is not started and
   the error names that directory.
 - On Windows, `check_dest` and `explain` treat `CON`, `PRN`, `AUX`,
   `NUL`, `COM1` through `COM9`, `LPT1` through `LPT9`, `CONIN$`, and

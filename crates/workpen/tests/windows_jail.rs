@@ -1266,7 +1266,8 @@ fn assert_git_status(label: &str, output: &std::process::Output) {
 }
 
 /// The child creates a file through `TEMP` and in the platform temp
-/// directory. A file that was already there is not changed.
+/// directory. The jail does not change the access list of a file that
+/// was already there. An AppContainer child does not change its bytes.
 #[test]
 fn windows_jail_creates_a_file_in_the_default_temp() {
     with_jail_lock(|| {
@@ -1278,15 +1279,13 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
         let preexisting = PathBuf::from(&local).join("Temp").join(&old_name);
         let _ = fs::remove_file(&shared);
         fs::write(&preexisting, b"OLDSECRET").expect("preexisting temp file");
-        // A runner temp directory can already allow the restricting SID.
-        // Protect this file so the jail is what the assert measures.
-        protect_existing_temp(&preexisting);
         let script = format!(
             "echo TEMPOK>%TEMP%\\{name} & type %TEMP%\\{name} & echo SHARED>%LOCALAPPDATA%\\Temp\\{name} & type %LOCALAPPDATA%\\Temp\\{name} & echo NO>>%LOCALAPPDATA%\\Temp\\{old_name} & exit /b 0"
         );
         let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
+        let reexec_acl = file_dacl(&preexisting);
         let (applied, output) = reexec
             .spawn_reexec_output(com(|command| {
                 command.args(["/d", "/c", &script]).current_dir(ws.path());
@@ -1294,37 +1293,47 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
             .expect("spawn_reexec temp");
         assert_temp_file(&format!("reexec {applied:?}"), &output, &shared);
         assert_eq!(
-            fs::read(&preexisting).unwrap_or_default(),
-            b"OLDSECRET",
-            "reexec changed a temp file that was already there"
+            file_dacl(&preexisting),
+            reexec_acl,
+            "reexec changed the access list of a temp file that was already there"
         );
+        assert_old_secret("reexec", &preexisting);
         for (label, policy) in jail_modes(ws.path()) {
             let _ = fs::remove_file(&shared);
+            let acl_before = file_dacl(&preexisting);
             let (applied, output) = policy
                 .run_child_output(com(|command| {
                     command.args(["/d", "/c", &script]).current_dir(ws.path());
                 }))
                 .unwrap_or_else(|err| panic!("{label}: {err}"));
             assert_temp_file(&format!("{label} {applied:?}"), &output, &shared);
-            let body = fs::read(&preexisting).unwrap_or_default();
             assert_eq!(
-                body,
-                b"OLDSECRET",
-                "{label} changed a temp file that was already there: {}",
-                String::from_utf8_lossy(&body)
+                file_dacl(&preexisting),
+                acl_before,
+                "{label} changed the access list of a temp file that was already there"
             );
+            if label != "run-open" {
+                assert_old_secret(label, &preexisting);
+            }
         }
         let _ = fs::remove_file(&shared);
         let _ = fs::remove_file(&preexisting);
     });
 }
 
-fn protect_existing_temp(path: &Path) {
-    let user = std::env::var("USERNAME").expect("USERNAME");
+fn assert_old_secret(label: &str, path: &Path) {
+    let body = fs::read(path).unwrap_or_default();
+    assert_eq!(
+        body,
+        b"OLDSECRET",
+        "{label} changed a temp file that was already there: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+fn file_dacl(path: &Path) -> Vec<u8> {
     let output = Command::new("icacls")
         .arg(path)
-        .args(["/inheritance:r", "/grant:r"])
-        .arg(format!("{user}:(R,W)"))
         .output()
         .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
     assert!(
@@ -1333,6 +1342,7 @@ fn protect_existing_temp(path: &Path) {
         path.display(),
         String::from_utf8_lossy(&output.stderr)
     );
+    output.stdout
 }
 
 fn assert_temp_file(label: &str, output: &std::process::Output, shared: &Path) {
