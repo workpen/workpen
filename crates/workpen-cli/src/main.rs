@@ -12,6 +12,10 @@ use workpen::{
 };
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Err(err) = workpen::repair_abandoned_acl_journals() {
+        eprintln!("workpen: {err}");
+    }
     match run(std::env::args().skip(1).collect()) {
         Ok(code) => code,
         Err(msg) => {

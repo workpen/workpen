@@ -109,8 +109,13 @@ The parent is trusted. The child is not.
   pipe descriptor includes `S-1-5-12`. A write outside the ReadWrite grant still fails.
 - The workspace jail scanned the user profile. It denies `.ssh`,
   `.aws`, `.gnupg`, `.azure`, `.config\gh`, `.docker`, and `.kube`
-  with the restricted SID and restores those ACLs when the jail drops.
-  Missing names are skipped. It does not walk the profile.
+  with the restricted SID. `Drop` restores those ACLs on a normal
+  return. A killed process leaves a journal under
+  `%LOCALAPPDATA%\workpen\acl-journal`. The next `workpen` process,
+  and any host that calls `repair_abandoned_acl_journals`, puts
+  those descriptors back when the writer pid is dead. The journal
+  is not a scan. Missing names are skipped. It does not walk the
+  profile.
 - A jailed Windows child must not take over the parent console.
   The job blocks clipboard read and write, system parameters, and
   ExitWindows. A session with no window station does not enforce
