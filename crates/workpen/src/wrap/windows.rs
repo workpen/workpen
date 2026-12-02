@@ -6309,26 +6309,34 @@ fn lock_suspended_token(
     }
     let token = CloseOnDrop(raw);
     grant_token_default_dacl(token.0, restricted, package)?;
-    deny_token_adjust_default(token.0, package)
+    deny_token_adjust_default(token.0, restricted, package)
 }
 
-fn deny_token_adjust_default(token: Handle, package: Handle) -> Result<(), KernelError> {
+fn deny_token_adjust_default(
+    token: Handle,
+    restricted: Handle,
+    package: Handle,
+) -> Result<(), KernelError> {
     let user = token_user_sid(token)?;
     let world = WorldSid::new().map_err(|_| KernelError::Apply("world SID".into()))?;
     let mut acl_words = vec![0u32; 64];
     let acl = acl_words.as_mut_ptr().cast::<u8>();
-    // Deny the rights MSYS uses to replace the default DACL, and the
-    // rights that would put TOKEN_ADJUST_DEFAULT back on this token.
-    // An AppContainer checks the package SID as well as the user. The
-    // allow has to name that package or `NtOpenProcessToken` fails in
-    // `DllMain` and the image exits `0xC0000142`.
-    let deny_mask = TOKEN_ADJUST_DEFAULT | 0x0004_0000 | 0x0008_0000;
+    // WRITE_DAC and WRITE_OWNER stay denied. TOKEN_ADJUST_DEFAULT stays
+    // allowed: MSYS calls NtSetInformationToken(TokenDefaultDacl) during
+    // init. Denying that right prints 0xC0000022 and the process still
+    // exits 0. An AppContainer checks the package SID as well as the
+    // user. The allow has to name that package or NtOpenProcessToken
+    // fails in DllMain and the image exits 0xC0000142.
+    let deny_mask = 0x0004_0000 | 0x0008_0000;
     let allow_mask = 0x000F_01FF & !deny_mask;
     let mut ready = unsafe {
         InitializeAcl(acl, (acl_words.len() * 4) as Dword, 2) != 0
             && AddAccessDeniedAce(acl, 2, deny_mask, world.0) != 0
             && AddAccessAllowedAce(acl, 2, allow_mask, user.as_ptr().cast_mut().cast()) != 0
     };
+    if ready && !restricted.is_null() {
+        ready = unsafe { AddAccessAllowedAce(acl, 2, allow_mask, restricted) != 0 };
+    }
     if ready && !package.is_null() {
         ready = unsafe { AddAccessAllowedAce(acl, 2, allow_mask, package) != 0 };
     }

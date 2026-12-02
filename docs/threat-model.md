@@ -103,7 +103,8 @@ The parent is trusted. The child is not.
   and a failed open of the named-pipe device stay skips. The pipe
   hook is the grant that program uses, and taking ownership of
   `Restricted` needs `SeTakeOwnershipPrivilege` (win32 1300).
-  Git `usr\bin\ls.exe` lists the workspace.
+  Git `usr\bin\ls.exe` lists the workspace. Its stderr does not
+  report `NtSetInformationToken (TokenDefaultDacl)`.
   MSYS opens that directory with `OBJ_OPENIF`. The jail grants the
   restricted SID on that directory.
   The key is the MSYS hash of `msys-2.0.dll`, not a fixed id. The same

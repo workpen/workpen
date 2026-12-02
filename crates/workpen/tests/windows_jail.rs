@@ -1718,6 +1718,11 @@ fn windows_jail_runs_git_usr_bin_ls_when_present() {
                 "{label}: {}",
                 output_text(&output)
             );
+            assert!(
+                !output_text(&output).contains("TokenDefaultDacl"),
+                "{label}: {}",
+                output_text(&output)
+            );
         }
         let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
@@ -1731,6 +1736,11 @@ fn windows_jail_runs_git_usr_bin_ls_when_present() {
         assert_ok(&format!("reexec {applied:?}"), &output);
         assert!(
             output_text(&output).contains("inside.txt"),
+            "{}",
+            output_text(&output)
+        );
+        assert!(
+            !output_text(&output).contains("TokenDefaultDacl"),
             "{}",
             output_text(&output)
         );

@@ -159,7 +159,8 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   parent is still removed.
   Git `usr\bin` tools need the MSYS shared directory. If that
   global grant fails, the child is not started. `ls.exe` from
-  that directory lists the workspace.
+  that directory lists the workspace. Its stderr does not report
+  `NtSetInformationToken (TokenDefaultDacl)`.
   The job blocks clipboard use. The user SID is denied clipboard
   access on the window station until the call returns, including
   when the session has no interactive desktop. A new process of
