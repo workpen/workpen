@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.5](https://github.com/workpen/workpen/compare/v0.11.4...v0.11.5) (2026-12-02)
+
+
+### Bug Fixes
+
+* **windows:** open NUL from a process the jailed child starts ([#409](https://github.com/workpen/workpen/issues/409)) ([33aae60](https://github.com/workpen/workpen/commit/33aae609ec12df44e91d9af2d5c36e3863ef2d53))
+* **windows:** run Git usr\bin\ls.exe in the Windows jails ([#410](https://github.com/workpen/workpen/issues/410)) ([a1a8bcd](https://github.com/workpen/workpen/commit/a1a8bcd58fa55531e46235656d848e855945d8ea))
+* **windows:** run workspace cmd and bat files in the jail ([#407](https://github.com/workpen/workpen/issues/407)) ([052b0a1](https://github.com/workpen/workpen/commit/052b0a11a9e7ff20ab1926624750f126bd601d28))
+
 ## [0.11.4](https://github.com/workpen/workpen/compare/v0.11.3...v0.11.4) (2026-12-02)
 
 
