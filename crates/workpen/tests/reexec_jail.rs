@@ -106,7 +106,9 @@ fn windows_parent() -> Result<(), String> {
     let sys = system_dll()?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
     let port = listener.local_addr().map_err(|err| err.to_string())?.port();
-    let policy = jail(rw.path())?;
+    // Network left open. The default policy blocks it, and that re-exec
+    // profile has no loopback exemption.
+    let policy = jail(rw.path())?.with_network(false);
     stage("first probe");
     let first = run_probe(rw.path(), outside.path(), &hidden, &sys, port, &policy)?;
     stage("first probe done");

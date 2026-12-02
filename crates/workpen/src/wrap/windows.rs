@@ -1457,6 +1457,34 @@ fn acl_journal_record_precedes_the_dacl_and_a_live_pid_is_kept() {
 
 #[cfg(test)]
 #[test]
+fn msys_leaf_grant_failure_does_not_start_the_child() {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            fail_msys_leaf_grant(false);
+        }
+    }
+    let _clear = Clear;
+    let dir = tempfile::TempDir::new().expect("dir");
+    let exe = dir.path().join("tool.exe");
+    let comspec = std::env::var("ComSpec").expect("ComSpec");
+    std::fs::copy(comspec, &exe).expect("copy");
+    std::fs::write(dir.path().join("msys-2.0.dll"), b"not-a-dll").expect("dll");
+    fail_msys_leaf_grant(true);
+    let policy = super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+    let err = policy
+        .spawn_reexec(std::process::Command::new(&exe))
+        .expect_err("spawn_reexec must not return a status");
+    assert!(err.to_string().contains("MSYS grant failed"), "{err}");
+    let err = policy
+        .with_network(false)
+        .run_child(std::process::Command::new(exe))
+        .expect_err("run_child must not return a status");
+    assert!(err.to_string().contains("MSYS grant failed"), "{err}");
+}
+
+#[cfg(test)]
+#[test]
 fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
     let dir = tempfile::TempDir::new().expect("temp");
     let original = file_dacl_bytes(dir.path()).expect("original");
@@ -1882,9 +1910,13 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
     let clipboard_lock = lock_clipboard_station_for(CLIPBOARD_LOCK_WAIT)?;
+    // A headless child opens WinSta0 by name. Only a deny for the user
+    // SID makes that open fail. A process that already holds a station
+    // handle is not affected. The restricting SID is not part of that check.
     let user = current_user_sid()?;
     acl_guards.push(deny_window_station_sid(user.as_ptr().cast_mut().cast())?);
     grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
+    grant_platform_temp(sid.0, &mut acl_guards)?;
     let token = create_write_restricted_token(sid.0).map_err(prefix_apply("token setup"))?;
     let job = create_kill_job().map_err(prefix_apply("job setup"))?;
     let nul = open_nul_rw()?;
@@ -1937,6 +1969,7 @@ fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelErro
     )?);
     let jail_temp = prepared.jail_temp.clone();
     grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
+    grant_platform_temp(package_sid, &mut prepared.acl_guards)?;
     prepared
         .acl_guards
         .push(deny_window_station_sid(package_sid)?);
@@ -2333,24 +2366,31 @@ fn allow_msys_shared_dirs(
     let Some(leaf) = msys_leaf_name(program)? else {
         return Ok(());
     };
-    if let Err(err) = ensure_msys_shared_dir(
+    #[cfg(test)]
+    if TEST_MSYS_LEAF_FAIL.with(|cell| cell.get()) {
+        return Err(KernelError::Apply(
+            "MSYS grant failed: msys shared directory is not writable (ntstatus 0xc0000022)".into(),
+        ));
+    }
+    ensure_msys_shared_dir(
         &format!(r"\BaseNamedObjects\{leaf}"),
         restricted,
         world,
         package,
-    ) {
-        eprintln!("workpen: msys directory grant skipped: {err}");
-    }
+    )
+    .map_err(msys_grant_failed)?;
     let mut session = 0u32;
     let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
     if ok != 0 && session != 0 {
-        // The session link may be absent. The global leaf above is the grant.
-        let _ = ensure_msys_shared_dir(
+        // The session link may be absent. The global leaf above succeeded.
+        if let Err(err) = ensure_msys_shared_dir(
             &format!(r"\Sessions\BNOLINKS\{session}\{leaf}"),
             restricted,
             world,
             package,
-        );
+        ) {
+            eprintln!("workpen: msys session link skipped: {err}");
+        }
     }
     // `SID.1` is created in the leaf above. `Restricted` is unrelated.
     // Nulling `\BaseNamedObjects` itself breaks AppContainer tests.
@@ -2369,6 +2409,13 @@ fn allow_msys_shared_dirs(
         }
     }
     Ok(())
+}
+
+fn msys_grant_failed(err: KernelError) -> KernelError {
+    match err {
+        KernelError::Apply(msg) => KernelError::Apply(format!("MSYS grant failed: {msg}")),
+        other => other,
+    }
 }
 
 fn allow_signal_pipe(restricted: Handle, guards: &mut Vec<AclRestore>) {
@@ -4409,7 +4456,17 @@ struct ReexecSlot {
 unsafe impl Send for ReexecSlot {}
 
 static REEXEC: Mutex<Option<ReexecSlot>> = Mutex::new(None);
+static REEXEC_BLOCKED: Mutex<Option<BlockedReexecSlot>> = Mutex::new(None);
 static REEXEC_CREATES: AtomicU64 = AtomicU64::new(0);
+
+struct BlockedReexecSlot {
+    package: Handle,
+    _profile: windows_net::AppContainerProfile,
+}
+
+// SAFETY: the package SID is owned by the profile in this slot. The
+// mutex is the only share. Drop frees the profile.
+unsafe impl Send for BlockedReexecSlot {}
 
 pub(super) fn reexec_profile_creates() -> u64 {
     REEXEC_CREATES.load(Ordering::Relaxed)
@@ -4448,7 +4505,15 @@ impl Drop for CapabilitySid {
     }
 }
 
-fn cached_reexec() -> Result<(Handle, Handle), KernelError> {
+fn cached_reexec(blocked: bool) -> Result<(Handle, Handle), KernelError> {
+    if blocked {
+        cached_reexec_blocked()
+    } else {
+        cached_reexec_open()
+    }
+}
+
+fn cached_reexec_open() -> Result<(Handle, Handle), KernelError> {
     let mut slot = REEXEC
         .lock()
         .map_err(|_| KernelError::Apply("re-exec profile cache is poisoned".into()))?;
@@ -4475,6 +4540,26 @@ fn cached_reexec() -> Result<(Handle, Handle), KernelError> {
         _loopback: loopback,
     });
     Ok((package, cap_sid))
+}
+
+/// No internet client capability and no loopback exemption.
+/// The name is not the open profile: capabilities are fixed for the
+/// life of an AppContainer name.
+fn cached_reexec_blocked() -> Result<(Handle, Handle), KernelError> {
+    let mut slot = REEXEC_BLOCKED
+        .lock()
+        .map_err(|_| KernelError::Apply("re-exec blocked profile cache is poisoned".into()))?;
+    if let Some(existing) = slot.as_ref() {
+        return Ok((existing.package, ptr::null_mut()));
+    }
+    let profile = windows_net::AppContainerProfile::create_stable("wpnh.reexec.block")
+        .map_err(prefix_apply("AppContainer profile"))?;
+    let package = profile.sid();
+    *slot = Some(BlockedReexecSlot {
+        package,
+        _profile: profile,
+    });
+    Ok((package, ptr::null_mut()))
 }
 
 pub(super) fn spawn_reexec(
@@ -4570,13 +4655,15 @@ pub(super) fn spawn_reexec_forward(
     Ok((applied, status, timed_out))
 }
 
-/// AppContainer with outbound network and no WFP BLOCK.
+/// AppContainer for [`super::KernelPolicy::spawn_reexec`].
 ///
-/// Profile-secret denies use the package SID, not Everyone, so a missed
-/// restore cannot lock the user out of their own directory.
+/// `network_blocked` gets no internet client capability and no loopback
+/// exemption. An open policy keeps both. Profile-secret denies use the
+/// package SID, not Everyone, so a missed restore cannot lock the user
+/// out of their own directory.
 fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepared, KernelError> {
     let mut prepared = prepare_write_restricted(policy)?;
-    let (package_sid, cap_sid) = cached_reexec()?;
+    let (package_sid, cap_sid) = cached_reexec(policy.network_blocked())?;
     for path in rw_grant_paths(policy) {
         grant_package_root(&path, package_sid, &mut prepared.acl_guards)
             .map_err(|err| annotate_path(&path, err))?;
@@ -4598,14 +4685,18 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
         .map_err(|err| annotate_path(program, err))?;
     let jail_temp = prepared.jail_temp.clone();
     grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
+    grant_platform_temp(package_sid, &mut prepared.acl_guards)?;
     prepared
         .acl_guards
         .push(deny_window_station_sid(package_sid)?);
     prepared.package = package_sid;
-    let attrs = [windows_net::SidAndAttributes {
-        sid: cap_sid,
-        attributes: windows_net::SE_GROUP_ENABLED,
-    }];
+    let mut attrs = Vec::new();
+    if !cap_sid.is_null() {
+        attrs.push(windows_net::SidAndAttributes {
+            sid: cap_sid,
+            attributes: windows_net::SE_GROUP_ENABLED,
+        });
+    }
     prepared.token = wrap_appcontainer_token_caps(prepared.token, package_sid, &attrs)?;
     prepared.helper = None;
     prepared.wfp_skipped = false;
@@ -4913,11 +5004,25 @@ fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
     }
 }
 
+/// Allow a new file in the platform temp directory for `sid`.
+///
+/// `type` opens that name, which needs directory list as well as create.
+/// No `FILE_DELETE_CHILD`. The inheritable file allow is not written
+/// onto files that already exist, so those files stay unread. A failure
+/// names the directory and the caller does not start the child.
+fn grant_platform_temp(sid: Handle, guards: &mut Vec<AclRestore>) -> Result<(), KernelError> {
+    let dir = platform_temp_dir();
+    set_create_dir_aces(&dir, sid, TEMP_DIR_RIGHTS)
+        .map(|guard| guards.push(guard))
+        .map_err(|err| {
+            KernelError::Apply(format!("default temp directory {}: {err}", dir.display()))
+        })
+}
+
 /// Allow new files in `dir` for `sid`.
 ///
-/// `dir` is created for this jail. The platform temp directory keeps its
-/// old access list, so a file that already exists there does not gain
-/// this allow, including while another jail is running.
+/// `dir` is created for this jail. The platform temp directory's existing
+/// files do not gain this allow.
 fn grant_default_temp(
     sid: Handle,
     dir: &Path,
@@ -5411,7 +5516,14 @@ fn spawn_prepared_child(
                 prepared._world.0,
                 prepared.package,
             ) {
-                eprintln!("workpen: msys directory grant skipped: {err}");
+                unsafe {
+                    TerminateProcess(process.0, 1);
+                }
+                let _ = join_drain(stdout_drain);
+                let _ = join_drain(stderr_drain);
+                join_copy(stdout_fwd);
+                join_copy(stderr_fwd);
+                return Err(msys_grant_failed(err));
             }
         }
     }
@@ -5794,6 +5906,12 @@ fn deny_dest_aces(paths: &[PathBuf], sid: Handle) -> Result<Vec<AclRestore>, Ker
 thread_local! {
     static TEST_ACE_FAIL_ON: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_MSYS_LEAF_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fail_msys_leaf_grant(fail: bool) {
+    TEST_MSYS_LEAF_FAIL.with(|cell| cell.set(fail));
 }
 
 #[cfg(test)]
