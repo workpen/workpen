@@ -344,6 +344,73 @@ fn windows_network_jail_outbound_connect_fails() {
     });
 }
 
+#[test]
+fn windows_reexec_blocked_network_refuses_a_public_connect() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let public = compile_public_connector(ws.path());
+        let blocked = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
+        let (applied, output) = blocked
+            .spawn_reexec_output(Command::new(&public))
+            .expect("blocked spawn");
+        assert!(
+            !output.status.success(),
+            "public connect must fail ({applied:?}): {}",
+            output_text(&output)
+        );
+        assert!(
+            output_text(&output).contains("connect-fail"),
+            "expected connect-fail ({applied:?}): {}",
+            output_text(&output)
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let open = blocked.with_network(false);
+        let loopback = compile_blocked_connector(ws.path(), port);
+        let (applied, output) = open
+            .spawn_reexec_output(Command::new(&loopback))
+            .expect("open spawn");
+        assert!(
+            output.status.success(),
+            "open re-exec must reach 127.0.0.1 ({applied:?}): {}",
+            output_text(&output)
+        );
+    });
+}
+
+fn compile_public_connector(dir: &Path) -> PathBuf {
+    let src = dir.join("connect_public.rs");
+    let exe = dir.join("connect_public.exe");
+    fs::write(
+        &src,
+        r#"fn main() {
+    match std::net::TcpStream::connect_timeout(
+        &"1.1.1.1:443".parse().unwrap(),
+        std::time::Duration::from_secs(3),
+    ) {
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("connect-fail {err}");
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    )
+    .expect("src");
+    let status = Command::new("rustc")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc connect_public.exe");
+    exe
+}
+
 fn compile_blocked_connector(dir: &Path, port: u16) -> PathBuf {
     let src = dir.join("connect_blocked.rs");
     let exe = dir.join("connect_blocked.exe");
@@ -595,42 +662,95 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
             let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
                 .expect("jail")
                 .with_network(blocked);
-            let _hold = workpen::lock_windows_clipboard_station().expect("clipboard station");
-            // A new process, while this lock is held, so a jail that
-            // already ran cannot leave this process without clipboard
-            // access. Headless sessions cache that result.
-            run_ui_probe(&probe, ws.path(), "clip-set");
-            let set_report = fs::read_to_string(ws.path().join("set.txt")).unwrap_or_default();
-            assert!(
-                set_report.contains("set-ok"),
-                "blocked={blocked} clipboard is not available; a skip would not prove the deny, report={set_report}"
-            );
-            let (_applied, output) = policy
-                .run_child_output({
-                    let mut command = Command::new(&probe);
-                    command.current_dir(ws.path()).arg("clip");
-                    command
-                })
-                .unwrap_or_else(|err| panic!("blocked={blocked} clip probe: {err}"));
-            assert!(
-                output.status.success(),
-                "blocked={blocked} {}",
-                output_text(&output)
-            );
-            let report = fs::read_to_string(ws.path().join("clip.txt")).unwrap_or_default();
-            assert!(
-                report.contains("clip-fail"),
-                "blocked={blocked} child clipboard open must fail, report={report}"
-            );
-            run_ui_probe(&probe, ws.path(), "clip-get");
-            let parent = fs::read_to_string(ws.path().join("get.txt")).unwrap_or_default();
-            assert_eq!(
-                parent.trim(),
-                "workpen-sentinel",
-                "blocked={blocked} parent clipboard must be unchanged, report={parent}"
+            assert_clipboard_is_child_only(
+                &probe,
+                ws.path(),
+                &format!("run blocked={blocked}"),
+                move |probe, dir| {
+                    policy.run_child_output({
+                        let mut command = Command::new(probe);
+                        command.current_dir(dir).arg("clip-hold");
+                        command
+                    })
+                },
             );
         }
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        assert_clipboard_is_child_only(&probe, ws.path(), "reexec", move |probe, dir| {
+            policy.spawn_reexec_output({
+                let mut command = Command::new(probe);
+                command.current_dir(dir).arg("clip-hold");
+                command
+            })
+        });
     });
+}
+
+fn assert_clipboard_is_child_only<F>(probe: &Path, dir: &Path, label: &str, spawn: F)
+where
+    F: FnOnce(
+            &Path,
+            &Path,
+        )
+            -> Result<(workpen::KernelApply, std::process::Output), workpen::KernelError>
+        + Send
+        + 'static,
+{
+    let _ = fs::remove_file(dir.join("clip.txt"));
+    let _ = fs::remove_file(dir.join("release.txt"));
+    let _ = fs::remove_file(dir.join("get.txt"));
+    run_ui_probe(probe, dir, "clip-set");
+    let set_report = fs::read_to_string(dir.join("set.txt")).unwrap_or_default();
+    assert!(
+        set_report.contains("set-ok"),
+        "{label} clipboard is not available; a skip would not prove the deny, report={set_report}"
+    );
+    let probe_thread = probe.to_path_buf();
+    let dir_thread = dir.to_path_buf();
+    let handle = std::thread::spawn(move || spawn(&probe_thread, &dir_thread));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let report = loop {
+        if let Ok(text) = fs::read_to_string(dir.join("clip.txt")) {
+            if text.contains("clip-") {
+                break text;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label} child did not report clipboard access"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        report.contains("clip-fail"),
+        "{label} child clipboard open must fail, report={report}"
+    );
+    run_ui_probe(probe, dir, "clip-get");
+    let during = fs::read_to_string(dir.join("get.txt")).unwrap_or_default();
+    assert_eq!(
+        during.trim(),
+        "workpen-sentinel",
+        "{label} a process outside the jail could not read the clipboard, report={during}"
+    );
+    fs::write(dir.join("release.txt"), b"1").expect("release");
+    let (applied, output) = handle
+        .join()
+        .expect("clipboard thread")
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+    assert!(
+        output.status.success(),
+        "{label} {applied:?} {}",
+        output_text(&output)
+    );
+    run_ui_probe(probe, dir, "clip-get");
+    let after = fs::read_to_string(dir.join("get.txt")).unwrap_or_default();
+    assert_eq!(
+        after.trim(),
+        "workpen-sentinel",
+        "{label} clipboard stayed closed after the jail, report={after}"
+    );
 }
 
 fn run_ui_probe(probe: &Path, dir: &Path, mode: &str) {
@@ -674,6 +794,21 @@ fn main() {
     if mode == "clip-get" {
         let text = read_text().unwrap_or_else(|| "get-fail".to_string());
         std::fs::write("get.txt", text).expect("report");
+        return;
+    }
+    if mode == "clip-hold" {
+        let fail = unsafe { OpenClipboard(std::ptr::null_mut()) } == 0;
+        if !fail {
+            unsafe { CloseClipboard(); }
+        }
+        std::fs::write("clip.txt", if fail { "clip-fail" } else { "clip-ok" }).expect("report");
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(20) {
+            if std::fs::metadata("release.txt").is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         return;
     }
     let fail = unsafe { OpenClipboard(std::ptr::null_mut()) } == 0;
@@ -1115,18 +1250,21 @@ fn assert_git_status(label: &str, output: &std::process::Output) {
     );
 }
 
-/// The child creates a file through `TEMP`, which the jail sets to its
-/// own directory. The shared temp root is not granted.
+/// The child creates a file through `TEMP` and in the platform temp
+/// directory. A file that was already there is not changed.
 #[test]
 fn windows_jail_creates_a_file_in_the_default_temp() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         let name = format!("workpen-jail-temp-{}.txt", std::process::id());
+        let old_name = format!("workpen-preexist-{}.txt", std::process::id());
         let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA");
-        let shared = PathBuf::from(local).join("Temp").join(&name);
+        let shared = PathBuf::from(&local).join("Temp").join(&name);
+        let preexisting = PathBuf::from(&local).join("Temp").join(&old_name);
         let _ = fs::remove_file(&shared);
+        fs::write(&preexisting, b"OLDSECRET").expect("preexisting temp file");
         let script = format!(
-            "echo TEMPOK>%TEMP%\\{name} & type %TEMP%\\{name} & echo NO>%LOCALAPPDATA%\\Temp\\{name} & exit /b 0"
+            "echo TEMPOK>%TEMP%\\{name} & type %TEMP%\\{name} & echo SHARED>%LOCALAPPDATA%\\Temp\\{name} & type %LOCALAPPDATA%\\Temp\\{name} & echo NO>>%LOCALAPPDATA%\\Temp\\{old_name} & exit /b 0"
         );
         let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
@@ -1136,36 +1274,44 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
                 command.args(["/d", "/c", &script]).current_dir(ws.path());
             }))
             .expect("spawn_reexec temp");
-        assert_ok(&format!("reexec {applied:?}"), &output);
-        assert!(
-            output_text(&output).contains("TEMPOK"),
-            "{}",
-            output_text(&output)
-        );
-        assert!(
-            !shared.exists(),
-            "reexec wrote the shared temp root {}",
-            shared.display()
+        assert_temp_file(&format!("reexec {applied:?}"), &output, &shared);
+        assert_eq!(
+            fs::read(&preexisting).unwrap_or_default(),
+            b"OLDSECRET",
+            "reexec changed a temp file that was already there"
         );
         for (label, policy) in jail_modes(ws.path()) {
+            let _ = fs::remove_file(&shared);
             let (applied, output) = policy
                 .run_child_output(com(|command| {
                     command.args(["/d", "/c", &script]).current_dir(ws.path());
                 }))
                 .unwrap_or_else(|err| panic!("{label}: {err}"));
-            assert_ok(&format!("{label} {applied:?}"), &output);
-            assert!(
-                output_text(&output).contains("TEMPOK"),
-                "{label}: {}",
-                output_text(&output)
-            );
-            assert!(
-                !shared.exists(),
-                "{label} wrote the shared temp root {}",
-                shared.display()
+            assert_temp_file(&format!("{label} {applied:?}"), &output, &shared);
+            let body = fs::read(&preexisting).unwrap_or_default();
+            assert_eq!(
+                body,
+                b"OLDSECRET",
+                "{label} changed a temp file that was already there: {}",
+                String::from_utf8_lossy(&body)
             );
         }
+        let _ = fs::remove_file(&shared);
+        let _ = fs::remove_file(&preexisting);
     });
+}
+
+fn assert_temp_file(label: &str, output: &std::process::Output, shared: &Path) {
+    let text = output_text(output);
+    assert_ok(label, output);
+    assert!(text.contains("TEMPOK"), "{label}: {text}");
+    assert!(text.contains("SHARED"), "{label}: {text}");
+    assert!(
+        shared.is_file(),
+        "{label} did not create {}",
+        shared.display()
+    );
+    let _ = fs::remove_file(shared);
 }
 
 #[test]
@@ -1323,9 +1469,10 @@ fn powershell_cmd(ps: &Path, cwd: &Path) -> Command {
     command
 }
 
-/// Windows PowerShell 5.1 and `pwsh.exe` may return `KernelError::Apply`
-/// before the process is created. A host that does start has to print
-/// `PS_OK`.
+/// Windows PowerShell 5.1 returns `KernelError::Apply` before the
+/// process is created. The CLR reports HRESULT 80070005 under the
+/// write-restricted token, and the .NET directory is already readable.
+/// A host that does start the process has to print `PS_OK`.
 fn accept_powershell(
     label: &str,
     result: Result<(workpen::KernelApply, std::process::Output), KernelError>,

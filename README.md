@@ -141,23 +141,26 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   `.kube` with the restricted SID and restores them when the jail
   drops. `strict` and `read-only` can read the workspace
   (`read_only` cannot write it), `SystemRoot`, `System32`, and
-  `ProgramFiles`. `spawn_reexec` keeps network open for a host
-  that re-execs into one long-lived jail, and that package can
-  connect to `127.0.0.1`. `ping.exe` is refused. A normal user
+  `ProgramFiles`. Other paths are not readable. `spawn_reexec`
+  follows the policy. A blocked policy has no internet client
+  capability. `with_network(false)` keeps network open, and that
+  package can connect to `127.0.0.1`. `ping.exe` is refused. A normal user
   cannot change the `NUL` device DACL, so the child receives a
   duplicate of a handle the parent opened. The jail creates a
-  directory under the platform temp directory, sets `TEMP` and
-  `TMP` to it, and allows new files there. It does not change
-  that directory's access list, so existing temp files stay
-  unread. `TEMP` from the parent is still removed.
-  Git `usr\bin` tools need the MSYS shared directory. The
-  child still starts when that grant does not apply. `ls.exe`
-  from that directory still exits `0xC0000142`.
-  The job blocks clipboard use. The window station also denies
-  clipboard access to a new process of this user, and to the
-  AppContainer package when the jail uses one, until the jail
-  returns. That deny holds when the parent session does not
-  enforce the job limit. The child still inherits the parent
+  private directory under the platform temp directory, sets
+  `TEMP` and `TMP` to it, and can create a new file in the
+  platform temp directory and read that file back. That allow
+  is not copied onto files that were already there. An
+  AppContainer child cannot read those files. The
+  write-restricted token cannot change them. `TEMP` from the
+  parent is still removed.
+  Git `usr\bin` tools need the MSYS shared directory. If that
+  global grant fails, the child is not started. `ls.exe` from
+  that directory lists the workspace.
+  The job blocks clipboard use. The child inherits a window-station
+  handle that cannot open the clipboard, including when the session
+  has no interactive desktop. A process started outside the job can
+  still open the clipboard. The child still inherits the parent
   console when the parent has one.
 
 ## Contributing

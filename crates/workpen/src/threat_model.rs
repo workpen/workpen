@@ -104,8 +104,15 @@
 //!   `SeTcbPrivilege`. A normal user does not have
 //!   `SeTakeOwnershipPrivilege`. The jail creates or opens
 //!   `\BaseNamedObjects\msys-2.0S<n>-<install key>` and grants the
-//!   restricted SID. If that grant fails, the child still starts.
-//!   Git `usr\bin\ls.exe` still exits `0xC0000142`.
+//!   restricted SID. If that global grant fails, the child is not
+//!   started. The error is [`crate::KernelError::Apply`] and it says
+//!   the MSYS grant failed. A missing session `BNOLINKS` path is
+//!   skipped only after that global grant succeeds.
+//!   `\BaseNamedObjects\Restricted` and a failed open of the named-pipe
+//!   device stay skips. The pipe hook is the grant that program uses,
+//!   and taking ownership of `Restricted` needs
+//!   `SeTakeOwnershipPrivilege` (win32 1300).
+//!   Git `usr\bin\ls.exe` lists the workspace.
 //!   MSYS opens that directory with `OBJ_OPENIF`.
 //!   The jail grants the restricted SID on that directory. The key is
 //!   the MSYS hash of `msys-2.0.dll`, not a fixed id. The same grant
@@ -130,28 +137,33 @@
 //!   profile.
 //! * A jailed Windows child must not take over the parent console.
 //!   The job blocks clipboard read and write, system parameters, and
-//!   ExitWindows. The window station also denies clipboard access to
-//!   a new process of this user, and to the AppContainer package
-//!   when the jail uses one, until the jail returns. That deny holds
-//!   when the session does not enforce the job limit. The child still
+//!   ExitWindows. The child also inherits a `WinSta0` handle that
+//!   cannot open the clipboard, so the block holds when the session
+//!   does not enforce the job limit. A process the user starts outside
+//!   the job keeps its own handle and can open the clipboard. When the
+//!   jail uses an AppContainer, that package is still denied clipboard
+//!   access on `WinSta0` until the jail returns. The child still
 //!   inherits the parent console when the parent has one.
 //!   `JOB_OBJECT_UILIMIT_HANDLES`
 //!   is not set: it blocks USER handles owned outside the job, and
 //!   MSYS init exits `0xC0000142`. `CREATE_NO_WINDOW` is not set:
 //!   it hangs console programs such as `cmd`. Captured stdout and
 //!   stderr are pipes and still work.
-//! * `strict` and `read-only` on Windows can read the whole disk.
-//!   They can read the workspace (`read-only` cannot write it),
-//!   `SystemRoot`, `System32`, and `ProgramFiles`. Other paths are
-//!   not readable. `workspace` is unchanged except the profile-secret
-//!   list above.
-//! * [`crate::KernelPolicy::spawn_reexec`] blocked the network. That
-//!   call keeps outbound network open (internet client capability, no
-//!   WFP BLOCK) and reuses one AppContainer in the process.
+//! * `strict` and `read-only` on Windows read the workspace
+//!   (`read-only` cannot write it), `SystemRoot`, `System32`, and
+//!   `ProgramFiles`. Other paths are not readable. That is an allow
+//!   list, not a whole-disk read. `workspace` is unchanged except the
+//!   profile-secret list above.
+//! * [`crate::KernelPolicy::spawn_reexec`] follows the policy. When
+//!   the network is blocked, the AppContainer has no internet client
+//!   capability and no loopback exemption, so a connect to a public
+//!   address fails. `with_network(false)` keeps outbound network open
+//!   and reuses one AppContainer.
 //!   [`crate::KernelApply::Applied`] there means the container is up.
-//!   The package is on the per-user loopback exemption list until the
-//!   profile drops. A TCP connect to `127.0.0.1` is the network proof.
-//!   `ping.exe` returns [`crate::KernelError::Apply`].
+//!   That package is on the per-user loopback exemption list until the
+//!   profile drops, so a TCP connect to `127.0.0.1` works. A connect
+//!   to a public address is not that proof. `ping.exe` returns
+//!   [`crate::KernelError::Apply`].
 //!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
 //!   [`crate::KernelError::Timeout`].
 //!   [`crate::KernelPolicy::run_child`] is unchanged.
@@ -172,12 +184,17 @@
 //!   (`-a.env`, clustered `-la.env`). It does not parse unknown script
 //!   languages.
 //! * Wrapper skip is `timeout`, `nohup`, `nice`, `time`, and `stdbuf`.
-//! * The child environment removes `TMPDIR`, `TEMP`, and `TMP`. On
-//!   Windows the jail creates a directory under the platform default
-//!   temp directory, sets `TEMP` and `TMP` to that directory, and
-//!   allows new files only there. It does not change the access list
-//!   of the platform default temp directory, so files that were
-//!   already there stay unread.
+//! * The child environment removes `TMPDIR`, `TEMP`, and `TMP`, so a
+//!   host cannot point the child at an arbitrary directory. On Windows
+//!   the jail creates a private directory under the platform default
+//!   temp directory, sets `TEMP` and `TMP` to that directory, and also
+//!   allows the child to create a new file in the platform default
+//!   temp directory and read it back. That allow does not include
+//!   `FILE_DELETE_CHILD`. It is not copied onto files that were already
+//!   there. An AppContainer child cannot read those files. The
+//!   write-restricted token still cannot change them. If the allow
+//!   cannot be set, the child is not started and the error names that
+//!   directory.
 //! * On Windows, [`crate::check_dest`] and [`crate::explain`] treat
 //!   `CON`, `PRN`, `AUX`, `NUL`, `COM1` through `COM9`, `LPT1` through
 //!   `LPT9`, `CONIN$`, and `CONOUT$` as devices. That includes the

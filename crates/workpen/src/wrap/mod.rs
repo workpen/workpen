@@ -2094,19 +2094,22 @@ impl KernelPolicy {
             .collect()
     }
 
-    /// Spawn `cmd` into a long-lived Windows jail with outbound network.
+    /// Spawn `cmd` into a long-lived Windows jail.
     ///
     /// Read and read-write roots come from this policy.
     /// [`process_jail`] adds `SystemRoot` and `ProgramFiles` as read
     /// roots and refuses filesystem root and the user home as a
     /// read-write root. [`Self::with_read_root`] refuses those too.
     ///
-    /// Network stays open. The AppContainer has the internet client
-    /// capability and this function does not add a WFP BLOCK. That is
-    /// not [`Self::network_blocked`]. [`Self::run_child`] is unchanged:
-    /// `workspace` stays on the write-restricted token when network is
-    /// left open, and `network_blocked` still builds a per-command
-    /// container with no network capability.
+    /// The call follows [`Self::network_blocked`]. A blocked policy
+    /// uses an AppContainer with no internet client capability and no
+    /// loopback exemption, so a connect to a public address fails.
+    /// `with_network(false)` keeps outbound network open: the container
+    /// has the internet client capability and this function does not
+    /// add a WFP BLOCK. [`Self::run_child`] is unchanged: `workspace`
+    /// stays on the write-restricted token when network is left open,
+    /// and `network_blocked` still builds a per-command container with
+    /// no network capability.
     ///
     /// When `.ssh`, `.aws`, `.gnupg`, `.azure`, `.config\gh`, `.docker`,
     /// or `.kube` exist under the user profile, they get a package-SID
