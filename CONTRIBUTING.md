@@ -60,7 +60,7 @@ The CLI enables the `nono` feature. That feature is the kernel wrap.
 Do not drop it, and do not turn nono's default features back on.
 
 `reqwest` and `aws-lc-sys` are not packages in `Cargo.lock`.
-nono 0.81 still depends on `sigstore-verify` 0.15.1, and nono has no
+nono 0.82.0 still depends on `sigstore-verify` 0.15.1, and nono has no
 feature to omit it. `sigstore-verify` 0.15 dropped `rustls-webpki`'s
 `aws-lc-rs` feature, so `aws-lc-sys` left the lock. `rustls-webpki`
 0.103.16 stays, through `ring`.
