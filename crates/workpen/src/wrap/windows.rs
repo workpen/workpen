@@ -374,6 +374,11 @@ unsafe extern "system" {
         n_size: usize,
         lp_number_of_bytes_written: *mut usize,
     ) -> Bool;
+    fn FlushInstructionCache(
+        h_process: Handle,
+        lp_base_address: *const core::ffi::c_void,
+        dw_size: usize,
+    ) -> Bool;
     fn VirtualAllocEx(
         h_process: Handle,
         lp_address: *mut core::ffi::c_void,
@@ -381,6 +386,13 @@ unsafe extern "system" {
         fl_allocation_type: Dword,
         fl_protect: Dword,
     ) -> *mut core::ffi::c_void;
+    #[cfg(test)]
+    fn VirtualFreeEx(
+        h_process: Handle,
+        lp_address: *mut core::ffi::c_void,
+        dw_size: usize,
+        dw_free_type: Dword,
+    ) -> Bool;
     fn VirtualProtectEx(
         h_process: Handle,
         lp_address: *mut core::ffi::c_void,
@@ -2637,7 +2649,12 @@ fn wait_debugged_root(
                 thread,
             });
         } else if event.code == LOAD_DLL_DEBUG_EVENT {
-            close_debug_handle(event.words[0] as usize as Handle);
+            let file = event.words[0] as usize as Handle;
+            let base = event.words[1] as usize;
+            if let Some(child) = children.iter().find(|child| child.pid == event.pid) {
+                maybe_install_long_path(child.process, file, base);
+            }
+            close_debug_handle(file);
         } else if event.code == CREATE_THREAD_DEBUG_EVENT {
             close_debug_handle(event.words[0] as usize as Handle);
         } else if event.code == EXIT_PROCESS_DEBUG_EVENT
@@ -2721,6 +2738,316 @@ fn close_debug_children(children: &mut Vec<DebugChild>, root_process: Handle) {
             close_debug_handle(child.process);
         }
         close_debug_handle(child.thread);
+    }
+}
+
+/// `GetLongPathNameW` prologue shared by kernel32 and kernelbase:
+/// eight pushes, then `sub rsp, imm32`.
+const LONG_PATH_PROLOGUE: [u8; 15] = [
+    0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC,
+];
+const LONG_PATH_PROLOGUE_LEN: usize = 19;
+
+/// Hook body. `trampoline` is the original function. A zero result
+/// copies the caller's path into the buffer, which is the path Git
+/// already read with `GetCurrentDirectoryW`.
+fn long_path_hook_bytes(trampoline: u64) -> Vec<u8> {
+    let mut code = Vec::with_capacity(160);
+    let mut jumps: Vec<(usize, u8)> = Vec::new();
+    let jcc = |code: &mut Vec<u8>, jumps: &mut Vec<(usize, u8)>, op: u8| {
+        code.push(0x0F);
+        code.push(op);
+        let at = code.len();
+        code.extend_from_slice(&[0, 0, 0, 0]);
+        jumps.push((at, op));
+    };
+    code.extend_from_slice(&[
+        0x53, // push rbx
+        0x56, // push rsi
+        0x41, 0x54, // push r12
+        0x48, 0x89, 0xCB, // mov rbx, rcx
+        0x48, 0x89, 0xD6, // mov rsi, rdx
+        0x4D, 0x89, 0xC4, // mov r12, r8
+        0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+        0x48, 0x89, 0xD9, // mov rcx, rbx
+        0x48, 0x89, 0xF2, // mov rdx, rsi
+        0x4D, 0x89, 0xE0, // mov r8, r12
+        0x48, 0xB8,
+    ]);
+    code.extend_from_slice(&trampoline.to_le_bytes());
+    code.extend_from_slice(&[
+        0xFF, 0xD0, // call rax
+        0x48, 0x83, 0xC4, 0x20, // add rsp, 0x20
+        0x85, 0xC0, // test eax, eax
+    ]);
+    jcc(&mut code, &mut jumps, 0x85); // jnz ok
+    code.extend_from_slice(&[
+        0x48, 0x85, 0xDB, // test rbx, rbx
+    ]);
+    jcc(&mut code, &mut jumps, 0x84); // jz fail
+    code.extend_from_slice(&[
+        0x31, 0xC9, // xor ecx, ecx
+    ]);
+    let measure = code.len();
+    code.extend_from_slice(&[
+        0x81, 0xF9, 0xFF, 0x7F, 0x00, 0x00, // cmp ecx, 0x7fff
+    ]);
+    jcc(&mut code, &mut jumps, 0x83); // jae fail
+    code.extend_from_slice(&[
+        0x0F, 0xB7, 0x04, 0x4B, // movzx eax, word ptr [rbx+rcx*2]
+        0xFF, 0xC1, // inc ecx
+        0x85, 0xC0, // test eax, eax
+        0x0F, 0x85,
+    ]);
+    let back = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    let rel = i32::try_from(measure as isize - (back as isize + 4)).expect("measure jump");
+    code[back..back + 4].copy_from_slice(&rel.to_le_bytes());
+    code.extend_from_slice(&[
+        0x44, 0x39, 0xE1, // cmp ecx, r12d
+    ]);
+    jcc(&mut code, &mut jumps, 0x87); // ja too_small
+    code.extend_from_slice(&[
+        0x48, 0x85, 0xF6, // test rsi, rsi
+    ]);
+    jcc(&mut code, &mut jumps, 0x84); // jz fail
+    code.extend_from_slice(&[
+        0x31, 0xD2, // xor edx, edx
+    ]);
+    let copy = code.len();
+    code.extend_from_slice(&[
+        0x0F, 0xB7, 0x04, 0x53, // movzx eax, word ptr [rbx+rdx*2]
+        0x66, 0x89, 0x04, 0x56, // mov word ptr [rsi+rdx*2], ax
+        0xFF, 0xC2, // inc edx
+        0x39, 0xD1, // cmp ecx, edx
+        0x0F, 0x85,
+    ]);
+    let copy_back = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    let rel = i32::try_from(copy as isize - (copy_back as isize + 4)).expect("copy jump");
+    code[copy_back..copy_back + 4].copy_from_slice(&rel.to_le_bytes());
+    code.extend_from_slice(&[
+        0x8D, 0x41, 0xFF, // lea eax, [rcx-1]
+    ]);
+    jcc(&mut code, &mut jumps, 0xEB_u8.wrapping_add(0)); // placeholder, use jmp via 0xE9 below
+    // The success path falls through. `jcc` recorded a conditional.
+    // Replace that last conditional with an unconditional jmp by
+    // emitting it directly instead. Undo the last jcc.
+    let (at, _) = jumps.pop().expect("fallthrough jump");
+    code.truncate(at - 2);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    let jmp_ok = code.len() - 4;
+    let too_small = code.len();
+    code.extend_from_slice(&[
+        0x89, 0xC8, // mov eax, ecx
+        0xE9, 0, 0, 0, 0,
+    ]);
+    let jmp_ok_small = code.len() - 4;
+    let fail = code.len();
+    code.extend_from_slice(&[
+        0x31, 0xC0, // xor eax, eax
+    ]);
+    let ok = code.len();
+    code.extend_from_slice(&[
+        0x41, 0x5C, // pop r12
+        0x5E, // pop rsi
+        0x5B, // pop rbx
+        0xC3, // ret
+    ]);
+    for (at, _op) in jumps {
+        let rel = i32::try_from(
+            match _op {
+                0x85 => ok as isize,
+                0x84 | 0x83 => fail as isize,
+                0x87 => too_small as isize,
+                _ => ok as isize,
+            } - (at as isize + 4),
+        )
+        .expect("long path jump");
+        code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    for at in [jmp_ok, jmp_ok_small] {
+        let rel = i32::try_from(ok as isize - (at as isize + 4)).expect("long path jmp");
+        code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    code
+}
+
+fn export_rva(module: &str, export: &std::ffi::CStr) -> Option<usize> {
+    let name = wide_os(OsStr::new(module));
+    let local = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if local.is_null() {
+        return None;
+    }
+    let proc = unsafe { GetProcAddress(local, export.as_ptr().cast()) };
+    if proc.is_null() {
+        return None;
+    }
+    Some(proc as usize - local as usize)
+}
+
+fn install_long_path_fallback(process: Handle, remote_fn: *mut u8) -> Result<(), KernelError> {
+    let mut head = [0u8; LONG_PATH_PROLOGUE_LEN];
+    let read = unsafe {
+        ReadProcessMemory(
+            process,
+            remote_fn.cast(),
+            head.as_mut_ptr(),
+            head.len(),
+            ptr::null_mut(),
+        )
+    };
+    if read == 0 {
+        return Err(last_error("ReadProcessMemory GetLongPathNameW"));
+    }
+    if head[0] == 0xFF && head[1] == 0x25 && head[2..6] == [0, 0, 0, 0] {
+        return Ok(());
+    }
+    if head[0] == 0xFF && head[1] == 0x25 {
+        let disp = i32::from_le_bytes(head[2..6].try_into().unwrap());
+        let slot = (remote_fn as usize)
+            .wrapping_add(6)
+            .wrapping_add(disp as isize as usize);
+        let mut target = 0u64;
+        let got = unsafe {
+            ReadProcessMemory(
+                process,
+                slot as *const core::ffi::c_void,
+                (&mut target as *mut u64).cast(),
+                8,
+                ptr::null_mut(),
+            )
+        };
+        if got == 0 {
+            return Err(last_error("ReadProcessMemory long path slot"));
+        }
+        return install_long_path_fallback(process, target as usize as *mut u8);
+    }
+    if head[..LONG_PATH_PROLOGUE.len()] != LONG_PATH_PROLOGUE {
+        return Err(KernelError::Apply(format!(
+            "GetLongPathNameW stub {:02x?}",
+            &head[..]
+        )));
+    }
+    let cave = alloc_hook_cave(process, remote_fn as usize);
+    if cave.is_null() {
+        return Err(last_error("VirtualAllocEx long path hook"));
+    }
+    let trampoline = (cave as usize + 0x200) as u64;
+    let hook = long_path_hook_bytes(trampoline);
+    if hook.len() > 0x200 {
+        return Err(KernelError::Apply(format!(
+            "long path hook is {} bytes",
+            hook.len()
+        )));
+    }
+    let mut tramp = head.to_vec();
+    tramp.extend_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    let resume = (remote_fn as usize + LONG_PATH_PROLOGUE_LEN) as u64;
+    tramp.extend_from_slice(&resume.to_le_bytes());
+    if !write_remote(process, cave, &hook) {
+        return Err(last_error("WriteProcessMemory long path hook"));
+    }
+    if !write_remote(process, trampoline as *mut core::ffi::c_void, &tramp) {
+        return Err(last_error("WriteProcessMemory long path trampoline"));
+    }
+    let mut patch = vec![0xFF, 0x25, 0x00, 0x00, 0x00, 0x00];
+    patch.extend_from_slice(&(cave as u64).to_le_bytes());
+    patch.resize(LONG_PATH_PROLOGUE_LEN, 0x90);
+    if !write_remote(process, remote_fn.cast(), &patch) {
+        return Err(last_error("WriteProcessMemory GetLongPathNameW"));
+    }
+    unsafe { FlushInstructionCache(process, remote_fn.cast(), patch.len()) };
+    Ok(())
+}
+
+fn maybe_install_long_path(process: Handle, file: Handle, base: usize) {
+    if process.is_null() || base == 0 || !debug_image_ends_with(file, "kernel32.dll") {
+        return;
+    }
+    let Some(rva) = export_rva("kernel32.dll", c"GetLongPathNameW") else {
+        return;
+    };
+    let remote = base.wrapping_add(rva) as *mut u8;
+    if let Err(err) = install_long_path_fallback(process, remote) {
+        eprintln!("workpen: long path hook skipped: {err}");
+    }
+}
+
+fn debug_image_ends_with(file: Handle, name: &str) -> bool {
+    if file.is_null() || file == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetFinalPathNameByHandleW(file, buf.as_mut_ptr(), buf.len() as Dword, 0) };
+    if n == 0 || n as usize >= buf.len() {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buf[..n as usize]);
+    path.rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|file| file.eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+mod long_path_hook_tests {
+    use super::*;
+
+    unsafe extern "system" fn long_path_returns_zero(
+        _src: *const u16,
+        _dst: *mut u16,
+        _cch: u32,
+    ) -> u32 {
+        0
+    }
+
+    fn call_hook(trampoline: u64, src: &str, cch: u32) -> (u32, String) {
+        let code = long_path_hook_bytes(trampoline);
+        let mem =
+            unsafe { VirtualAllocEx(GetCurrentProcess(), ptr::null_mut(), 0x1000, 0x3000, 0x40) };
+        assert!(!mem.is_null(), "hook alloc");
+        unsafe { ptr::copy_nonoverlapping(code.as_ptr(), mem.cast(), code.len()) };
+        let func: unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32 =
+            unsafe { std::mem::transmute(mem) };
+        let wide: Vec<u16> = src.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut dst = vec![0u16; cch as usize];
+        let n = unsafe { func(wide.as_ptr(), dst.as_mut_ptr(), cch) };
+        let text = if n as usize <= dst.len() {
+            let end = (n as usize).min(dst.len());
+            String::from_utf16_lossy(&dst[..end])
+        } else {
+            String::new()
+        };
+        unsafe { VirtualFreeEx(GetCurrentProcess(), mem, 0, 0x8000) };
+        (n, text)
+    }
+
+    #[test]
+    fn long_path_hook_copies_the_path_when_the_query_fails() {
+        let (n, text) = call_hook(
+            long_path_returns_zero as *const () as usize as u64,
+            r"C:\Windows",
+            32,
+        );
+        assert_eq!(n, 10, "{text}");
+        assert_eq!(text, r"C:\Windows");
+        let (needed, _) = call_hook(
+            long_path_returns_zero as *const () as usize as u64,
+            r"C:\Windows",
+            4,
+        );
+        assert_eq!(needed, 11);
+    }
+
+    #[test]
+    fn long_path_hook_keeps_a_successful_query() {
+        let wide = wide_os(OsStr::new("kernel32.dll"));
+        let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        let real = unsafe { GetProcAddress(module, c"GetLongPathNameW".as_ptr().cast()) };
+        assert!(!real.is_null());
+        let (n, text) = call_hook(real as usize as u64, r"C:\Windows", 64);
+        assert_eq!(n, 10, "{text}");
+        assert!(text.eq_ignore_ascii_case(r"C:\Windows"), "{text}");
     }
 }
 
