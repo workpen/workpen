@@ -2634,8 +2634,10 @@ impl KernelPolicy {
     /// `setsid` is stopped by the pre_exec reaper before this wait
     /// returns. A pid that was not stored is
     /// [`KernelError::Descendants`] instead of the child status.
-    /// Windows waits with a bounded `WaitForSingleObject` and
-    /// closes the job so `KILL_ON_JOB_CLOSE` stops the child.
+    /// Windows closes the job when the deadline passes so the child
+    /// is stopped. The station lock has its own short cap, so one
+    /// jail cannot wait out another. A child that is still running
+    /// after that kill is [`KernelError::Timeout`].
     pub fn run_child_timeout(
         &self,
         cmd: Command,
