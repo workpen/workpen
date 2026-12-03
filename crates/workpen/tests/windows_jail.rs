@@ -481,6 +481,24 @@ fn compile_marker_sleeper(dir: &Path) -> PathBuf {
     exe
 }
 
+fn compile_ready_sleeper(dir: &Path) -> PathBuf {
+    let src = dir.join("ready_sleep.rs");
+    let exe = dir.join("ready_sleep.exe");
+    fs::write(
+        &src,
+        "fn main() {\n    std::fs::write(\"ready.txt\", b\"HOLD\").unwrap();\n    std::thread::sleep(std::time::Duration::from_secs(12));\n}\n",
+    )
+    .expect("ready sleeper src");
+    let status = Command::new("rustc")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc ready_sleep.exe");
+    exe
+}
+
 fn compile_sleeper(dir: &Path) -> PathBuf {
     let src = dir.join("sleep30.rs");
     let exe = dir.join("sleep30.exe");
@@ -1456,6 +1474,69 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
             "{}",
             output_text(&output)
         );
+    });
+}
+
+#[test]
+fn windows_jail_second_spawn_does_not_wait_for_the_first() {
+    with_jail_lock(|| {
+        let hold = TempDir::new().expect("hold workspace");
+        let other = TempDir::new().expect("other workspace");
+        let sleeper = compile_ready_sleeper(hold.path());
+        let ready = hold.path().join("ready.txt");
+        let hold_policy = process_jail(hold.path(), std::iter::empty::<&Path>())
+            .expect("hold jail")
+            .with_network(false);
+        let other_policy = process_jail(other.path(), std::iter::empty::<&Path>())
+            .expect("other jail")
+            .with_network(false);
+        let holder_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::clone(&holder_done);
+        let hold_dir = hold.path().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let mut command = Command::new(&sleeper);
+            command.current_dir(&hold_dir);
+            let result = hold_policy.spawn_reexec_timeout_output(command, Duration::from_secs(20));
+            done.store(true, Ordering::SeqCst);
+            result
+        });
+        let wait_ready = Instant::now();
+        while !ready.is_file() {
+            if wait_ready.elapsed() > Duration::from_secs(15) {
+                panic!("holder did not start");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let started = Instant::now();
+        let second = other_policy
+            .spawn_reexec_timeout_output(
+                com(|command| {
+                    command
+                        .args(["/d", "/c", "echo NOW"])
+                        .current_dir(other.path());
+                }),
+                Duration::from_secs(20),
+            )
+            .unwrap_or_else(|err| {
+                panic!("second jail must start while the first is running: {err}")
+            });
+        let elapsed = started.elapsed();
+        assert!(
+            !holder_done.load(Ordering::SeqCst),
+            "holder exited before the second jail returned"
+        );
+        assert!(!second.2, "second jail reported a timeout");
+        assert!(
+            output_text(&second.1).contains("NOW"),
+            "{}",
+            output_text(&second.1)
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "second jail waited {elapsed:?} for the first to leave the window station"
+        );
+        let first = holder.join().expect("holder thread").expect("holder jail");
+        assert!(!first.2, "holder timed out");
     });
 }
 
