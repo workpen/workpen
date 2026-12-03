@@ -132,6 +132,7 @@ const OBJ_OPENIF: u32 = 0x80;
 const OBJECT_INHERIT_ACE: Dword = 0x1;
 const CONTAINER_INHERIT_ACE: Dword = 0x2;
 const INHERIT_ONLY_ACE: Dword = 0x8;
+const ACL_SIZE_INFORMATION: u32 = 2;
 const FILE_ADD_FILE: Dword = 0x0002;
 const FILE_WRITE_ATTRIBUTES: Dword = 0x0100;
 const WRITE_DAC: Dword = 0x0004_0000;
@@ -462,12 +463,6 @@ unsafe extern "system" {
     ) -> Bool;
 }
 
-#[cfg(test)]
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn DeleteAce(acl: Handle, index: Dword) -> Bool;
-}
-
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn OpenProcessToken(
@@ -595,7 +590,10 @@ unsafe extern "system" {
     fn AddAccessAllowedAce(acl: *mut u8, revision: u32, mask: Dword, sid: Handle) -> Bool;
     fn AddAccessDeniedAce(acl: *mut u8, revision: u32, mask: Dword, sid: Handle) -> Bool;
     fn GetAce(acl: Handle, index: Dword, ace: *mut Handle) -> Bool;
+    fn DeleteAce(acl: Handle, index: Dword) -> Bool;
     fn EqualSid(a: Handle, b: Handle) -> Bool;
+    fn GetAclInformation(acl: Handle, info: *mut core::ffi::c_void, len: Dword, class: u32)
+    -> Bool;
     fn ConvertSidToStringSidW(sid: Handle, string_sid: *mut *mut u16) -> Bool;
     fn SetSecurityDescriptorDacl(
         sd: *mut u8,
@@ -835,6 +833,7 @@ fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), 
             KernelError::Restore(format!("{shown}: {err}"))
         })?;
         set_kernel_dacl(dir.0, dacl)?;
+        strip_inherited_allows(path)?;
         return Ok(());
     } else if object_type == SE_KERNEL_OBJECT {
         let name = String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
@@ -1348,7 +1347,8 @@ fn set_create_dir_aces(
 /// `SetNamedSecurityInfo` copies an inheritable ACE onto files that
 /// already exist. That walk blocks the caller on a toolchain tree.
 /// `SetKernelObjectSecurity` changes this directory only. A file created
-/// afterwards still inherits the ACE.
+/// afterwards still inherits the ACE. Restore drops that copy. The
+/// profile SID is stable, so a leftover allow would outlive the grant.
 fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
     let wide = wide_path(dir);
     let file = open_create_files_dir(&wide)?;
@@ -1407,6 +1407,16 @@ fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<AclRestore, Kernel
         }
         return Err(err);
     }
+    let since = std::time::SystemTime::now();
+    let sid_copy = copy_sid_words(sid)?;
+    inherited_allows()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(InheritedAllow {
+            dir: wide.clone(),
+            sid: sid_copy,
+            since,
+        });
     Ok(AclRestore {
         path: wide,
         object_type: FILE_NO_PROPAGATE,
@@ -1415,6 +1425,221 @@ fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<AclRestore, Kernel
         restored: false,
         journal,
     })
+}
+
+struct InheritedAllow {
+    dir: Vec<u16>,
+    sid: Vec<u32>,
+    since: std::time::SystemTime,
+}
+
+fn inherited_allows() -> &'static Mutex<Vec<InheritedAllow>> {
+    static ALLOWS: OnceLock<Mutex<Vec<InheritedAllow>>> = OnceLock::new();
+    ALLOWS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn copy_sid_words(sid: Handle) -> Result<Vec<u32>, KernelError> {
+    let len = unsafe { GetLengthSid(sid) };
+    if len == 0 || len > 256 {
+        return Err(last_error("GetLengthSid"));
+    }
+    let mut buf = vec![0u32; len.div_ceil(4) as usize];
+    // SAFETY: `sid` is a SID. `buf` is DWORD-aligned and at least `len` bytes.
+    let copied = unsafe { CopySid(len, buf.as_mut_ptr().cast(), sid) };
+    if copied == 0 {
+        return Err(last_error("CopySid"));
+    }
+    Ok(buf)
+}
+
+fn strip_inherited_allows(dir_wide: &[u16]) -> Result<(), KernelError> {
+    let item = {
+        let mut allows = inherited_allows()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(index) = allows
+            .iter()
+            .position(|item| item.dir.as_slice() == dir_wide)
+        else {
+            return Ok(());
+        };
+        allows.remove(index)
+    };
+    let result = strip_born_children(&item);
+    if result.is_err() {
+        inherited_allows()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(item);
+    }
+    result
+}
+
+fn strip_born_children(item: &InheritedAllow) -> Result<(), KernelError> {
+    let units: Vec<u16> = item
+        .dir
+        .iter()
+        .copied()
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let dir = PathBuf::from(OsString::from_wide(&units));
+    let sid = item.sid.as_ptr().cast_mut().cast();
+    strip_born_in(&dir, sid, item.since)
+}
+
+fn strip_born_in(dir: &Path, sid: Handle, since: std::time::SystemTime) -> Result<(), KernelError> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if !born_since(&path, since) {
+            continue;
+        }
+        revoke_sid_ace(&path, sid)?;
+        if path.is_dir() {
+            strip_born_in(&path, sid, since)?;
+        }
+    }
+    Ok(())
+}
+
+fn born_since(path: &Path, since: std::time::SystemTime) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(created) = meta.created() else {
+        return false;
+    };
+    created >= since
+}
+
+fn revoke_sid_ace(path: &Path, sid: Handle) -> Result<(), KernelError> {
+    let wide = wide_path(path);
+    let file = open_create_files_dir(&wide)?;
+    let mut owner = ptr::null_mut();
+    let mut group = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut sacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    // SAFETY: `file` is open for READ_CONTROL. Out pointers are written by the API.
+    let got = unsafe {
+        GetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            &mut sacl,
+            &mut sd,
+        )
+    };
+    if got != 0 {
+        return Err(win32_error("GetSecurityInfo inherited allow", got));
+    }
+    let _sd = LocalMem(sd);
+    if dacl.is_null() {
+        return Ok(());
+    }
+    let owned = copy_sid_words(sid)?;
+    let sid_bytes = sid_byte_vec(&owned)?;
+    let indexes = ace_indexes_for_sid(dacl, &sid_bytes)?;
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    for index in indexes.into_iter().rev() {
+        // SAFETY: `index` came from AceCount. Delete from the end so earlier
+        // indexes stay valid. Inherited ACEs are not removed by revoke.
+        let deleted = unsafe { DeleteAce(dacl, index) };
+        if deleted == 0 {
+            return Err(last_error("DeleteAce"));
+        }
+    }
+    set_kernel_dacl(file.0, dacl)
+}
+
+fn sid_byte_vec(words: &[u32]) -> Result<Vec<u8>, KernelError> {
+    let raw: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let Some(count) = raw.get(1).copied() else {
+        return Err(KernelError::Apply("SID is empty".into()));
+    };
+    let len = 8 + count as usize * 4;
+    if count > 15 || len > raw.len() {
+        return Err(KernelError::Apply("SID length is not usable".into()));
+    }
+    Ok(raw[..len].to_vec())
+}
+
+fn ace_indexes_for_sid(dacl: Handle, sid: &[u8]) -> Result<Vec<Dword>, KernelError> {
+    let mut info = AclSizeInformation {
+        ace_count: 0,
+        acl_bytes_in_use: 0,
+        acl_bytes_free: 0,
+    };
+    // SAFETY: `dacl` is an ACL. `info` matches ACL_SIZE_INFORMATION.
+    let queried = unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut info).cast(),
+            std::mem::size_of::<AclSizeInformation>() as Dword,
+            ACL_SIZE_INFORMATION,
+        )
+    };
+    if queried == 0 {
+        return Err(last_error("GetAclInformation"));
+    }
+    let size = info.acl_bytes_in_use as usize;
+    if size < 8 || size > 1_048_576 {
+        return Err(KernelError::Apply(
+            "access list length is not usable".into(),
+        ));
+    }
+    let mut bytes = vec![0u8; size];
+    // SAFETY: `dacl` addresses an ACL of `acl_bytes_in_use` bytes. `bytes` is that long.
+    unsafe { ptr::copy_nonoverlapping(dacl.cast::<u8>(), bytes.as_mut_ptr(), size) };
+    let mut indexes = Vec::new();
+    let mut offset = 8usize;
+    for index in 0..info.ace_count {
+        if offset + 4 > bytes.len() {
+            break;
+        }
+        let ace_type = bytes[offset];
+        let ace_size = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+        if ace_size < 4 || offset + ace_size > bytes.len() {
+            break;
+        }
+        if ace_type <= 1 && ace_has_sid(&bytes[offset..offset + ace_size], sid) {
+            indexes.push(index);
+        }
+        offset += ace_size;
+    }
+    Ok(indexes)
+}
+
+fn ace_has_sid(ace: &[u8], sid: &[u8]) -> bool {
+    if ace.len() < 12 || sid.len() < 8 {
+        return false;
+    }
+    let Some(count) = ace.get(9).copied() else {
+        return false;
+    };
+    let len = 8 + count as usize * 4;
+    ace.len() >= 8 + len && len == sid.len() && &ace[8..8 + len] == sid
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct AclSizeInformation {
+    ace_count: Dword,
+    acl_bytes_in_use: Dword,
+    acl_bytes_free: Dword,
 }
 
 fn open_create_files_dir(wide: &[u16]) -> Result<CloseOnDrop, KernelError> {

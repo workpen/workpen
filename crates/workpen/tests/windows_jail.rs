@@ -1554,7 +1554,30 @@ fn windows_jail_read_grant_does_not_rewrite_existing_files() {
             .map(|name| file_dacl(&grant.path().join(name)))
             .collect();
         assert_eq!(after, before, "read grant left ACEs on existing files");
+        // The directory allow is gone, so a later `type` is denied even
+        // while the new file still carries the package SID. That SID is
+        // stable across processes.
+        let late = grant.path().join("after.txt");
+        fs::write(&late, b"x").expect("after");
+        let late_acl = String::from_utf8_lossy(&file_dacl(&late)).into_owned();
+        assert!(
+            !acl_has_package_sid(&late_acl),
+            "file created after restore has a package SID:\n{late_acl}"
+        );
+        let new_acl =
+            String::from_utf8_lossy(&file_dacl(&grant.path().join("new.txt"))).into_owned();
+        assert!(
+            !acl_has_package_sid(&new_acl),
+            "package allow stayed on new.txt:\n{new_acl}"
+        );
     });
+}
+
+fn acl_has_package_sid(acl: &str) -> bool {
+    acl.split_whitespace().any(|token| {
+        let sid = token.split(':').next().unwrap_or("");
+        sid.starts_with("S-1-15-2-") && sid != "S-1-15-2-1" && sid != "S-1-15-2-2"
+    })
 }
 
 #[test]
