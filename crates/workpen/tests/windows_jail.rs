@@ -1426,8 +1426,18 @@ fn seal_existing_temp(path: &Path) {
     let user = std::env::var("USERNAME").expect("USERNAME");
     let output = Command::new("icacls")
         .arg(path)
-        .args(["/inheritance:r", "/grant:r"])
-        .arg(format!("{user}:(R)"))
+        .args(["/inheritance:r"])
+        .output()
+        .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
+    assert!(
+        output.status.success(),
+        "icacls {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(["/grant:r", &format!("{user}:(R)")])
         .args(["/deny", &format!("{user}:(WD,AD)")])
         .args(["/deny", "BUILTIN\\Administrators:(WD,AD)"])
         .args(["/deny", "Everyone:(WD,AD)"])
@@ -1439,6 +1449,30 @@ fn seal_existing_temp(path: &Path) {
         path.display(),
         String::from_utf8_lossy(&output.stderr)
     );
+    let listed = Command::new("icacls")
+        .arg(path)
+        .output()
+        .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
+    let text = String::from_utf8_lossy(&listed.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if !(line.contains("S-1-15-") || line.contains("APPLICATION PACKAGE")) {
+            continue;
+        }
+        let Some(identity) = line.split(':').next() else {
+            continue;
+        };
+        let removed = Command::new("icacls")
+            .arg(path)
+            .args(["/remove:g", identity])
+            .output()
+            .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
+        assert!(
+            removed.status.success(),
+            "icacls remove {identity}: {}",
+            String::from_utf8_lossy(&removed.stderr)
+        );
+    }
 }
 
 fn assert_old_secret(label: &str, path: &Path) {
