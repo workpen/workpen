@@ -9,7 +9,7 @@ use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -481,12 +481,14 @@ fn compile_marker_sleeper(dir: &Path) -> PathBuf {
     exe
 }
 
-fn compile_ready_sleeper(dir: &Path) -> PathBuf {
+fn compile_ready_sleeper(dir: &Path, seconds: u64) -> PathBuf {
     let src = dir.join("ready_sleep.rs");
     let exe = dir.join("ready_sleep.exe");
     fs::write(
         &src,
-        "fn main() {\n    std::fs::write(\"ready.txt\", b\"HOLD\").unwrap();\n    std::thread::sleep(std::time::Duration::from_secs(12));\n}\n",
+        format!(
+            "fn main() {{\n    std::fs::write(\"ready.txt\", b\"HOLD\").unwrap();\n    std::thread::sleep(std::time::Duration::from_secs({seconds}));\n}}\n"
+        ),
     )
     .expect("ready sleeper src");
     let status = Command::new("rustc")
@@ -1521,11 +1523,11 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
 }
 
 #[test]
-fn windows_jail_second_spawn_waits_for_the_station_lock() {
+fn windows_jail_second_spawn_does_not_wait_for_the_first() {
     with_jail_lock(|| {
         let hold = TempDir::new().expect("hold workspace");
         let other = TempDir::new().expect("other workspace");
-        let sleeper = compile_ready_sleeper(hold.path());
+        let sleeper = compile_ready_sleeper(hold.path(), 12);
         let ready = hold.path().join("ready.txt");
         let hold_policy = process_jail(hold.path(), std::iter::empty::<&Path>())
             .expect("hold jail")
@@ -1533,11 +1535,15 @@ fn windows_jail_second_spawn_waits_for_the_station_lock() {
         let other_policy = process_jail(other.path(), std::iter::empty::<&Path>())
             .expect("other jail")
             .with_network(false);
+        let holder_done = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&holder_done);
         let hold_dir = hold.path().to_path_buf();
         let holder = std::thread::spawn(move || {
             let mut command = Command::new(&sleeper);
             command.current_dir(&hold_dir);
-            hold_policy.spawn_reexec_timeout_output(command, Duration::from_secs(20))
+            let result = hold_policy.spawn_reexec_timeout_output(command, Duration::from_secs(20));
+            done.store(true, Ordering::SeqCst);
+            result
         });
         let wait_ready = Instant::now();
         while !ready.is_file() {
@@ -1557,9 +1563,13 @@ fn windows_jail_second_spawn_waits_for_the_station_lock() {
                 Duration::from_secs(20),
             )
             .unwrap_or_else(|err| {
-                panic!("second jail must run once the station lock is free: {err}")
+                panic!("second jail must start while the first is running: {err}")
             });
         let elapsed = started.elapsed();
+        assert!(
+            !holder_done.load(Ordering::SeqCst),
+            "holder exited before the second jail returned"
+        );
         assert!(!second.2, "second jail reported a timeout");
         assert!(
             output_text(&second.1).contains("NOW"),
@@ -1567,8 +1577,8 @@ fn windows_jail_second_spawn_waits_for_the_station_lock() {
             output_text(&second.1)
         );
         assert!(
-            elapsed < Duration::from_secs(25),
-            "second jail waited {elapsed:?} for the station lock"
+            elapsed < Duration::from_secs(6),
+            "second jail waited {elapsed:?} for the first to leave the window station"
         );
         let first = holder.join().expect("holder thread").expect("holder jail");
         assert!(!first.2, "holder timed out");
@@ -2125,6 +2135,9 @@ fn windows_open_run_child_hides_reads_and_keeps_network() {
             .expect("temp parent")
             .join("workpen-hide-secret.txt");
         fs::write(&outside, b"SECRET").expect("secret");
+        // A parallel jail may already have an inheritable allow on this
+        // directory. The file is outside the workspace. Strip that copy.
+        seal_existing_temp(&outside);
         let probe = compile_hide_probe(ws.path());
         let open = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("open")

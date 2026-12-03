@@ -63,11 +63,6 @@ const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
 const DEBUG_PROCESS: Dword = 0x0000_0001;
 /// `WaitForSingleObject` timeout. Not `WaitForDebugEvent`'s 121.
 const WAIT_TIMEOUT: Dword = 258;
-/// Another jail holds the station mutex until its ACLs are restored.
-/// This wait is not the child deadline. The child still gets its own
-/// timeout after the lock is acquired. Thirty seconds covers a queue
-/// of ordinary jails. A stuck holder still stops the wait.
-const CLIPBOARD_LOCK_WAIT: Dword = 30_000;
 const EXCEPTION_DEBUG_EVENT: u32 = 1;
 const CREATE_THREAD_DEBUG_EVENT: u32 = 2;
 const CREATE_PROCESS_DEBUG_EVENT: u32 = 3;
@@ -2377,9 +2372,6 @@ struct Prepared {
     wfp_skipped: bool,
     /// Directory the child may create files in. Removed after the child exits.
     jail_temp: PathBuf,
-    /// Drops after `acl_guards`, so the DACL restore finishes before
-    /// another jail can take the window station.
-    _clipboard_lock: ClipboardLock,
 }
 
 struct NetGuards {
@@ -2479,10 +2471,9 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     acl_guards.extend(deny_dest_aces(&dest_deny_paths(policy), world.0)?);
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
-    let clipboard_lock = lock_clipboard_station_for(CLIPBOARD_LOCK_WAIT)?;
-    // The child clipboard block is the `OpenClipboard` patch. The
-    // window station DACL stays as we found it, so another process of
-    // this user can still open the clipboard.
+    // The clipboard block is the OpenClipboard patch. Spawn does not
+    // take the window station mutex, so a second jail can start while
+    // this child is still running.
     grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
     grant_platform_temp(sid.0, &mut acl_guards)?;
     let token = create_write_restricted_token(sid.0).map_err(prefix_apply("token setup"))?;
@@ -2504,7 +2495,6 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
         _net: None,
         wfp_skipped: false,
         jail_temp,
-        _clipboard_lock: clipboard_lock,
     })
 }
 
