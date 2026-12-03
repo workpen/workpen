@@ -5191,43 +5191,39 @@ fn grant_program_execute(
         Err(err) if acl_is_access_denied(&err) && is_system_path(program) => {}
         Err(err) => return Err(err),
     }
-    // The executable's directory is not walked recursively. Sibling
-    // files (a DLL next to python.exe) still need a direct allow.
-    // System32 and Program Files are already readable, and listing
-    // them would rewrite that tree.
+    // The executable's directory is not walked recursively. A DLL next
+    // to the program still gets a direct allow when the stamp works.
+    // One sibling that cannot take the ACE, or a listing that fails,
+    // must not abort the spawn before CreateProcess. System32 and
+    // Program Files are already readable, and listing them would
+    // rewrite that tree.
     if is_system_path(program) {
         return Ok(());
     }
     let Some(dir) = program.parent() else {
         return Ok(());
     };
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) => {
-            return Err(KernelError::Apply(format!(
-                "program directory {}: {err}",
-                dir.display()
-            )));
-        }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
     };
     for entry in entries {
-        let entry = entry.map_err(|err| {
-            KernelError::Apply(format!("program directory {}: {err}", dir.display()))
-        })?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let path = entry.path();
         if path == program {
             continue;
         }
-        let kind = entry
-            .file_type()
-            .map_err(|err| KernelError::Apply(format!("{}: {err}", path.display())))?;
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if !kind.is_file() {
             continue;
         }
-        match set_acl_entry(&path, sid, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE) {
-            Ok(guard) => guards.push(guard),
-            Err(err) if acl_is_access_denied(&err) && is_system_path(&path) => {}
-            Err(err) => return Err(annotate_path(&path, err)),
+        if let Ok(guard) =
+            set_acl_entry(&path, sid, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE)
+        {
+            guards.push(guard);
         }
     }
     Ok(())

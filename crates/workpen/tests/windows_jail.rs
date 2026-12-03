@@ -1639,6 +1639,47 @@ fn windows_jail_bare_cmd_name_runs() {
 }
 
 #[test]
+fn windows_jail_sibling_acl_failure_still_starts() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let tools = TempDir::new().expect("tools");
+        let exe = tools.path().join("app.exe");
+        fs::copy(cmd(), &exe).expect("copy app.exe");
+        // A trailing dot survives only through the `\\?\` prefix.
+        // `GetNamedSecurityInfoW` without that prefix cannot open it,
+        // so the sibling stamp fails while `app.exe` can still start.
+        let dir = tools.path().canonicalize().expect("tools dir");
+        let mut dir_text = dir.to_string_lossy().into_owned();
+        if !dir_text.starts_with(r"\\?\") {
+            dir_text = format!(r"\\?\{dir_text}");
+        }
+        let dot = PathBuf::from(format!(r"{dir_text}\locked.dll."));
+        fs::write(&dot, b"x").expect("trailing-dot sibling");
+        struct DeleteOnDrop(PathBuf);
+        impl Drop for DeleteOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _delete_dot = DeleteOnDrop(dot);
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let mut command = Command::new(&exe);
+        command.args(["/d", "/c", "echo RAN"]);
+        let (applied, output) = policy
+            .spawn_reexec_output(command)
+            .unwrap_or_else(|err| panic!("sibling must not abort spawn: {err}"));
+        assert_ok(&format!("sibling {applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("RAN"),
+            "sibling: {}",
+            output_text(&output)
+        );
+    });
+}
+
+#[test]
 fn windows_jail_runs_cmd_and_bat_in_the_workspace() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
