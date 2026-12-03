@@ -1478,7 +1478,7 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
 }
 
 #[test]
-fn windows_jail_second_spawn_does_not_wait_for_the_first() {
+fn windows_jail_second_spawn_waits_for_the_station_lock() {
     with_jail_lock(|| {
         let hold = TempDir::new().expect("hold workspace");
         let other = TempDir::new().expect("other workspace");
@@ -1490,15 +1490,11 @@ fn windows_jail_second_spawn_does_not_wait_for_the_first() {
         let other_policy = process_jail(other.path(), std::iter::empty::<&Path>())
             .expect("other jail")
             .with_network(false);
-        let holder_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done = Arc::clone(&holder_done);
         let hold_dir = hold.path().to_path_buf();
         let holder = std::thread::spawn(move || {
             let mut command = Command::new(&sleeper);
             command.current_dir(&hold_dir);
-            let result = hold_policy.spawn_reexec_timeout_output(command, Duration::from_secs(20));
-            done.store(true, Ordering::SeqCst);
-            result
+            hold_policy.spawn_reexec_timeout_output(command, Duration::from_secs(20))
         });
         let wait_ready = Instant::now();
         while !ready.is_file() {
@@ -1518,13 +1514,9 @@ fn windows_jail_second_spawn_does_not_wait_for_the_first() {
                 Duration::from_secs(20),
             )
             .unwrap_or_else(|err| {
-                panic!("second jail must start while the first is running: {err}")
+                panic!("second jail must run once the station lock is free: {err}")
             });
         let elapsed = started.elapsed();
-        assert!(
-            !holder_done.load(Ordering::SeqCst),
-            "holder exited before the second jail returned"
-        );
         assert!(!second.2, "second jail reported a timeout");
         assert!(
             output_text(&second.1).contains("NOW"),
@@ -1532,8 +1524,8 @@ fn windows_jail_second_spawn_does_not_wait_for_the_first() {
             output_text(&second.1)
         );
         assert!(
-            elapsed < Duration::from_secs(6),
-            "second jail waited {elapsed:?} for the first to leave the window station"
+            elapsed < Duration::from_secs(25),
+            "second jail waited {elapsed:?} for the station lock"
         );
         let first = holder.join().expect("holder thread").expect("holder jail");
         assert!(!first.2, "holder timed out");

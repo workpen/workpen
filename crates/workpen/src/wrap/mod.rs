@@ -2645,8 +2645,10 @@ impl KernelPolicy {
     /// [`KernelError::Descendants`] instead of the child status.
     /// Windows closes the job when the deadline passes so the child
     /// is stopped. A child that is still running after that kill is
-    /// [`KernelError::Timeout`]. The spawn does not take the window
-    /// station mutex. The clipboard block is the `OpenClipboard` patch.
+    /// [`KernelError::Timeout`]. The station lock is separate. A
+    /// waiter gets the lock after the current jail restores its
+    /// ACLs. If that lock is still busy after 30 seconds, the child
+    /// was not started.
     pub fn run_child_timeout(
         &self,
         cmd: Command,
