@@ -148,7 +148,9 @@
 //!   on `OpenClipboard` in the child. A process of this user that is not
 //!   in the job can open the clipboard and read the parent's text while
 //!   the jail runs, and still can after the jail returns. Nothing of ours
-//!   is left on `WinSta0`. A program that issues the win32k syscall itself
+//!   is left on `WinSta0`. A second jail starts while the first is still
+//!   running. It does not wait for that jail to leave the window station.
+//!   A program that issues the win32k syscall itself
 //!   skips a user32 stub. The job limit still covers that call when
 //!   Windows enforces it. The child still
 //!   inherits the parent console when the parent has one.

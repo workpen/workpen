@@ -48,6 +48,8 @@ const SYNCHRONIZE: Dword = 0x0010_0000;
 /// Open a known child by name. Not list, not create, not write.
 const TRAVERSE_ONLY: Dword = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const GRANT_ACCESS: u32 = 1;
+/// `REVOKE_ACCESS`. Removes explicit ACEs for one trustee.
+const REVOKE_ACCESS: u32 = 4;
 const DENY_ACCESS: u32 = 3;
 const NO_INHERITANCE: Dword = 0;
 const TRUSTEE_IS_SID: u32 = 0;
@@ -63,11 +65,6 @@ const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
 const DEBUG_PROCESS: Dword = 0x0000_0001;
 /// `WaitForSingleObject` timeout. Not `WaitForDebugEvent`'s 121.
 const WAIT_TIMEOUT: Dword = 258;
-/// Another jail may hold the station mutex for its own child.
-/// This cap is not the child deadline: a 1s stream must still run
-/// after the lock is acquired. Eight seconds stays inside the
-/// caller's short test budget and does not wait forever.
-const CLIPBOARD_LOCK_WAIT: Dword = 8_000;
 const EXCEPTION_DEBUG_EVENT: u32 = 1;
 const CREATE_THREAD_DEBUG_EVENT: u32 = 2;
 const CREATE_PROCESS_DEBUG_EVENT: u32 = 3;
@@ -126,6 +123,8 @@ const NPFS_RESTORE: u32 = 0x4E50_4653;
 const FILE_NO_PROPAGATE: u32 = 0x4E50_4631;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore deletes the jail temp directory.
 const JAIL_TEMP_REMOVE: u32 = 0x4E50_4654;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore drops one shared temp-directory grant.
+const TEMP_GRANT: u32 = 0x4E50_4655;
 const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_OPENIF: u32 = 0x80;
@@ -747,6 +746,17 @@ struct AclRestore {
 impl AclRestore {
     fn restore(&mut self) -> Result<(), KernelError> {
         if self.restored {
+            return Ok(());
+        }
+        if self.object_type == TEMP_GRANT {
+            let key = String::from_utf16_lossy(
+                self.path
+                    .split(|unit| *unit == 0)
+                    .next()
+                    .unwrap_or(&self.path),
+            );
+            release_platform_temp(&key)?;
+            self.mark_restored();
             return Ok(());
         }
         if self.object_type == JAIL_TEMP_REMOVE {
@@ -2377,9 +2387,6 @@ struct Prepared {
     wfp_skipped: bool,
     /// Directory the child may create files in. Removed after the child exits.
     jail_temp: PathBuf,
-    /// Drops after `acl_guards`, so the DACL restore finishes before
-    /// another jail can take the window station.
-    _clipboard_lock: ClipboardLock,
 }
 
 struct NetGuards {
@@ -2479,10 +2486,9 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     acl_guards.extend(deny_dest_aces(&dest_deny_paths(policy), world.0)?);
     acl_guards.extend(deny_dest_aces(&profile_secret_dirs(), sid.0)?);
     acl_guards.extend(allow_session_object_create(sid.0)?);
-    let clipboard_lock = lock_clipboard_station_for(CLIPBOARD_LOCK_WAIT)?;
-    // The child clipboard block is the `OpenClipboard` patch. The
-    // window station DACL stays as we found it, so another process of
-    // this user can still open the clipboard.
+    // The clipboard block is the OpenClipboard patch. Spawn does not
+    // take the window station mutex, so a second jail can start while
+    // this child is still running.
     grant_default_temp(sid.0, &jail_temp, &mut acl_guards)?;
     grant_platform_temp(sid.0, &mut acl_guards)?;
     let token = create_write_restricted_token(sid.0).map_err(prefix_apply("token setup"))?;
@@ -2504,7 +2510,6 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
         _net: None,
         wfp_skipped: false,
         jail_temp,
-        _clipboard_lock: clipboard_lock,
     })
 }
 
@@ -5712,12 +5717,205 @@ fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
 /// onto files that already exist, so those files stay unread. A failure
 /// names the directory and the caller does not start the child.
 fn grant_platform_temp(sid: Handle, guards: &mut Vec<AclRestore>) -> Result<(), KernelError> {
-    let dir = platform_temp_dir();
-    set_create_dir_aces(&dir, sid, TEMP_DIR_RIGHTS)
-        .map(|guard| guards.push(guard))
-        .map_err(|err| {
+    let hold = lock_temp_grant()?;
+    let key = sid_key(sid)?;
+    let mut counts = read_temp_counts()?;
+    let count = counts.get(&key).copied().unwrap_or(0);
+    if count == 0 {
+        let dir = platform_temp_dir();
+        // The saved DACL must not be written back while another jail
+        // still has this allow. That write removed the other jail's ACE.
+        let mut guard = set_create_dir_aces(&dir, sid, TEMP_DIR_RIGHTS).map_err(|err| {
             KernelError::Apply(format!("default temp directory {}: {err}", dir.display()))
-        })
+        })?;
+        guard.mark_restored();
+    }
+    counts.insert(key.clone(), count.saturating_add(1));
+    write_temp_counts(&counts)?;
+    drop(hold);
+    guards.push(temp_grant_guard(&key));
+    Ok(())
+}
+
+fn temp_grant_guard(key: &str) -> AclRestore {
+    AclRestore {
+        path: key.encode_utf16().chain(std::iter::once(0)).collect(),
+        object_type: TEMP_GRANT,
+        _sd: LocalMem(ptr::null_mut()),
+        dacl: ptr::null_mut(),
+        restored: false,
+        journal: None,
+    }
+}
+
+fn release_platform_temp(key: &str) -> Result<(), KernelError> {
+    let _hold = lock_temp_grant()?;
+    let mut counts = read_temp_counts()?;
+    let count = counts.get(key).copied().unwrap_or(0);
+    if count <= 1 {
+        if let Ok(bytes) = sid_from_key(key) {
+            let dir = platform_temp_dir();
+            revoke_sid_on_dir(&dir, bytes.as_ptr().cast_mut().cast())?;
+        }
+        counts.remove(key);
+    } else {
+        counts.insert(key.to_string(), count - 1);
+    }
+    write_temp_counts(&counts)
+}
+
+fn lock_temp_grant() -> Result<TempGrantLock, KernelError> {
+    let name = wide_os(OsStr::new(r"Local\workpen-temp-grant"));
+    let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
+    if mutex.is_null() {
+        return Err(last_error("CreateMutexW temp grant"));
+    }
+    let wait = unsafe { WaitForSingleObject(mutex, 30_000) };
+    if wait == WAIT_TIMEOUT {
+        unsafe { CloseHandle(mutex) };
+        return Err(KernelError::Apply(
+            "temp grant lock busy; child was not started".into(),
+        ));
+    }
+    if wait != 0 && wait != 0x80 {
+        unsafe { CloseHandle(mutex) };
+        return Err(KernelError::Apply(format!(
+            "temp grant lock failed ({wait})"
+        )));
+    }
+    Ok(TempGrantLock(mutex))
+}
+
+struct TempGrantLock(Handle);
+
+impl Drop for TempGrantLock {
+    fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+        self.0 = ptr::null_mut();
+    }
+}
+
+fn temp_counts_path() -> Result<PathBuf, KernelError> {
+    Ok(ensure_acl_journal_dir()?.join("platform-temp-counts.txt"))
+}
+
+fn read_temp_counts() -> Result<std::collections::BTreeMap<String, u32>, KernelError> {
+    let path = temp_counts_path()?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        Err(err) => {
+            return Err(KernelError::Apply(format!(
+                "temp grant counts {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let mut counts = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(count)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(count) = count.parse::<u32>() else {
+            continue;
+        };
+        counts.insert(key.to_string(), count);
+    }
+    Ok(counts)
+}
+
+fn write_temp_counts(counts: &std::collections::BTreeMap<String, u32>) -> Result<(), KernelError> {
+    let path = temp_counts_path()?;
+    let mut text = String::new();
+    for (key, count) in counts {
+        if *count == 0 {
+            continue;
+        }
+        text.push_str(key);
+        text.push(' ');
+        text.push_str(&count.to_string());
+        text.push('\n');
+    }
+    std::fs::write(&path, text)
+        .map_err(|err| KernelError::Apply(format!("temp grant counts {}: {err}", path.display())))
+}
+
+fn sid_key(sid: Handle) -> Result<String, KernelError> {
+    let len = unsafe { GetLengthSid(sid) } as usize;
+    if len == 0 || len > 256 {
+        return Err(last_error("GetLengthSid"));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), len) };
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn sid_from_key(key: &str) -> Result<Vec<u8>, KernelError> {
+    if key.len() < 2 || key.len() % 2 != 0 {
+        return Err(KernelError::Apply("temp grant sid key".into()));
+    }
+    let mut bytes = Vec::with_capacity(key.len() / 2);
+    let raw = key.as_bytes();
+    let mut index = 0;
+    while index < raw.len() {
+        let hex = std::str::from_utf8(&raw[index..index + 2])
+            .map_err(|_| KernelError::Apply("temp grant sid key".into()))?;
+        let byte = u8::from_str_radix(hex, 16)
+            .map_err(|_| KernelError::Apply("temp grant sid key".into()))?;
+        bytes.push(byte);
+        index += 2;
+    }
+    Ok(bytes)
+}
+
+fn revoke_sid_on_dir(dir: &Path, sid: Handle) -> Result<(), KernelError> {
+    let wide = wide_path(dir);
+    let file = open_create_files_dir(&wide)?;
+    let mut dacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if got != 0 {
+        return Err(win32_error("GetSecurityInfo temp grant", got));
+    }
+    let _sd = LocalMem(sd);
+    let mut entry = ExplicitAccessW {
+        grf_access_permissions: 0,
+        grf_access_mode: REVOKE_ACCESS,
+        grf_inheritance: NO_INHERITANCE,
+        trustee: TrusteeW {
+            p_multiple_trustee: ptr::null_mut(),
+            multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+            trustee_form: TRUSTEE_IS_SID,
+            trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstr_name: sid,
+        },
+    };
+    let mut new_acl = ptr::null_mut();
+    let set = unsafe { SetEntriesInAclW(1, &mut entry, dacl, &mut new_acl) };
+    if set != 0 {
+        return Err(win32_error("SetEntriesInAclW revoke temp", set));
+    }
+    let new_acl = LocalMem(new_acl);
+    set_kernel_dacl(file.0, new_acl.0)
 }
 
 /// Allow new files in `dir` for `sid`.
@@ -6685,7 +6883,17 @@ fn grant_traverse_dirs(
     guards: &mut Vec<AclRestore>,
 ) -> Result<(), KernelError> {
     for (dir, required) in &policy.traverse_dirs {
-        match set_acl_entry(dir, sid, TRAVERSE_ONLY, GRANT_ACCESS, NO_INHERITANCE) {
+        // `SetNamedSecurityInfo` would copy every inheritable allow on
+        // this directory onto files that are already there. A sibling
+        // in the shared temp directory would become readable. The
+        // traverse ACE itself does not inherit.
+        match set_security_aces(
+            &wide_path(dir),
+            SE_FILE_OBJECT,
+            sid,
+            &[(TRAVERSE_ONLY, GRANT_ACCESS, NO_INHERITANCE)],
+            false,
+        ) {
             Ok(guard) => guards.push(guard),
             Err(err) if !required && acl_is_access_denied(&err) => {}
             Err(err) => return Err(annotate_path(dir, err)),
@@ -6720,7 +6928,7 @@ fn set_grant_aces(
         .iter()
         .map(|(permissions, inheritance)| (*permissions, GRANT_ACCESS, *inheritance))
         .collect();
-    set_security_aces(&wide_path(path), SE_FILE_OBJECT, sid, &full)
+    set_security_aces(&wide_path(path), SE_FILE_OBJECT, sid, &full, true)
 }
 
 fn set_named_ace(
@@ -6731,7 +6939,13 @@ fn set_named_ace(
     mode: u32,
     inheritance: Dword,
 ) -> Result<AclRestore, KernelError> {
-    set_security_aces(wide, object_type, sid, &[(permissions, mode, inheritance)])
+    set_security_aces(
+        wide,
+        object_type,
+        sid,
+        &[(permissions, mode, inheritance)],
+        true,
+    )
 }
 
 fn set_security_aces(
@@ -6739,6 +6953,7 @@ fn set_security_aces(
     object_type: u32,
     sid: Handle,
     entries: &[(Dword, u32, Dword)],
+    propagate: bool,
 ) -> Result<AclRestore, KernelError> {
     let mut wide = wide.to_vec();
     let mut owner = ptr::null_mut();
@@ -6785,28 +7000,47 @@ fn set_security_aces(
         return Err(win32_error("SetEntriesInAclW", set));
     }
     let new_acl = LocalMem(new_acl);
-    let journal = journal_saved_dacl(&wide, object_type, sd.0)?;
-    // SAFETY: `wide` is a writable NUL-terminated path; `new_acl` is a valid ACL.
-    let applied = unsafe {
-        SetNamedSecurityInfoW(
-            wide.as_mut_ptr(),
-            object_type,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            new_acl.0,
-            ptr::null_mut(),
-        )
+    let stored_type = if !propagate && object_type == SE_FILE_OBJECT {
+        FILE_NO_PROPAGATE
+    } else {
+        object_type
     };
-    if applied != 0 {
-        if let Some(path) = &journal {
+    let journal = journal_saved_dacl(&wide, stored_type, sd.0)?;
+    let forget_journal = |journal: &Option<PathBuf>| {
+        if let Some(path) = journal {
             acl_journal::forget(path);
         }
-        return Err(win32_error("SetNamedSecurityInfoW", applied));
+    };
+    if stored_type == FILE_NO_PROPAGATE {
+        // `SetNamedSecurityInfo` copies inheritable ACEs onto files that
+        // are already in the directory. Traverse only needs this directory.
+        let applied =
+            open_create_files_dir(&wide).and_then(|file| set_kernel_dacl(file.0, new_acl.0));
+        if let Err(err) = applied {
+            forget_journal(&journal);
+            return Err(err);
+        }
+    } else {
+        // SAFETY: `wide` is a writable NUL-terminated path; `new_acl` is a valid ACL.
+        let applied = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_mut_ptr(),
+                object_type,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                new_acl.0,
+                ptr::null_mut(),
+            )
+        };
+        if applied != 0 {
+            forget_journal(&journal);
+            return Err(win32_error("SetNamedSecurityInfoW", applied));
+        }
     }
     Ok(AclRestore {
         path: wide,
-        object_type,
+        object_type: stored_type,
         _sd: sd,
         dacl,
         restored: false,
@@ -7035,7 +7269,9 @@ fn lock_clipboard_station_for(wait_ms: Dword) -> Result<ClipboardLock, KernelErr
     let wait = unsafe { WaitForSingleObject(mutex, wait_ms) };
     if wait == WAIT_TIMEOUT {
         unsafe { CloseHandle(mutex) };
-        return Err(KernelError::Timeout);
+        return Err(KernelError::Apply(
+            "clipboard station lock busy; child was not started".into(),
+        ));
     }
     if wait != 0 && wait != 0x80 {
         unsafe { CloseHandle(mutex) };

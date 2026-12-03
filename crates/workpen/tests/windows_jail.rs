@@ -9,7 +9,7 @@ use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -478,6 +478,26 @@ fn compile_marker_sleeper(dir: &Path) -> PathBuf {
         .status()
         .expect("rustc");
     assert!(status.success(), "rustc marker_sleep.exe");
+    exe
+}
+
+fn compile_ready_sleeper(dir: &Path, seconds: u64) -> PathBuf {
+    let src = dir.join("ready_sleep.rs");
+    let exe = dir.join("ready_sleep.exe");
+    fs::write(
+        &src,
+        format!(
+            "fn main() {{\n    std::fs::write(\"ready.txt\", b\"HOLD\").unwrap();\n    std::thread::sleep(std::time::Duration::from_secs({seconds}));\n}}\n"
+        ),
+    )
+    .expect("ready sleeper src");
+    let status = Command::new("rustc")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc ready_sleep.exe");
     exe
 }
 
@@ -1406,8 +1426,18 @@ fn seal_existing_temp(path: &Path) {
     let user = std::env::var("USERNAME").expect("USERNAME");
     let output = Command::new("icacls")
         .arg(path)
-        .args(["/inheritance:r", "/grant:r"])
-        .arg(format!("{user}:(R)"))
+        .args(["/inheritance:r"])
+        .output()
+        .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
+    assert!(
+        output.status.success(),
+        "icacls {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new("icacls")
+        .arg(path)
+        .args(["/grant:r", &format!("{user}:(R)")])
         .args(["/deny", &format!("{user}:(WD,AD)")])
         .args(["/deny", "BUILTIN\\Administrators:(WD,AD)"])
         .args(["/deny", "Everyone:(WD,AD)"])
@@ -1419,6 +1449,37 @@ fn seal_existing_temp(path: &Path) {
         path.display(),
         String::from_utf8_lossy(&output.stderr)
     );
+    let listed = Command::new("icacls")
+        .arg(path)
+        .output()
+        .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
+    let text = String::from_utf8_lossy(&listed.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if !(line.contains("S-1-15-") || line.contains("APPLICATION PACKAGE")) {
+            continue;
+        }
+        let Some(identity) = line.split(':').next() else {
+            continue;
+        };
+        let identity = identity.trim();
+        // icacls treats a raw SID as a name unless it starts with `*`.
+        let identity = if identity.starts_with("S-1-") {
+            format!("*{identity}")
+        } else {
+            identity.to_string()
+        };
+        let removed = Command::new("icacls")
+            .arg(path)
+            .args(["/remove", identity.as_str()])
+            .output()
+            .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
+        assert!(
+            removed.status.success(),
+            "icacls remove {identity}: {}",
+            String::from_utf8_lossy(&removed.stderr)
+        );
+    }
 }
 
 fn assert_old_secret(label: &str, path: &Path) {
@@ -1499,6 +1560,69 @@ fn windows_jail_reexec_timeout_kills_a_loop() {
             "{}",
             output_text(&output)
         );
+    });
+}
+
+#[test]
+fn windows_jail_second_spawn_does_not_wait_for_the_first() {
+    with_jail_lock(|| {
+        let hold = TempDir::new().expect("hold workspace");
+        let other = TempDir::new().expect("other workspace");
+        let sleeper = compile_ready_sleeper(hold.path(), 12);
+        let ready = hold.path().join("ready.txt");
+        let hold_policy = process_jail(hold.path(), std::iter::empty::<&Path>())
+            .expect("hold jail")
+            .with_network(false);
+        let other_policy = process_jail(other.path(), std::iter::empty::<&Path>())
+            .expect("other jail")
+            .with_network(false);
+        let holder_done = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&holder_done);
+        let hold_dir = hold.path().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let mut command = Command::new(&sleeper);
+            command.current_dir(&hold_dir);
+            let result = hold_policy.spawn_reexec_timeout_output(command, Duration::from_secs(20));
+            done.store(true, Ordering::SeqCst);
+            result
+        });
+        let wait_ready = Instant::now();
+        while !ready.is_file() {
+            if wait_ready.elapsed() > Duration::from_secs(15) {
+                panic!("holder did not start");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let started = Instant::now();
+        let second = other_policy
+            .spawn_reexec_timeout_output(
+                com(|command| {
+                    command
+                        .args(["/d", "/c", "echo NOW"])
+                        .current_dir(other.path());
+                }),
+                Duration::from_secs(20),
+            )
+            .unwrap_or_else(|err| {
+                panic!("second jail must start while the first is running: {err}")
+            });
+        let elapsed = started.elapsed();
+        assert!(
+            !holder_done.load(Ordering::SeqCst),
+            "holder exited before the second jail returned"
+        );
+        assert!(!second.2, "second jail reported a timeout");
+        assert!(
+            output_text(&second.1).contains("NOW"),
+            "{}",
+            output_text(&second.1)
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "second jail waited {elapsed:?} for the first to leave the window station"
+        );
+        let first = holder.join().expect("holder thread").expect("holder jail");
+        assert!(!first.2, "holder timed out");
     });
 }
 
@@ -2052,6 +2176,9 @@ fn windows_open_run_child_hides_reads_and_keeps_network() {
             .expect("temp parent")
             .join("workpen-hide-secret.txt");
         fs::write(&outside, b"SECRET").expect("secret");
+        // A parallel jail may already have an inheritable allow on this
+        // directory. The file is outside the workspace. Strip that copy.
+        seal_existing_temp(&outside);
         let probe = compile_hide_probe(ws.path());
         let open = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("open")

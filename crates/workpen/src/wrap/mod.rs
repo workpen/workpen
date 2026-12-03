@@ -2644,9 +2644,9 @@ impl KernelPolicy {
     /// returns. A pid that was not stored is
     /// [`KernelError::Descendants`] instead of the child status.
     /// Windows closes the job when the deadline passes so the child
-    /// is stopped. The station lock has its own short cap, so one
-    /// jail cannot wait out another. A child that is still running
-    /// after that kill is [`KernelError::Timeout`].
+    /// is stopped. A child that is still running after that kill is
+    /// [`KernelError::Timeout`]. The spawn does not take the window
+    /// station mutex. The clipboard block is the `OpenClipboard` patch.
     pub fn run_child_timeout(
         &self,
         cmd: Command,
