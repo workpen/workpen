@@ -298,6 +298,7 @@ struct JobobjectBasicUiRestrictions {
 unsafe extern "system" {
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentProcessId() -> u32;
+    fn IsWow64Process(process: Handle, wow64_process: *mut i32) -> Bool;
     fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
     fn GetAppContainerNamedObjectPath(
         token: Handle,
@@ -3264,8 +3265,21 @@ fn debug_image_is_conhost(file: Handle) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe"))
 }
 
-fn hook_debugged_process(process: Handle, prepared: &Prepared) {
+fn process_is_wow64(process: Handle) -> bool {
     if process.is_null() {
+        return false;
+    }
+    let mut wow64 = 0i32;
+    // SAFETY: `process` is a process handle. `wow64` is a BOOL out pointer.
+    let ok = unsafe { IsWow64Process(process, &mut wow64) };
+    ok != 0 && wow64 != 0
+}
+
+fn hook_debugged_process(process: Handle, prepared: &Prepared) {
+    if process.is_null() || process_is_wow64(process) {
+        // The x64 ntdll hooks below are the parent's syscall stubs.
+        // A WOW64 process maps that same ntdll. Patching it exits
+        // 0xC0000005 before 32-bit cmd can print.
         return;
     }
     if let Err(err) =
@@ -3757,7 +3771,7 @@ fn install_open_clipboard_deny(process: Handle, remote_fn: *mut u8) -> Result<()
 }
 
 fn maybe_deny_open_clipboard(process: Handle, file: Handle, base: usize) {
-    if process.is_null() || base == 0 {
+    if process.is_null() || base == 0 || process_is_wow64(process) {
         return;
     }
     let module = if debug_image_ends_with(file, "user32.dll") {
@@ -3779,7 +3793,11 @@ fn maybe_deny_open_clipboard(process: Handle, file: Handle, base: usize) {
 }
 
 fn maybe_install_long_path(process: Handle, file: Handle, base: usize) {
-    if process.is_null() || base == 0 || !debug_image_ends_with(file, "kernel32.dll") {
+    if process.is_null()
+        || base == 0
+        || process_is_wow64(process)
+        || !debug_image_ends_with(file, "kernel32.dll")
+    {
         return;
     }
     let Some(rva) = export_rva("kernel32.dll", c"GetLongPathNameW") else {
@@ -6210,12 +6228,16 @@ fn spawn_prepared_child(
             }
         }
     }
-    if let Err(err) = install_nul_create_hook(
-        process.0,
-        prepared.nul.0,
-        prepared.volume.0,
-        prepared.ksec.0,
-    ) {
+    // A WOW64 process maps this parent's 64-bit ntdll. The hook
+    // replaces that stub and SysWOW64 cmd.exe exits 0xC0000005.
+    if !process_is_wow64(process.0)
+        && let Err(err) = install_nul_create_hook(
+            process.0,
+            prepared.nul.0,
+            prepared.volume.0,
+            prepared.ksec.0,
+        )
+    {
         unsafe {
             TerminateProcess(process.0, 1);
         }

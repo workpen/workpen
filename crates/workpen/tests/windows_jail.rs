@@ -1285,6 +1285,49 @@ impl Drop for DriveRootRepo {
     }
 }
 
+/// A 32-bit `cmd.exe` must print and exit 0. The x64 ntdll hooks are
+/// the parent's syscall stubs, and a WOW64 process maps that ntdll.
+#[test]
+fn windows_jail_syswow64_cmd_echo_exits_zero() {
+    with_jail_lock(|| {
+        let exe = PathBuf::from(r"C:\Windows\SysWOW64\cmd.exe");
+        if !exe.is_file() {
+            eprintln!("skip: SysWOW64 cmd.exe is not installed");
+            return;
+        }
+        let ws = TempDir::new().expect("workspace");
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let command = || {
+            let mut command = Command::new(&exe);
+            command.args(["/c", "echo OK"]).current_dir(ws.path());
+            command
+        };
+        let (applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(command(), Duration::from_secs(20))
+            .unwrap_or_else(|err| panic!("reexec: {err}"));
+        assert!(!timed_out, "reexec timed out");
+        assert_eq!(applied, workpen::KernelApply::Applied);
+        assert_ok(&format!("reexec {applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("OK"),
+            "reexec: {}",
+            output_text(&output)
+        );
+        let (applied, output) = policy
+            .run_child_output(command())
+            .unwrap_or_else(|err| panic!("run: {err}"));
+        assert_eq!(applied, workpen::KernelApply::Applied);
+        assert_ok(&format!("run {applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("OK"),
+            "run: {}",
+            output_text(&output)
+        );
+    });
+}
+
 fn assert_git_status(label: &str, output: &std::process::Output) {
     let text = output_text(output);
     assert!(
