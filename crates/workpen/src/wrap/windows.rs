@@ -309,14 +309,6 @@ unsafe extern "system" {
     fn CancelSynchronousIo(h_thread: Handle) -> Bool;
     fn CloseHandle(h_object: Handle) -> Bool;
     fn GetLastError() -> Dword;
-    fn SearchPathW(
-        lp_path: *const u16,
-        lp_file_name: *const u16,
-        lp_extension: *const u16,
-        n_buffer_length: Dword,
-        lp_buffer: *mut u16,
-        lp_file_part: *mut *mut u16,
-    ) -> Dword;
     fn CreateJobObjectW(lp_job_attributes: *mut core::ffi::c_void, lp_name: *const u16) -> Handle;
     fn SetInformationJobObject(
         h_job: Handle,
@@ -6955,15 +6947,48 @@ fn wrap_command_line(
 
 fn command_line(cmd: &Command) -> Result<(Vec<u16>, Vec<u16>, Option<Vec<u16>>), KernelError> {
     let program = resolve_program(cmd.get_program())?;
+    let cwd = cmd.get_current_dir().map(child_cwd_wide);
+    // CreateProcess runs a PE image. A batch file is not one, so Windows
+    // starts it by handing the path to cmd.exe.
+    if is_windows_batch(&program) {
+        let cmd_exe = windows_cmd_exe()?;
+        let mut line = Vec::new();
+        append_quoted(&mut line, cmd_exe.as_os_str());
+        line.extend_from_slice(&[0x20, 0x2f, 0x64, 0x20, 0x2f, 0x63, 0x20]);
+        append_quoted(&mut line, program.as_os_str());
+        append_command_args(&mut line, cmd);
+        line.push(0);
+        return Ok((wide_path(&cmd_exe), line, cwd));
+    }
     let mut line = Vec::new();
     append_quoted(&mut line, OsStr::new(&program));
+    append_command_args(&mut line, cmd);
+    line.push(0);
+    Ok((wide_path(Path::new(&program)), line, cwd))
+}
+
+fn append_command_args(line: &mut Vec<u16>, cmd: &Command) {
     for arg in cmd.get_args() {
         line.push(0x20);
-        append_quoted(&mut line, arg);
+        append_quoted(line, arg);
     }
-    line.push(0);
-    let cwd = cmd.get_current_dir().map(child_cwd_wide);
-    Ok((wide_path(Path::new(&program)), line, cwd))
+}
+
+fn is_windows_batch(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn windows_cmd_exe() -> Result<PathBuf, KernelError> {
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        return Err(KernelError::Apply("cmd.exe: not found".into()));
+    };
+    let path = PathBuf::from(root).join(r"System32\cmd.exe");
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(KernelError::Apply("cmd.exe: not found".into()))
+    }
 }
 
 /// Git resolves the cwd with `GetFinalPathNameByHandleW` and then
@@ -7031,38 +7056,87 @@ fn resolve_program(program: &OsStr) -> Result<PathBuf, KernelError> {
         if path.exists() {
             return Ok(path.to_path_buf());
         }
-        return Err(KernelError::Apply(format!(
-            "{}: not found",
-            program.to_string_lossy()
-        )));
+        return Err(program_not_found(program));
     }
-    let name = wide_os(program);
-    let ext: Vec<u16> = OsStr::new(".exe")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut buf = vec![0u16; 32768];
-    // SAFETY: `name` and `ext` are NUL-terminated; `buf` is the output.
-    let n = unsafe {
-        SearchPathW(
-            ptr::null(),
-            name.as_ptr(),
-            ext.as_ptr(),
-            buf.len() as Dword,
-            buf.as_mut_ptr(),
-            ptr::null_mut(),
-        )
+    let extensions = if program_has_extension(program) {
+        vec![OsString::new()]
+    } else {
+        path_extensions()
     };
-    if n == 0 || n as usize >= buf.len() {
-        if path.exists() {
-            return Ok(path.to_path_buf());
+    for dir in program_search_dirs() {
+        for ext in &extensions {
+            let mut file = OsString::from(program);
+            file.push(ext);
+            let candidate = dir.join(file);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
-        return Err(KernelError::Apply(format!(
-            "{}: not found",
-            program.to_string_lossy()
-        )));
     }
-    Ok(PathBuf::from(OsString::from_wide(&buf[..n as usize])))
+    if path.exists() {
+        return Ok(path.to_path_buf());
+    }
+    Err(program_not_found(program))
+}
+
+fn program_not_found(program: &OsStr) -> KernelError {
+    KernelError::Apply(format!("{}: not found", program.to_string_lossy()))
+}
+
+fn program_has_extension(program: &OsStr) -> bool {
+    Path::new(program).file_name().is_some_and(|name| {
+        let wide: Vec<u16> = name.encode_wide().collect();
+        match wide.iter().rposition(|unit| *unit == u16::from(b'.')) {
+            Some(index) => index > 0,
+            None => false,
+        }
+    })
+}
+
+/// Each directory is tried with every `PATHEXT` entry before the next
+/// directory. An unset variable uses the four extensions Windows uses
+/// when `PATHEXT` is missing. The directory order matches `SearchPathW`:
+/// this executable, the current directory, `System32`, the Windows
+/// directory, then `PATH`.
+fn path_extensions() -> Vec<OsString> {
+    let raw = std::env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+    let wide: Vec<u16> = raw.encode_wide().collect();
+    let mut out = Vec::new();
+    for piece in wide.split(|unit| *unit == u16::from(b';')) {
+        if piece.is_empty() {
+            continue;
+        }
+        let mut ext = OsString::new();
+        if piece[0] != u16::from(b'.') {
+            ext.push(".");
+        }
+        ext.push(OsString::from_wide(piece));
+        out.push(ext);
+    }
+    out
+}
+
+fn program_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .as_ref()
+        .and_then(|exe| exe.parent())
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let root = PathBuf::from(root);
+        dirs.push(root.join("System32"));
+        dirs.push(root);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    dirs
 }
 
 fn append_quoted(out: &mut Vec<u16>, arg: &OsStr) {
