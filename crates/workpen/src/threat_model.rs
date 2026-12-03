@@ -164,8 +164,9 @@
 //!   allow list. Profile-secret denies are the extra restriction.
 //!   A directory the host passes as a read
 //!   root is granted on that directory only. Files already there are
-//!   not rewritten. A file created in that directory later inherits
-//!   the read allow. The workspace grant, including a read-only
+//!   not rewritten. A file created in that directory during the call
+//!   inherits the read allow. That copy is removed when the call
+//!   returns. The workspace grant, including a read-only
 //!   workspace, still includes files that are already in it.
 //! * [`crate::KernelPolicy::spawn_reexec`] follows the policy. When
 //!   the network is blocked, the AppContainer has no internet client
