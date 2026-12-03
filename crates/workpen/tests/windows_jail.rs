@@ -537,10 +537,17 @@ fn windows_network_jail_reuses_one_appcontainer() {
         }))
         .expect("workspace echo");
         let after_open = reexec_profile_creates();
-        assert!(
-            after_open == before_open || after_open == before_open + 1,
-            "network-open run_child created {after_open} profiles from {before_open}"
-        );
+        if before_open == 0 {
+            assert_eq!(
+                after_open, 1,
+                "first network-open run_child must create the re-exec profile"
+            );
+        } else {
+            assert_eq!(
+                after_open, before_open,
+                "network-open run_child must reuse the re-exec profile ({before_open} then {after_open})"
+            );
+        }
         open.run_child_output(com(|command| {
             command.args(["/C", "echo hi"]);
         }))

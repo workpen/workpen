@@ -145,7 +145,9 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   (`read_only` cannot write it), `SystemRoot`, `System32`, and
   `ProgramFiles`. Other paths are not readable. `spawn_reexec`
   follows the policy. A blocked policy has no internet client
-  capability. `with_network(false)` keeps network open, and that
+  capability. Blocked `spawn_reexec` uses profile `wpnh.reexec.block`
+  and does not join the blocked `run_child` WFP session.
+  `with_network(false)` keeps network open, and that
   package can connect to `127.0.0.1`. `ping.exe` is refused. A normal user
   cannot change the `NUL` device DACL, so the child receives a
   duplicate of a handle the parent opened. The jail creates a
