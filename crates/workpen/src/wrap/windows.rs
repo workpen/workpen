@@ -6266,46 +6266,10 @@ fn spawn_prepared_child(
     cmd.env("TEMP", &prepared.jail_temp);
     cmd.env("TMP", &prepared.jail_temp);
     let mut env_block = environment_block(cmd);
-    let std_in = inheritable_std_handle(STD_INPUT_HANDLE, false)?;
-    let piped = matches!(capture, StdioCapture::Collect | StdioCapture::Forward);
-    let (std_out, stdout_read) = if piped {
-        inheritable_pipe(true)?
-    } else {
-        (inheritable_std_handle(STD_OUTPUT_HANDLE, true)?, None)
-    };
-    let (std_err, stderr_read) = if piped {
-        inheritable_pipe(true)?
-    } else {
-        (inheritable_std_handle(STD_ERROR_HANDLE, true)?, None)
-    };
-    let forward_dst = if capture == StdioCapture::Forward {
-        Some((
-            duplicate_std_handle(STD_OUTPUT_HANDLE, true)?,
-            duplicate_std_handle(STD_ERROR_HANDLE, true)?,
-        ))
-    } else {
-        None
-    };
-    let mut startup = StartupInfoW {
-        cb: std::mem::size_of::<StartupInfoW>() as Dword,
-        lp_reserved: ptr::null_mut(),
-        lp_desktop: ptr::null_mut(),
-        lp_title: ptr::null_mut(),
-        dw_x: 0,
-        dw_y: 0,
-        dw_x_size: 0,
-        dw_y_size: 0,
-        dw_x_count_chars: 0,
-        dw_y_count_chars: 0,
-        dw_fill_attribute: 0,
-        dw_flags: STARTF_USESTDHANDLES,
-        w_show_window: 0,
-        cb_reserved2: 0,
-        lp_reserved2: ptr::null_mut(),
-        h_std_input: std_in.0,
-        h_std_output: std_out.0,
-        h_std_error: std_err.0,
-    };
+    let mut stdio = child_stdio(capture)?;
+    let stdout_read = stdio.stdout_read.take();
+    let stderr_read = stdio.stderr_read.take();
+    let forward_dst = stdio.forward_dst.take();
     // No helper on this call, so the MSYS image is the process created
     // below. The network helper applies the same hooks when it starts
     // that image. AppContainer still force-relocates msys-2.0.dll. The
@@ -6335,7 +6299,7 @@ fn spawn_prepared_child(
             flags,
             env_block.as_mut_ptr().cast(),
             cwd_ptr,
-            &mut startup,
+            &mut stdio.startup,
             &mut info,
         )
     };
@@ -6356,7 +6320,7 @@ fn spawn_prepared_child(
             SetHandleInformation(namespace.0, HANDLE_FLAG_INHERIT, 0);
         }
     }
-    drop((std_in, std_out, std_err));
+    drop(stdio.inherited);
     let process = CloseOnDrop(info.h_process);
     let thread = CloseOnDrop(info.h_thread);
     if debug_pipe && prepared.helper.is_none() && msys_hook::force_relocate_images(process.0) {
@@ -6624,6 +6588,67 @@ fn inheritable_pipe(
         }
         Ok((read, Some(write)))
     }
+}
+
+/// Handles and `StartupInfoW` for one child. The inherited ends stay
+/// alive until `CreateProcess` returns. Callers then make their own
+/// create call. This does not assign a job or install token hooks.
+struct ChildStdio {
+    startup: StartupInfoW,
+    inherited: (CloseOnDrop, CloseOnDrop, CloseOnDrop),
+    stdout_read: Option<CloseOnDrop>,
+    stderr_read: Option<CloseOnDrop>,
+    forward_dst: Option<(CloseOnDrop, CloseOnDrop)>,
+}
+
+fn child_stdio(capture: StdioCapture) -> Result<ChildStdio, KernelError> {
+    let std_in = inheritable_std_handle(STD_INPUT_HANDLE, false)?;
+    let piped = matches!(capture, StdioCapture::Collect | StdioCapture::Forward);
+    let (std_out, stdout_read) = if piped {
+        inheritable_pipe(true)?
+    } else {
+        (inheritable_std_handle(STD_OUTPUT_HANDLE, true)?, None)
+    };
+    let (std_err, stderr_read) = if piped {
+        inheritable_pipe(true)?
+    } else {
+        (inheritable_std_handle(STD_ERROR_HANDLE, true)?, None)
+    };
+    let forward_dst = if capture == StdioCapture::Forward {
+        Some((
+            duplicate_std_handle(STD_OUTPUT_HANDLE, true)?,
+            duplicate_std_handle(STD_ERROR_HANDLE, true)?,
+        ))
+    } else {
+        None
+    };
+    let startup = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoW>() as Dword,
+        lp_reserved: ptr::null_mut(),
+        lp_desktop: ptr::null_mut(),
+        lp_title: ptr::null_mut(),
+        dw_x: 0,
+        dw_y: 0,
+        dw_x_size: 0,
+        dw_y_size: 0,
+        dw_x_count_chars: 0,
+        dw_y_count_chars: 0,
+        dw_fill_attribute: 0,
+        dw_flags: STARTF_USESTDHANDLES,
+        w_show_window: 0,
+        cb_reserved2: 0,
+        lp_reserved2: ptr::null_mut(),
+        h_std_input: std_in.0,
+        h_std_output: std_out.0,
+        h_std_error: std_err.0,
+    };
+    Ok(ChildStdio {
+        startup,
+        inherited: (std_in, std_out, std_err),
+        stdout_read,
+        stderr_read,
+        forward_dst,
+    })
 }
 
 fn read_all(handle: CloseOnDrop) -> Vec<u8> {
@@ -7405,7 +7430,6 @@ pub(super) struct UserspaceExit {
 }
 
 const STILL_ACTIVE: Dword = 259;
-const WAIT_TIMEOUT: Dword = 0x102;
 
 /// Spawn suspended, assign the kill job, then resume.
 ///
@@ -7419,46 +7443,10 @@ pub(super) fn run_userspace(
 ) -> Result<UserspaceExit, KernelError> {
     let (app, mut cmdline, cwd) = command_line(cmd)?;
     let mut env_block = environment_block(cmd);
-    let std_in = inheritable_std_handle(STD_INPUT_HANDLE, false)?;
-    let piped = matches!(capture, StdioCapture::Collect | StdioCapture::Forward);
-    let (std_out, stdout_read) = if piped {
-        inheritable_pipe(true)?
-    } else {
-        (inheritable_std_handle(STD_OUTPUT_HANDLE, true)?, None)
-    };
-    let (std_err, stderr_read) = if piped {
-        inheritable_pipe(true)?
-    } else {
-        (inheritable_std_handle(STD_ERROR_HANDLE, true)?, None)
-    };
-    let forward_dst = if capture == StdioCapture::Forward {
-        Some((
-            duplicate_std_handle(STD_OUTPUT_HANDLE, true)?,
-            duplicate_std_handle(STD_ERROR_HANDLE, true)?,
-        ))
-    } else {
-        None
-    };
-    let mut startup = StartupInfoW {
-        cb: std::mem::size_of::<StartupInfoW>() as Dword,
-        lp_reserved: ptr::null_mut(),
-        lp_desktop: ptr::null_mut(),
-        lp_title: ptr::null_mut(),
-        dw_x: 0,
-        dw_y: 0,
-        dw_x_size: 0,
-        dw_y_size: 0,
-        dw_x_count_chars: 0,
-        dw_y_count_chars: 0,
-        dw_fill_attribute: 0,
-        dw_flags: STARTF_USESTDHANDLES,
-        w_show_window: 0,
-        cb_reserved2: 0,
-        lp_reserved2: ptr::null_mut(),
-        h_std_input: std_in.0,
-        h_std_output: std_out.0,
-        h_std_error: std_err.0,
-    };
+    let mut stdio = child_stdio(capture)?;
+    let stdout_read = stdio.stdout_read.take();
+    let stderr_read = stdio.stderr_read.take();
+    let forward_dst = stdio.forward_dst.take();
     let mut info = ProcessInformation {
         h_process: ptr::null_mut(),
         h_thread: ptr::null_mut(),
@@ -7479,7 +7467,7 @@ pub(super) fn run_userspace(
             CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
             env_block.as_mut_ptr().cast(),
             cwd_ptr,
-            &mut startup,
+            &mut stdio.startup,
             &mut info,
         )
     };
@@ -7488,7 +7476,7 @@ pub(super) fn run_userspace(
     }
     let process = CloseOnDrop(info.h_process);
     let thread = CloseOnDrop(info.h_thread);
-    drop((std_in, std_out, std_err));
+    drop(stdio.inherited);
     let (stdout_drain, stderr_drain, stdout_fwd, stderr_fwd) = match capture {
         StdioCapture::Collect => (
             stdout_read.map(drain_pipe),
