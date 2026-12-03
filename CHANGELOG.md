@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.11.9](https://github.com/workpen/workpen/compare/v0.11.8...v0.11.9) (2026-12-03)
+
+
+### Bug Fixes
+
+* **windows:** do not hold the clipboard station mutex for the whole jail ([#442](https://github.com/workpen/workpen/issues/442)) ([20c5679](https://github.com/workpen/workpen/commit/20c56790a475a652ed518203e45e40235064baba))
+* **windows:** drop the package allow on files created during a read grant ([#440](https://github.com/workpen/workpen/issues/440)) ([8db97d7](https://github.com/workpen/workpen/commit/8db97d7e18636c32ea4da06a18de29ea4a7dd127))
+* **windows:** run a bare .cmd or .bat name in the jail ([#436](https://github.com/workpen/workpen/issues/436)) ([e5fbe13](https://github.com/workpen/workpen/commit/e5fbe1342a3fa43ca444822cba0ec52ef5af56d7))
+* **windows:** skip x64 hooks in a 32-bit cmd.exe ([#443](https://github.com/workpen/workpen/issues/443)) ([fbdd891](https://github.com/workpen/workpen/commit/fbdd891f25b644ebe7522eab3493a468c5360ae1))
+* **windows:** start the jail when a sibling file cannot take the execute grant ([#439](https://github.com/workpen/workpen/issues/439)) ([61f556d](https://github.com/workpen/workpen/commit/61f556d51b7f6e572104c70b4ea9598c9d7a46a5))
+
 ## [0.11.8](https://github.com/workpen/workpen/compare/v0.11.7...v0.11.8) (2026-12-03)
 
 
