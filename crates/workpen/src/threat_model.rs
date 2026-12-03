@@ -156,7 +156,9 @@
 //!   is not set: it blocks USER handles owned outside the job, and
 //!   MSYS init exits `0xC0000142`. `CREATE_NO_WINDOW` is not set:
 //!   it hangs console programs such as `cmd`. Captured stdout and
-//!   stderr are pipes and still work.
+//!   stderr are pipes and still work. A jailed
+//!   `C:\Windows\SysWOW64\cmd.exe /c echo OK` exits 0, the same as
+//!   `C:\Windows\System32\cmd.exe`.
 //! * `strict` and `read-only` on Windows read the workspace
 //!   (`read-only` cannot write it), `SystemRoot`, `System32`, and
 //!   `ProgramFiles`. Other paths are not readable. That is an allow
