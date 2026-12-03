@@ -1548,6 +1548,36 @@ fn revoke_sid_ace(path: &Path, sid: Handle) -> Result<(), KernelError> {
     if dacl.is_null() {
         return Ok(());
     }
+    let owned = copy_sid_words(sid)?;
+    let sid_bytes = sid_byte_vec(&owned)?;
+    let indexes = ace_indexes_for_sid(dacl, &sid_bytes)?;
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    for index in indexes.into_iter().rev() {
+        // SAFETY: `index` came from AceCount. Delete from the end so earlier
+        // indexes stay valid. Inherited ACEs are not removed by revoke.
+        let deleted = unsafe { DeleteAce(dacl, index) };
+        if deleted == 0 {
+            return Err(last_error("DeleteAce"));
+        }
+    }
+    set_kernel_dacl(file.0, dacl)
+}
+
+fn sid_byte_vec(words: &[u32]) -> Result<Vec<u8>, KernelError> {
+    let raw: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let Some(count) = raw.get(1).copied() else {
+        return Err(KernelError::Apply("SID is empty".into()));
+    };
+    let len = 8 + count as usize * 4;
+    if count > 15 || len > raw.len() {
+        return Err(KernelError::Apply("SID length is not usable".into()));
+    }
+    Ok(raw[..len].to_vec())
+}
+
+fn ace_indexes_for_sid(dacl: Handle, sid: &[u8]) -> Result<Vec<Dword>, KernelError> {
     let mut info = AclSizeInformation {
         ace_count: 0,
         acl_bytes_in_use: 0,
@@ -1565,38 +1595,43 @@ fn revoke_sid_ace(path: &Path, sid: Handle) -> Result<(), KernelError> {
     if queried == 0 {
         return Err(last_error("GetAclInformation"));
     }
-    let mut removed = false;
-    for index in (0..info.ace_count).rev() {
-        let mut ace = ptr::null_mut();
-        // SAFETY: `index` is below AceCount. GetAce writes `ace`.
-        let found = unsafe { GetAce(dacl, index, &mut ace) };
-        if found == 0 || ace.is_null() {
-            continue;
-        }
-        // SAFETY: GetAce returned a pointer into `dacl`.
-        let header = unsafe { &*ace.cast::<AceHeader>() };
-        if header.ace_type > 1 || header.ace_size < 12 {
-            continue;
-        }
-        // SidStart is 8 bytes into an allow or deny ACE.
-        let ace_sid = unsafe { ace.cast::<u8>().add(8).cast() };
-        // SAFETY: both pointers are SIDs.
-        if unsafe { EqualSid(ace_sid, sid) } == 0 {
-            continue;
-        }
-        // SAFETY: `index` still names this ACE. Later indexes were already visited.
-        let deleted = unsafe { DeleteAce(dacl, index) };
-        if deleted == 0 {
-            return Err(last_error("DeleteAce"));
-        }
-        removed = true;
+    let size = info.acl_bytes_in_use as usize;
+    if size < 8 || size > 1_048_576 {
+        return Err(KernelError::Apply(
+            "access list length is not usable".into(),
+        ));
     }
-    if !removed {
-        return Ok(());
+    let mut bytes = vec![0u8; size];
+    // SAFETY: `dacl` addresses an ACL of `acl_bytes_in_use` bytes. `bytes` is that long.
+    unsafe { ptr::copy_nonoverlapping(dacl.cast::<u8>(), bytes.as_mut_ptr(), size) };
+    let mut indexes = Vec::new();
+    let mut offset = 8usize;
+    for index in 0..info.ace_count {
+        if offset + 4 > bytes.len() {
+            break;
+        }
+        let ace_type = bytes[offset];
+        let ace_size = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+        if ace_size < 4 || offset + ace_size > bytes.len() {
+            break;
+        }
+        if ace_type <= 1 && ace_has_sid(&bytes[offset..offset + ace_size], sid) {
+            indexes.push(index);
+        }
+        offset += ace_size;
     }
-    // Inherited ACEs stay put under `SetEntriesInAclW` revoke. Delete
-    // them, then write the DACL back without propagating to children.
-    set_kernel_dacl(file.0, dacl)
+    Ok(indexes)
+}
+
+fn ace_has_sid(ace: &[u8], sid: &[u8]) -> bool {
+    if ace.len() < 12 || sid.len() < 8 {
+        return false;
+    }
+    let Some(count) = ace.get(9).copied() else {
+        return false;
+    };
+    let len = 8 + count as usize * 4;
+    ace.len() >= 8 + len && len == sid.len() && &ace[8..8 + len] == sid
 }
 
 #[repr(C)]
@@ -1605,14 +1640,6 @@ struct AclSizeInformation {
     ace_count: Dword,
     acl_bytes_in_use: Dword,
     acl_bytes_free: Dword,
-}
-
-#[repr(C)]
-#[allow(dead_code)]
-struct AceHeader {
-    ace_type: u8,
-    ace_flags: u8,
-    ace_size: u16,
 }
 
 fn open_create_files_dir(wide: &[u16]) -> Result<CloseOnDrop, KernelError> {
