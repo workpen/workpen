@@ -2,7 +2,6 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -434,22 +433,6 @@ unsafe extern "system" {
         handler: Option<unsafe extern "system" fn(u32) -> i32>,
         add: i32,
     ) -> Bool;
-}
-
-const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
-const SE_WINDOW_OBJECT: u32 = 7;
-/// Not a Windows `SE_OBJECT_TYPE`. Restore reopens the window station.
-const WINDOW_STATION_RESTORE: u32 = 0x4E50_4657;
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn OpenWindowStationW(name: *const u16, inherit: i32, access: Dword) -> Handle;
-    fn CloseWindowStation(station: Handle) -> Bool;
-}
-
-#[cfg(test)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
     fn CreateProcessW(
         lp_application_name: *const u16,
         lp_command_line: *mut u16,
@@ -462,6 +445,17 @@ unsafe extern "system" {
         lp_startup_info: *mut StartupInfoW,
         lp_process_information: *mut ProcessInformation,
     ) -> Bool;
+}
+
+const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
+const SE_WINDOW_OBJECT: u32 = 7;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore reopens the window station.
+const WINDOW_STATION_RESTORE: u32 = 0x4E50_4657;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenWindowStationW(name: *const u16, inherit: i32, access: Dword) -> Handle;
+    fn CloseWindowStation(station: Handle) -> Bool;
 }
 
 #[link(name = "advapi32")]
@@ -2451,7 +2445,7 @@ struct NetGuards {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StdioCapture {
+pub(super) enum StdioCapture {
     Inherit,
     Collect,
     Forward,
@@ -7404,16 +7398,307 @@ impl UserspaceKillJob {
     }
 }
 
-pub(super) fn assign_userspace_kill_job(
-    child: &std::process::Child,
-) -> Result<UserspaceKillJob, KernelError> {
+pub(super) struct UserspaceExit {
+    pub status: ExitStatus,
+    pub output: Option<std::process::Output>,
+    pub timed_out: bool,
+}
+
+const STILL_ACTIVE: Dword = 259;
+const WAIT_TIMEOUT: Dword = 0x102;
+
+/// Spawn suspended, assign the kill job, then resume.
+///
+/// The process is in the job before its first instruction. No ACL
+/// journal and no UI limits. If assignment fails because the process
+/// has already exited, that status is returned instead of `Apply`.
+pub(super) fn run_userspace(
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+    capture: StdioCapture,
+) -> Result<UserspaceExit, KernelError> {
+    let (app, mut cmdline, cwd) = command_line(cmd)?;
+    let mut env_block = environment_block(cmd);
+    let std_in = inheritable_std_handle(STD_INPUT_HANDLE, false)?;
+    let piped = matches!(capture, StdioCapture::Collect | StdioCapture::Forward);
+    let (std_out, stdout_read) = if piped {
+        inheritable_pipe(true)?
+    } else {
+        (inheritable_std_handle(STD_OUTPUT_HANDLE, true)?, None)
+    };
+    let (std_err, stderr_read) = if piped {
+        inheritable_pipe(true)?
+    } else {
+        (inheritable_std_handle(STD_ERROR_HANDLE, true)?, None)
+    };
+    let forward_dst = if capture == StdioCapture::Forward {
+        Some((
+            duplicate_std_handle(STD_OUTPUT_HANDLE, true)?,
+            duplicate_std_handle(STD_ERROR_HANDLE, true)?,
+        ))
+    } else {
+        None
+    };
+    let mut startup = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoW>() as Dword,
+        lp_reserved: ptr::null_mut(),
+        lp_desktop: ptr::null_mut(),
+        lp_title: ptr::null_mut(),
+        dw_x: 0,
+        dw_y: 0,
+        dw_x_size: 0,
+        dw_y_size: 0,
+        dw_x_count_chars: 0,
+        dw_y_count_chars: 0,
+        dw_fill_attribute: 0,
+        dw_flags: STARTF_USESTDHANDLES,
+        w_show_window: 0,
+        cb_reserved2: 0,
+        lp_reserved2: ptr::null_mut(),
+        h_std_input: std_in.0,
+        h_std_output: std_out.0,
+        h_std_error: std_err.0,
+    };
+    let mut info = ProcessInformation {
+        h_process: ptr::null_mut(),
+        h_thread: ptr::null_mut(),
+        dw_process_id: 0,
+        dw_thread_id: 0,
+    };
+    let cwd_ptr = cwd.as_ref().map_or(ptr::null(), |dir| dir.as_ptr());
+    // SAFETY: buffers are NUL-terminated and live for the call.
+    // CREATE_SUSPENDED keeps the process off its first instruction
+    // until AssignProcessToJobObject returns.
+    let created = unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            1,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_mut_ptr().cast(),
+            cwd_ptr,
+            &mut startup,
+            &mut info,
+        )
+    };
+    if created == 0 {
+        return Err(last_error("CreateProcessW"));
+    }
+    let process = CloseOnDrop(info.h_process);
+    let thread = CloseOnDrop(info.h_thread);
+    drop((std_in, std_out, std_err));
+    let (stdout_drain, stderr_drain, stdout_fwd, stderr_fwd) = match capture {
+        StdioCapture::Collect => (
+            stdout_read.map(drain_pipe),
+            stderr_read.map(drain_pipe),
+            None,
+            None,
+        ),
+        StdioCapture::Forward => {
+            let (out, err) = forward_dst.expect("forward handles");
+            (
+                None,
+                None,
+                stdout_read.map(|pipe| forward_to_parent(pipe, out)),
+                stderr_read.map(|pipe| forward_to_parent(pipe, err)),
+            )
+        }
+        StdioCapture::Inherit => {
+            drop(forward_dst);
+            (None, None, None, None)
+        }
+    };
+    let job = match assign_suspended(process.0) {
+        Ok(job) => job,
+        Err(err) => {
+            if let Some(status) = finished_status(process.0) {
+                let output = finish_userspace_io(
+                    capture,
+                    status,
+                    stdout_drain,
+                    stderr_drain,
+                    stdout_fwd,
+                    stderr_fwd,
+                );
+                return Ok(UserspaceExit {
+                    status,
+                    output,
+                    timed_out: false,
+                });
+            }
+            unsafe { TerminateProcess(process.0, 1) };
+            let _ = finish_userspace_io(
+                capture,
+                ExitStatus::from_raw(1),
+                stdout_drain,
+                stderr_drain,
+                stdout_fwd,
+                stderr_fwd,
+            );
+            return Err(err);
+        }
+    };
+    let resumed = unsafe { ResumeThread(thread.0) };
+    if resumed == Dword::MAX {
+        let err = last_error("ResumeThread");
+        unsafe { TerminateProcess(process.0, 1) };
+        let _ = finish_userspace_io(
+            capture,
+            ExitStatus::from_raw(1),
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+        );
+        return Err(err);
+    }
+    drop(thread);
+    let timed_out = wait_process(process.0, timeout)?;
+    let mut job = Some(job);
+    if timed_out {
+        if let Some(job) = job.take() {
+            job.terminate();
+        }
+        let _ = unsafe { WaitForSingleObject(process.0, 5_000) };
+    }
+    let status = finished_status(process.0);
+    if timed_out && status.is_none() {
+        let _ = finish_userspace_io(
+            capture,
+            ExitStatus::from_raw(1),
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+        );
+        return Err(KernelError::Timeout);
+    }
+    let status = status.ok_or_else(|| KernelError::Apply("GetExitCodeProcess failed".into()))?;
+    let output = finish_userspace_io(
+        capture,
+        status,
+        stdout_drain,
+        stderr_drain,
+        stdout_fwd,
+        stderr_fwd,
+    );
+    if let Some(job) = job.take() {
+        job.release();
+    }
+    Ok(UserspaceExit {
+        status,
+        output,
+        timed_out,
+    })
+}
+
+fn assign_suspended(process: Handle) -> Result<UserspaceKillJob, KernelError> {
     let job = create_kill_on_close_job()?;
-    // SAFETY: `job` is ours. The child handle is the live process.
-    let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) };
+    // SAFETY: the process is still suspended. It cannot create a
+    // grandchild before this assign returns.
+    let assigned = unsafe { AssignProcessToJobObject(job.0, process) };
     if assigned == 0 {
         return Err(last_error("AssignProcessToJobObject"));
     }
     Ok(UserspaceKillJob(job))
+}
+
+fn finished_status(process: Handle) -> Option<ExitStatus> {
+    let mut code: Dword = 0;
+    // SAFETY: `process` is a live process handle and `code` is writable.
+    let ok = unsafe { GetExitCodeProcess(process, &mut code) };
+    if ok == 0 || code == STILL_ACTIVE {
+        return None;
+    }
+    Some(ExitStatus::from_raw(code))
+}
+
+fn wait_process(process: Handle, timeout: Option<Duration>) -> Result<bool, KernelError> {
+    let ms = match timeout {
+        None => INFINITE,
+        Some(limit) => {
+            let ms = limit.as_millis();
+            if ms == 0 {
+                0
+            } else {
+                ms.min(u32::MAX as u128 - 1) as Dword
+            }
+        }
+    };
+    // SAFETY: `process` is a live process handle.
+    let waited = unsafe { WaitForSingleObject(process, ms) };
+    if waited == 0 {
+        return Ok(false);
+    }
+    if waited == WAIT_TIMEOUT {
+        return Ok(true);
+    }
+    Err(last_error("WaitForSingleObject"))
+}
+
+fn finish_userspace_io(
+    capture: StdioCapture,
+    status: ExitStatus,
+    stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stdout_fwd: Option<std::thread::JoinHandle<()>>,
+    stderr_fwd: Option<std::thread::JoinHandle<()>>,
+) -> Option<std::process::Output> {
+    match capture {
+        StdioCapture::Collect => Some(std::process::Output {
+            status,
+            stdout: join_drain(stdout_drain),
+            stderr: join_drain(stderr_drain),
+        }),
+        StdioCapture::Forward | StdioCapture::Inherit => {
+            drop((stdout_drain, stderr_drain));
+            join_copy(stdout_fwd);
+            join_copy(stderr_fwd);
+            None
+        }
+    }
+}
+
+fn forward_to_parent(src: CloseOnDrop, dst: CloseOnDrop) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut n: Dword = 0;
+            // SAFETY: `src` is a readable pipe owned by this thread.
+            let ok = unsafe {
+                ReadFile(
+                    src.0,
+                    buf.as_mut_ptr(),
+                    buf.len() as Dword,
+                    &mut n,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 || n == 0 {
+                break;
+            }
+            let mut off = 0usize;
+            while off < n as usize {
+                let mut wrote: Dword = 0;
+                // SAFETY: `dst` is a writable parent std handle owned by this thread.
+                let ok = unsafe {
+                    WriteFile(
+                        dst.0,
+                        buf[off..].as_ptr(),
+                        (n as usize - off) as Dword,
+                        &mut wrote,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || wrote == 0 {
+                    return;
+                }
+                off += wrote as usize;
+            }
+        }
+    })
 }
 
 fn create_kill_on_close_job() -> Result<CloseOnDrop, KernelError> {

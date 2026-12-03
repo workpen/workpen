@@ -1521,127 +1521,27 @@ fn dispatch_windows_child(
 }
 
 #[cfg(windows)]
-fn spawn_userspace_child(
-    cmd: &mut Command,
-) -> Result<(std::process::Child, windows::UserspaceKillJob), KernelError> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| KernelError::Apply(err.to_string()))?;
-    match windows::assign_userspace_kill_job(&child) {
-        Ok(job) => Ok((child, job)),
-        Err(err) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(err)
-        }
-    }
-}
-
-#[cfg(windows)]
 fn spawn_userspace(
     cmd: &mut Command,
     timeout: Option<Duration>,
     io: WindowsChildIo,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
-    match io {
-        WindowsChildIo::Inherit => {
-            let (mut child, job) = spawn_userspace_child(cmd)?;
-            let mut job = Some(job);
-            let (status, timed_out) = wait_userspace(&mut child, timeout, &mut job)?;
-            release_userspace_job(job);
-            if timed_out {
-                return Err(KernelError::Timeout);
-            }
-            Ok((KernelApply::UserspaceOnly, status, None, false))
-        }
-        WindowsChildIo::Collect => {
-            cmd.stdout(std::process::Stdio::piped());
-            cmd.stderr(std::process::Stdio::piped());
-            let (mut child, job) = spawn_userspace_child(cmd)?;
-            let mut job = Some(job);
-            let stdout = child.stdout.take().map(drain_pipe);
-            let stderr = child.stderr.take().map(drain_pipe);
-            let (status, timed_out) = wait_userspace(&mut child, timeout, &mut job)?;
-            // The deadline already closed the job, so a grandchild cannot
-            // keep the pipe open while these joins run.
-            let output = std::process::Output {
-                status,
-                stdout: join_drain(stdout),
-                stderr: join_drain(stderr),
-            };
-            release_userspace_job(job);
-            Ok((KernelApply::UserspaceOnly, status, Some(output), timed_out))
-        }
-        WindowsChildIo::Forward => {
-            cmd.stdin(std::process::Stdio::inherit());
-            cmd.stdout(std::process::Stdio::piped());
-            cmd.stderr(std::process::Stdio::piped());
-            let (mut child, job) = spawn_userspace_child(cmd)?;
-            let mut job = Some(job);
-            let stdout = child.stdout.take().map(|mut pipe| {
-                std::thread::spawn(move || {
-                    let mut out = std::io::stdout();
-                    let _ = std::io::copy(&mut pipe, &mut out);
-                })
-            });
-            let stderr = child.stderr.take().map(|mut pipe| {
-                std::thread::spawn(move || {
-                    let mut err = std::io::stderr();
-                    let _ = std::io::copy(&mut pipe, &mut err);
-                })
-            });
-            let (status, timed_out) = wait_userspace(&mut child, timeout, &mut job)?;
-            if let Some(handle) = stdout {
-                let _ = handle.join();
-            }
-            if let Some(handle) = stderr {
-                let _ = handle.join();
-            }
-            release_userspace_job(job);
-            Ok((KernelApply::UserspaceOnly, status, None, timed_out))
-        }
-    }
-}
-
-#[cfg(windows)]
-fn wait_userspace(
-    child: &mut std::process::Child,
-    timeout: Option<Duration>,
-    job: &mut Option<windows::UserspaceKillJob>,
-) -> Result<(ExitStatus, bool), KernelError> {
-    let Some(limit) = timeout else {
-        let status = child
-            .wait()
-            .map_err(|err| KernelError::Apply(err.to_string()))?;
-        return Ok((status, false));
+    let capture = match io {
+        WindowsChildIo::Inherit => windows::StdioCapture::Inherit,
+        WindowsChildIo::Collect => windows::StdioCapture::Collect,
+        WindowsChildIo::Forward => windows::StdioCapture::Forward,
     };
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok((status, false)),
-            Ok(None) if started.elapsed() >= limit => {
-                // Close the job before the caller joins copy threads.
-                // Kill-on-close stops descendants that still hold the
-                // write end. This path does not write an ACL journal.
-                if let Some(job) = job.take() {
-                    job.terminate();
-                }
-                let status = child
-                    .wait()
-                    .map_err(|err| KernelError::Apply(err.to_string()))?;
-                return Ok((status, true));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(err) => return Err(KernelError::Apply(err.to_string())),
-        }
+    // CreateProcessW is suspended until the kill job is assigned.
+    let ran = windows::run_userspace(cmd, timeout, capture)?;
+    if ran.timed_out && matches!(io, WindowsChildIo::Inherit) {
+        return Err(KernelError::Timeout);
     }
-}
-
-#[cfg(windows)]
-fn release_userspace_job(mut job: Option<windows::UserspaceKillJob>) {
-    if let Some(job) = job.take() {
-        job.release();
-    }
+    Ok((
+        KernelApply::UserspaceOnly,
+        ran.status,
+        ran.output,
+        ran.timed_out,
+    ))
 }
 
 impl KernelPolicy {
