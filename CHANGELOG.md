@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.7](https://github.com/workpen/workpen/compare/v0.11.6...v0.11.7) (2026-12-03)
+
+
+### Bug Fixes
+
+* **windows:** hide open-run reads and keep reexec timeout output ([#419](https://github.com/workpen/workpen/issues/419)) ([15fdbb6](https://github.com/workpen/workpen/commit/15fdbb65afec7bf033f82dbb54974ef4c90ab74a))
+
 ## [0.11.6](https://github.com/workpen/workpen/compare/v0.11.5...v0.11.6) (2026-12-02)
 
 
