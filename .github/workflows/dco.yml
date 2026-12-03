@@ -40,7 +40,8 @@ jobs:
               echo "Skipping bot commit $sha by $author"
               continue
             fi
-            if ! git log -1 --format='%B' "$sha" | grep -qi '^Signed-off-by:'; then
+            body=$(git log -1 --format='%B' "$sha")
+            if ! grep -qi '^Signed-off-by:' <<< "$body"; then
               echo "::error::Commit $sha by $author is missing Signed-off-by"
               exit 1
             fi

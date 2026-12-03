@@ -163,10 +163,11 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   global grant fails, the child is not started. `ls.exe` from
   that directory lists the workspace. Its stderr does not report
   `NtSetInformationToken (TokenDefaultDacl)`.
-  The job blocks clipboard use. The user SID is denied clipboard
-  access on the window station until the call returns, including
-  when the session has no interactive desktop. A new process of
-  this user also cannot open the clipboard during that call.
+  The job blocks clipboard use. The jailed child cannot open the
+  clipboard, including when the session has no interactive desktop.
+  Another process of this user can open it while the jail runs, and
+  still can after the jail returns. Nothing of ours is left on the
+  window station.
   The child still inherits the parent
   console when the parent has one.
 
