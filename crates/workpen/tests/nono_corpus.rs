@@ -24,6 +24,11 @@ fn workspace() -> TempDir {
     TempDir::new().expect("temp workspace")
 }
 
+/// Windows jail tests opt into the token backend. Unix stores it and ignores it.
+fn with_token(policy: workpen::KernelPolicy) -> workpen::KernelPolicy {
+    policy.with_windows_backend(workpen::WindowsBackend::Token)
+}
+
 /// Construct `.env` at runtime so argv dest-deny does not peel the name.
 #[cfg(unix)]
 const SH_READ_DOTENV: &str = "n=.; cat ${n}env >env.out; echo $? >env.code";
@@ -2059,7 +2064,7 @@ fn run_child_does_not_jail_the_parent() {
     let dir = workspace();
     let outside = TempDir::new().expect("outside");
     let marker = outside.path().join("parent-still-free-run-child");
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let mut cmd = inner_true_cmd();
     cmd.current_dir(dir.path());
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -2124,7 +2129,7 @@ fn run_child_timeout_kills_sleeper() {
         return;
     }
     let dir = workspace();
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let sleeper = write_windows_sleep_probe(dir.path(), 30);
     let mut cmd = Command::new(&sleeper);
     cmd.current_dir(dir.path());
@@ -2158,7 +2163,7 @@ fn run_child_timeout_fast_command_succeeds() {
         return;
     }
     let dir = workspace();
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let mut cmd = inner_true_cmd();
     cmd.current_dir(dir.path());
     let (applied, status) = policy
@@ -2175,7 +2180,7 @@ fn run_child_windows_stdio_cmd_echo_does_not_hang() {
         return;
     }
     let dir = workspace();
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let mut cmd = Command::new("cmd.exe");
     cmd.args(["/c", "echo hi"]).current_dir(dir.path());
     match policy.run_child_timeout(cmd, Duration::from_secs(5)) {
@@ -2200,7 +2205,7 @@ fn run_child_windows_stdio_bash_does_not_hang() {
         return;
     };
     let dir = workspace();
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let mut cmd = Command::new(bash);
     cmd.args(["-c", "echo hi"]).current_dir(dir.path());
     match policy.run_child_timeout(cmd, Duration::from_secs(5)) {
@@ -2223,7 +2228,7 @@ fn run_child_cannot_write_outside_workspace() {
     let dir = workspace();
     let outside = TempDir::new().expect("outside");
     let marker = outside.path().join("should-not-exist");
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let script = format!("echo x > {}", marker.display());
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", &script]).current_dir(dir.path());
@@ -2242,7 +2247,7 @@ fn run_child_cannot_write_outside_workspace() {
     let dir = workspace();
     let outside = TempDir::new().expect("outside");
     let marker = outside.path().join("should-not-exist");
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let mut cmd = Command::new(windows_comspec());
     cmd.args(["/C", &format!("echo x 1>{}", marker.display())])
         .current_dir(dir.path());
@@ -2276,7 +2281,7 @@ fn run_child_can_write_inside_workspace() {
 fn run_child_can_write_inside_workspace() {
     let dir = workspace();
     let inside = dir.path().join("inside.txt");
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let mut cmd = Command::new(windows_comspec());
     cmd.args(["/C", "echo ok 1>inside.txt"])
         .current_dir(dir.path());
@@ -2296,7 +2301,7 @@ fn run_child_cannot_read_workspace_env_windows() {
     let dir = workspace();
     fs::write(dir.path().join(".env"), "SECRET=1\n").expect("env");
     fs::write(dir.path().join("readme.md"), "ok\n").expect("readme");
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let mut deny_cmd = Command::new(windows_comspec());
     deny_cmd
         .args(["/C", CMD_READ_DOTENV])
@@ -2390,7 +2395,7 @@ fn run_child_network_blocked_tcp_fails() {
         return;
     }
     let dir = workspace();
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     assert!(
         policy.network_blocked(),
         "process_jail must ask the kernel to block sockets"
@@ -2421,7 +2426,7 @@ fn run_child_network_blocked_tcp_fails() {
 #[test]
 fn run_child_missing_program_is_apply_and_names_command() {
     let dir = workspace();
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let err = policy
         .run_child(Command::new("no-such-workpen-prog-xyz"))
         .expect_err("missing program");
@@ -3415,7 +3420,7 @@ fn run_child_scrubs_tmpdir() {
         return;
     }
     let dir = workspace();
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     #[cfg(unix)]
     let mut cmd = Command::new("/bin/sh");
     #[cfg(unix)]
@@ -3567,7 +3572,7 @@ fn run_child_timeout_output_drains_large_stdout() {
         return;
     }
     let dir = workspace();
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let printer = rustc_windows_probe(
         dir.path(),
         "large_stdout",
@@ -3600,7 +3605,7 @@ fn run_child_timeout_output_keeps_streaming_stdout() {
         return;
     }
     let dir = workspace();
-    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let policy = with_token(process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy"));
     let streamer = rustc_windows_probe(
         dir.path(),
         "stream_stdout",
@@ -3843,16 +3848,35 @@ fn apply_inspect_stays_userspace_only_when_kernel_unsupported() {
         policy.apply_pre_exec(&mut cmd).expect("pre_exec inspect"),
         KernelApply::UserspaceOnly
     );
-    let err = policy.run_child(inner_true_cmd()).expect_err("run_child");
-    assert!(
-        matches!(err, KernelError::Apply(_)),
-        "run_child must fail closed when kernel is unsupported: {err}"
-    );
-    let err = policy
-        .run_child_timeout(inner_true_cmd(), Duration::from_secs(5))
-        .expect_err("run_child_timeout");
-    assert!(
-        matches!(err, KernelError::Apply(_)),
-        "run_child_timeout must fail closed when kernel is unsupported: {err}"
-    );
+    #[cfg(windows)]
+    {
+        let (applied, status) = policy
+            .run_child(inner_true_cmd())
+            .expect("none starts without a token");
+        assert_eq!(applied, KernelApply::UserspaceOnly);
+        assert!(status.success(), "{status:?}");
+        let err = policy
+            .with_windows_backend(workpen::WindowsBackend::Token)
+            .run_child_timeout(inner_true_cmd(), Duration::from_secs(5))
+            .expect_err("token");
+        assert!(
+            matches!(err, KernelError::Apply(_)),
+            "token must fail closed when the probe is off: {err}"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let err = policy.run_child(inner_true_cmd()).expect_err("run_child");
+        assert!(
+            matches!(err, KernelError::Apply(_)),
+            "run_child must fail closed when kernel is unsupported: {err}"
+        );
+        let err = policy
+            .run_child_timeout(inner_true_cmd(), Duration::from_secs(5))
+            .expect_err("run_child_timeout");
+        assert!(
+            matches!(err, KernelError::Apply(_)),
+            "run_child_timeout must fail closed when kernel is unsupported: {err}"
+        );
+    }
 }

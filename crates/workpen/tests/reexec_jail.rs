@@ -242,7 +242,9 @@ fn comspec() -> String {
 }
 
 fn jail(path: &Path) -> Result<KernelPolicy, String> {
-    process_jail(path, std::iter::empty::<&Path>()).map_err(|err| err.to_string())
+    process_jail(path, std::iter::empty::<&Path>())
+        .map(|policy| policy.with_windows_backend(workpen::WindowsBackend::Token))
+        .map_err(|err| err.to_string())
 }
 
 /// One file outside the workspace is readable and writable. A sibling

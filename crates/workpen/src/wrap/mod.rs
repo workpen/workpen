@@ -1,7 +1,9 @@
 //! Process-jail wrap. Feature `nono`.
 //!
 //! Unix uses pinned nono (Landlock / Seatbelt). Windows `run_child`
-//! uses a write-restricted token. [`KernelPolicy::spawn_reexec`] is a
+//! follows [`crate::WindowsBackend`]. `None` is userspace only.
+//! `Token` uses a write-restricted token. `Mxc`, `Wslc`, and `Docker`
+//! are not built. [`KernelPolicy::spawn_reexec`] is a
 //! separate long-lived AppContainer with outbound network. Never grant
 //! filesystem root (`/` or a
 //! Windows drive root) or the current user's home directory. Inspect
@@ -9,8 +11,9 @@
 //! [`KernelPolicy::apply`] from unit tests (`Sandbox::apply_auto` is
 //! irreversible). [`KernelPolicy::apply_pre_exec`] only installs a Unix
 //! child hook. Hosts that need a jail on every OS call
-//! [`KernelPolicy::run_child`], which errors instead of spawning when
-//! the kernel cannot apply. The default crate (`default = []`) does not
+//! [`KernelPolicy::run_child`]. Unix and Windows `Token` error instead
+//! of spawning when that jail cannot apply. Windows `None` still spawns.
+//! The default crate (`default = []`) does not
 //! compile this module. nono is pinned with `default-features = false`.
 //! That build does not depend on `reqwest`. nono still depends on
 //! `sigstore-verify` 0.15.1, which does not link `aws-lc-sys`. There is
@@ -27,7 +30,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Instant;
 
 use crate::deny::{
@@ -145,6 +148,8 @@ pub struct KernelPolicy {
     dest_denies: Vec<DestDeny>,
     deny_policy: DenyPolicy,
     network_blocked: bool,
+    /// Selected by [`Self::with_windows_backend`]. Unix `run_child` ignores it.
+    windows_backend: crate::WindowsBackend,
     /// Read by [`Self::require_spawn`] on Unix. Windows has no remount.
     #[cfg_attr(not(unix), allow(dead_code))]
     require_dest_hide: bool,
@@ -179,7 +184,8 @@ pub enum KernelApply {
     /// were skipped (`ERROR_ACCESS_DENIED`, win32 5). AppContainer
     /// network deny is still on.
     WfpSkipped,
-    /// Platform has no kernel backend. Userspace dest-deny + PathGuard only.
+    /// Platform has no kernel backend, or Windows [`crate::WindowsBackend::None`]
+    /// spawned with userspace dest-deny only.
     UserspaceOnly,
 }
 
@@ -222,6 +228,11 @@ pub enum KernelError {
         path: PathBuf,
         reason: FileGrantReason,
     },
+    /// Windows backend cannot jail this child. The child was not started
+    /// and no ACL journal record was written. `run_child` with
+    /// [`crate::WindowsBackend::None`] is not this error.
+    #[error("{0}")]
+    WindowsBackend(String),
 }
 
 /// Why a one-file grant did not add that path.
@@ -1255,6 +1266,7 @@ pub fn process_jail_with_policy(
         dest_denies,
         deny_policy: policy.clone(),
         network_blocked: true,
+        windows_backend: crate::WindowsBackend::None,
         require_dest_hide: false,
         #[cfg(windows)]
         traverse_dirs: Vec::new(),
@@ -1438,6 +1450,189 @@ enum ReexecIo {
     Forward,
 }
 
+#[cfg(windows)]
+enum WindowsChildIo {
+    Inherit,
+    Collect,
+    Forward,
+}
+
+/// `None` means this backend may spawn. Unbuilt containers name the feature.
+#[cfg(any(windows, test))]
+fn windows_backend_run_error(backend: crate::WindowsBackend) -> Option<&'static str> {
+    match backend {
+        crate::WindowsBackend::None | crate::WindowsBackend::Token => None,
+        crate::WindowsBackend::Mxc => Some("feature mxc is off"),
+        crate::WindowsBackend::Wslc => Some("feature wslc is off"),
+        crate::WindowsBackend::Docker => Some("feature docker is off"),
+    }
+}
+
+/// `Token` keeps re-exec. Every other backend refuses before a journal write.
+#[cfg(any(windows, test))]
+fn windows_backend_reexec_error(backend: crate::WindowsBackend) -> Option<&'static str> {
+    match backend {
+        crate::WindowsBackend::Token => None,
+        crate::WindowsBackend::None => Some("windows backend none does not re-exec"),
+        other => windows_backend_run_error(other),
+    }
+}
+
+#[cfg(windows)]
+fn dispatch_windows_child(
+    policy: &KernelPolicy,
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+    io: WindowsChildIo,
+) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
+    if let Some(detail) = windows_backend_run_error(policy.windows_backend) {
+        return Err(KernelError::WindowsBackend(detail.into()));
+    }
+    match policy.windows_backend {
+        crate::WindowsBackend::None => {
+            scrub_child_command(cmd);
+            spawn_userspace(cmd, timeout, io)
+        }
+        crate::WindowsBackend::Token => {
+            if !kernel_supported() {
+                return Err(KernelError::Apply(
+                    "write-restricted token is not available".into(),
+                ));
+            }
+            match io {
+                WindowsChildIo::Inherit => windows::spawn_write_restricted(policy, cmd, timeout)
+                    .map(|(applied, status)| (applied, status, None, false)),
+                WindowsChildIo::Collect => windows::spawn_write_restricted_output(
+                    policy, cmd, timeout,
+                )
+                .map(|(applied, output, timed_out)| {
+                    let status = output.status;
+                    (applied, status, Some(output), timed_out)
+                }),
+                WindowsChildIo::Forward => {
+                    windows::spawn_write_restricted_forward(policy, cmd, timeout)
+                        .map(|(applied, status, timed_out)| (applied, status, None, timed_out))
+                }
+            }
+        }
+        other => Err(KernelError::WindowsBackend(
+            windows_backend_run_error(other)
+                .unwrap_or("feature is off")
+                .into(),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn spawn_userspace(
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+    io: WindowsChildIo,
+) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
+    match io {
+        WindowsChildIo::Inherit => {
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| KernelError::Apply(err.to_string()))?;
+            let (status, timed_out) = wait_userspace(&mut child, timeout)?;
+            if timed_out {
+                return Err(KernelError::Timeout);
+            }
+            Ok((KernelApply::UserspaceOnly, status, None, false))
+        }
+        WindowsChildIo::Collect => {
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| KernelError::Apply(err.to_string()))?;
+            let stdout = child.stdout.take().map(drain_userspace_pipe);
+            let stderr = child.stderr.take().map(drain_userspace_pipe);
+            let (status, timed_out) = wait_userspace(&mut child, timeout)?;
+            let output = std::process::Output {
+                status,
+                stdout: join_userspace_drain(stdout),
+                stderr: join_userspace_drain(stderr),
+            };
+            Ok((KernelApply::UserspaceOnly, status, Some(output), timed_out))
+        }
+        WindowsChildIo::Forward => {
+            cmd.stdin(std::process::Stdio::inherit());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            let mut child = cmd
+                .spawn()
+                .map_err(|err| KernelError::Apply(err.to_string()))?;
+            let stdout = child.stdout.take().map(|mut pipe| {
+                std::thread::spawn(move || {
+                    let mut out = std::io::stdout();
+                    let _ = std::io::copy(&mut pipe, &mut out);
+                })
+            });
+            let stderr = child.stderr.take().map(|mut pipe| {
+                std::thread::spawn(move || {
+                    let mut err = std::io::stderr();
+                    let _ = std::io::copy(&mut pipe, &mut err);
+                })
+            });
+            let (status, timed_out) = wait_userspace(&mut child, timeout)?;
+            if let Some(handle) = stdout {
+                let _ = handle.join();
+            }
+            if let Some(handle) = stderr {
+                let _ = handle.join();
+            }
+            Ok((KernelApply::UserspaceOnly, status, None, timed_out))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_userspace(
+    child: &mut std::process::Child,
+    timeout: Option<Duration>,
+) -> Result<(ExitStatus, bool), KernelError> {
+    let Some(limit) = timeout else {
+        let status = child
+            .wait()
+            .map_err(|err| KernelError::Apply(err.to_string()))?;
+        return Ok((status, false));
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status, false)),
+            Ok(None) if started.elapsed() >= limit => {
+                let _ = child.kill();
+                let status = child
+                    .wait()
+                    .map_err(|err| KernelError::Apply(err.to_string()))?;
+                return Ok((status, true));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(err) => return Err(KernelError::Apply(err.to_string())),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn drain_userspace_pipe(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        buf
+    })
+}
+
+#[cfg(windows)]
+fn join_userspace_drain(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default()
+}
+
 impl KernelPolicy {
     pub fn grants(&self) -> &[KernelGrant] {
         &self.grants
@@ -1467,6 +1662,21 @@ impl KernelPolicy {
     pub fn with_network(mut self, blocked: bool) -> Self {
         self.network_blocked = blocked;
         self
+    }
+
+    /// Choose the Windows jail. A new policy is [`crate::WindowsBackend::None`].
+    ///
+    /// Unix `run_child` stores this and still uses Landlock or Seatbelt.
+    #[must_use]
+    pub fn with_windows_backend(mut self, backend: crate::WindowsBackend) -> Self {
+        self.windows_backend = backend;
+        self
+    }
+
+    /// Backend from [`Self::with_windows_backend`], or [`crate::WindowsBackend::None`].
+    #[must_use]
+    pub fn windows_backend(&self) -> crate::WindowsBackend {
+        self.windows_backend
     }
 
     /// Downgrade read-write grants to read. The null device stays writable.
@@ -2047,15 +2257,19 @@ impl KernelPolicy {
     /// [`crate::DestDenyError::EncodedCommand`] via
     /// [`KernelError::DestDeny`]. The child is not started.
     ///
-    /// Unix installs `pre_exec` then `status`. Windows creates a
-    /// write-restricted token and `CreateProcessAsUserW`. When
-    /// [`Self::network_blocked`] is set, Windows also wraps the command
-    /// through a unique helper PE in an AppContainer and a package-SID
-    /// WFP BLOCK when the token can add filters. WFP win32 5 is skipped
-    /// (needs admin). If AppContainer or the kernel cannot apply, this
-    /// returns [`KernelError::Apply`] and does not start the child.
-    /// [`KernelApply::UserspaceOnly`] stays on [`Self::apply`] /
-    /// [`Self::apply_pre_exec`] inspect paths only.
+    /// Unix installs `pre_exec` then `status` and ignores
+    /// [`Self::windows_backend`]. Windows [`crate::WindowsBackend::None`]
+    /// (the default) spawns after dest-deny and child-env scrub and
+    /// returns [`KernelApply::UserspaceOnly`]. It does not write an ACL
+    /// journal and does not refuse because the token probe failed.
+    /// [`crate::WindowsBackend::Token`] creates a write-restricted token
+    /// and `CreateProcessAsUserW`. When [`Self::network_blocked`] is set,
+    /// that path also wraps the command through a unique helper PE in an
+    /// AppContainer and a package-SID WFP BLOCK when the token can add
+    /// filters. WFP win32 5 is skipped (needs admin). If AppContainer or
+    /// the token cannot apply, this returns [`KernelError::Apply`] and
+    /// does not start the child. `Mxc`, `Wslc`, and `Docker` return
+    /// [`KernelError::WindowsBackend`] and do not start the child.
     ///
     /// Windows spawn inherits parent stdio or grants NUL so console
     /// children do not block on null handles. [`Command`]
@@ -2128,6 +2342,8 @@ impl KernelPolicy {
     ///
     /// Unix returns [`KernelError::Apply`] and does not start `cmd`.
     /// Windows does the same when the container cannot be created.
+    /// A backend other than [`crate::WindowsBackend::Token`] returns
+    /// [`KernelError::WindowsBackend`] and does not write a journal.
     /// Outbound TCP to a public address is not proof that the child can
     /// connect to `127.0.0.1`. The package is on the loopback exemption
     /// list for this process. `ping.exe` is refused before it starts.
@@ -2224,6 +2440,9 @@ impl KernelPolicy {
         self.dest_deny_command(&cmd)?;
         #[cfg(windows)]
         {
+            if let Some(detail) = windows_backend_reexec_error(self.windows_backend) {
+                return Err(KernelError::WindowsBackend(detail.into()));
+            }
             if !kernel_supported() {
                 return Err(KernelError::Apply(
                     "write-restricted token is not available".into(),
@@ -2283,13 +2502,9 @@ impl KernelPolicy {
         }
         #[cfg(windows)]
         {
-            if !kernel_supported() {
-                return Err(KernelError::Apply(
-                    "write-restricted token is not available".into(),
-                ));
-            }
             let mut cmd = cmd;
-            windows::spawn_write_restricted(self, &mut cmd, None)
+            dispatch_windows_child(self, &mut cmd, None, WindowsChildIo::Inherit)
+                .map(|(applied, status, _, _)| (applied, status))
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -2342,13 +2557,19 @@ impl KernelPolicy {
         }
         #[cfg(windows)]
         {
-            if !kernel_supported() {
-                return Err(KernelError::Apply(
-                    "write-restricted token is not available".into(),
-                ));
-            }
             let mut cmd = cmd;
-            windows::spawn_write_restricted_output(self, &mut cmd, None).map(|(a, o, _)| (a, o))
+            dispatch_windows_child(self, &mut cmd, None, WindowsChildIo::Collect).map(
+                |(applied, status, output, _)| {
+                    (
+                        applied,
+                        output.unwrap_or(std::process::Output {
+                            status,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        }),
+                    )
+                },
+            )
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -2397,13 +2618,20 @@ impl KernelPolicy {
         }
         #[cfg(windows)]
         {
-            if !kernel_supported() {
-                return Err(KernelError::Apply(
-                    "write-restricted token is not available".into(),
-                ));
-            }
             let mut cmd = cmd;
-            windows::spawn_write_restricted_output(self, &mut cmd, Some(timeout))
+            dispatch_windows_child(self, &mut cmd, Some(timeout), WindowsChildIo::Collect).map(
+                |(applied, status, output, timed_out)| {
+                    (
+                        applied,
+                        output.unwrap_or(std::process::Output {
+                            status,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        }),
+                        timed_out,
+                    )
+                },
+            )
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -2461,13 +2689,9 @@ impl KernelPolicy {
         }
         #[cfg(windows)]
         {
-            if !kernel_supported() {
-                return Err(KernelError::Apply(
-                    "write-restricted token is not available".into(),
-                ));
-            }
             let mut cmd = cmd;
-            windows::spawn_write_restricted_forward(self, &mut cmd, None).map(|(a, s, _)| (a, s))
+            dispatch_windows_child(self, &mut cmd, None, WindowsChildIo::Forward)
+                .map(|(applied, status, _, _)| (applied, status))
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -2514,13 +2738,9 @@ impl KernelPolicy {
         }
         #[cfg(windows)]
         {
-            if !kernel_supported() {
-                return Err(KernelError::Apply(
-                    "write-restricted token is not available".into(),
-                ));
-            }
             let mut cmd = cmd;
-            windows::spawn_write_restricted_forward(self, &mut cmd, Some(timeout))
+            dispatch_windows_child(self, &mut cmd, Some(timeout), WindowsChildIo::Forward)
+                .map(|(applied, status, _, timed_out)| (applied, status, timed_out))
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -2617,6 +2837,9 @@ impl KernelPolicy {
         }
         #[cfg(windows)]
         {
+            if let Some(detail) = windows_backend_run_error(self.windows_backend) {
+                return Err(KernelError::WindowsBackend(detail.into()));
+            }
             let _ = (cmd, timeout);
             Err(KernelError::Apply(
                 "tty is not available on Windows; child was not started".into(),
@@ -2678,13 +2901,9 @@ impl KernelPolicy {
         }
         #[cfg(windows)]
         {
-            if !kernel_supported() {
-                return Err(KernelError::Apply(
-                    "write-restricted token is not available".into(),
-                ));
-            }
             let mut cmd = cmd;
-            windows::spawn_write_restricted(self, &mut cmd, Some(timeout))
+            dispatch_windows_child(self, &mut cmd, Some(timeout), WindowsChildIo::Inherit)
+                .map(|(applied, status, _, _)| (applied, status))
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -5774,5 +5993,57 @@ mod write_file_grant_tests {
             super::FileGrantReason::ReservedDevice
         );
         assert!(!path.exists());
+    }
+}
+
+#[cfg(test)]
+mod windows_backend_tests {
+    use super::{windows_backend_reexec_error, windows_backend_run_error};
+
+    #[test]
+    fn unbuilt_backends_name_the_feature() {
+        assert_eq!(
+            windows_backend_run_error(crate::WindowsBackend::Mxc),
+            Some("feature mxc is off")
+        );
+        assert_eq!(
+            windows_backend_run_error(crate::WindowsBackend::Wslc),
+            Some("feature wslc is off")
+        );
+        assert_eq!(
+            windows_backend_run_error(crate::WindowsBackend::Docker),
+            Some("feature docker is off")
+        );
+        assert_eq!(windows_backend_run_error(crate::WindowsBackend::None), None);
+        assert_eq!(
+            windows_backend_run_error(crate::WindowsBackend::Token),
+            None
+        );
+        assert_eq!(
+            windows_backend_reexec_error(crate::WindowsBackend::None),
+            Some("windows backend none does not re-exec")
+        );
+        assert_eq!(
+            windows_backend_reexec_error(crate::WindowsBackend::Docker),
+            Some("feature docker is off")
+        );
+        assert_eq!(
+            windows_backend_reexec_error(crate::WindowsBackend::Token),
+            None
+        );
+    }
+
+    #[test]
+    fn policy_defaults_to_none() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy =
+            super::process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
+        assert_eq!(policy.windows_backend(), crate::WindowsBackend::None);
+        assert_eq!(
+            policy
+                .with_windows_backend(crate::WindowsBackend::Token)
+                .windows_backend(),
+            crate::WindowsBackend::Token
+        );
     }
 }

@@ -374,7 +374,7 @@ fn run_cannot_write_outside_workspace() {
         .arg("run")
         .arg("--root")
         .arg(dir.path())
-        .args(["--"])
+        .args(["--windows-backend", "token", "--"])
         .arg(comspec)
         .args(["/C", &format!("echo x 1>{}", marker.display())])
         .output()

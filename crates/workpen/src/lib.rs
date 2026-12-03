@@ -24,6 +24,7 @@ mod gc;
 mod guard;
 pub mod threat_model;
 mod why;
+mod windows_backend;
 #[cfg(feature = "nono")]
 mod wrap;
 
@@ -49,6 +50,7 @@ pub use guard::{
     resolve_workspace_root,
 };
 pub use why::{Why, explain};
+pub use windows_backend::WindowsBackend;
 #[cfg(feature = "nono")]
 pub use wrap::{
     CreateFiles, DoctorFacts, FileGrantAttempt, FileGrantReason, KernelAccess, KernelApply,

@@ -134,7 +134,14 @@
 //!   pipe descriptor includes `S-1-5-12`. A write outside the ReadWrite grant still fails.
 //! * The workspace jail scanned the user profile. It denies `.ssh`,
 //!   `.aws`, `.gnupg`, `.azure`, `.config\gh`, `.docker`, and `.kube`
-//!   with the restricted SID. `Drop` restores those ACLs on a normal
+//!   with the restricted SID. Only a [`crate::WindowsBackend::Token`]
+//!   spawn writes those jail ACEs or a `*.wpacl` record.
+//!   [`crate::WindowsBackend::None`] does not. `mxc`, `wslc`, and
+//!   `docker` are not built and do not journal.
+//!   [`crate::KernelPolicy::with_write_file`] may still set an
+//!   owner-only DACL. Auto is [`crate::WindowsBackend::None`] unless
+//!   the host sets [`crate::WindowsBackend::Token`]. `Drop` restores
+//!   Token ACLs on a normal
 //!   return. A killed process leaves a journal under
 //!   `%LOCALAPPDATA%\workpen\acl-journal`. The next `workpen` process,
 //!   and any host that calls `repair_abandoned_acl_journals`, puts

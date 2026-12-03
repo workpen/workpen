@@ -18,7 +18,8 @@
 Workpen runs one untrusted command in a project directory. By default
 the child cannot read secret files, cannot read your home directory,
 cannot use the network, and cannot write outside that directory.
-The parent is trusted. This is not a VM.
+On Windows that OS jail is `--windows-backend token`. Auto on this
+release does not apply it. The parent is trusted. This is not a VM.
 
 ## Install
 
@@ -107,6 +108,18 @@ Commands: `why`, `run`, `policy`, `gc`, `init`, `doctor`. `workpen --help` print
 `workpen gc --max-age 7d` looks under `.workpen-worktrees`. A registered worktree from `git worktree add` that lives outside that directory is left alone. `--dry-run` prints what it would remove and does not delete. It does not clean `target/`.
 
 Library hosts that still want those registered worktrees set `GcConfig.age_gc_registered`. The same run skips the primary checkout, a locked worktree, and a directory any process is using as its working directory. On Windows that list is the processes this user can read. If the list cannot be read, the tree stays. It reads status again before delete. Dry-run uses that same probe. Untracked directories outside `leftover_dir` are not candidates. `workpen gc` does not turn the flag on.
+
+## Windows backends
+
+| Backend | What `run` does |
+| --- | --- |
+| `none` | No OS jail. Argv dest-deny and child-env scrub, then the child starts. |
+| `mxc` | Not built. The child does not start. |
+| `wslc` | Not built. The child does not start. |
+| `docker` | Not built. The child does not start. |
+| `token` | Write-restricted token, AppContainer, and WFP. |
+
+`token` mutates DACLs and restores them from a journal. Auto on this release is `None` unless `--windows-backend token`.
 
 ## Library
 

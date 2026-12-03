@@ -1795,7 +1795,9 @@ fn msys_leaf_grant_failure_does_not_start_the_child() {
     std::fs::copy(comspec, &exe).expect("copy");
     std::fs::write(dir.path().join("msys-2.0.dll"), b"not-a-dll").expect("dll");
     fail_msys_leaf_grant(true);
-    let policy = super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+    let policy = super::process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_windows_backend(crate::WindowsBackend::Token);
     let err = policy
         .spawn_reexec(std::process::Command::new(&exe))
         .expect_err("spawn_reexec must not return a status");
@@ -1805,6 +1807,45 @@ fn msys_leaf_grant_failure_does_not_start_the_child() {
         .run_child(std::process::Command::new(exe))
         .expect_err("run_child must not return a status");
     assert!(err.to_string().contains("MSYS grant failed"), "{err}");
+}
+
+#[cfg(test)]
+#[test]
+fn none_starts_when_the_token_probe_is_off() {
+    force_token_probe_unsupported(true);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            force_token_probe_unsupported(false);
+        }
+    }
+    let _reset = Reset;
+    let dir = tempfile::TempDir::new().expect("dir");
+    let policy = super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+    let mut cmd = std::process::Command::new(
+        std::env::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe")),
+    );
+    cmd.args(["/C", "echo ok"]);
+    let (applied, status) = policy.run_child(cmd).expect("none");
+    assert_eq!(applied, super::KernelApply::UserspaceOnly);
+    assert!(status.success(), "{status:?}");
+    let err = policy
+        .clone()
+        .with_windows_backend(crate::WindowsBackend::Token)
+        .run_child(std::process::Command::new("cmd.exe"))
+        .expect_err("token");
+    assert!(
+        matches!(err, super::KernelError::Apply(ref msg) if msg.contains("write-restricted token")),
+        "{err}"
+    );
+    let err = policy
+        .clone()
+        .spawn_reexec(std::process::Command::new("cmd.exe"))
+        .expect_err("none reexec");
+    assert!(
+        matches!(err, super::KernelError::WindowsBackend(ref detail) if detail.contains("none")),
+        "{err}"
+    );
 }
 
 #[cfg(test)]
@@ -2355,9 +2396,24 @@ mod nul_hook {
     include!("../../nul_hook_bytes.rs");
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_TOKEN_UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn write_restricted_supported() -> bool {
+    #[cfg(test)]
+    if FORCE_TOKEN_UNSUPPORTED.with(std::cell::Cell::get) {
+        return false;
+    }
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(probe_write_restricted)
+}
+
+/// Unit tests only. Integration tests link the library without `cfg(test)`.
+#[cfg(test)]
+pub(super) fn force_token_probe_unsupported(unsupported: bool) {
+    FORCE_TOKEN_UNSUPPORTED.with(|flag| flag.set(unsupported));
 }
 
 fn probe_write_restricted() -> bool {
