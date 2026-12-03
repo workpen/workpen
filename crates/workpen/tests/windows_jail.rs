@@ -1462,9 +1462,16 @@ fn seal_existing_temp(path: &Path) {
         let Some(identity) = line.split(':').next() else {
             continue;
         };
+        let identity = identity.trim();
+        // icacls treats a raw SID as a name unless it starts with `*`.
+        let identity = if identity.starts_with("S-1-") {
+            format!("*{identity}")
+        } else {
+            identity.to_string()
+        };
         let removed = Command::new("icacls")
             .arg(path)
-            .args(["/remove:g", identity])
+            .args(["/remove", identity.as_str()])
             .output()
             .unwrap_or_else(|err| panic!("icacls {}: {err}", path.display()));
         assert!(
