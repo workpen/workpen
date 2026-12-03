@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.8](https://github.com/workpen/workpen/compare/v0.11.7...v0.11.8) (2026-12-03)
+
+
+### Bug Fixes
+
+* **windows:** keep the clipboard block on the jailed child ([#433](https://github.com/workpen/workpen/issues/433)) ([74a905a](https://github.com/workpen/workpen/commit/74a905a1e30af7f81071547ee863faa76d14f41e))
+
 ## [0.11.7](https://github.com/workpen/workpen/compare/v0.11.6...v0.11.7) (2026-12-03)
 
 
