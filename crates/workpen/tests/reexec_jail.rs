@@ -78,12 +78,17 @@ fn windows_parent() -> Result<(), String> {
     if !text.contains("hi") {
         return Err(format!("workspace run_child did not echo hi: {text:?}"));
     }
-    // Network-open run_child shares the re-exec container, so this
-    // call may create that profile. It must not create a second one.
+    // Network-open run_child shares the re-exec container. A fresh
+    // process creates it once. A later call in this process reuses it.
     let after_open = reexec_profile_creates();
-    if after_open > before.saturating_add(1) {
+    if before == 0 && after_open != 1 {
         return Err(format!(
-            "network-open run_child created more than one re-exec profile ({before} then {after_open})"
+            "network-open run_child must create one re-exec profile ({before} then {after_open})"
+        ));
+    }
+    if before > 0 && after_open != before {
+        return Err(format!(
+            "network-open run_child created another re-exec profile ({before} then {after_open})"
         ));
     }
     stage("missing workspace");
@@ -119,12 +124,10 @@ fn windows_parent() -> Result<(), String> {
     stage("first probe done");
     assert_probe(&first, rw.path(), outside.path(), &hidden)?;
     let created = reexec_profile_creates();
-    if before == 0 && created == 0 {
-        return Err("first re-exec did not create a profile".into());
-    }
-    if before > 0 && created != before {
+    let expect = if after_open == 0 { 1 } else { after_open };
+    if created != expect {
         return Err(format!(
-            "first re-exec created another profile ({before} then {created})"
+            "first re-exec profile count was {created}, expected {expect} (after open run {after_open})"
         ));
     }
     let second = run_probe(rw.path(), outside.path(), &hidden, &sys, port, &policy)?;

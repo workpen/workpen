@@ -91,9 +91,11 @@
 //!   In-child open of a planted `/tmp/proj/sub/leaked` is the same
 //!   class as post-create.
 //! * Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still
-//!   the net deny. Do not revert that skip. Network-blocked commands
-//!   in one process share one AppContainer and one dynamic WFP
-//!   session. `workspace` (`with_network(false)`) does not create
+//!   the net deny. Do not revert that skip. Network-blocked
+//!   `run_child` calls in one process share one AppContainer and one
+//!   dynamic WFP session. Blocked `spawn_reexec` uses a separate
+//!   profile, `wpnh.reexec.block`, with no internet client capability
+//!   and no WFP filter. `workspace` (`with_network(false)`) does not create
 //!   that blocked profile or a WFP session. It reuses the
 //!   network-open container, which limits reads to the granted roots
 //!   and still allows a connect to a public address.
@@ -155,8 +157,9 @@
 //! * `strict` and `read-only` on Windows read the workspace
 //!   (`read-only` cannot write it), `SystemRoot`, `System32`, and
 //!   `ProgramFiles`. Other paths are not readable. That is an allow
-//!   list, not a whole-disk read. `workspace` is unchanged except the
-//!   profile-secret list above. A directory the host passes as a read
+//!   list, not a whole-disk read. The workspace jail uses that same
+//!   allow list. Profile-secret denies are the extra restriction.
+//!   A directory the host passes as a read
 //!   root is granted on that directory only. Files already there are
 //!   not rewritten. A file created in that directory later inherits
 //!   the read allow. The workspace grant, including a read-only

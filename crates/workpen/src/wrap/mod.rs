@@ -1839,15 +1839,16 @@ impl KernelPolicy {
 
     /// True when the policy asked the kernel backend to block sockets.
     ///
-    /// Unix `run_child` passes this to nono `block_network()`. Windows
-    /// `run_child` wraps the command in a helper PE and an AppContainer
-    /// with no network capabilities. One profile and one dynamic WFP
-    /// session are reused for every network-blocked command in this
+    /// Unix `run_child` passes this to nono `block_network()`. When this
+    /// flag is set, Windows `run_child` wraps the command in a helper PE
+    /// and an AppContainer with no network capabilities. Those blocked
+    /// calls share one profile and one dynamic WFP session in this
     /// process. Fail closed if the AppContainer cannot be created.
     /// WFP `ERROR_ACCESS_DENIED` (win32 5) is skipped: package filters
     /// need an elevated token. The child still starts with AppContainer
-    /// network deny. `workspace` (`with_network(false)`) does not create
-    /// that profile.
+    /// network deny. `with_network(false)` does not create that blocked
+    /// profile. Open `run_child` uses the network-open re-exec container
+    /// instead: no helper, and the internet client capability.
     pub fn network_blocked(&self) -> bool {
         self.network_blocked
     }
