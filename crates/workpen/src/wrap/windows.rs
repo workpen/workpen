@@ -1618,9 +1618,38 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
 }
 
 /// A crashed jail can leave a clipboard deny on `WinSta0` with no
-/// journal. Drop only an allow-mask of `WINSTA_ACCESSCLIPBOARD`.
+/// journal. Drop a deny ACE whose mask is only `WINSTA_ACCESSCLIPBOARD`.
+#[cfg(test)]
+fn clipboard_deny_indexes(bytes: &[u8]) -> Vec<u32> {
+    if bytes.len() < 8 {
+        return Vec::new();
+    }
+    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    let mut offset = 8usize;
+    let mut indexes = Vec::new();
+    for index in 0..count {
+        if offset + 8 > bytes.len() {
+            break;
+        }
+        let ace_size = usize::from(u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]));
+        if ace_size < 8 || offset + ace_size > bytes.len() {
+            break;
+        }
+        let mask = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+        if bytes[offset] == 1 && mask == 4 {
+            indexes.push(u32::try_from(index).unwrap_or(u32::MAX));
+        }
+        offset += ace_size;
+    }
+    indexes
+}
+
 #[cfg(test)]
 fn drop_orphaned_clipboard_denies() {
+    let indexes = clipboard_deny_indexes(&window_station_dacl_bytes());
+    if indexes.is_empty() {
+        return;
+    }
     let wide = wide_os(OsStr::new("WinSta0"));
     let station = unsafe { OpenWindowStationW(wide.as_ptr(), 0, READ_CONTROL | WRITE_DAC) };
     assert!(!station.is_null(), "OpenWindowStationW");
@@ -1640,40 +1669,22 @@ fn drop_orphaned_clipboard_denies() {
     };
     assert_eq!(got, 0, "GetSecurityInfo window {got}");
     let _sd = LocalMem(sd);
-    if !dacl.is_null() {
-        let count = unsafe { dacl.cast::<u16>().add(2).read_unaligned() };
-        let mut index = count;
-        while index > 0 {
-            index -= 1;
-            let mut ace = ptr::null_mut();
-            let ok = unsafe { GetAce(dacl, u32::from(index), &mut ace) };
-            if ok == 0 || ace.is_null() {
-                continue;
-            }
-            let ace = ace.cast::<u8>();
-            let kind = unsafe { ace.read() };
-            let mask = unsafe { ace.add(4).cast::<u32>().read_unaligned() };
-            if kind == 1 && mask == 4 {
-                assert!(
-                    unsafe { DeleteAce(dacl, u32::from(index)) } != 0,
-                    "DeleteAce"
-                );
-            }
-        }
-        let applied = unsafe {
-            SetSecurityInfo(
-                station,
-                SE_WINDOW_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        };
-        assert_eq!(applied, 0, "SetSecurityInfo window {applied}");
+    for index in indexes.into_iter().rev() {
+        assert!(unsafe { DeleteAce(dacl, index) } != 0, "DeleteAce {index}");
     }
+    let applied = unsafe {
+        SetSecurityInfo(
+            station,
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
     unsafe { CloseWindowStation(station) };
+    assert_eq!(applied, 0, "SetSecurityInfo window {applied}");
 }
 
 #[cfg(test)]
