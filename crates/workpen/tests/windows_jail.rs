@@ -780,6 +780,12 @@ where
         report.contains("clip-fail"),
         "{label} child clipboard open must fail, report={report}"
     );
+    run_ui_probe(probe, dir, "clip-get");
+    let during = fs::read_to_string(dir.join("get.txt")).unwrap_or_default();
+    assert!(
+        during.contains("workpen-sentinel"),
+        "{label} sibling could not read the clipboard while the jail ran: {during}"
+    );
     fs::write(dir.join("release.txt"), b"1").expect("release");
     let (applied, output) = handle
         .join()
@@ -790,8 +796,13 @@ where
         "{label} {applied:?} {}",
         output_text(&output)
     );
-    // Another parallel jail may still be denying this user on
-    // WinSta0, so a read after this call returns is not proof.
+    let _ = fs::remove_file(dir.join("get.txt"));
+    run_ui_probe(probe, dir, "clip-get");
+    let after = fs::read_to_string(dir.join("get.txt")).unwrap_or_default();
+    assert!(
+        after.contains("workpen-sentinel"),
+        "{label} sibling could not read the clipboard after the jail returned: {after}"
+    );
 }
 
 fn run_ui_probe(probe: &Path, dir: &Path, mode: &str) {
