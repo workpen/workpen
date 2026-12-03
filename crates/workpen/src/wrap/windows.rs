@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -7385,18 +7386,57 @@ pub(super) fn lock_windows_clipboard_station() -> Result<WindowsClipboardStation
     })
 }
 
-fn create_kill_job() -> Result<CloseOnDrop, KernelError> {
+/// Job for [`crate::WindowsBackend::None`]. Closing it stops the
+/// child and every descendant. No ACL journal and no UI limits.
+pub(super) struct UserspaceKillJob(CloseOnDrop);
+
+impl UserspaceKillJob {
+    /// Close the job handle. Windows then stops every process in it.
+    pub(super) fn terminate(self) {
+        drop(self);
+    }
+
+    /// Close the job without stopping processes that are still in it.
+    /// A normal `None` exit uses this so a descendant is not killed.
+    pub(super) fn release(self) {
+        let _ = set_job_kill_on_close(self.0.0, false);
+        drop(self);
+    }
+}
+
+pub(super) fn assign_userspace_kill_job(
+    child: &std::process::Child,
+) -> Result<UserspaceKillJob, KernelError> {
+    let job = create_kill_on_close_job()?;
+    // SAFETY: `job` is ours. The child handle is the live process.
+    let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) };
+    if assigned == 0 {
+        return Err(last_error("AssignProcessToJobObject"));
+    }
+    Ok(UserspaceKillJob(job))
+}
+
+fn create_kill_on_close_job() -> Result<CloseOnDrop, KernelError> {
     // SAFETY: unnamed job; attributes are NULL.
     let job = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
     if job.is_null() || job == INVALID_HANDLE_VALUE {
         return Err(last_error("CreateJobObjectW"));
     }
     let job = CloseOnDrop(job);
+    set_job_kill_on_close(job.0, true)?;
+    Ok(job)
+}
+
+fn set_job_kill_on_close(job: Handle, enabled: bool) -> Result<(), KernelError> {
     let mut info = JobobjectExtendedLimitInformation {
         basic_limit_information: JobobjectBasicLimitInformation {
             per_process_user_time_limit: 0,
             per_job_user_time_limit: 0,
-            limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            limit_flags: if enabled {
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            } else {
+                0
+            },
             minimum_working_set_size: 0,
             maximum_working_set_size: 0,
             active_process_limit: 0,
@@ -7420,7 +7460,7 @@ fn create_kill_job() -> Result<CloseOnDrop, KernelError> {
     // SAFETY: `info` matches JobObjectExtendedLimitInformation.
     let set = unsafe {
         SetInformationJobObject(
-            job.0,
+            job,
             JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
             (&raw mut info).cast(),
             std::mem::size_of::<JobobjectExtendedLimitInformation>() as Dword,
@@ -7429,6 +7469,11 @@ fn create_kill_job() -> Result<CloseOnDrop, KernelError> {
     if set == 0 {
         return Err(last_error("SetInformationJobObject"));
     }
+    Ok(())
+}
+
+fn create_kill_job() -> Result<CloseOnDrop, KernelError> {
+    let job = create_kill_on_close_job()?;
     let mut ui = JobobjectBasicUiRestrictions {
         ui_restrictions_class: UI_RESTRICTIONS,
     };
