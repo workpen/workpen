@@ -6675,7 +6675,17 @@ fn grant_traverse_dirs(
     guards: &mut Vec<AclRestore>,
 ) -> Result<(), KernelError> {
     for (dir, required) in &policy.traverse_dirs {
-        match set_acl_entry(dir, sid, TRAVERSE_ONLY, GRANT_ACCESS, NO_INHERITANCE) {
+        // `SetNamedSecurityInfo` would copy every inheritable allow on
+        // this directory onto files that are already there. A sibling
+        // in the shared temp directory would become readable. The
+        // traverse ACE itself does not inherit.
+        match set_security_aces(
+            &wide_path(dir),
+            SE_FILE_OBJECT,
+            sid,
+            &[(TRAVERSE_ONLY, GRANT_ACCESS, NO_INHERITANCE)],
+            false,
+        ) {
             Ok(guard) => guards.push(guard),
             Err(err) if !required && acl_is_access_denied(&err) => {}
             Err(err) => return Err(annotate_path(dir, err)),
@@ -6710,7 +6720,7 @@ fn set_grant_aces(
         .iter()
         .map(|(permissions, inheritance)| (*permissions, GRANT_ACCESS, *inheritance))
         .collect();
-    set_security_aces(&wide_path(path), SE_FILE_OBJECT, sid, &full)
+    set_security_aces(&wide_path(path), SE_FILE_OBJECT, sid, &full, true)
 }
 
 fn set_named_ace(
@@ -6721,7 +6731,13 @@ fn set_named_ace(
     mode: u32,
     inheritance: Dword,
 ) -> Result<AclRestore, KernelError> {
-    set_security_aces(wide, object_type, sid, &[(permissions, mode, inheritance)])
+    set_security_aces(
+        wide,
+        object_type,
+        sid,
+        &[(permissions, mode, inheritance)],
+        true,
+    )
 }
 
 fn set_security_aces(
@@ -6729,6 +6745,7 @@ fn set_security_aces(
     object_type: u32,
     sid: Handle,
     entries: &[(Dword, u32, Dword)],
+    propagate: bool,
 ) -> Result<AclRestore, KernelError> {
     let mut wide = wide.to_vec();
     let mut owner = ptr::null_mut();
@@ -6775,28 +6792,47 @@ fn set_security_aces(
         return Err(win32_error("SetEntriesInAclW", set));
     }
     let new_acl = LocalMem(new_acl);
-    let journal = journal_saved_dacl(&wide, object_type, sd.0)?;
-    // SAFETY: `wide` is a writable NUL-terminated path; `new_acl` is a valid ACL.
-    let applied = unsafe {
-        SetNamedSecurityInfoW(
-            wide.as_mut_ptr(),
-            object_type,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            new_acl.0,
-            ptr::null_mut(),
-        )
+    let stored_type = if !propagate && object_type == SE_FILE_OBJECT {
+        FILE_NO_PROPAGATE
+    } else {
+        object_type
     };
-    if applied != 0 {
-        if let Some(path) = &journal {
+    let journal = journal_saved_dacl(&wide, stored_type, sd.0)?;
+    let forget_journal = |journal: &Option<PathBuf>| {
+        if let Some(path) = journal {
             acl_journal::forget(path);
         }
-        return Err(win32_error("SetNamedSecurityInfoW", applied));
+    };
+    if stored_type == FILE_NO_PROPAGATE {
+        // `SetNamedSecurityInfo` copies inheritable ACEs onto files that
+        // are already in the directory. Traverse only needs this directory.
+        let applied =
+            open_create_files_dir(&wide).and_then(|file| set_kernel_dacl(file.0, new_acl.0));
+        if let Err(err) = applied {
+            forget_journal(&journal);
+            return Err(err);
+        }
+    } else {
+        // SAFETY: `wide` is a writable NUL-terminated path; `new_acl` is a valid ACL.
+        let applied = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_mut_ptr(),
+                object_type,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                new_acl.0,
+                ptr::null_mut(),
+            )
+        };
+        if applied != 0 {
+            forget_journal(&journal);
+            return Err(win32_error("SetNamedSecurityInfoW", applied));
+        }
     }
     Ok(AclRestore {
         path: wide,
-        object_type,
+        object_type: stored_type,
         _sd: sd,
         dacl,
         restored: false,
