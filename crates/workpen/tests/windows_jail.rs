@@ -1578,6 +1578,67 @@ fn windows_jail_reexec_refuses_ping() {
 }
 
 #[test]
+fn windows_jail_bare_cmd_name_runs() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        fs::write(ws.path().join("wpnbarecmd.cmd"), b"@echo RAN\r\n").expect("cmd");
+        fs::write(ws.path().join("wpnbarebat.bat"), b"@echo RAN\r\n").expect("bat");
+        let prev_path = std::env::var_os("PATH");
+        let prev_ext = std::env::var_os("PATHEXT");
+        struct RestorePath {
+            path: Option<std::ffi::OsString>,
+            ext: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                match &self.path {
+                    Some(value) => unsafe { std::env::set_var("PATH", value) },
+                    None => unsafe { std::env::remove_var("PATH") },
+                }
+                match &self.ext {
+                    Some(value) => unsafe { std::env::set_var("PATHEXT", value) },
+                    None => unsafe { std::env::remove_var("PATHEXT") },
+                }
+            }
+        }
+        let mut path = std::ffi::OsString::from(ws.path());
+        path.push(";");
+        if let Some(old) = &prev_path {
+            path.push(old);
+        }
+        unsafe { std::env::set_var("PATH", &path) };
+        unsafe { std::env::set_var("PATHEXT", ".COM;.EXE;.BAT;.CMD") };
+        let _restore = RestorePath {
+            path: prev_path,
+            ext: prev_ext,
+        };
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        for name in ["wpnbarecmd", "wpnbarebat", "wpnbarecmd.cmd"] {
+            let (applied, output) = policy
+                .spawn_reexec_output(Command::new(name))
+                .unwrap_or_else(|err| panic!("reexec {name}: {err}"));
+            assert_ok(&format!("reexec {name} {applied:?}"), &output);
+            assert!(
+                output_text(&output).contains("RAN"),
+                "reexec {name}: {}",
+                output_text(&output)
+            );
+            let (applied, output) = policy
+                .run_child_output(Command::new(name))
+                .unwrap_or_else(|err| panic!("run {name}: {err}"));
+            assert_ok(&format!("run {name} {applied:?}"), &output);
+            assert!(
+                output_text(&output).contains("RAN"),
+                "run {name}: {}",
+                output_text(&output)
+            );
+        }
+    });
+}
+
+#[test]
 fn windows_jail_runs_cmd_and_bat_in_the_workspace() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
