@@ -3,7 +3,8 @@
 //! Unix uses pinned nono (Landlock / Seatbelt). Windows `run_child`
 //! follows [`crate::WindowsBackend`]. `None` is userspace only.
 //! `Token` uses a write-restricted token. `Mxc` and `Wslc` need feature
-//! `mxc` and do not link an SDK. `Docker` (feature `docker`) builds
+//! `mxc`. On Windows that links `mxc-sdk` and does not enable SDK feature
+//! `wslc`, so the build does not download `wslcsdk.dll`. `Docker` (feature `docker`) builds
 //! `docker run` argv and does not spawn while the daemon is unconfirmed.
 //! It is not the default. Docker does not hide a secret file inside a
 //! read-write mount. [`KernelPolicy::spawn_reexec`] is a
@@ -1512,11 +1513,18 @@ fn mxc_backend_detail() -> Option<&'static str> {
     }
 }
 
+/// Windows detail when WSLC is named and this build did not link it.
+///
+/// There is no workpen feature named `wslc`. `mxc-sdk` feature `wslc`
+/// stays off, so the build does not download `wslcsdk.dll`.
+#[cfg(any(windows, test))]
+pub(crate) const WSLC_NOT_COMPILED: &str = "wslc backend is not compiled";
+
 #[cfg(any(windows, test))]
 fn wslc_backend_detail() -> Option<&'static str> {
     #[cfg(not(feature = "mxc"))]
     {
-        Some("feature wslc is off")
+        Some(WSLC_NOT_COMPILED)
     }
     #[cfg(all(feature = "mxc", windows))]
     {
@@ -6094,7 +6102,7 @@ mod windows_backend_tests {
             );
             assert_eq!(
                 windows_backend_run_error(crate::WindowsBackend::Wslc),
-                Some("feature wslc is off")
+                Some("wslc backend is not compiled")
             );
         }
         #[cfg(all(feature = "mxc", not(windows)))]

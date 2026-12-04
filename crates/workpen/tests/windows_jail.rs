@@ -2473,20 +2473,27 @@ fn windows_backend_none_does_not_journal_or_reexec() {
                     {
                         let expected = match backend {
                             workpen::WindowsBackend::Mxc => "feature mxc is off",
-                            workpen::WindowsBackend::Wslc => "feature wslc is off",
+                            workpen::WindowsBackend::Wslc => "wslc backend is not compiled",
                             _ => panic!("loop is mxc or wslc"),
                         };
                         assert_eq!(got, expected);
                     }
                     #[cfg(feature = "mxc")]
                     {
-                        assert!(
-                            !got.is_empty()
-                                && got != "mxc sdk is not linked"
-                                && got != "wslc sdk is not linked"
-                                && !got.starts_with("feature "),
-                            "{backend:?} linked run_child: {got}"
-                        );
+                        if backend == workpen::WindowsBackend::Wslc {
+                            assert_eq!(got, "wslc backend is not compiled");
+                            assert!(!got.contains("Rebuild"), "{got}");
+                            assert!(!got.contains("--features"), "{got}");
+                            assert!(!got.contains("feature wslc"), "{got}");
+                        } else {
+                            assert!(
+                                !got.is_empty()
+                                    && got != "mxc sdk is not linked"
+                                    && got != "wslc sdk is not linked"
+                                    && !got.starts_with("feature "),
+                                "{backend:?} linked run_child: {got}"
+                            );
+                        }
                     }
                 }
                 other => panic!("{backend:?} run_child fell through: {other}"),
@@ -2503,7 +2510,7 @@ fn windows_backend_none_does_not_journal_or_reexec() {
                     if cfg!(feature = "mxc") {
                         "windows backend wslc does not re-exec"
                     } else {
-                        "feature wslc is off"
+                        "wslc backend is not compiled"
                     }
                 }
                 _ => panic!("loop is mxc or wslc"),

@@ -164,6 +164,67 @@ jobs:
               exit 1
               ;;
           esac
+      - name: wslc feature stays off
+        if: >-
+          runner.os == 'Linux' &&
+          (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-please'))
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess, sys
+
+          platforms = {
+              "x86_64-pc-windows-msvc": True,
+              "aarch64-pc-windows-msvc": True,
+              "x86_64-unknown-linux-gnu": False,
+          }
+          for platform, expect_sdk in platforms.items():
+              raw = subprocess.check_output(
+                  [
+                      "cargo", "metadata", "--locked", "--format-version", "1",
+                      "--filter-platform", platform,
+                      "--features", "gc,nono,mxc,docker",
+                  ],
+                  text=True,
+              )
+              data = json.loads(raw)
+              names = {pkg["id"]: pkg["name"] for pkg in data["packages"]}
+              nodes = data["resolve"]["nodes"]
+              sdk = [node for node in nodes if names[node["id"]] == "mxc-sdk"]
+              workpen = [node for node in nodes if names[node["id"]] == "workpen"]
+              if len(workpen) != 1:
+                  sys.exit(f"{platform}: expected one workpen node")
+              enabled = workpen[0]["features"]
+              if "mxc" not in enabled or "wslc" in enabled:
+                  sys.exit(f"{platform}: workpen features {enabled}")
+              if expect_sdk:
+                  if len(sdk) != 1:
+                      sys.exit(f"{platform}: expected mxc-sdk in the graph, got {len(sdk)}")
+                  sdk_features = sdk[0]["features"]
+                  if "wslc" in sdk_features or "link-wslcsdk" in sdk_features:
+                      sys.exit(f"{platform}: mxc-sdk features {sdk_features}")
+                  print(f"OK: {platform} mxc-sdk features={sdk_features}")
+              else:
+                  if sdk:
+                      sys.exit(f"{platform}: mxc-sdk compiled into the Unix feature graph")
+                  print(f"OK: {platform} mxc-sdk absent")
+          PY
+      - name: library-only wslc detail
+        if: >-
+          github.event_name != 'pull_request' ||
+          !startsWith(github.head_ref, 'release-please')
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(cargo test -p workpen --locked --lib --features gc,nono wrap::windows_backend_tests::unbuilt_backends_name_the_feature -- --exact 2>&1)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q "test wrap::windows_backend_tests::unbuilt_backends_name_the_feature ... ok"
+          printf '%s\n' "$out" | grep -q "running 1 test"
+          if printf '%s\n' "$out" | grep -q "running 0 tests"; then
+            echo "filter matched nothing"
+            exit 1
+          fi
       - name: Doc tests
         if: >-
           github.event_name != 'pull_request' ||
