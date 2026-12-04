@@ -116,10 +116,12 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 | `none` | No OS jail. Argv dest-deny and child-env scrub, then the child starts. |
 | `mxc` | Not built. The child does not start. |
 | `wslc` | Not built. The child does not start. |
-| `docker` | Not built. The child does not start. |
+| `docker` | Feature `docker`. The child does not start until the daemon is confirmed. |
 | `token` | Write-restricted token, AppContainer, and WFP. |
 
 `token` mutates DACLs and restores them from a journal. Auto on this release is `None` unless `--windows-backend token`.
+
+Docker does not hide a secret file inside a read-write mount, and it is not the default backend.
 
 ## Library
 

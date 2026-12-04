@@ -3,8 +3,10 @@
 //! Unix uses pinned nono (Landlock / Seatbelt). Windows `run_child`
 //! follows [`crate::WindowsBackend`]. `None` is userspace only.
 //! `Token` uses a write-restricted token. `Mxc` and `Wslc` need feature
-//! `mxc` and do not link an SDK. `Docker` is not built.
-//! [`KernelPolicy::spawn_reexec`] is a
+//! `mxc` and do not link an SDK. `Docker` (feature `docker`) builds
+//! `docker run` argv and does not spawn while the daemon is unconfirmed.
+//! It is not the default. Docker does not hide a secret file inside a
+//! read-write mount. [`KernelPolicy::spawn_reexec`] is a
 //! separate long-lived AppContainer with outbound network. Never grant
 //! filesystem root (`/` or a
 //! Windows drive root) or the current user's home directory. Inspect
@@ -51,6 +53,8 @@ mod reaper;
 mod windows;
 // Windows hosts compile this with feature `mxc`. Unit tests also
 // compile it off Windows so one process can see both probe answers.
+#[cfg(all(feature = "docker", any(windows, test)))]
+mod windows_docker;
 #[cfg(all(feature = "mxc", any(windows, test)))]
 mod windows_mxc;
 
@@ -1482,6 +1486,10 @@ pub fn default_windows_backend() -> crate::WindowsBackend {
 
 /// `None` means this backend may spawn. `Docker` names its feature.
 /// `Mxc` and `Wslc` name the feature, or the missing SDK when `mxc` is on.
+///
+/// Feature `docker` returns `None` here. The spawn path still builds
+/// argv and refuses until the daemon hook says the daemon is up.
+/// The default hook does not spawn.
 #[cfg(any(windows, test))]
 fn mxc_backend_detail() -> &'static str {
     #[cfg(feature = "mxc")]
@@ -1512,16 +1520,30 @@ fn windows_backend_run_error(backend: crate::WindowsBackend) -> Option<&'static 
         crate::WindowsBackend::None | crate::WindowsBackend::Token => None,
         crate::WindowsBackend::Mxc => Some(mxc_backend_detail()),
         crate::WindowsBackend::Wslc => Some(wslc_backend_detail()),
-        crate::WindowsBackend::Docker => Some("feature docker is off"),
+        crate::WindowsBackend::Docker => {
+            #[cfg(feature = "docker")]
+            {
+                None
+            }
+            #[cfg(not(feature = "docker"))]
+            {
+                Some("feature docker is off")
+            }
+        }
     }
 }
 
 /// `Token` keeps re-exec. Every other backend refuses before a journal write.
+///
+/// Docker never re-execs. With the feature off the detail is the missing
+/// feature. With the feature on it still refuses before a journal write.
 #[cfg(any(windows, test))]
 fn windows_backend_reexec_error(backend: crate::WindowsBackend) -> Option<&'static str> {
     match backend {
         crate::WindowsBackend::Token => None,
         crate::WindowsBackend::None => Some("windows backend none does not re-exec"),
+        #[cfg(feature = "docker")]
+        crate::WindowsBackend::Docker => Some("docker backend does not re-exec"),
         other => windows_backend_run_error(other),
     }
 }
@@ -1564,12 +1586,50 @@ fn dispatch_windows_child(
         crate::WindowsBackend::Mxc => windows_mxc::run_mxc(policy, cmd, timeout),
         #[cfg(feature = "mxc")]
         crate::WindowsBackend::Wslc => windows_mxc::run_wslc(policy, cmd, timeout),
+        #[cfg(feature = "docker")]
+        crate::WindowsBackend::Docker => spawn_confirmed_docker(policy, cmd, timeout, io),
         other => Err(KernelError::WindowsBackend(
             windows_backend_run_error(other)
                 .expect("unbuilt windows backend names its feature")
                 .into(),
         )),
     }
+}
+
+/// Feature `docker` only. Argv is built first. The default hook returns
+/// before [`std::process::Command::new`], so a down or unchecked daemon
+/// does not spawn. Up uses the same Windows runner as backend `None`
+/// (no ACL journal).
+#[cfg(all(windows, feature = "docker"))]
+fn spawn_confirmed_docker(
+    policy: &KernelPolicy,
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+    io: WindowsChildIo,
+) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
+    scrub_child_command(cmd);
+    let argv = windows_docker::confirmed_docker_argv(policy, cmd)?;
+    if argv.first().map(String::as_str) != Some("docker") {
+        return Err(KernelError::WindowsBackend(
+            "docker argv is missing the docker program".into(),
+        ));
+    }
+    let mut docker = std::process::Command::new("docker");
+    docker.args(argv.iter().skip(1));
+    if let Some(dir) = cmd.get_current_dir() {
+        docker.current_dir(dir);
+    }
+    scrub_child_command(&mut docker);
+    let capture = match io {
+        WindowsChildIo::Inherit => windows::StdioCapture::Inherit,
+        WindowsChildIo::Collect => windows::StdioCapture::Collect,
+        WindowsChildIo::Forward => windows::StdioCapture::Forward,
+    };
+    let ran = windows::run_userspace(&mut docker, timeout, capture)?;
+    if ran.timed_out && matches!(io, WindowsChildIo::Inherit) {
+        return Err(KernelError::Timeout);
+    }
+    Ok((KernelApply::Applied, ran.status, ran.output, ran.timed_out))
 }
 
 #[cfg(windows)]
@@ -2430,8 +2490,13 @@ impl KernelPolicy {
     /// AppContainer and a package-SID WFP BLOCK when the token can add
     /// filters. WFP win32 5 is skipped (needs admin). If AppContainer or
     /// the token cannot apply, this returns [`KernelError::Apply`] and
-    /// does not start the child. `Mxc`, `Wslc`, and `Docker` return
+    /// does not start the child. `Mxc` and `Wslc` return
     /// [`KernelError::WindowsBackend`] and do not start the child.
+    /// `Docker` does that too. Feature `docker` builds `docker run`
+    /// argv and still does not start the child unless a test hook says
+    /// the daemon is up. The library default does not confirm the
+    /// daemon. Docker does not hide a secret file inside a read-write
+    /// mount, and it is not the default backend.
     ///
     /// Windows spawn inherits parent stdio or grants NUL so console
     /// children do not block on null handles. [`Command`]
@@ -2800,6 +2865,16 @@ impl KernelPolicy {
         }
         #[cfg(windows)]
         {
+            #[cfg(feature = "docker")]
+            if self.windows_backend == crate::WindowsBackend::Docker {
+                if let Err(err) = windows_docker::confirmed_docker_argv(self, &cmd) {
+                    return Err(err);
+                }
+                let _ = (cmd, timeout);
+                return Err(KernelError::Apply(
+                    "tty is not available on Windows; child was not started".into(),
+                ));
+            }
             if let Some(detail) = windows_backend_run_error(self.windows_backend) {
                 return Err(KernelError::WindowsBackend(detail.into()));
             }
@@ -5999,10 +6074,20 @@ mod windows_backend_tests {
             windows_backend_reexec_error(crate::WindowsBackend::Wslc),
             windows_backend_run_error(crate::WindowsBackend::Wslc)
         );
-        assert_eq!(
-            windows_backend_run_error(crate::WindowsBackend::Docker),
-            Some("feature docker is off")
-        );
+        #[cfg(not(feature = "docker"))]
+        {
+            assert_eq!(
+                windows_backend_run_error(crate::WindowsBackend::Docker),
+                Some("feature docker is off")
+            );
+        }
+        #[cfg(feature = "docker")]
+        {
+            assert_eq!(
+                windows_backend_run_error(crate::WindowsBackend::Docker),
+                None
+            );
+        }
         assert_eq!(windows_backend_run_error(crate::WindowsBackend::None), None);
         assert_eq!(
             windows_backend_run_error(crate::WindowsBackend::Token),
@@ -6012,10 +6097,20 @@ mod windows_backend_tests {
             windows_backend_reexec_error(crate::WindowsBackend::None),
             Some("windows backend none does not re-exec")
         );
-        assert_eq!(
-            windows_backend_reexec_error(crate::WindowsBackend::Docker),
-            Some("feature docker is off")
-        );
+        #[cfg(not(feature = "docker"))]
+        {
+            assert_eq!(
+                windows_backend_reexec_error(crate::WindowsBackend::Docker),
+                Some("feature docker is off")
+            );
+        }
+        #[cfg(feature = "docker")]
+        {
+            assert_eq!(
+                windows_backend_reexec_error(crate::WindowsBackend::Docker),
+                Some("docker backend does not re-exec")
+            );
+        }
         assert_eq!(
             windows_backend_reexec_error(crate::WindowsBackend::Token),
             None

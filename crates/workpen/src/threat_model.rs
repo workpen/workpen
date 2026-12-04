@@ -136,8 +136,9 @@
 //!   `.aws`, `.gnupg`, `.azure`, `.config\gh`, `.docker`, and `.kube`
 //!   with the restricted SID. Only a [`crate::WindowsBackend::Token`]
 //!   spawn writes those jail ACEs or a `*.wpacl` record.
-//!   [`crate::WindowsBackend::None`] does not. `mxc`, `wslc`, and
-//!   `docker` are not built and do not journal.
+//!   [`crate::WindowsBackend::None`] does not. `mxc` and `wslc` are
+//!   not built and do not journal. Docker does not hide a secret file
+//!   inside a read-write mount, and it is not the default backend.
 //!   [`crate::KernelPolicy::with_write_file`] may still set an
 //!   owner-only DACL. Auto is [`crate::WindowsBackend::None`] unless
 //!   the host sets [`crate::WindowsBackend::Token`]. `Drop` restores

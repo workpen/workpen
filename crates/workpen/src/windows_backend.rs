@@ -14,7 +14,9 @@ pub enum WindowsBackend {
     Mxc,
     /// WSL container. Not built.
     Wslc,
-    /// Docker. Not built.
+    /// Docker CLI (`docker run`, feature `docker`). Not the default.
+    /// A read-write mount does not hide a secret file inside it.
+    /// The library does not spawn until a test hook says the daemon is up.
     Docker,
     /// Write-restricted token, AppContainer, and the ACL journal.
     Token,

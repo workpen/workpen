@@ -237,8 +237,8 @@ fn cli_lock_omits_reqwest_and_keeps_nono_defaults_off() {
 
     let cli = read(&root.join("crates/workpen-cli/Cargo.toml"));
     assert!(
-        cli.contains("features = [\"gc\", \"nono\"]"),
-        "the CLI must keep the nono jail"
+        cli.contains("features = [\"gc\", \"nono\", \"docker\"]"),
+        "the CLI must keep the nono jail and the docker backend"
     );
 
     let lock = read(&root.join("Cargo.lock"));

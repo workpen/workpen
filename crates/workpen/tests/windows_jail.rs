@@ -2348,7 +2348,6 @@ fn windows_backend_none_does_not_journal_or_reexec() {
         for (backend, detail) in [
             (workpen::WindowsBackend::Mxc, mxc_detail),
             (workpen::WindowsBackend::Wslc, wslc_detail),
-            (workpen::WindowsBackend::Docker, "feature docker is off"),
         ] {
             let err = policy
                 .clone()
@@ -2372,6 +2371,36 @@ fn windows_backend_none_does_not_journal_or_reexec() {
                 KernelError::WindowsBackend(got) => assert_eq!(got, detail),
                 other => panic!("{backend:?} reexec fell through: {other}"),
             }
+        }
+        #[cfg(not(feature = "docker"))]
+        let docker_run = "feature docker is off";
+        #[cfg(feature = "docker")]
+        let docker_run = "cmd builtin is not run in docker";
+        #[cfg(not(feature = "docker"))]
+        let docker_reexec = "feature docker is off";
+        #[cfg(feature = "docker")]
+        let docker_reexec = "docker backend does not re-exec";
+        let err = policy
+            .clone()
+            .with_windows_backend(workpen::WindowsBackend::Docker)
+            .run_child(com(|command| {
+                command.args(["/C", "echo no"]);
+            }))
+            .expect_err("docker run_child");
+        match err {
+            KernelError::WindowsBackend(got) => assert_eq!(got, docker_run),
+            other => panic!("docker run_child fell through: {other}"),
+        }
+        let err = policy
+            .clone()
+            .with_windows_backend(workpen::WindowsBackend::Docker)
+            .spawn_reexec(com(|command| {
+                command.args(["/C", "echo no"]);
+            }))
+            .expect_err("docker reexec");
+        match err {
+            KernelError::WindowsBackend(got) => assert_eq!(got, docker_reexec),
+            other => panic!("docker reexec fell through: {other}"),
         }
         assert_eq!(
             wpacl_snapshot(),
