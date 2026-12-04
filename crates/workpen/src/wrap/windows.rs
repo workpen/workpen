@@ -7417,8 +7417,13 @@ impl UserspaceKillJob {
 
     /// Close the job without stopping processes that are still in it.
     /// A normal `None` exit uses this so a descendant is not killed.
+    /// If the flag cannot be cleared, the handle is left open. Closing
+    /// it would still kill those processes.
     pub(super) fn release(self) {
-        let _ = set_job_kill_on_close(self.0.0, false);
+        if set_job_kill_on_close(self.0.0, false).is_err() {
+            std::mem::forget(self);
+            return;
+        }
         drop(self);
     }
 }
@@ -7477,10 +7482,11 @@ pub(super) fn run_userspace(
     let process = CloseOnDrop(info.h_process);
     let thread = CloseOnDrop(info.h_thread);
     drop(stdio.inherited);
+    let io_threads = Arc::new(Mutex::new(Vec::new()));
     let (stdout_drain, stderr_drain, stdout_fwd, stderr_fwd) = match capture {
         StdioCapture::Collect => (
-            stdout_read.map(drain_pipe),
-            stderr_read.map(drain_pipe),
+            stdout_read.map(|pipe| spawn_registered_drain(pipe, &io_threads)),
+            stderr_read.map(|pipe| spawn_registered_drain(pipe, &io_threads)),
             None,
             None,
         ),
@@ -7489,8 +7495,8 @@ pub(super) fn run_userspace(
             (
                 None,
                 None,
-                stdout_read.map(|pipe| forward_to_parent(pipe, out)),
-                stderr_read.map(|pipe| forward_to_parent(pipe, err)),
+                stdout_read.map(|pipe| forward_to_parent(pipe, out, &io_threads)),
+                stderr_read.map(|pipe| forward_to_parent(pipe, err, &io_threads)),
             )
         }
         StdioCapture::Inherit => {
@@ -7501,25 +7507,27 @@ pub(super) fn run_userspace(
     let job = match assign_suspended(process.0) {
         Ok(job) => job,
         Err(err) => {
-            if let Some(status) = finished_status(process.0) {
-                let output = finish_userspace_io(
-                    capture,
-                    status,
-                    stdout_drain,
-                    stderr_drain,
-                    stdout_fwd,
-                    stderr_fwd,
-                );
-                return Ok(UserspaceExit {
-                    status,
-                    output,
-                    timed_out: false,
-                });
+            if process_signaled(process.0) {
+                if let Some(status) = finished_status(process.0, true) {
+                    let output = finish_userspace_io(
+                        capture,
+                        status,
+                        stdout_drain,
+                        stderr_drain,
+                        stdout_fwd,
+                        stderr_fwd,
+                        true,
+                    );
+                    return Ok(UserspaceExit {
+                        status,
+                        output,
+                        timed_out: false,
+                    });
+                }
             }
             unsafe { TerminateProcess(process.0, 1) };
-            let _ = finish_userspace_io(
-                capture,
-                ExitStatus::from_raw(1),
+            abandon_userspace_io(
+                &io_threads,
                 stdout_drain,
                 stderr_drain,
                 stdout_fwd,
@@ -7532,9 +7540,8 @@ pub(super) fn run_userspace(
     if resumed == Dword::MAX {
         let err = last_error("ResumeThread");
         unsafe { TerminateProcess(process.0, 1) };
-        let _ = finish_userspace_io(
-            capture,
-            ExitStatus::from_raw(1),
+        abandon_userspace_io(
+            &io_threads,
             stdout_drain,
             stderr_drain,
             stdout_fwd,
@@ -7551,16 +7558,34 @@ pub(super) fn run_userspace(
         }
         let _ = unsafe { WaitForSingleObject(process.0, 5_000) };
     }
-    let status = finished_status(process.0);
+    let signaled = process_signaled(process.0);
+    let status = finished_status(process.0, signaled || !timed_out);
     if timed_out && status.is_none() {
-        let _ = finish_userspace_io(
+        // The child is still alive. Cancel the copy threads and do not
+        // join one that is still blocked in ReadFile or WriteFile.
+        cancel_userspace_stdio(
+            &io_threads,
+            &stdout_drain,
+            &stderr_drain,
+            &stdout_fwd,
+            &stderr_fwd,
+        );
+        let output = finish_userspace_io(
             capture,
-            ExitStatus::from_raw(1),
+            ExitStatus::from_raw(STILL_ACTIVE),
             stdout_drain,
             stderr_drain,
             stdout_fwd,
             stderr_fwd,
+            false,
         );
+        if capture == StdioCapture::Collect {
+            return Ok(UserspaceExit {
+                status: ExitStatus::from_raw(STILL_ACTIVE),
+                output,
+                timed_out: true,
+            });
+        }
         return Err(KernelError::Timeout);
     }
     let status = status.ok_or_else(|| KernelError::Apply("GetExitCodeProcess failed".into()))?;
@@ -7571,6 +7596,7 @@ pub(super) fn run_userspace(
         stderr_drain,
         stdout_fwd,
         stderr_fwd,
+        true,
     );
     if let Some(job) = job.take() {
         job.release();
@@ -7593,11 +7619,23 @@ fn assign_suspended(process: Handle) -> Result<UserspaceKillJob, KernelError> {
     Ok(UserspaceKillJob(job))
 }
 
-fn finished_status(process: Handle) -> Option<ExitStatus> {
+fn process_signaled(process: Handle) -> bool {
+    // SAFETY: `process` is a live process handle. A zero wait does not block.
+    let waited = unsafe { WaitForSingleObject(process, 0) };
+    waited == 0
+}
+
+/// `signaled` means `WaitForSingleObject` already returned `WAIT_OBJECT_0`.
+/// Exit code 259 is a real status in that case. It means "still running"
+/// only when the wait timed out.
+fn finished_status(process: Handle, signaled: bool) -> Option<ExitStatus> {
     let mut code: Dword = 0;
     // SAFETY: `process` is a live process handle and `code` is writable.
     let ok = unsafe { GetExitCodeProcess(process, &mut code) };
-    if ok == 0 || code == STILL_ACTIVE {
+    if ok == 0 {
+        return None;
+    }
+    if !signaled && code == STILL_ACTIVE {
         return None;
     }
     Some(ExitStatus::from_raw(code))
@@ -7626,6 +7664,100 @@ fn wait_process(process: Handle, timeout: Option<Duration>) -> Result<bool, Kern
     Err(last_error("WaitForSingleObject"))
 }
 
+fn spawn_registered_drain(
+    pipe: CloseOnDrop,
+    threads: &Arc<Mutex<Vec<CloseOnDrop>>>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    let threads = Arc::clone(threads);
+    std::thread::spawn(move || {
+        register_forward_thread(&threads);
+        read_all(pipe)
+    })
+}
+
+fn cancel_userspace_stdio(
+    threads: &Mutex<Vec<CloseOnDrop>>,
+    stdout_drain: &Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: &Option<std::thread::JoinHandle<Vec<u8>>>,
+    stdout_fwd: &Option<std::thread::JoinHandle<()>>,
+    stderr_fwd: &Option<std::thread::JoinHandle<()>>,
+) {
+    for _ in 0..50 {
+        if thread_done(stdout_drain)
+            && thread_done(stderr_drain)
+            && thread_done(stdout_fwd)
+            && thread_done(stderr_fwd)
+        {
+            return;
+        }
+        let guard = threads.lock().unwrap_or_else(|err| err.into_inner());
+        for handle in guard.iter() {
+            // SAFETY: handle is the duplicated stdio thread, if it registered.
+            unsafe { CancelSynchronousIo(handle.0) };
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn thread_done<T>(handle: &Option<std::thread::JoinHandle<T>>) -> bool {
+    handle
+        .as_ref()
+        .is_none_or(std::thread::JoinHandle::is_finished)
+}
+
+fn take_drain(handle: Option<std::thread::JoinHandle<Vec<u8>>>, block: bool) -> Vec<u8> {
+    let Some(handle) = handle else {
+        return Vec::new();
+    };
+    if block || handle.is_finished() {
+        return handle.join().unwrap_or_default();
+    }
+    // The child is still alive. Joining would wait on its pipe.
+    std::mem::forget(handle);
+    Vec::new()
+}
+
+fn take_copy(handle: Option<std::thread::JoinHandle<()>>, block: bool) {
+    let Some(handle) = handle else {
+        return;
+    };
+    if block || handle.is_finished() {
+        let _ = handle.join();
+        return;
+    }
+    std::mem::forget(handle);
+}
+
+fn abandon_userspace_io(
+    threads: &Mutex<Vec<CloseOnDrop>>,
+    stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stdout_fwd: Option<std::thread::JoinHandle<()>>,
+    stderr_fwd: Option<std::thread::JoinHandle<()>>,
+) {
+    for _ in 0..50 {
+        if thread_done(&stdout_drain)
+            && thread_done(&stderr_drain)
+            && thread_done(&stdout_fwd)
+            && thread_done(&stderr_fwd)
+        {
+            break;
+        }
+        let guard = threads.lock().unwrap_or_else(|err| err.into_inner());
+        for handle in guard.iter() {
+            // SAFETY: handle is the duplicated stdio thread, if it registered.
+            unsafe { CancelSynchronousIo(handle.0) };
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = take_drain(stdout_drain, false);
+    let _ = take_drain(stderr_drain, false);
+    take_copy(stdout_fwd, false);
+    take_copy(stderr_fwd, false);
+}
+
 fn finish_userspace_io(
     capture: StdioCapture,
     status: ExitStatus,
@@ -7633,24 +7765,31 @@ fn finish_userspace_io(
     stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
     stdout_fwd: Option<std::thread::JoinHandle<()>>,
     stderr_fwd: Option<std::thread::JoinHandle<()>>,
+    block: bool,
 ) -> Option<std::process::Output> {
     match capture {
         StdioCapture::Collect => Some(std::process::Output {
             status,
-            stdout: join_drain(stdout_drain),
-            stderr: join_drain(stderr_drain),
+            stdout: take_drain(stdout_drain, block),
+            stderr: take_drain(stderr_drain, block),
         }),
         StdioCapture::Forward | StdioCapture::Inherit => {
             drop((stdout_drain, stderr_drain));
-            join_copy(stdout_fwd);
-            join_copy(stderr_fwd);
+            take_copy(stdout_fwd, block);
+            take_copy(stderr_fwd, block);
             None
         }
     }
 }
 
-fn forward_to_parent(src: CloseOnDrop, dst: CloseOnDrop) -> std::thread::JoinHandle<()> {
+fn forward_to_parent(
+    src: CloseOnDrop,
+    dst: CloseOnDrop,
+    threads: &Arc<Mutex<Vec<CloseOnDrop>>>,
+) -> std::thread::JoinHandle<()> {
+    let threads = Arc::clone(threads);
     std::thread::spawn(move || {
+        register_forward_thread(&threads);
         let mut buf = [0u8; 8192];
         loop {
             let mut n: Dword = 0;
