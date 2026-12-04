@@ -28,15 +28,15 @@ fn main() -> ExitCode {
 const TOP_USAGE: &str = "\
 usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor> ...
   why [--root DIR] [--extra-root DIR] PATH
-  run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--policy] [--json] [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
-  policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--json] [--] [CMD...]
+  run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--policy] [--json] [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
+  policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--json] [--] [CMD...]
   gc  [--root DIR] --max-age DUR [--dry-run] [--leftover DIR]
   init [--root DIR]
   doctor
 
-By default the child cannot use the network. It may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots.
+On Unix the child cannot use the network. It may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. Windows auto does not apply an OS jail unless --windows-backend token.
 why reports whether one path is dest-denied under the root. It does not spawn.
-run dest-denies argv, then starts one jailed child when the jail applies.
+run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto is no OS jail unless --windows-backend token.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
 Exit status 0 is success. 1 is a why denial. 2 is usage or a setup failure. 3 is a policy refusal before the child starts. 4 means descendants were not fully stopped. 124 is a timeout. 127 means the program was not found. The child status is passed through, including 2, 3, and 127.";
 
@@ -257,27 +257,38 @@ fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
 }
 
 const RUN_USAGE: &str = "\
-usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--policy] [--json] \
+usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] \
+[--windows-backend none|mxc|wslc|docker|token] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...";
 
 const RUN_HELP: &str = "\
-usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--policy] [--json] \
+usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] \
+[--windows-backend none|mxc|wslc|docker|token] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
-The network is blocked unless --net is set. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, then applies every --env. Loaders such as LD_PRELOAD stay removed.";
+The network is blocked unless --net is set. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted is none. On non-Windows the flag is ignored and one stderr line is printed.";
 
 const POLICY_USAGE: &str = "\
-usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--json] [--] [CMD...]";
+usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--json] [--] [CMD...]";
 
 const POLICY_HELP: &str = "\
-usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--json] [--] [CMD...]
-Prints the jail and does not start the child. A command after -- is checked only. would-deny names an argv the jail would refuse. --json formats a refusal. --timeout, --tty, --env, and --env-clear are run flags.";
+usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--json] [--] [CMD...]
+Prints the jail and does not start the child. A command after -- is checked only. would-deny names an argv the jail would refuse. --json formats a refusal. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted is none. On non-Windows the flag is ignored and one stderr line is printed.";
 
 fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let (valued, switches): (&[&str], &[&str]) = if force_report {
-        (&["--read", "--write"], &["--net", "--json"])
+        (
+            &["--read", "--write", "--windows-backend"],
+            &["--net", "--json"],
+        )
     } else {
         (
-            &["--timeout", "--env", "--read", "--write"],
+            &[
+                "--timeout",
+                "--env",
+                "--read",
+                "--write",
+                "--windows-backend",
+            ],
             &["--tty", "--env-clear", "--policy", "--net", "--json"],
         )
     };
@@ -305,6 +316,7 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let json = flags.json;
     let read_roots = flags.read;
     let write_roots = flags.write;
+    let windows_backend = flags.windows_backend;
     let rest = flags.rest;
     let saw_dashdash = rest.first().map(String::as_str) == Some("--");
     let cmd_preview: &[String] = if saw_dashdash { &rest[1..] } else { rest };
@@ -385,6 +397,17 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
             | Err(err @ KernelError::DestDeny(_)) => return refuse_kernel(json, err),
             Err(err) => return Err(err.to_string()),
         };
+    }
+    if let Some(backend) = windows_backend {
+        #[cfg(windows)]
+        {
+            jail = jail.with_windows_backend(backend);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = backend;
+            eprintln!("windows backend is not used on this platform.");
+        }
     }
     if report {
         print_policy(&jail, &policy);
@@ -499,6 +522,7 @@ struct RunFlags<'a> {
     json: bool,
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    windows_backend: Option<workpen::WindowsBackend>,
     rest: &'a [String],
 }
 
@@ -512,6 +536,7 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
     let mut json = false;
     let mut read = Vec::new();
     let mut write = Vec::new();
+    let mut windows_backend = None;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -556,6 +581,11 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
                 write.push(PathBuf::from(flag_value(rest, i, "--write")?));
                 i += 2;
             }
+            "--windows-backend" => {
+                let raw = flag_value(rest, i, "--windows-backend")?;
+                windows_backend = Some(parse_windows_backend(raw)?);
+                i += 2;
+            }
             _ => break,
         }
     }
@@ -569,8 +599,22 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
         json,
         read,
         write,
+        windows_backend,
         rest: &rest[i..],
     })
+}
+
+fn parse_windows_backend(raw: &str) -> Result<workpen::WindowsBackend, String> {
+    match raw {
+        "none" => Ok(workpen::WindowsBackend::None),
+        "mxc" => Ok(workpen::WindowsBackend::Mxc),
+        "wslc" => Ok(workpen::WindowsBackend::Wslc),
+        "docker" => Ok(workpen::WindowsBackend::Docker),
+        "token" => Ok(workpen::WindowsBackend::Token),
+        _ => Err(format!(
+            "unknown windows backend: {raw} (use none, mxc, wslc, docker, or token)"
+        )),
+    }
 }
 
 fn print_policy(jail: &workpen::KernelPolicy, policy: &DenyPolicy) {

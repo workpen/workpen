@@ -707,6 +707,50 @@ fn gc_help_prints_usage() {
 }
 
 #[test]
+fn windows_backend_rejects_an_unknown_name() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--windows-backend", "podman", "--", "true"])
+        .output()
+        .expect("spawn");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("unknown windows backend"),
+        "bad backend must be named: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn windows_backend_flag_is_ignored_off_windows() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["run", "--windows-backend", "token", "--root"])
+        .arg(dir.path())
+        .args(["--", "/bin/echo", "ok"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "token on unix must still run: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(stdout.trim(), "ok", "stdout={stdout} stderr={stderr}");
+    assert_eq!(
+        stderr
+            .matches("windows backend is not used on this platform.")
+            .count(),
+        1,
+        "stderr={stderr}"
+    );
+}
+
+#[test]
 fn run_leading_dash_flag_names_separator_and_cmd() {
     for args in [
         vec!["run", "-c", "echo"],

@@ -41,6 +41,14 @@ fn with_jail_lock(body: impl FnOnce()) {
     body();
 }
 
+fn token_jail(
+    workspace: impl AsRef<Path>,
+    extra: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<workpen::KernelPolicy, KernelError> {
+    process_jail(workspace, extra)
+        .map(|policy| policy.with_windows_backend(workpen::WindowsBackend::Token))
+}
+
 fn cmd() -> PathBuf {
     std::env::var_os("COMSPEC")
         .map(PathBuf::from)
@@ -95,7 +103,7 @@ fn windows_jail_captured_stdout_still_returns_text() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         for blocked in [false, true] {
-            let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
                 .expect("jail")
                 .with_network(blocked);
             let (applied, output) = policy
@@ -126,7 +134,7 @@ fn windows_jail_runs_git_usr_bin_cat() {
         };
         let ws = TempDir::new().expect("workspace");
         fs::write(ws.path().join("hello.txt"), b"hello-from-git\n").expect("hello");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         let (applied, output) = policy
@@ -180,7 +188,7 @@ fn windows_workspace_jail_denies_profile_secret_dirs() {
         assert!(!profile.path().join(".kube").exists());
         let ws = TempDir::new().expect("workspace");
         fs::write(ws.path().join("note.txt"), b"workspace-ok").expect("note");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         let (_applied, output) = policy
@@ -259,7 +267,7 @@ fn windows_jail_restores_dest_deny_ace() {
         let ws = TempDir::new().expect("workspace");
         let env = ws.path().join(".env");
         fs::write(&env, b"dest-deny-bytes").expect("env");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         let (_applied, output) = policy
@@ -315,7 +323,7 @@ fn windows_network_jail_outbound_connect_fails() {
             "the listener must accept the parent before the jailed connect"
         );
         let connector = compile_blocked_connector(ws.path(), port);
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
         for _ in 0..2 {
             let (applied, output) = policy
                 .run_child_output(Command::new(&connector))
@@ -349,7 +357,7 @@ fn windows_reexec_blocked_network_refuses_a_public_connect() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         let public = compile_public_connector(ws.path());
-        let blocked = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
+        let blocked = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
         let (applied, output) = blocked
             .spawn_reexec_output(Command::new(&public))
             .expect("blocked spawn");
@@ -449,7 +457,7 @@ fn windows_jail_job_close_kills_child() {
         let ws = TempDir::new().expect("workspace");
         let sleeper = compile_sleeper(ws.path());
         for blocked in [false, true] {
-            let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
                 .expect("jail")
                 .with_network(blocked);
             let err = policy
@@ -523,7 +531,7 @@ fn compile_sleeper(dir: &Path) -> PathBuf {
 fn windows_network_jail_reuses_one_appcontainer() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
         for _ in 0..2 {
             policy
                 .run_child_output(com(|command| {
@@ -548,7 +556,7 @@ fn windows_network_jail_reuses_one_appcontainer() {
             "shutdown must allow the next command to create again"
         );
         let blocked_profiles = windows_appcontainer_creates();
-        let open = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let open = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         let before_open = reexec_profile_creates();
@@ -592,7 +600,7 @@ fn windows_strict_jail_reads_workspace_and_system32_only() {
         fs::write(ws.path().join("note.txt"), b"strict-ok").expect("note");
         let outside = TempDir::new().expect("outside");
         fs::write(outside.path().join("secret.txt"), b"outside-bytes").expect("outside");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("strict");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("strict");
         let (_applied, output) = policy
             .run_child_output(com(|command| {
                 command.current_dir(ws.path()).args(["/C", "type note.txt"]);
@@ -636,7 +644,7 @@ fn windows_readonly_jail_cannot_create_in_workspace() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         fs::write(ws.path().join("note.txt"), b"read-ok").expect("note");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .read_only();
         let created = ws.path().join("created.txt");
@@ -680,7 +688,7 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
             set_console_title("workpen-parent");
         }
         for blocked in [false, true] {
-            let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
                 .expect("jail")
                 .with_network(blocked);
             let (_applied, output) = policy
@@ -721,7 +729,7 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
             set_console_title(&title);
         }
         for blocked in [false, true] {
-            let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
                 .expect("jail")
                 .with_network(blocked);
             assert_clipboard_is_child_only(
@@ -737,7 +745,7 @@ fn windows_jail_child_cannot_use_clipboard_or_parent_console() {
                 },
             );
         }
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
         assert_clipboard_is_child_only(&probe, ws.path(), "reexec", move |probe, dir| {
@@ -1143,10 +1151,10 @@ fn set_console_title(title: &str) {
 }
 
 fn jail_modes(ws: &Path) -> Vec<(&'static str, workpen::KernelPolicy)> {
-    let open = process_jail(ws, std::iter::empty::<&Path>())
+    let open = token_jail(ws, std::iter::empty::<&Path>())
         .expect("jail")
         .with_network(false);
-    let blocked = process_jail(ws, std::iter::empty::<&Path>()).expect("blocked jail");
+    let blocked = token_jail(ws, std::iter::empty::<&Path>()).expect("blocked jail");
     vec![("run-open", open), ("run-blocked", blocked)]
 }
 
@@ -1164,7 +1172,7 @@ fn windows_jail_lists_the_workspace_on_every_jail() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         fs::write(ws.path().join("inside.txt"), b"INSIDE\n").expect("inside");
-        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
         let (applied, output) = reexec
@@ -1195,7 +1203,7 @@ fn windows_jail_lists_the_workspace_on_every_jail() {
 fn windows_jail_writes_nul_on_every_jail() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
-        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
         let (applied, output) = reexec
@@ -1262,7 +1270,7 @@ fn windows_jail_git_status_opens_dev_null() {
                 .env("USERPROFILE", ws.path());
             command
         };
-        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
         let (applied, output) = reexec
@@ -1316,7 +1324,7 @@ fn windows_jail_syswow64_cmd_echo_exits_zero() {
             return;
         }
         let ws = TempDir::new().expect("workspace");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         let command = || {
@@ -1385,7 +1393,7 @@ fn windows_jail_creates_a_file_in_the_default_temp() {
         let script = format!(
             "echo TEMPOK>%TEMP%\\{name} & type %TEMP%\\{name} & echo SHARED>%LOCALAPPDATA%\\Temp\\{name} & type %LOCALAPPDATA%\\Temp\\{name} & echo NO>>%LOCALAPPDATA%\\Temp\\{old_name} & exit /b 0"
         );
-        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
         let reexec_acl = file_dacl(&preexisting);
@@ -1523,7 +1531,7 @@ fn assert_temp_file(label: &str, output: &std::process::Output, shared: &Path) {
 fn windows_jail_reexec_timeout_kills_a_loop() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         let started = Instant::now();
@@ -1570,10 +1578,10 @@ fn windows_jail_second_spawn_does_not_wait_for_the_first() {
         let other = TempDir::new().expect("other workspace");
         let sleeper = compile_ready_sleeper(hold.path(), 12);
         let ready = hold.path().join("ready.txt");
-        let hold_policy = process_jail(hold.path(), std::iter::empty::<&Path>())
+        let hold_policy = token_jail(hold.path(), std::iter::empty::<&Path>())
             .expect("hold jail")
             .with_network(false);
-        let other_policy = process_jail(other.path(), std::iter::empty::<&Path>())
+        let other_policy = token_jail(other.path(), std::iter::empty::<&Path>())
             .expect("other jail")
             .with_network(false);
         let holder_done = Arc::new(AtomicBool::new(false));
@@ -1630,7 +1638,7 @@ fn windows_jail_second_spawn_does_not_wait_for_the_first() {
 fn windows_jail_reexec_timeout_keeps_stdout() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         let sleeper = compile_marker_sleeper(ws.path());
@@ -1673,7 +1681,7 @@ fn windows_jail_read_grant_does_not_rewrite_existing_files() {
             b"@echo off\r\necho READY> \"%~dp0ready.txt\"\r\n:wait\r\nif exist \"%~1\\go.txt\" goto read\r\ntimeout /t 1 /nobreak >NUL\r\ngoto wait\r\n:read\r\ntype \"%~1\\new.txt\"\r\n",
         )
         .expect("wait.cmd");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false)
             .with_read_root(grant.path())
@@ -1751,7 +1759,7 @@ fn acl_has_package_sid(acl: &str) -> bool {
 fn windows_jail_reexec_refuses_ping() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         let mut ping = Command::new("ping.exe");
@@ -1802,7 +1810,7 @@ fn windows_jail_bare_cmd_name_runs() {
             path: prev_path,
             ext: prev_ext,
         };
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         for name in ["wpnbarecmd", "wpnbarebat", "wpnbarecmd.cmd"] {
@@ -1852,7 +1860,7 @@ fn windows_jail_sibling_acl_failure_still_starts() {
             }
         }
         let _delete_dot = DeleteOnDrop(dot);
-        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_network(false);
         let mut command = Command::new(&exe);
@@ -1875,7 +1883,7 @@ fn windows_jail_runs_cmd_and_bat_in_the_workspace() {
         let ws = TempDir::new().expect("workspace");
         fs::write(ws.path().join("ran.cmd"), b"@echo RANCMD\r\n").expect("cmd");
         fs::write(ws.path().join("ran.bat"), b"@echo RANBAT\r\n").expect("bat");
-        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
         for script in ["ran.cmd", "ran.bat"] {
@@ -1927,7 +1935,7 @@ fn windows_jail_runs_powershell_when_present() {
             return;
         }
         let ws = TempDir::new().expect("workspace");
-        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
         for ps in &programs {
@@ -2034,7 +2042,7 @@ fn windows_jail_runs_git_usr_bin_ls_when_present() {
                 output_text(&output)
             );
         }
-        let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("reexec")
             .with_network(false);
         let mut list = Command::new(&ls);
@@ -2088,7 +2096,7 @@ fn windows_jail_runs_user_programs_when_present() {
         }
         for (program, args, expect) in &programs {
             let dir = program.parent().expect("program directory");
-            let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
                 .expect("reexec")
                 .with_network(false)
                 .with_read_root(dir)
@@ -2131,7 +2139,7 @@ fn windows_jail_runs_user_programs_when_present() {
             // Lib\encodings is nested. The read grant does not rewrite
             // files already in the directory, so this must not walk it.
             let dir = python.parent().expect("python directory");
-            let reexec = process_jail(ws.path(), std::iter::empty::<&Path>())
+            let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
                 .expect("reexec")
                 .with_network(false)
                 .with_read_root(dir)
@@ -2180,7 +2188,7 @@ fn windows_open_run_child_hides_reads_and_keeps_network() {
         // directory. The file is outside the workspace. Strip that copy.
         seal_existing_temp(&outside);
         let probe = compile_hide_probe(ws.path());
-        let open = process_jail(ws.path(), std::iter::empty::<&Path>())
+        let open = token_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("open")
             .with_network(false);
         let (applied, output) = open
@@ -2203,7 +2211,7 @@ fn windows_open_run_child_hides_reads_and_keeps_network() {
             text.contains("NET_OK"),
             "open {applied:?} could not open a public address: {text}"
         );
-        let blocked = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("blocked");
+        let blocked = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("blocked");
         let (applied, output) = blocked
             .run_child_output({
                 let mut command = Command::new(&probe);
@@ -2266,4 +2274,99 @@ fn assert_python_stdlib(label: &str, started: Instant, output: &std::process::Ou
         text.contains("PY_OK") || text.contains("No module named 'encodings'"),
         "{label}: {text}"
     );
+}
+
+fn wpacl_snapshot() -> Vec<String> {
+    let Ok(dir) = workpen::acl_journal_directory() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    // Token tests in other binaries share this directory. A record from
+    // this process is the only one None could have written.
+    let mine = format!("{:010}-", std::process::id());
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".wpacl") && name.starts_with(&mine))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn windows_backend_none_does_not_journal_or_reexec() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let before = wpacl_snapshot();
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
+        assert_eq!(policy.windows_backend(), workpen::WindowsBackend::None);
+        let ran = ws.path().join("none-ran.txt");
+        let (applied, status) = policy
+            .run_child(com(|command| {
+                command
+                    .args(["/C", "echo ok>none-ran.txt"])
+                    .current_dir(ws.path());
+            }))
+            .expect("none must start without the token jail");
+        assert_eq!(applied, workpen::KernelApply::UserspaceOnly);
+        assert!(status.success(), "{status:?}");
+        assert!(ran.is_file(), "none did not start the child");
+        assert_eq!(wpacl_snapshot(), before, "none wrote a wpacl record");
+
+        let marker = ws.path().join("should-not-run");
+        let err = policy
+            .spawn_reexec(com(|command| {
+                command
+                    .args(["/C", "echo x>should-not-run"])
+                    .current_dir(ws.path());
+            }))
+            .expect_err("none reexec");
+        match err {
+            KernelError::WindowsBackend(detail) => {
+                assert!(
+                    detail.contains("none"),
+                    "reexec detail must name none: {detail}"
+                );
+            }
+            other => panic!("expected WindowsBackend, got {other}"),
+        }
+        assert!(!marker.exists(), "none reexec started the child");
+        assert_eq!(wpacl_snapshot(), before, "none reexec wrote a wpacl record");
+
+        for (backend, detail) in [
+            (workpen::WindowsBackend::Mxc, "feature mxc is off"),
+            (workpen::WindowsBackend::Wslc, "feature wslc is off"),
+            (workpen::WindowsBackend::Docker, "feature docker is off"),
+        ] {
+            let err = policy
+                .clone()
+                .with_windows_backend(backend)
+                .run_child(com(|command| {
+                    command.args(["/C", "echo no"]);
+                }))
+                .expect_err("unbuilt run_child");
+            match err {
+                KernelError::WindowsBackend(got) => assert_eq!(got, detail),
+                other => panic!("{backend:?} run_child fell through: {other}"),
+            }
+            let err = policy
+                .clone()
+                .with_windows_backend(backend)
+                .spawn_reexec(com(|command| {
+                    command.args(["/C", "echo no"]);
+                }))
+                .expect_err("unbuilt reexec");
+            match err {
+                KernelError::WindowsBackend(got) => assert_eq!(got, detail),
+                other => panic!("{backend:?} reexec fell through: {other}"),
+            }
+        }
+        assert_eq!(
+            wpacl_snapshot(),
+            before,
+            "unbuilt backend wrote a wpacl record"
+        );
+    });
 }

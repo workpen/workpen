@@ -433,22 +433,6 @@ unsafe extern "system" {
         handler: Option<unsafe extern "system" fn(u32) -> i32>,
         add: i32,
     ) -> Bool;
-}
-
-const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
-const SE_WINDOW_OBJECT: u32 = 7;
-/// Not a Windows `SE_OBJECT_TYPE`. Restore reopens the window station.
-const WINDOW_STATION_RESTORE: u32 = 0x4E50_4657;
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn OpenWindowStationW(name: *const u16, inherit: i32, access: Dword) -> Handle;
-    fn CloseWindowStation(station: Handle) -> Bool;
-}
-
-#[cfg(test)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
     fn CreateProcessW(
         lp_application_name: *const u16,
         lp_command_line: *mut u16,
@@ -461,6 +445,17 @@ unsafe extern "system" {
         lp_startup_info: *mut StartupInfoW,
         lp_process_information: *mut ProcessInformation,
     ) -> Bool;
+}
+
+const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
+const SE_WINDOW_OBJECT: u32 = 7;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore reopens the window station.
+const WINDOW_STATION_RESTORE: u32 = 0x4E50_4657;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenWindowStationW(name: *const u16, inherit: i32, access: Dword) -> Handle;
+    fn CloseWindowStation(station: Handle) -> Bool;
 }
 
 #[link(name = "advapi32")]
@@ -626,6 +621,14 @@ unsafe extern "system" {
 struct CloseOnDrop(Handle);
 // SAFETY: exclusive kernel HANDLE; drain threads take ownership.
 unsafe impl Send for CloseOnDrop {}
+
+impl CloseOnDrop {
+    /// The raw handle. Call this inside the owning thread so the
+    /// closure captures `CloseOnDrop`, which is `Send`, not `*mut c_void`.
+    fn raw(&self) -> Handle {
+        self.0
+    }
+}
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
@@ -797,6 +800,38 @@ impl Drop for AclRestore {
     }
 }
 
+/// `SetNamedSecurityInfoW` returns 122 (`ERROR_INSUFFICIENT_BUFFER`)
+/// when the directory DACL is large, and when another process is
+/// editing it. The same arguments then succeed. Profile directories
+/// such as `.docker` do this on a shared CI image.
+fn set_named_file_dacl(
+    path: &mut [u16],
+    object_type: u32,
+    security_info: Dword,
+    dacl: Handle,
+) -> Dword {
+    const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
+    let mut applied = 0;
+    for _ in 0..5 {
+        applied = unsafe {
+            SetNamedSecurityInfoW(
+                path.as_mut_ptr(),
+                object_type,
+                security_info,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        if applied != ERROR_INSUFFICIENT_BUFFER {
+            return applied;
+        }
+        std::thread::yield_now();
+    }
+    applied
+}
+
 fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), KernelError> {
     let err = if object_type == WINDOW_STATION_RESTORE {
         let name = String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
@@ -868,17 +903,7 @@ fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), 
         err
     } else {
         let mut path = path.to_vec();
-        unsafe {
-            SetNamedSecurityInfoW(
-                path.as_mut_ptr(),
-                object_type,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        }
+        set_named_file_dacl(&mut path, object_type, DACL_SECURITY_INFORMATION, dacl)
     };
     if err != 0 {
         return Err(win32_error("restore DACL", err));
@@ -1059,17 +1084,12 @@ fn lock_journal_dir(dir: &Path) -> Result<(), KernelError> {
     }
     let new_acl = LocalMem(new_acl);
     let mut wide = wide_path(dir);
-    let applied = unsafe {
-        SetNamedSecurityInfoW(
-            wide.as_mut_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            new_acl.0,
-            ptr::null_mut(),
-        )
-    };
+    let applied = set_named_file_dacl(
+        &mut wide,
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        new_acl.0,
+    );
     if applied != 0 {
         return Err(win32_error("SetNamedSecurityInfoW journal", applied));
     }
@@ -1795,7 +1815,9 @@ fn msys_leaf_grant_failure_does_not_start_the_child() {
     std::fs::copy(comspec, &exe).expect("copy");
     std::fs::write(dir.path().join("msys-2.0.dll"), b"not-a-dll").expect("dll");
     fail_msys_leaf_grant(true);
-    let policy = super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+    let policy = super::process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_windows_backend(crate::WindowsBackend::Token);
     let err = policy
         .spawn_reexec(std::process::Command::new(&exe))
         .expect_err("spawn_reexec must not return a status");
@@ -1805,6 +1827,45 @@ fn msys_leaf_grant_failure_does_not_start_the_child() {
         .run_child(std::process::Command::new(exe))
         .expect_err("run_child must not return a status");
     assert!(err.to_string().contains("MSYS grant failed"), "{err}");
+}
+
+#[cfg(test)]
+#[test]
+fn none_starts_when_the_token_probe_is_off() {
+    force_token_probe_unsupported(true);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            force_token_probe_unsupported(false);
+        }
+    }
+    let _reset = Reset;
+    let dir = tempfile::TempDir::new().expect("dir");
+    let policy = super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+    let mut cmd = std::process::Command::new(
+        std::env::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe")),
+    );
+    cmd.args(["/C", "echo ok"]);
+    let (applied, status) = policy.run_child(cmd).expect("none");
+    assert_eq!(applied, super::KernelApply::UserspaceOnly);
+    assert!(status.success(), "{status:?}");
+    let err = policy
+        .clone()
+        .with_windows_backend(crate::WindowsBackend::Token)
+        .run_child(std::process::Command::new("cmd.exe"))
+        .expect_err("token");
+    assert!(
+        matches!(err, super::KernelError::Apply(ref msg) if msg.contains("write-restricted token")),
+        "{err}"
+    );
+    let err = policy
+        .clone()
+        .spawn_reexec(std::process::Command::new("cmd.exe"))
+        .expect_err("none reexec");
+    assert!(
+        matches!(err, super::KernelError::WindowsBackend(ref detail) if detail.contains("none")),
+        "{err}"
+    );
 }
 
 #[cfg(test)]
@@ -2355,9 +2416,24 @@ mod nul_hook {
     include!("../../nul_hook_bytes.rs");
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_TOKEN_UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn write_restricted_supported() -> bool {
+    #[cfg(test)]
+    if FORCE_TOKEN_UNSUPPORTED.with(std::cell::Cell::get) {
+        return false;
+    }
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(probe_write_restricted)
+}
+
+/// Unit tests only. Integration tests link the library without `cfg(test)`.
+#[cfg(test)]
+pub(super) fn force_token_probe_unsupported(unsupported: bool) {
+    FORCE_TOKEN_UNSUPPORTED.with(|flag| flag.set(unsupported));
 }
 
 fn probe_write_restricted() -> bool {
@@ -2394,7 +2470,7 @@ struct NetGuards {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StdioCapture {
+pub(super) enum StdioCapture {
     Inherit,
     Collect,
     Forward,
@@ -6215,46 +6291,10 @@ fn spawn_prepared_child(
     cmd.env("TEMP", &prepared.jail_temp);
     cmd.env("TMP", &prepared.jail_temp);
     let mut env_block = environment_block(cmd);
-    let std_in = inheritable_std_handle(STD_INPUT_HANDLE, false)?;
-    let piped = matches!(capture, StdioCapture::Collect | StdioCapture::Forward);
-    let (std_out, stdout_read) = if piped {
-        inheritable_pipe(true)?
-    } else {
-        (inheritable_std_handle(STD_OUTPUT_HANDLE, true)?, None)
-    };
-    let (std_err, stderr_read) = if piped {
-        inheritable_pipe(true)?
-    } else {
-        (inheritable_std_handle(STD_ERROR_HANDLE, true)?, None)
-    };
-    let forward_dst = if capture == StdioCapture::Forward {
-        Some((
-            duplicate_std_handle(STD_OUTPUT_HANDLE, true)?,
-            duplicate_std_handle(STD_ERROR_HANDLE, true)?,
-        ))
-    } else {
-        None
-    };
-    let mut startup = StartupInfoW {
-        cb: std::mem::size_of::<StartupInfoW>() as Dword,
-        lp_reserved: ptr::null_mut(),
-        lp_desktop: ptr::null_mut(),
-        lp_title: ptr::null_mut(),
-        dw_x: 0,
-        dw_y: 0,
-        dw_x_size: 0,
-        dw_y_size: 0,
-        dw_x_count_chars: 0,
-        dw_y_count_chars: 0,
-        dw_fill_attribute: 0,
-        dw_flags: STARTF_USESTDHANDLES,
-        w_show_window: 0,
-        cb_reserved2: 0,
-        lp_reserved2: ptr::null_mut(),
-        h_std_input: std_in.0,
-        h_std_output: std_out.0,
-        h_std_error: std_err.0,
-    };
+    let mut stdio = child_stdio(capture)?;
+    let stdout_read = stdio.stdout_read.take();
+    let stderr_read = stdio.stderr_read.take();
+    let forward_dst = stdio.forward_dst.take();
     // No helper on this call, so the MSYS image is the process created
     // below. The network helper applies the same hooks when it starts
     // that image. AppContainer still force-relocates msys-2.0.dll. The
@@ -6284,7 +6324,7 @@ fn spawn_prepared_child(
             flags,
             env_block.as_mut_ptr().cast(),
             cwd_ptr,
-            &mut startup,
+            &mut stdio.startup,
             &mut info,
         )
     };
@@ -6305,7 +6345,7 @@ fn spawn_prepared_child(
             SetHandleInformation(namespace.0, HANDLE_FLAG_INHERIT, 0);
         }
     }
-    drop((std_in, std_out, std_err));
+    drop(stdio.inherited);
     let process = CloseOnDrop(info.h_process);
     let thread = CloseOnDrop(info.h_thread);
     if debug_pipe && prepared.helper.is_none() && msys_hook::force_relocate_images(process.0) {
@@ -6573,6 +6613,67 @@ fn inheritable_pipe(
         }
         Ok((read, Some(write)))
     }
+}
+
+/// Handles and `StartupInfoW` for one child. The inherited ends stay
+/// alive until `CreateProcess` returns. Callers then make their own
+/// create call. This does not assign a job or install token hooks.
+struct ChildStdio {
+    startup: StartupInfoW,
+    inherited: (CloseOnDrop, CloseOnDrop, CloseOnDrop),
+    stdout_read: Option<CloseOnDrop>,
+    stderr_read: Option<CloseOnDrop>,
+    forward_dst: Option<(CloseOnDrop, CloseOnDrop)>,
+}
+
+fn child_stdio(capture: StdioCapture) -> Result<ChildStdio, KernelError> {
+    let std_in = inheritable_std_handle(STD_INPUT_HANDLE, false)?;
+    let piped = matches!(capture, StdioCapture::Collect | StdioCapture::Forward);
+    let (std_out, stdout_read) = if piped {
+        inheritable_pipe(true)?
+    } else {
+        (inheritable_std_handle(STD_OUTPUT_HANDLE, true)?, None)
+    };
+    let (std_err, stderr_read) = if piped {
+        inheritable_pipe(true)?
+    } else {
+        (inheritable_std_handle(STD_ERROR_HANDLE, true)?, None)
+    };
+    let forward_dst = if capture == StdioCapture::Forward {
+        Some((
+            duplicate_std_handle(STD_OUTPUT_HANDLE, true)?,
+            duplicate_std_handle(STD_ERROR_HANDLE, true)?,
+        ))
+    } else {
+        None
+    };
+    let startup = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoW>() as Dword,
+        lp_reserved: ptr::null_mut(),
+        lp_desktop: ptr::null_mut(),
+        lp_title: ptr::null_mut(),
+        dw_x: 0,
+        dw_y: 0,
+        dw_x_size: 0,
+        dw_y_size: 0,
+        dw_x_count_chars: 0,
+        dw_y_count_chars: 0,
+        dw_fill_attribute: 0,
+        dw_flags: STARTF_USESTDHANDLES,
+        w_show_window: 0,
+        cb_reserved2: 0,
+        lp_reserved2: ptr::null_mut(),
+        h_std_input: std_in.0,
+        h_std_output: std_out.0,
+        h_std_error: std_err.0,
+    };
+    Ok(ChildStdio {
+        startup,
+        inherited: (std_in, std_out, std_err),
+        stdout_read,
+        stderr_read,
+        forward_dst,
+    })
 }
 
 fn read_all(handle: CloseOnDrop) -> Vec<u8> {
@@ -7021,18 +7122,9 @@ fn set_security_aces(
             return Err(err);
         }
     } else {
-        // SAFETY: `wide` is a writable NUL-terminated path; `new_acl` is a valid ACL.
-        let applied = unsafe {
-            SetNamedSecurityInfoW(
-                wide.as_mut_ptr(),
-                object_type,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                new_acl.0,
-                ptr::null_mut(),
-            )
-        };
+        // `wide` is a writable NUL-terminated path; `new_acl` is a valid ACL.
+        let applied =
+            set_named_file_dacl(&mut wide, object_type, DACL_SECURITY_INFORMATION, new_acl.0);
         if applied != 0 {
             forget_journal(&journal);
             return Err(win32_error("SetNamedSecurityInfoW", applied));
@@ -7329,18 +7421,459 @@ pub(super) fn lock_windows_clipboard_station() -> Result<WindowsClipboardStation
     })
 }
 
-fn create_kill_job() -> Result<CloseOnDrop, KernelError> {
+/// Job for [`crate::WindowsBackend::None`]. Closing it stops the
+/// child and every descendant. No ACL journal and no UI limits.
+pub(super) struct UserspaceKillJob(CloseOnDrop);
+
+impl UserspaceKillJob {
+    /// Close the job handle. Windows then stops every process in it.
+    pub(super) fn terminate(self) {
+        drop(self);
+    }
+
+    /// Close the job without stopping processes that are still in it.
+    /// A normal `None` exit uses this so a descendant is not killed.
+    /// If the flag cannot be cleared, the handle is left open. Closing
+    /// it would still kill those processes.
+    pub(super) fn release(self) {
+        if set_job_kill_on_close(self.0.0, false).is_err() {
+            std::mem::forget(self);
+            return;
+        }
+        drop(self);
+    }
+}
+
+pub(super) struct UserspaceExit {
+    pub status: ExitStatus,
+    pub output: Option<std::process::Output>,
+    pub timed_out: bool,
+}
+
+const STILL_ACTIVE: Dword = 259;
+
+/// Spawn suspended, assign the kill job, then resume.
+///
+/// The process is in the job before its first instruction. No ACL
+/// journal and no UI limits. If assignment fails because the process
+/// has already exited, that status is returned instead of `Apply`.
+pub(super) fn run_userspace(
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+    capture: StdioCapture,
+) -> Result<UserspaceExit, KernelError> {
+    let (app, mut cmdline, cwd) = command_line(cmd)?;
+    let mut env_block = environment_block(cmd);
+    let mut stdio = child_stdio(capture)?;
+    let stdout_read = stdio.stdout_read.take();
+    let stderr_read = stdio.stderr_read.take();
+    let forward_dst = stdio.forward_dst.take();
+    let mut info = ProcessInformation {
+        h_process: ptr::null_mut(),
+        h_thread: ptr::null_mut(),
+        dw_process_id: 0,
+        dw_thread_id: 0,
+    };
+    let cwd_ptr = cwd.as_ref().map_or(ptr::null(), |dir| dir.as_ptr());
+    // SAFETY: buffers are NUL-terminated and live for the call.
+    // CREATE_SUSPENDED keeps the process off its first instruction
+    // until AssignProcessToJobObject returns.
+    let created = unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            1,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_mut_ptr().cast(),
+            cwd_ptr,
+            &mut stdio.startup,
+            &mut info,
+        )
+    };
+    if created == 0 {
+        return Err(last_error("CreateProcessW"));
+    }
+    let process = CloseOnDrop(info.h_process);
+    let thread = CloseOnDrop(info.h_thread);
+    drop(stdio.inherited);
+    let io_threads = Arc::new(Mutex::new(Vec::new()));
+    let (stdout_drain, stderr_drain, stdout_fwd, stderr_fwd) = match capture {
+        StdioCapture::Collect => (
+            stdout_read.map(|pipe| spawn_registered_drain(pipe, &io_threads)),
+            stderr_read.map(|pipe| spawn_registered_drain(pipe, &io_threads)),
+            None,
+            None,
+        ),
+        StdioCapture::Forward => {
+            let (out, err) = forward_dst.expect("forward handles");
+            (
+                None,
+                None,
+                stdout_read.map(|pipe| forward_to_parent(pipe, out, &io_threads)),
+                stderr_read.map(|pipe| forward_to_parent(pipe, err, &io_threads)),
+            )
+        }
+        StdioCapture::Inherit => {
+            drop(forward_dst);
+            (None, None, None, None)
+        }
+    };
+    let job = match assign_suspended(process.0) {
+        Ok(job) => job,
+        Err(err) => {
+            if process_signaled(process.0) {
+                if let Some(status) = finished_status(process.0, true) {
+                    let output = finish_userspace_io(
+                        capture,
+                        status,
+                        stdout_drain,
+                        stderr_drain,
+                        stdout_fwd,
+                        stderr_fwd,
+                        true,
+                    );
+                    return Ok(UserspaceExit {
+                        status,
+                        output,
+                        timed_out: false,
+                    });
+                }
+            }
+            unsafe { TerminateProcess(process.0, 1) };
+            abandon_userspace_io(
+                &io_threads,
+                stdout_drain,
+                stderr_drain,
+                stdout_fwd,
+                stderr_fwd,
+            );
+            return Err(err);
+        }
+    };
+    let resumed = unsafe { ResumeThread(thread.0) };
+    if resumed == Dword::MAX {
+        let err = last_error("ResumeThread");
+        unsafe { TerminateProcess(process.0, 1) };
+        abandon_userspace_io(
+            &io_threads,
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+        );
+        return Err(err);
+    }
+    drop(thread);
+    let timed_out = wait_process(process.0, timeout)?;
+    let mut job = Some(job);
+    if timed_out {
+        if let Some(job) = job.take() {
+            job.terminate();
+        }
+        let _ = unsafe { WaitForSingleObject(process.0, 5_000) };
+    }
+    let signaled = process_signaled(process.0);
+    let status = finished_status(process.0, signaled || !timed_out);
+    if timed_out && !join_userspace_stdio(capture, status.is_some()) {
+        // A killed child closes its stdout write end, so ReadFile
+        // finishes. WriteFile to the parent pipe does not. Joining that
+        // forward thread would hide the deadline.
+        let missing = status.is_none();
+        cancel_userspace_stdio(
+            &io_threads,
+            &stdout_drain,
+            &stderr_drain,
+            &stdout_fwd,
+            &stderr_fwd,
+        );
+        let status = status.unwrap_or(ExitStatus::from_raw(STILL_ACTIVE));
+        let output = finish_userspace_io(
+            capture,
+            status,
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+            false,
+        );
+        if missing && capture != StdioCapture::Collect {
+            return Err(KernelError::Timeout);
+        }
+        return Ok(UserspaceExit {
+            status,
+            output,
+            timed_out: true,
+        });
+    }
+    let status = status.ok_or_else(|| KernelError::Apply("GetExitCodeProcess failed".into()))?;
+    let output = finish_userspace_io(
+        capture,
+        status,
+        stdout_drain,
+        stderr_drain,
+        stdout_fwd,
+        stderr_fwd,
+        true,
+    );
+    if let Some(job) = job.take() {
+        job.release();
+    }
+    Ok(UserspaceExit {
+        status,
+        output,
+        timed_out,
+    })
+}
+
+/// Join stdio after a timeout only when the process is signaled and the
+/// copy cannot sit in `WriteFile` on the parent pipe.
+fn join_userspace_stdio(capture: StdioCapture, status_known: bool) -> bool {
+    status_known && capture != StdioCapture::Forward
+}
+
+fn assign_suspended(process: Handle) -> Result<UserspaceKillJob, KernelError> {
+    let job = create_kill_on_close_job()?;
+    // SAFETY: the process is still suspended. It cannot create a
+    // grandchild before this assign returns.
+    let assigned = unsafe { AssignProcessToJobObject(job.0, process) };
+    if assigned == 0 {
+        return Err(last_error("AssignProcessToJobObject"));
+    }
+    Ok(UserspaceKillJob(job))
+}
+
+fn process_signaled(process: Handle) -> bool {
+    // SAFETY: `process` is a live process handle. A zero wait does not block.
+    let waited = unsafe { WaitForSingleObject(process, 0) };
+    waited == 0
+}
+
+/// `signaled` means `WaitForSingleObject` already returned `WAIT_OBJECT_0`.
+/// Exit code 259 is a real status in that case. It means "still running"
+/// only when the wait timed out.
+fn finished_status(process: Handle, signaled: bool) -> Option<ExitStatus> {
+    let mut code: Dword = 0;
+    // SAFETY: `process` is a live process handle and `code` is writable.
+    let ok = unsafe { GetExitCodeProcess(process, &mut code) };
+    if ok == 0 {
+        return None;
+    }
+    if !signaled && code == STILL_ACTIVE {
+        return None;
+    }
+    Some(ExitStatus::from_raw(code))
+}
+
+fn wait_process(process: Handle, timeout: Option<Duration>) -> Result<bool, KernelError> {
+    let ms = match timeout {
+        None => INFINITE,
+        Some(limit) => {
+            let ms = limit.as_millis();
+            if ms == 0 {
+                0
+            } else {
+                ms.min(u32::MAX as u128 - 1) as Dword
+            }
+        }
+    };
+    // SAFETY: `process` is a live process handle.
+    let waited = unsafe { WaitForSingleObject(process, ms) };
+    if waited == 0 {
+        return Ok(false);
+    }
+    if waited == WAIT_TIMEOUT {
+        return Ok(true);
+    }
+    Err(last_error("WaitForSingleObject"))
+}
+
+fn spawn_registered_drain(
+    pipe: CloseOnDrop,
+    threads: &Arc<Mutex<Vec<CloseOnDrop>>>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    let threads = Arc::clone(threads);
+    std::thread::spawn(move || {
+        register_forward_thread(&threads);
+        read_all(pipe)
+    })
+}
+
+fn cancel_userspace_stdio(
+    threads: &Mutex<Vec<CloseOnDrop>>,
+    stdout_drain: &Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: &Option<std::thread::JoinHandle<Vec<u8>>>,
+    stdout_fwd: &Option<std::thread::JoinHandle<()>>,
+    stderr_fwd: &Option<std::thread::JoinHandle<()>>,
+) {
+    for _ in 0..50 {
+        if thread_done(stdout_drain)
+            && thread_done(stderr_drain)
+            && thread_done(stdout_fwd)
+            && thread_done(stderr_fwd)
+        {
+            return;
+        }
+        let guard = threads.lock().unwrap_or_else(|err| err.into_inner());
+        for handle in guard.iter() {
+            // SAFETY: handle is the duplicated stdio thread, if it registered.
+            unsafe { CancelSynchronousIo(handle.0) };
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn thread_done<T>(handle: &Option<std::thread::JoinHandle<T>>) -> bool {
+    handle
+        .as_ref()
+        .is_none_or(std::thread::JoinHandle::is_finished)
+}
+
+fn take_drain(handle: Option<std::thread::JoinHandle<Vec<u8>>>, block: bool) -> Vec<u8> {
+    let Some(handle) = handle else {
+        return Vec::new();
+    };
+    if block || handle.is_finished() {
+        return handle.join().unwrap_or_default();
+    }
+    // The child is still alive. Joining would wait on its pipe.
+    std::mem::forget(handle);
+    Vec::new()
+}
+
+fn take_copy(handle: Option<std::thread::JoinHandle<()>>, block: bool) {
+    let Some(handle) = handle else {
+        return;
+    };
+    if block || handle.is_finished() {
+        let _ = handle.join();
+        return;
+    }
+    std::mem::forget(handle);
+}
+
+fn abandon_userspace_io(
+    threads: &Mutex<Vec<CloseOnDrop>>,
+    stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stdout_fwd: Option<std::thread::JoinHandle<()>>,
+    stderr_fwd: Option<std::thread::JoinHandle<()>>,
+) {
+    for _ in 0..50 {
+        if thread_done(&stdout_drain)
+            && thread_done(&stderr_drain)
+            && thread_done(&stdout_fwd)
+            && thread_done(&stderr_fwd)
+        {
+            break;
+        }
+        let guard = threads.lock().unwrap_or_else(|err| err.into_inner());
+        for handle in guard.iter() {
+            // SAFETY: handle is the duplicated stdio thread, if it registered.
+            unsafe { CancelSynchronousIo(handle.0) };
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = take_drain(stdout_drain, false);
+    let _ = take_drain(stderr_drain, false);
+    take_copy(stdout_fwd, false);
+    take_copy(stderr_fwd, false);
+}
+
+fn finish_userspace_io(
+    capture: StdioCapture,
+    status: ExitStatus,
+    stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stdout_fwd: Option<std::thread::JoinHandle<()>>,
+    stderr_fwd: Option<std::thread::JoinHandle<()>>,
+    block: bool,
+) -> Option<std::process::Output> {
+    match capture {
+        StdioCapture::Collect => Some(std::process::Output {
+            status,
+            stdout: take_drain(stdout_drain, block),
+            stderr: take_drain(stderr_drain, block),
+        }),
+        StdioCapture::Forward | StdioCapture::Inherit => {
+            drop((stdout_drain, stderr_drain));
+            take_copy(stdout_fwd, block);
+            take_copy(stderr_fwd, block);
+            None
+        }
+    }
+}
+
+fn forward_to_parent(
+    src: CloseOnDrop,
+    dst: CloseOnDrop,
+    threads: &Arc<Mutex<Vec<CloseOnDrop>>>,
+) -> std::thread::JoinHandle<()> {
+    let threads = Arc::clone(threads);
+    std::thread::spawn(move || {
+        register_forward_thread(&threads);
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut n: Dword = 0;
+            // SAFETY: `src` is a readable pipe owned by this thread.
+            let ok = unsafe {
+                ReadFile(
+                    src.raw(),
+                    buf.as_mut_ptr(),
+                    buf.len() as Dword,
+                    &mut n,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 || n == 0 {
+                break;
+            }
+            let mut off = 0usize;
+            while off < n as usize {
+                let mut wrote: Dword = 0;
+                // SAFETY: `dst` is a writable parent std handle owned by this thread.
+                let ok = unsafe {
+                    WriteFile(
+                        dst.raw(),
+                        buf[off..].as_ptr(),
+                        (n as usize - off) as Dword,
+                        &mut wrote,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || wrote == 0 {
+                    return;
+                }
+                off += wrote as usize;
+            }
+        }
+    })
+}
+
+fn create_kill_on_close_job() -> Result<CloseOnDrop, KernelError> {
     // SAFETY: unnamed job; attributes are NULL.
     let job = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
     if job.is_null() || job == INVALID_HANDLE_VALUE {
         return Err(last_error("CreateJobObjectW"));
     }
     let job = CloseOnDrop(job);
+    set_job_kill_on_close(job.0, true)?;
+    Ok(job)
+}
+
+fn set_job_kill_on_close(job: Handle, enabled: bool) -> Result<(), KernelError> {
     let mut info = JobobjectExtendedLimitInformation {
         basic_limit_information: JobobjectBasicLimitInformation {
             per_process_user_time_limit: 0,
             per_job_user_time_limit: 0,
-            limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            limit_flags: if enabled {
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            } else {
+                0
+            },
             minimum_working_set_size: 0,
             maximum_working_set_size: 0,
             active_process_limit: 0,
@@ -7364,7 +7897,7 @@ fn create_kill_job() -> Result<CloseOnDrop, KernelError> {
     // SAFETY: `info` matches JobObjectExtendedLimitInformation.
     let set = unsafe {
         SetInformationJobObject(
-            job.0,
+            job,
             JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
             (&raw mut info).cast(),
             std::mem::size_of::<JobobjectExtendedLimitInformation>() as Dword,
@@ -7373,6 +7906,11 @@ fn create_kill_job() -> Result<CloseOnDrop, KernelError> {
     if set == 0 {
         return Err(last_error("SetInformationJobObject"));
     }
+    Ok(())
+}
+
+fn create_kill_job() -> Result<CloseOnDrop, KernelError> {
+    let job = create_kill_on_close_job()?;
     let mut ui = JobobjectBasicUiRestrictions {
         ui_restrictions_class: UI_RESTRICTIONS,
     };
@@ -7989,5 +8527,23 @@ mod env_block_tests {
                 "SystemRoot was not restored"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod userspace_timeout_tests {
+    use super::{StdioCapture, join_userspace_stdio};
+
+    #[test]
+    fn timeout_forward_does_not_join_after_the_kill() {
+        assert!(
+            !join_userspace_stdio(StdioCapture::Forward, true),
+            "a signaled forward copy can still be blocked in WriteFile"
+        );
+        assert!(!join_userspace_stdio(StdioCapture::Forward, false));
+        assert!(!join_userspace_stdio(StdioCapture::Collect, false));
+        assert!(join_userspace_stdio(StdioCapture::Collect, true));
+        assert!(join_userspace_stdio(StdioCapture::Inherit, true));
+        assert!(!join_userspace_stdio(StdioCapture::Inherit, false));
     }
 }
