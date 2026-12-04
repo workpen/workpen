@@ -1,0 +1,115 @@
+# Session trial for Git bash fork under the workpen jail
+
+Measured through 2026-12-03. This file is the lab record for issue 421. The four notes beside it are published sources. The narrative that stops at the directory denial, and then continues here, is `reports/Cygwin fork under AppContainer.md`. None of these files are on main. Do not commit them as the product fix.
+
+## Where the bytes are
+
+The live trial is only `C:\Users\sebta\AppData\Local\Temp\workpen-421`, detached at `d2d8468`. The crate still prints 0.11.7. Dirty files:
+
+- `crates/workpen/msys_hook_bytes.rs` (short-jump writer now stores `code[at + 1]`)
+- `crates/workpen/src/wrap/windows.rs` (namespace, section, mutant, cygheap reserve, first-map hook)
+- `crates/workpen/tests/windows_jail.rs`
+
+`C:\Users\sebta\workpen` on `fix/windows-jail-421-402` at `67a909e` is a different dirty tree. Its edits only cover cmd starting Git bash. Do not format either tree. Do not check out main there. Do not delete the worktree.
+
+`with_network(false)` means the network is open (`wpnh.reexec.net`). Do not invert that boolean.
+
+## Bar
+
+`echo START; cmd //c echo CHILD; echo AFTER` through `process_jail(...).with_network(false)`, `--features nono`, 20 second `spawn_reexec_timeout_output`. Pass is exit 0 and text that contains START, CHILD, and AFTER. That bar is not met.
+
+Last jail command:
+
+```text
+cargo test --manifest-path C:\Users\sebta\AppData\Local\Temp\workpen-421\Cargo.toml -p workpen --features nono --test windows_jail -- windows_jail_bash_reexec_runs_a_program_that_is_not_last -- --test-threads=1 --nocapture
+```
+
+## Layers, in the order they showed up
+
+1. Directory create. `NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-1888ae32e00d56aa)` returned `0xC0000022`. dofork reported `0xC0000142`. A second `SEC_IMAGE` view, a PEB image-base write, and an `RCX` edit did not redirect that absolute name. The trial then installed the root namespace, directory, and pipe hooks on the fork child and detached before MSYS `DllMain`. The directory line left the log. A child that stayed a debuggee died `0xC0000005` with no MSYS text.
+
+2. Shared section. After the namespace hook, `CreateFileMapping shared.5` returned Win32 error 5. Named sections that are not `SEC_IMAGE` need the package SID on create. Image sections were left alone. That access-denied line then left the log.
+
+3. TTY mutant. `can't create tty_list::mutex 'tty_list::mutex.0'`, Win32 error 5, child exit `0x100`. The package SID on `NtCreateMutant` removed that line. An earlier `0xC0000142` here was MSYS stopping itself after the mutant failure, not a CPU exception. START had already printed. CHILD had not. Bash exited 254.
+
+4. Cygheap at address 0. `child_copy: cygheap read copy failed, 0x0..0x800020900`, Win32 error 299. The trial reserves `[0x800000000, 0xA00000000)` at process create and `VirtualFreeEx`s it when `msys-2.0.dll` loads, before `DllMain`. Holding the reserve across `DllMain` makes the copy use address 0. After the free, the zero-base line left the log. The reserve log is `workpen: cygheap reserved at 0x800000000`.
+
+5. DLL data copy, with the first-map jumps still wrong. `child_copy: dll data read copy failed, 0x123B3897000..0x123B38B0CB0`, Win32 error 299, exit `0xC0000005`. That range sits on the child's relocated `msys-2.0.dll`, not on the parent DLL (example parent DLL `0x1cd382f0000`, parent exe `0x1cd37af0000`, child exe from create `0x123b2eb0000`). `RCX` at the load stop was `0xC0`, so the entry was not rewritten. A second `SEC_IMAGE` view after `LOAD_DLL` is too late. The loader has already recorded the relocated base.
+
+6. Short jump, then one retest. `section_record_shellcode` used to write `code[at] = disp` with distance `do_syscall - (at + 1)`. `at` is the opcode (`0x75` or `0x74`). The unit test failed because the marker `[41, f7, c5, 00, 00, 01, 00, 75]` was gone. The old assertion `target = at + 1 + section[at]` encoded that bug. The live writer is `code[at + 1]` and `do_syscall - (at + 2)`. The read is `at + 2 + section[at + 1]`. `section_sd_jumps_land_on_the_syscall` already used `code[index + 1]` and passed without an edit.
+
+   On 2026-12-03, `first_map_shellcode_stays_inside_itself` and `section_sd_jumps_land_on_the_syscall` both passed (`--features nono`, that worktree's manifest). The jail test then failed in 16.01 seconds at `windows_jail.rs:1801`.
+
+## Retest log after the jump fix
+
+```text
+workpen: npfs open skipped ntstatus 0xc0000022
+workpen: msys restricted dir skipped: \BaseNamedObjects\Restricted: kernel wrap apply failed: AdjustTokenPrivileges SeTakeOwnershipPrivilege failed (win32 1300)
+workpen: msys restricted dir skipped: \Sessions\1\BaseNamedObjects\Restricted: kernel wrap apply failed: AdjustTokenPrivileges SeTakeOwnershipPrivilege failed (win32 1300)
+workpen: cygheap reserved at 0x800000000
+```
+
+The cygheap line printed five times. Bash pid 1422 printed START, then five dofork lines, each `exit code 0xC0000005, errno 11`, for child pids 18132, 24780, 29808, 28212, and 24816. The last bash line was `fork: Resource temporarily unavailable`. The panic text was `bash reexec failed (Applied) status ExitStatus(ExitStatus(254))`. CHILD and AFTER did not print.
+
+The npfs status and the two Restricted skips are expected. This process does not have `SeTakeOwnershipPrivilege`. The directory-denial line was not in this log. The `child_copy: dll data` line was not in this log either. That absence is not a pass. The fork children still died `0xC0000005`.
+
+The same build warned, and the warnings were left alone: unused `mut` on `process` and `thread` near `windows.rs:3750`, and unused `fault_log_append`, `install_fault_recorder`, and `CreateRemoteThread`.
+
+## Already tried, do not repeat as the next edit
+
+- `SEC_IMAGE` while the child is still a debuggee.
+- `DebugActiveProcessStop` before `ContinueDebugEvent`.
+- A fault recorder via `CreateRemoteThread` at `LOAD_DLL`. The wait returned `0x102` and the test hit the 20 second deadline.
+- A write-restricted token with no AppContainer. Bash dies in the global directory create (`0xC0000022`) and never forks.
+- `FORCE_RELOCATE_IMAGES_ALWAYS_OFF`.
+- `NtSetInformationProcess` class 52.
+- Writing `RCX` from a load stop of `0xC0`.
+- Holding the cygheap reservation across `DllMain`.
+- Treating the green jump unit tests as a fork fix.
+
+## After the jump fix, 2026-12-03 afternoon
+
+The map and section shells pushed `rbx`/`rsi`/`rdi`/`r12` (and more) and then executed `syscall`. `NtCreateSection` and `NtMapViewOfSection` take arguments after the fourth one at `[rsp+28h]`. The directory hook pops before `syscall`. Saving those registers in the cave, with no push, is in the trial. `first_map_shellcode_stays_inside_itself` passed, including a check that each `syscall` is at stack depth 0 or, for the file-name query, `-0x280`.
+
+The jail test then changed. The child reaches `LOAD_DLL` for `msys-2.0.dll`. Example: parent `0x1d814270000`, children at a different base every time. Log lines: `first map hooks installed`, `cygheap reserved at 0x800000000`, `cygheap release ok=1`, `fork pin skipped`. dofork exit code became `0xC0000142` (it had been `0xC0000005` before this stack fix). START still prints. CHILD and AFTER do not. Bash still exits 254 after five retries, about 16 seconds.
+
+`pin_fork_images` does not run when the first-map hook installed. Do not put that second view back.
+
+### Slot, read from the reopened process
+
+The debug-event handle read after detach returned 0. Read the slot from the handle opened after `DebugActiveProcessStop`.
+
+| Offset | Meaning | Last value seen |
+| --- | --- | --- |
+| +0 | section handle | `0` |
+| +4 | create NTSTATUS | `0` (success) |
+| +8 | stage | `7` entered. `1` would mean the name check started. Never seen. |
+| +12 | stack arg5 | `0x10` |
+| +16 | stack arg6 | `0x01000000` (`SEC_IMAGE`) |
+| +24 | stack arg7 | file handle, `0xc4` / `0xbc` / `0xcc` |
+
+The hook runs. The create succeeds. The name check does not start, so the map hook compares the section with a zero slot and maps wherever the loader asked.
+
+### SEC_IMAGE immediate, retested
+
+`test r13d, imm32` was encoded `00 00 01 00`, which is `0x00010000`. `SEC_IMAGE` is `0x01000000`, bytes `00 00 00 01`. The zero flag was set and the name check was skipped. Reloading `r13`/`r14` after the syscall did not matter. The entry snapshot already showed `SEC_IMAGE` in arg6.
+
+Both `41 F7 C5` immediates in `section_record_shellcode`, the short-jump marker, and the unit-test marker now use `00 00 00 01`.
+
+The jail test after that edit failed in 15.45 seconds. `first map hooks installed parent=0x22c18280000` and `cygheap reserved at 0x800000000` printed five times. There was no `child msys base` line, no `cygheap release`, no `fork pin skipped`, and no slot read. Bash pid 125 printed START, then five dofork lines with `exit code 0xC0000005, errno 11` (child pids 10280, 14848, 29036, 11484, 28796), then `fork: Resource temporarily unavailable`. Exit 254.
+
+Before the immediate fix, the same test reached `LOAD_DLL` and died `0xC0000142` with the DLL at the wrong base. After the fix, the name check is no longer skipped, and the child dies `0xC0000005` before that load event. Do not add another hook on top of this log. The next reading is the name-check shell itself.
+
+`section_sd_shellcode` still has `F7 C0 00 00 01 00`. Do not change it in the same edit. The parent process starts while that test fails to see `SEC_IMAGE`, so image sections there also get the package security descriptor. Correcting it is a separate test.
+
+`NtCreateSection` and `NtCreateSectionEx` are both hooked with that shell. Both stubs resolved (no "skipped syscall" line).
+
+The map shell, once the slot is non-zero, always requests `parent_dll`. It no longer requires the loader's base pointer to be 0. A view that misses that address is unmapped and the call returns `0xC0000018`. That path was not reached while the slot handle stayed 0.
+
+## Not done
+
+Issue 421 stays open. Do not `Closes` it. Do not open a product pull from this worktree.
+
+The retest above is the current result. Do not add another hook until someone asks for the hunt. The name-check shell now runs on a real `SEC_IMAGE` create and the child dies `0xC0000005` before `LOAD_DLL`. Do not go back to a PEB or `RCX` write.
+
+Issues 405, 431, 432, 212, and 183 were not fixed by this record. Do not grant all of `%LOCALAPPDATA%`, edit `%SystemRoot%\Microsoft.NET`, drop `WRITE_RESTRICTED`, walk an existing read root, set `safe.directory=*`, fork nono, or post an announcement.
