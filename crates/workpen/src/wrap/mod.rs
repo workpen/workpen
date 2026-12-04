@@ -1469,9 +1469,9 @@ enum WindowsChildIo {
 
 /// Windows backend for a new policy when the caller did not set one.
 ///
-/// This release stays [`crate::WindowsBackend::None`]. Feature `mxc`
-/// may select [`crate::WindowsBackend::Mxc`] only when `run_mxc` can
-/// return `Ok`.
+/// With feature `mxc` on Windows, this is [`crate::WindowsBackend::Mxc`]
+/// when the process-container probe succeeds. Otherwise it is
+/// [`crate::WindowsBackend::None`].
 #[must_use]
 pub fn default_windows_backend() -> crate::WindowsBackend {
     #[cfg(all(feature = "mxc", any(windows, test)))]
