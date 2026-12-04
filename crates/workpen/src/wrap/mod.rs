@@ -1465,9 +1465,9 @@ enum WindowsChildIo {
 
 /// Windows backend for a new policy when the caller did not set one.
 ///
-/// This release stays [`crate::WindowsBackend::None`] when feature
-/// `mxc` is off. When that feature is on, the MXC probe selects
-/// [`crate::WindowsBackend::Mxc`] or [`crate::WindowsBackend::None`].
+/// This release stays [`crate::WindowsBackend::None`]. Feature `mxc`
+/// may select [`crate::WindowsBackend::Mxc`] only when `run_mxc` can
+/// return `Ok`.
 #[must_use]
 pub fn default_windows_backend() -> crate::WindowsBackend {
     #[cfg(all(feature = "mxc", any(windows, test)))]
@@ -1561,19 +1561,9 @@ fn dispatch_windows_child(
             }
         }
         #[cfg(feature = "mxc")]
-        crate::WindowsBackend::Mxc => match windows_mxc::run_mxc(policy, cmd, timeout) {
-            Err(err) => Err(err),
-            Ok(_applied) => Err(KernelError::WindowsBackend(
-                windows_mxc::MXC_SDK_MISSING.into(),
-            )),
-        },
+        crate::WindowsBackend::Mxc => windows_mxc::run_mxc(policy, cmd, timeout),
         #[cfg(feature = "mxc")]
-        crate::WindowsBackend::Wslc => match windows_mxc::run_wslc(policy, cmd, timeout) {
-            Err(err) => Err(err),
-            Ok(_applied) => Err(KernelError::WindowsBackend(
-                windows_mxc::WSLC_SDK_MISSING.into(),
-            )),
-        },
+        crate::WindowsBackend::Wslc => windows_mxc::run_wslc(policy, cmd, timeout),
         other => Err(KernelError::WindowsBackend(
             windows_backend_run_error(other)
                 .expect("unbuilt windows backend names its feature")

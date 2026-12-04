@@ -5,9 +5,6 @@
 //! answers. Feature `nono` owns the parent module. No MXC SDK crate is
 //! linked. These functions do not spawn the token jail and do not write
 //! an ACL journal.
-//!
-//! Release builds leave `MXC_TELEMETRY_COMPONENT_PATH` unset, so a
-//! linked MXC routes four required diagnostic events.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -80,22 +77,30 @@ pub fn probe_available() -> bool {
     false
 }
 
-/// [`crate::WindowsBackend::Mxc`] when [`probe_available`] is true.
+/// [`crate::WindowsBackend::None`] while `run_mxc` cannot return `Ok`.
 #[must_use]
 pub fn default_backend() -> crate::WindowsBackend {
-    if probe_available() {
-        crate::WindowsBackend::Mxc
-    } else {
-        crate::WindowsBackend::None
-    }
+    // The probe may select Mxc only when `run_mxc` can return Ok.
+    let _ = probe_available();
+    crate::WindowsBackend::None
 }
+
+type ChildRun = Result<
+    (
+        super::KernelApply,
+        std::process::ExitStatus,
+        Option<std::process::Output>,
+        bool,
+    ),
+    super::KernelError,
+>;
 
 /// Fail closed. Does not start `cmd`, apply a token, or write a journal.
 pub fn run_mxc(
     policy: &super::KernelPolicy,
     cmd: &mut std::process::Command,
     timeout: Option<std::time::Duration>,
-) -> Result<super::KernelApply, super::KernelError> {
+) -> ChildRun {
     // The SDK is not linked. Do not call the token spawn.
     let _ = (policy, cmd, timeout);
     Err(super::KernelError::WindowsBackend(MXC_SDK_MISSING.into()))
@@ -106,7 +111,7 @@ pub fn run_wslc(
     policy: &super::KernelPolicy,
     cmd: &mut std::process::Command,
     timeout: Option<std::time::Duration>,
-) -> Result<super::KernelApply, super::KernelError> {
+) -> ChildRun {
     let _ = (policy, cmd, timeout);
     Err(super::KernelError::WindowsBackend(WSLC_SDK_MISSING.into()))
 }
@@ -114,10 +119,10 @@ pub fn run_wslc(
 #[cfg(test)]
 mod tests {
     use super::super::{KernelError, default_windows_backend, process_jail};
-    use super::{default_backend, run_mxc, run_wslc, set_probe_hook};
+    use super::{default_backend, probe_available, run_mxc, run_wslc, set_probe_hook};
 
     #[test]
-    fn probe_hook_sees_mxc_then_none() {
+    fn probe_hook_stays_none_until_run_mxc_can_succeed() {
         struct Clear;
         impl Drop for Clear {
             fn drop(&mut self) {
@@ -127,13 +132,16 @@ mod tests {
         let _clear = Clear;
 
         set_probe_hook(Some(true));
-        assert_eq!(default_backend(), crate::WindowsBackend::Mxc);
-        assert_eq!(default_windows_backend(), crate::WindowsBackend::Mxc);
+        assert!(probe_available());
+        assert_eq!(default_backend(), crate::WindowsBackend::None);
+        assert_eq!(default_windows_backend(), crate::WindowsBackend::None);
         let dir = tempfile::tempdir().expect("temp");
-        let armed = process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
-        assert_eq!(armed.windows_backend(), crate::WindowsBackend::Mxc);
+        let policy =
+            process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
+        assert_eq!(policy.windows_backend(), crate::WindowsBackend::None);
 
         set_probe_hook(Some(false));
+        assert!(!probe_available());
         assert_eq!(default_backend(), crate::WindowsBackend::None);
         assert_eq!(default_windows_backend(), crate::WindowsBackend::None);
         let disarmed =
@@ -141,12 +149,8 @@ mod tests {
         assert_eq!(disarmed.windows_backend(), crate::WindowsBackend::None);
 
         let mut cmd = std::process::Command::new("workpen-mxc-not-spawned");
-        let err = run_mxc(
-            &disarmed,
-            &mut cmd,
-            Some(std::time::Duration::from_millis(1)),
-        )
-        .expect_err("unlinked mxc");
+        let err = run_mxc(&policy, &mut cmd, Some(std::time::Duration::from_millis(1)))
+            .expect_err("unlinked mxc");
         match err {
             KernelError::WindowsBackend(detail) => {
                 assert_eq!(detail, "mxc sdk is not linked");
