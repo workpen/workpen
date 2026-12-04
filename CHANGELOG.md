@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.2](https://github.com/workpen/workpen/compare/v0.13.1...v0.13.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* grant existing MSYS mutexes before the child starts ([#456](https://github.com/workpen/workpen/issues/456)) ([56a2f04](https://github.com/workpen/workpen/commit/56a2f04e183643375a0c0f3d32b157c08b3dafe0))
+
 ## [0.13.1](https://github.com/workpen/workpen/compare/v0.13.0...v0.13.1) (2026-12-04)
 
 
