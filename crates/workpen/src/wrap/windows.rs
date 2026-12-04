@@ -4928,7 +4928,7 @@ fn lock_msys_grant() -> Result<MsysGrantLock, KernelError> {
     if mutex.is_null() {
         return Err(last_error("CreateMutexW msys grant"));
     }
-    let wait = unsafe { WaitForSingleObject(mutex, 30_000) };
+    let wait = unsafe { WaitForSingleObject(mutex, 180_000) };
     if wait == WAIT_TIMEOUT {
         unsafe { CloseHandle(mutex) };
         return Err(KernelError::Apply(
@@ -6433,6 +6433,10 @@ fn spawn_prepared_child(
     let mut debug_pipe = false;
     let mut msys_leaf = None;
     let mut msys_dll = None;
+    // Held until this function returns, which is after the child exits.
+    // Two Git bash processes must not create `shared.5` at the same time.
+    #[allow(unused_assignments)]
+    let mut msys_lock = None;
     if let Ok(program) = resolve_program(cmd.get_program()) {
         if is_windows_powershell(&program) {
             return Err(KernelError::Apply(
@@ -6442,6 +6446,8 @@ fn spawn_prepared_child(
         msys_dll = msys_dll_beside(&program);
         debug_pipe = msys_dll.is_some();
         if debug_pipe {
+            msys_lock = Some(lock_msys_grant()?);
+            let _ = msys_lock.is_some();
             msys_leaf = msys_leaf_name(&program)?;
             allow_msys_shared_dirs(
                 &program,

@@ -131,7 +131,9 @@
 //!   `Local\workpen-msys-grant` for that update, so one write cannot
 //!   drop another jail's ACE. Every existing section and mutant in
 //!   that directory, including `shared.5` and `tty_list::mutex.0`,
-//!   gets the same allow. MSYS then creates its
+//!   gets the same allow. That mutex is held until the Git bash
+//!   process exits, so two jails do not create `shared.5` together.
+//!   MSYS then creates its
 //!   signal pipe during `msys-2.0.dll` startup with a user security
 //!   descriptor that does not name `S-1-5-12`, then opens the write end.
 //!   For that program the jail patches `NtCreateNamedPipeFile` so the
