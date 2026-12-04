@@ -1,6 +1,6 @@
 [package]
 name = "workpen-cli"
-version = "0.13.3"
+version = "0.13.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,7 +24,7 @@ pkg-fmt = "tgz"
 bin-dir = "workpen{ binary-ext }"
 
 [dependencies]
-workpen = { version = "0.13.3", path = "../workpen", features = ["gc", "nono", "docker", "mxc"] }
+workpen = { version = "0.13.4", path = "../workpen", features = ["gc", "nono", "docker", "mxc"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.4](https://github.com/workpen/workpen/compare/v0.13.3...v0.13.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* keep a batch percent from expanding in cmd ([#462](https://github.com/workpen/workpen/issues/462)) ([6991e23](https://github.com/workpen/workpen/commit/6991e23c70ac8ac34c29468432caaeb0efdd01a8))
+* **windows:** start unpackaged PowerShell in the MXC backend ([#465](https://github.com/workpen/workpen/issues/465)) ([918f309](https://github.com/workpen/workpen/commit/918f3091b6d13176f5ca69c631f84a486d74ae0d))
+
 ## [0.13.3](https://github.com/workpen/workpen/compare/v0.13.2...v0.13.3) (2026-12-04)
 
 
