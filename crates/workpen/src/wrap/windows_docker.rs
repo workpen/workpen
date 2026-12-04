@@ -72,8 +72,9 @@ pub(super) struct DockerRunArgs<'a> {
     pub network_blocked: bool,
     /// `None` selects `ubuntu:24.04`.
     pub image: Option<&'a str>,
-    /// Explicit pairs only. Denied names are dropped. The parent
-    /// environment is not read.
+    /// Explicit pairs only. `-e` keeps `PATH`, `LANG`, `LC_ALL`, and
+    /// names that start with `WORKPEN_`. Every other name is dropped.
+    /// The parent environment is not read.
     pub env: &'a [(&'a str, &'a str)],
     pub program: &'a str,
     pub args: &'a [&'a str],
@@ -84,10 +85,15 @@ pub(super) struct DockerRunArgs<'a> {
 /// Read-write mounts are the workspace and `write_roots`. Read-only
 /// mounts are `read_roots`. Network blocked adds `--network none`.
 /// The argv has no Docker socket path and no `--privileged`.
+/// Mounts, image names, and env values are refused when they name
+/// `docker.sock`, `docker_engine`, `\\.\pipe\docker`, or a parent of
+/// the daemon socket such as `/var/run`. `.`, `..`, `\\?\`, and
+/// `\\.\` are normalized before the root check. `/`, `\`, and drive
+/// roots (`/.`, `C:\foo\..`, `\\.\C:\`) are
+/// [`KernelError::WindowsBackend`].
 /// `cmd.exe /C` one script becomes `bash -lc`. A script that is only
 /// a cmd builtin (`echo`, `dir`, `type`, `cd`, `set`) is
 /// [`KernelError::WindowsBackend`]. `bash.exe -c` becomes `bash -lc`.
-/// A drive root (`C:\` or `/`) is [`KernelError::WindowsBackend`].
 pub(super) fn docker_run_args(spec: &DockerRunArgs<'_>) -> Result<Vec<String>, KernelError> {
     let image = docker_image(spec.image)?;
     let command = container_command(spec.program, spec.args)?;
@@ -107,10 +113,15 @@ pub(super) fn docker_run_args(spec: &DockerRunArgs<'_>) -> Result<Vec<String>, K
         argv.push("none".to_string());
     }
     for (name, value) in spec.env {
-        if !env_name_allowed(name) || value.contains('\0') || value.contains('\n') {
+        if value.contains('\0') || value.contains('\n') {
             continue;
         }
-        if contains_docker_sock_text(value) {
+        if is_daemon_socket_text(value) {
+            return Err(KernelError::WindowsBackend(
+                "docker socket is not passed in the environment".into(),
+            ));
+        }
+        if !env_name_allowed(name) {
             continue;
         }
         argv.push("-e".to_string());
@@ -194,9 +205,6 @@ fn explicit_env(cmd: &Command) -> Vec<(String, String)> {
         let Some(value) = value.and_then(|value| value.to_str()) else {
             continue;
         };
-        if !env_name_allowed(key) || contains_docker_sock_text(value) {
-            continue;
-        }
         out.push((key.to_string(), value.to_string()));
     }
     out
@@ -208,7 +216,7 @@ fn docker_image(image: Option<&str>) -> Result<String, KernelError> {
         || image.chars().any(char::is_whitespace)
         || image.starts_with('-')
         || image.contains('\0')
-        || contains_docker_sock_text(image)
+        || is_daemon_socket_text(image)
     {
         return Err(KernelError::WindowsBackend(format!(
             "docker image is not usable: {image}"
@@ -236,18 +244,88 @@ fn push_mount(
 }
 
 fn refuse_mount_path(path: &Path) -> Result<(), KernelError> {
-    if path.as_os_str().is_empty() || super::is_drive_root(path) || is_slash_root(path) {
+    if path.as_os_str().is_empty() {
+        return Err(KernelError::WindowsBackend(
+            "docker mount refuses drive root".into(),
+        ));
+    }
+    let norm = normalize_mount(path);
+    if is_rejected_root(&norm) {
         return Err(KernelError::WindowsBackend(format!(
             "docker mount refuses drive root {}",
             path.display()
         )));
     }
-    if contains_docker_sock(path) {
+    if is_daemon_socket_text(&path.to_string_lossy()) || is_socket_parent(&norm) {
         return Err(KernelError::WindowsBackend(
             "docker socket is not mounted".into(),
         ));
     }
     Ok(())
+}
+
+/// Lexical form used for the root and socket-parent checks.
+///
+/// Slashes are `\`. `\\?\` and `\\.\` are removed. `.` is dropped and
+/// `..` pops a component. The returned text is not what `-v` prints.
+fn normalize_mount(path: &Path) -> String {
+    let unified = path.to_string_lossy().replace('/', "\\");
+    lexical_normalize(&strip_device_prefixes(&unified))
+}
+
+fn strip_device_prefixes(text: &str) -> String {
+    let mut rest = text.to_string();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with(r"\\?\") || lower.starts_with(r"\\.\") {
+            rest = rest[4..].to_string();
+            continue;
+        }
+        break;
+    }
+    rest
+}
+
+fn lexical_normalize(text: &str) -> String {
+    if text.is_empty() {
+        return "\\".to_string();
+    }
+    let bytes = text.as_bytes();
+    let (drive, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        (Some(&text[..2]), &text[2..])
+    } else {
+        (None, text)
+    };
+    let absolute = drive.is_some() || rest.starts_with('\\');
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rest.split('\\') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            if parts.pop().is_none() && !absolute {
+                parts.push("..");
+            }
+            continue;
+        }
+        parts.push(comp);
+    }
+    match drive {
+        Some(letter) if parts.is_empty() => format!("{letter}\\"),
+        Some(letter) => format!("{letter}\\{}", parts.join("\\")),
+        None if absolute && parts.is_empty() => "\\".to_string(),
+        None if absolute => format!("\\{}", parts.join("\\")),
+        None if parts.is_empty() => ".".to_string(),
+        None => parts.join("\\"),
+    }
+}
+
+fn is_rejected_root(norm: &str) -> bool {
+    if norm.is_empty() || norm == "\\" || norm == "/" {
+        return true;
+    }
+    let path = Path::new(norm);
+    super::is_drive_root(path) || is_slash_root(path)
 }
 
 /// `/` and `\`. A one-component relative path is not a drive root.
@@ -257,29 +335,52 @@ fn is_slash_root(path: &Path) -> bool {
     trimmed.is_empty() && !text.is_empty()
 }
 
-fn contains_docker_sock(path: &Path) -> bool {
-    contains_docker_sock_text(&path.to_string_lossy())
+fn is_socket_parent(norm: &str) -> bool {
+    let slash = norm.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = slash.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return false;
+    }
+    const SOCKETS: &[&str] = &[
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/private/var/run/docker.sock",
+    ];
+    SOCKETS
+        .iter()
+        .any(|sock| sock.starts_with(trimmed) && sock.as_bytes().get(trimmed.len()) == Some(&b'/'))
 }
 
-fn contains_docker_sock_text(text: &str) -> bool {
-    text.replace('\\', "/")
-        .to_ascii_lowercase()
-        .contains("docker.sock")
+fn is_daemon_socket_text(text: &str) -> bool {
+    let unified = text.replace('/', "\\").to_ascii_lowercase();
+    if unified.contains("docker.sock")
+        || unified.contains("docker_engine")
+        || unified.contains(r"\\.\pipe\docker")
+        || unified.contains(r"\\?\pipe\docker")
+    {
+        return true;
+    }
+    let pipe = unified.trim_end_matches('\\');
+    if pipe == r"\\.\pipe" || pipe == r"\\?\pipe" {
+        return true;
+    }
+    let norm = lexical_normalize(&strip_device_prefixes(&unified));
+    is_socket_parent(&norm)
 }
 
-/// Denylist from [`super::child_env_deny_names`], plus the secret-shaped
-/// names [`super::is_denied_child_env`] already refuses.
+/// `PATH`, `LANG`, `LC_ALL`, and a `WORKPEN_` prefix. Nothing else.
 fn env_name_allowed(name: &str) -> bool {
     if name.is_empty() || name.contains('=') || name.contains('\0') || name.contains('\n') {
         return false;
     }
-    if super::child_env_deny_names()
-        .iter()
-        .any(|denied| name.eq_ignore_ascii_case(denied))
+    if name.eq_ignore_ascii_case("PATH")
+        || name.eq_ignore_ascii_case("LANG")
+        || name.eq_ignore_ascii_case("LC_ALL")
     {
-        return false;
+        return true;
     }
-    !super::is_denied_child_env(name)
+    name.get(.."WORKPEN_".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("WORKPEN_"))
 }
 
 fn container_command(program: &str, args: &[&str]) -> Result<Vec<String>, KernelError> {
@@ -399,8 +500,12 @@ mod tests {
     };
     use crate::wrap::KernelError;
 
-    const ALLOWED_ENV: &[(&str, &str)] =
-        &[("PATH", "/usr/bin"), ("LANG", "C"), ("WORKPEN_TEST", "1")];
+    const ALLOWED_ENV: &[(&str, &str)] = &[
+        ("PATH", "/usr/bin"),
+        ("LANG", "C"),
+        ("LC_ALL", "C"),
+        ("WORKPEN_TEST", "1"),
+    ];
 
     fn cmd_at(
         workspace: &Path,
@@ -456,9 +561,16 @@ mod tests {
     fn drive_root_is_windows_backend_error() {
         for path in [
             Path::new("/"),
+            Path::new(r"\"),
+            Path::new("/."),
+            Path::new("/.."),
             Path::new(r"C:\"),
             Path::new("C:/"),
+            Path::new(r"C:\."),
+            Path::new(r"C:\.."),
+            Path::new(r"C:\foo\.."),
             Path::new(r"\\?\C:\"),
+            Path::new(r"\\.\C:\"),
         ] {
             let err = cmd_at(path, &[], &[], "cmd.exe", &["/C", "git status"])
                 .expect_err("workspace drive root");
@@ -469,7 +581,7 @@ mod tests {
         }
         let err = cmd_at(
             Path::new("/tmp/ws"),
-            &[Path::new(r"C:\")],
+            &[Path::new("/.")],
             &[],
             "cmd.exe",
             &["/C", "git status"],
@@ -479,7 +591,7 @@ mod tests {
         let err = cmd_at(
             Path::new("/tmp/ws"),
             &[],
-            &[Path::new("/")],
+            &[Path::new(r"C:\foo\..")],
             "cmd.exe",
             &["/C", "git status"],
         )
@@ -491,27 +603,79 @@ mod tests {
     fn args_do_not_contain_docker_sock_or_privileged() {
         let args = sample(true, ALLOWED_ENV);
         assert!(
-            !args.iter().any(|arg| arg.contains("docker.sock")),
+            !args.iter().any(|arg| arg.contains("docker.sock")
+                || arg.contains("docker_engine")
+                || arg.contains("/var/run")
+                || arg.to_ascii_lowercase().contains(r"\pipe\docker")),
             "{args:?}"
         );
         assert!(!args.iter().any(|arg| arg == "--privileged"), "{args:?}");
         assert_eq!(args[0], "docker");
         assert_eq!(args[1], "run");
         assert_eq!(args[2], "--rm");
-        let err = cmd_at(
+        for path in [
             Path::new("/var/run/docker.sock"),
-            &[],
-            &[],
-            "cmd.exe",
-            &["/C", "git status"],
-        )
-        .expect_err("socket mount");
-        assert!(matches!(err, KernelError::WindowsBackend(_)), "{err}");
+            Path::new("/var/run"),
+            Path::new("/run"),
+            Path::new(r"\\.\pipe\docker_engine"),
+            Path::new(r"\\.\pipe\docker"),
+            Path::new(r"\\.\pipe\dockerDesktopLinuxEngine"),
+            Path::new("/tmp/docker_engine"),
+        ] {
+            let err =
+                cmd_at(path, &[], &[], "cmd.exe", &["/C", "git status"]).expect_err("socket mount");
+            assert!(
+                matches!(err, KernelError::WindowsBackend(_)),
+                "{path:?} {err}"
+            );
+        }
+        let image_err = docker_run_args(&DockerRunArgs {
+            workspace: Path::new("/tmp/ws"),
+            write_roots: &[],
+            read_roots: &[],
+            network_blocked: true,
+            image: Some("org/docker.sock:latest"),
+            env: &[],
+            program: "cmd.exe",
+            args: &["/C", "git status"],
+        })
+        .expect_err("socket image");
+        assert!(matches!(image_err, KernelError::WindowsBackend(_)));
+        let env_err = docker_run_args(&DockerRunArgs {
+            workspace: Path::new("/tmp/ws"),
+            write_roots: &[],
+            read_roots: &[],
+            network_blocked: true,
+            image: None,
+            env: &[("PATH", r"\\.\pipe\docker_engine")],
+            program: "cmd.exe",
+            args: &["/C", "git status"],
+        })
+        .expect_err("socket env");
+        assert!(matches!(env_err, KernelError::WindowsBackend(_)));
+        let parent_env = docker_run_args(&DockerRunArgs {
+            workspace: Path::new("/tmp/ws"),
+            write_roots: &[],
+            read_roots: &[],
+            network_blocked: true,
+            image: None,
+            env: &[("WORKPEN_TEST", "/var/run")],
+            program: "cmd.exe",
+            args: &["/C", "git status"],
+        })
+        .expect_err("socket parent env");
+        assert!(matches!(parent_env, KernelError::WindowsBackend(_)));
     }
 
     #[test]
     fn env_is_fixed_allowlist_not_a_secret_dump() {
         let mut env = ALLOWED_ENV.to_vec();
+        env.push(("FOO", "bar"));
+        env.push(("HOME", "/Users/me"));
+        env.push(("SSH_AUTH_SOCK", "/tmp/agent.sock"));
+        env.push(("DOCKER_HOST", "tcp://127.0.0.1:2375"));
+        env.push(("GIT_ASKPASS", "/tmp/askpass"));
+        env.push(("KUBECONFIG", "/tmp/kube"));
         env.push(("AWS_SECRET_ACCESS_KEY", "parent-secret-value"));
         env.push(("OPENAI_API_KEY", "sk-parent"));
         env.push(("MY_PASSWORD", "hunter2"));
@@ -522,9 +686,18 @@ mod tests {
             .filter(|pair| pair[0] == "-e")
             .map(|pair| pair[1].as_str())
             .collect();
-        assert_eq!(passed, vec!["PATH=/usr/bin", "LANG=C", "WORKPEN_TEST=1"]);
+        assert_eq!(
+            passed,
+            vec!["PATH=/usr/bin", "LANG=C", "LC_ALL=C", "WORKPEN_TEST=1",]
+        );
         let flat = args.join("\n");
         for secret in [
+            "FOO",
+            "HOME",
+            "SSH_AUTH_SOCK",
+            "DOCKER_HOST",
+            "GIT_ASKPASS",
+            "KUBECONFIG",
             "parent-secret-value",
             "sk-parent",
             "hunter2",
@@ -533,6 +706,8 @@ mod tests {
             "MY_PASSWORD",
             "LD_PRELOAD",
             "libevil",
+            "/Users/me",
+            "tcp://127.0.0.1:2375",
         ] {
             assert!(!flat.contains(secret), "{secret} leaked into {args:?}");
         }
@@ -559,6 +734,8 @@ mod tests {
                 "PATH=/usr/bin",
                 "-e",
                 "LANG=C",
+                "-e",
+                "LC_ALL=C",
                 "-e",
                 "WORKPEN_TEST=1",
                 "-w",
