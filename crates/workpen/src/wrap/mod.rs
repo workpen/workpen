@@ -660,7 +660,7 @@ fn wait_child_timeout_forward(
     Ok((status, timed_out))
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 fn drain_pipe(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -1050,7 +1050,7 @@ fn copy_pipe(
     })
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 fn join_drain(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
     handle.and_then(|h| h.join().ok()).unwrap_or_default()
 }
@@ -2160,36 +2160,6 @@ impl KernelPolicy {
         }
     }
 
-    /// Spawn `cmd` under the kernel jail and wait for it.
-    ///
-    /// Dest-denies the `Command` program plus args with
-    /// [`crate::check_command_argv`] (same rules as `workpen run`)
-    /// before spawn. Invalid `-EncodedCommand` is
-    /// [`crate::DestDenyError::EncodedCommand`] via
-    /// [`KernelError::DestDeny`]. The child is not started.
-    ///
-    /// Unix installs `pre_exec` then `status` and ignores
-    /// [`Self::windows_backend`]. Windows [`crate::WindowsBackend::None`]
-    /// (the default) spawns after dest-deny and child-env scrub and
-    /// returns [`KernelApply::UserspaceOnly`]. It does not write an ACL
-    /// journal and does not refuse because the token probe failed.
-    /// [`crate::WindowsBackend::Token`] creates a write-restricted token
-    /// and `CreateProcessAsUserW`. When [`Self::network_blocked`] is set,
-    /// that path also wraps the command through a unique helper PE in an
-    /// AppContainer and a package-SID WFP BLOCK when the token can add
-    /// filters. WFP win32 5 is skipped (needs admin). If AppContainer or
-    /// the token cannot apply, this returns [`KernelError::Apply`] and
-    /// does not start the child. `Mxc`, `Wslc`, and `Docker` return
-    /// [`KernelError::WindowsBackend`] and do not start the child.
-    ///
-    /// Windows spawn inherits parent stdio or grants NUL so console
-    /// children do not block on null handles. [`Command`]
-    /// [`std::process::Stdio::piped`] is not readable after this wait.
-    /// Hosts that need captured stdout call [`Self::run_child_output`].
-    ///
-    /// Blocking wait has no host-visible kill; use
-    /// [`Self::run_child_timeout`]. Hosts that need captured stdout use
-    /// [`Self::run_child_output`].
     #[cfg(target_os = "linux")]
     fn occupy_and_hook(
         &self,
@@ -2389,6 +2359,36 @@ impl KernelPolicy {
         }
     }
 
+    /// Spawn `cmd` under the kernel jail and wait for it.
+    ///
+    /// Dest-denies the `Command` program plus args with
+    /// [`crate::check_command_argv`] (same rules as `workpen run`)
+    /// before spawn. Invalid `-EncodedCommand` is
+    /// [`crate::DestDenyError::EncodedCommand`] via
+    /// [`KernelError::DestDeny`]. The child is not started.
+    ///
+    /// Unix installs `pre_exec` then `status` and ignores
+    /// [`Self::windows_backend`]. Windows [`crate::WindowsBackend::None`]
+    /// (the default) spawns after dest-deny and child-env scrub and
+    /// returns [`KernelApply::UserspaceOnly`]. It does not write an ACL
+    /// journal and does not refuse because the token probe failed.
+    /// [`crate::WindowsBackend::Token`] creates a write-restricted token
+    /// and `CreateProcessAsUserW`. When [`Self::network_blocked`] is set,
+    /// that path also wraps the command through a unique helper PE in an
+    /// AppContainer and a package-SID WFP BLOCK when the token can add
+    /// filters. WFP win32 5 is skipped (needs admin). If AppContainer or
+    /// the token cannot apply, this returns [`KernelError::Apply`] and
+    /// does not start the child. `Mxc`, `Wslc`, and `Docker` return
+    /// [`KernelError::WindowsBackend`] and do not start the child.
+    ///
+    /// Windows spawn inherits parent stdio or grants NUL so console
+    /// children do not block on null handles. [`Command`]
+    /// [`std::process::Stdio::piped`] is not readable after this wait.
+    /// Hosts that need captured stdout call [`Self::run_child_output`].
+    ///
+    /// Blocking wait has no host-visible kill; use
+    /// [`Self::run_child_timeout`]. Hosts that need captured stdout use
+    /// [`Self::run_child_output`].
     pub fn run_child(&self, cmd: Command) -> Result<(KernelApply, ExitStatus), KernelError> {
         self.dest_deny_command(&cmd)?;
         #[cfg(unix)]
