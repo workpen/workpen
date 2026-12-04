@@ -1801,6 +1801,15 @@ fn acl_journal_record_precedes_the_dacl_and_a_live_pid_is_kept() {
 
 #[cfg(test)]
 #[test]
+fn msys_grant_lock_can_be_taken_again_after_drop() {
+    let first = lock_msys_grant().expect("lock");
+    drop(first);
+    let second = lock_msys_grant().expect("relock");
+    drop(second);
+}
+
+#[cfg(test)]
+#[test]
 fn msys_leaf_grant_failure_does_not_start_the_child() {
     struct Clear;
     impl Drop for Clear {
@@ -4589,6 +4598,10 @@ fn ensure_msys_shared_dir(
     world: Handle,
     package: Handle,
 ) -> Result<(), KernelError> {
+    // Two jails read the same DACL, then each writes its own SID.
+    // The second write drops the first SID, and the next open is
+    // access denied. Hold the mutex for the whole update.
+    let _hold = lock_msys_grant()?;
     let dir = match open_directory_status(name, 0x0006_0000) {
         Ok(dir) => dir,
         Err(status)
@@ -4879,6 +4892,13 @@ fn secure_msys_directory(
     } else {
         Ok(())
     };
+    // `shared.5` is created by an earlier Git bash. Its DACL does not
+    // name this jail, and `CreateFileMapping` then returns error 5.
+    let shared = if name.contains("msys-") {
+        grant_open_section(&format!(r"{name}\shared.5"), restricted, package)
+    } else {
+        Ok(())
+    };
     unsafe { CloseHandle(dir) };
     granted.map_err(|err| KernelError::Apply(format!("msys shared ACE {name}: {err}")))?;
     packaged.map_err(|err| KernelError::Apply(format!("msys package ACE {name}: {err}")))?;
@@ -4886,7 +4906,47 @@ fn secure_msys_directory(
     if let Err(err) = existing {
         eprintln!("workpen: msys user section skipped: {name}: {err}");
     }
+    if let Err(err) = shared {
+        eprintln!("workpen: msys shared.5 skipped: {name}: {err}");
+    }
     Ok(())
+}
+
+fn lock_msys_grant() -> Result<MsysGrantLock, KernelError> {
+    let name = wide_os(OsStr::new(r"Local\workpen-msys-grant"));
+    let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
+    if mutex.is_null() {
+        return Err(last_error("CreateMutexW msys grant"));
+    }
+    let wait = unsafe { WaitForSingleObject(mutex, 30_000) };
+    if wait == WAIT_TIMEOUT {
+        unsafe { CloseHandle(mutex) };
+        return Err(KernelError::Apply(
+            "msys grant lock busy; child was not started".into(),
+        ));
+    }
+    if wait != 0 && wait != 0x80 {
+        unsafe { CloseHandle(mutex) };
+        return Err(KernelError::Apply(format!(
+            "msys grant lock failed ({wait})"
+        )));
+    }
+    Ok(MsysGrantLock(mutex))
+}
+
+struct MsysGrantLock(Handle);
+
+impl Drop for MsysGrantLock {
+    fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+        self.0 = ptr::null_mut();
+    }
 }
 
 fn append_inheritable_section_allows(
@@ -5044,8 +5104,11 @@ fn grant_existing_user_section(
 ) -> Result<(), KernelError> {
     let user = current_user_sid()?;
     let text = sid_to_string(&user)?;
-    let path = format!(r"{dir_name}\{text}.1");
-    match open_section_status(&path, 0x0006_0000) {
+    grant_open_section(&format!(r"{dir_name}\{text}.1"), restricted, package)
+}
+
+fn grant_open_section(path: &str, restricted: Handle, package: Handle) -> Result<(), KernelError> {
+    match open_section_status(path, 0x0006_0000) {
         Ok(section) => {
             let inherited = append_inheritable_section_allows(section, restricted, package);
             let packaged = if package.is_null() {
@@ -5063,7 +5126,7 @@ fn grant_existing_user_section(
             Ok(())
         }
         Err(status) => {
-            eprintln!("workpen: msys user section open {path} ntstatus {status:#x}");
+            eprintln!("workpen: msys section open {path} ntstatus {status:#x}");
             Ok(())
         }
     }
