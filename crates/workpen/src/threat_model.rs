@@ -127,7 +127,10 @@
 //!   in that directory and passes a null security descriptor
 //!   (`sec_none`). The section inherits the directory, so the jail
 //!   adds an inheritable allow for the user and `S-1-5-12`. An
-//!   existing `SID.1` gets the same allow. MSYS then creates its
+//!   existing `SID.1` gets the same allow. Concurrent jails take
+//!   `Local\workpen-msys-grant` for that update, so one write cannot
+//!   drop another jail's ACE. An existing `shared.5` section in that
+//!   directory gets the same allow. MSYS then creates its
 //!   signal pipe during `msys-2.0.dll` startup with a user security
 //!   descriptor that does not name `S-1-5-12`, then opens the write end.
 //!   For that program the jail patches `NtCreateNamedPipeFile` so the
