@@ -2335,9 +2335,19 @@ fn windows_backend_none_does_not_journal_or_reexec() {
         assert!(!marker.exists(), "none reexec started the child");
         assert_eq!(wpacl_snapshot(), before, "none reexec wrote a wpacl record");
 
+        let mxc_detail = if cfg!(feature = "mxc") {
+            "mxc sdk is not linked"
+        } else {
+            "feature mxc is off"
+        };
+        let wslc_detail = if cfg!(feature = "mxc") {
+            "wslc sdk is not linked"
+        } else {
+            "feature wslc is off"
+        };
         for (backend, detail) in [
-            (workpen::WindowsBackend::Mxc, "feature mxc is off"),
-            (workpen::WindowsBackend::Wslc, "feature wslc is off"),
+            (workpen::WindowsBackend::Mxc, mxc_detail),
+            (workpen::WindowsBackend::Wslc, wslc_detail),
             (workpen::WindowsBackend::Docker, "feature docker is off"),
         ] {
             let err = policy

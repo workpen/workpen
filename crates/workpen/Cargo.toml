@@ -14,6 +14,10 @@ categories = ["os", "command-line-utilities"]
 [features]
 default = []
 gc = []
+# No MXC SDK crate is fetched. The integration point is
+# `src/wrap/windows_mxc.rs` (`cfg(all(windows, feature = "mxc"))`).
+# That file lives under `wrap`, so hosts also enable `nono`.
+mxc = []
 nono = ["dep:nono"]
 
 [dependencies]

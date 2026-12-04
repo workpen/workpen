@@ -121,6 +121,8 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 
 `token` mutates DACLs and restores them from a journal. Auto on this release is `None` unless `--windows-backend token`.
 
+Release builds leave `MXC_TELEMETRY_COMPONENT_PATH` unset, so a linked MXC routes four required diagnostic events.
+
 ## Library
 
 ```rust
