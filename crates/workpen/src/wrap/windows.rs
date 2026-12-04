@@ -8168,7 +8168,9 @@ fn command_line(cmd: &Command) -> Result<(Vec<u16>, Vec<u16>, Option<Vec<u16>>),
     // An argument stays an argument. A path that contains a space still
     // runs when another argument contains a space. `cmd.exe /d /c`
     // without `/s`, and without quoting `&`, `|`, `<`, `>`, and `^`,
-    // does not do that.
+    // does not do that. The batch line passes `/e:ON` and `/V:OFF`,
+    // so the percent spelling works and `!NAME!` stays the characters
+    // that were passed.
     if is_windows_batch(&program) {
         let cmd_exe = windows_cmd_exe()?;
         let line = batch_command_line(&cmd_exe, &program, cmd.get_args())?;
@@ -8192,8 +8194,14 @@ where
 {
     let mut line = Vec::new();
     append_quoted(&mut line, cmd_exe.as_os_str());
-    // `/s` strips the wrapper quote pair below. `/d` keeps AutoRun off.
-    line.extend_from_slice(&[0x20, 0x2f, 0x64, 0x20, 0x2f, 0x73, 0x20, 0x2f, 0x63, 0x20]);
+    // `/d` keeps AutoRun off. `/e:ON` keeps the percent spelling.
+    // `/V:OFF` keeps `!NAME!` from expanding. `/s` strips the wrapper
+    // quote pair below and stays immediately before `/c`.
+    line.extend(
+        b" /d /e:ON /V:OFF /s /c "
+            .iter()
+            .map(|byte| u16::from(*byte)),
+    );
     line.push(0x22);
     append_batch_arg(&mut line, program.as_os_str());
     for arg in args {
@@ -8219,8 +8227,9 @@ fn append_batch_arg(out: &mut Vec<u16>, arg: &OsStr) {
             // cmd expands `%VAR%` before it splits arguments, including
             // inside quotes. `%%cd:~,%` is a percent plus an empty
             // substring of `cd`, so the percent stays and the name is
-            // not expanded. Command extensions must be on, which is
-            // the default. `/e:OFF` breaks this.
+            // not expanded. The batch line passes `/e:ON` and `/V:OFF`,
+            // so the percent spelling works and `!NAME!` stays the
+            // characters that were passed.
             out.extend_from_slice(&[
                 u16::from(b'%'),
                 u16::from(b'%'),
@@ -8461,7 +8470,7 @@ mod batch_line_tests {
     }
 
     fn tail(line: &str) -> &str {
-        line.split_once(" /d /s /c ")
+        line.split_once(" /d /e:ON /V:OFF /s /c ")
             .map(|(_, rest)| rest)
             .unwrap_or(line)
     }
@@ -8514,9 +8523,22 @@ mod batch_line_tests {
         for (program, args, expect) in cases {
             let line = batch_command_line(cmd_exe, program, args).expect("line");
             let text = line_text(&line);
-            assert!(text.contains(" /d /s /c "), "{text}");
+            assert!(text.contains(" /d /e:ON /V:OFF /s /c "), "{text}");
             assert_eq!(tail(&text), expect, "{text}");
         }
+    }
+
+    #[test]
+    fn batch_line_turns_delayed_expansion_off() {
+        let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+        let line = batch_command_line(cmd_exe, Path::new("echoarg.cmd"), [OsStr::new("!NAME!")])
+            .expect("line");
+        let text = line_text(&line);
+        let switches = text.find("/V:OFF").expect(&text);
+        let extensions = text.find("/e:ON").expect(&text);
+        let bang = text.find("!NAME!").expect(&text);
+        assert!(extensions < switches && switches < bang, "{text}");
+        assert_eq!(tail(&text), r#""echoarg.cmd !NAME!""#, "{text}");
     }
 
     #[test]

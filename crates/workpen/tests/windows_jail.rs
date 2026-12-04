@@ -1958,6 +1958,124 @@ fn windows_jail_batch_percent_is_not_expanded() {
 }
 
 #[test]
+fn windows_jail_batch_bang_stays_when_delayed_expansion_is_on() {
+    with_jail_lock(|| {
+        let _registry = DelayedExpansionOn::enable();
+        let ws = TempDir::new().expect("workspace");
+        let script = ws.path().join("echoarg.cmd");
+        fs::write(&script, ECHOARG).expect("script");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let make = || {
+            let mut command = Command::new(&script);
+            command
+                .args(["!NAME!"])
+                .env("NAME", "a&echo INJECTED")
+                .current_dir(ws.path());
+            command
+        };
+        for output in [
+            run_echoarg(&policy, make()),
+            run_echoarg_child(&policy, make()),
+        ] {
+            let text = output_text(&output);
+            assert!(text.contains("!NAME!"), "{text}");
+            assert_no_exact_line(&output, "INJECTED");
+        }
+    });
+}
+
+struct DelayedExpansionOn {
+    previous: Option<u32>,
+}
+
+impl DelayedExpansionOn {
+    fn enable() -> Self {
+        let previous = query_delayed_expansion();
+        set_delayed_expansion(1);
+        Self { previous }
+    }
+}
+
+impl Drop for DelayedExpansionOn {
+    fn drop(&mut self) {
+        match self.previous {
+            Some(value) => set_delayed_expansion(value),
+            None => delete_delayed_expansion(),
+        }
+    }
+}
+
+fn reg_exe() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(root).join(r"System32\reg.exe")
+}
+
+fn query_delayed_expansion() -> Option<u32> {
+    let output = Command::new(reg_exe())
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Command Processor",
+            "/v",
+            "DelayedExpansion",
+        ])
+        .output()
+        .expect("reg query");
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text
+        .lines()
+        .find(|line| line.contains("DelayedExpansion"))?;
+    let hex = line.split("0x").nth(1)?.trim();
+    let digits = hex.split_whitespace().next().unwrap_or(hex);
+    u32::from_str_radix(digits, 16).ok()
+}
+
+fn set_delayed_expansion(value: u32) {
+    let data = value.to_string();
+    let output = Command::new(reg_exe())
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Command Processor",
+            "/v",
+            "DelayedExpansion",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            &data,
+            "/f",
+        ])
+        .output()
+        .expect("reg add");
+    assert!(
+        output.status.success(),
+        "reg add: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn delete_delayed_expansion() {
+    let output = Command::new(reg_exe())
+        .args([
+            "delete",
+            r"HKCU\Software\Microsoft\Command Processor",
+            "/v",
+            "DelayedExpansion",
+            "/f",
+        ])
+        .output()
+        .expect("reg delete");
+    assert!(
+        output.status.success(),
+        "reg delete: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn windows_jail_sibling_acl_failure_still_starts() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
