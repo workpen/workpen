@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.3](https://github.com/workpen/workpen/compare/v0.13.2...v0.13.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* hold the MSYS lock until the Git bash process exits ([#458](https://github.com/workpen/workpen/issues/458)) ([8be2dd9](https://github.com/workpen/workpen/commit/8be2dd937eb83b24725d5af8320d1ef59cd58c90))
+* keep a batch argument from becoming a cmd command ([#459](https://github.com/workpen/workpen/issues/459)) ([a6bd882](https://github.com/workpen/workpen/commit/a6bd882789c2300e36d416adbb43aeb424f01240))
+
 ## [0.13.2](https://github.com/workpen/workpen/compare/v0.13.1...v0.13.2) (2026-12-04)
 
 
