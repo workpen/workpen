@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.5](https://github.com/workpen/workpen/compare/v0.13.4...v0.13.5) (2026-12-04)
+
+
+### Bug Fixes
+
+* keep a batch bang from expanding in cmd ([#472](https://github.com/workpen/workpen/issues/472)) ([e3865bb](https://github.com/workpen/workpen/commit/e3865bb8d10533d8a3d4d640bb929e6afa018fd2))
+* **windows:** start Git usr\bin printf in the process container ([#468](https://github.com/workpen/workpen/issues/468)) ([0570bd5](https://github.com/workpen/workpen/commit/0570bd546f8797fa14bf40686f5718d493cd7472))
+
 ## [0.13.4](https://github.com/workpen/workpen/compare/v0.13.3...v0.13.4) (2026-12-04)
 
 
