@@ -709,7 +709,10 @@ mod tests {
             "/Users/me",
             "tcp://127.0.0.1:2375",
         ] {
-            assert!(!flat.contains(secret), "{secret} leaked into {args:?}");
+            assert!(
+                !flat.contains(secret),
+                "docker argv copied a denied env name or value"
+            );
         }
     }
 
