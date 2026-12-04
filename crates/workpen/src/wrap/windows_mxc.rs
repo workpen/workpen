@@ -125,13 +125,28 @@ pub fn run_mxc(
     #[cfg(windows)]
     {
         let program = mxc_launch_program(cmd.get_program());
-        run_sdk(
+        // An image next to msys-2.0.dll cannot create
+        // `\BaseNamedObjects`, and this container relocates that DLL
+        // off the base its heap expects. The helper retargets the
+        // directory and the signal pipe into the package namespace,
+        // and maps the DLL at its preferred base.
+        let helper = if msys_beside(std::path::Path::new(&program)) {
+            let dir = msys_helper_dir(policy, cmd)?;
+            Some(MsysLauncher::install(&dir)?)
+        } else {
+            None
+        };
+        let leader = helper.as_ref().map(|file| file.path().to_path_buf());
+        let started = run_sdk(
             policy,
             cmd,
             timeout,
             mxc_sdk::v1::Containment::Process,
             &program,
-        )
+            leader.as_deref(),
+        );
+        drop(helper);
+        started
     }
     #[cfg(not(windows))]
     {
@@ -157,6 +172,7 @@ pub fn run_wslc(
             timeout,
             mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
             &program,
+            None,
         )
     }
     #[cfg(not(windows))]
@@ -173,12 +189,17 @@ fn run_sdk(
     timeout: Option<std::time::Duration>,
     containment: mxc_sdk::v1::Containment,
     program: &std::ffi::OsStr,
+    leader: Option<&std::path::Path>,
 ) -> ChildRun {
-    let mut request = mxc_sdk::v1::ContainerRequest::new(command_line(program, cmd));
+    let line = match leader {
+        Some(helper) => helper_command_line(helper, program, cmd),
+        None => command_line(program, cmd),
+    };
+    let mut request = mxc_sdk::v1::ContainerRequest::new(line);
     request.containment = containment;
     request.timeout_ms = timeout.and_then(|limit| u32::try_from(limit.as_millis()).ok());
     request.working_directory = cmd.get_current_dir().map(|dir| dir.display().to_string());
-    request.filesystem = Some(filesystem_policy(policy));
+    request.filesystem = Some(filesystem_policy(policy, leader));
     if policy.network_blocked() {
         request.network = Some(mxc_sdk::v1::NetworkPolicy {
             egress: Some(mxc_sdk::v1::NetworkEgressPolicy {
@@ -244,6 +265,85 @@ fn powershell_inbox() -> std::path::PathBuf {
         .join("powershell.exe")
 }
 
+fn msys_beside(program: &std::path::Path) -> bool {
+    program
+        .parent()
+        .is_some_and(|dir| dir.join("msys-2.0.dll").is_file())
+}
+
+#[cfg(windows)]
+fn msys_helper_dir(
+    policy: &super::KernelPolicy,
+    cmd: &std::process::Command,
+) -> Result<std::path::PathBuf, super::KernelError> {
+    if let Some(cwd) = cmd.get_current_dir() {
+        let granted = policy.grants().iter().any(|grant| {
+            grant.access == super::KernelAccess::ReadWrite
+                && (cwd == grant.path || cwd.starts_with(&grant.path))
+        });
+        if granted {
+            return Ok(cwd.to_path_buf());
+        }
+    }
+    policy
+        .grants()
+        .iter()
+        .find(|grant| grant.access == super::KernelAccess::ReadWrite)
+        .map(|grant| grant.path.clone())
+        .ok_or_else(|| {
+            super::KernelError::Apply(
+                "msys helper has no read-write directory; child was not started".into(),
+            )
+        })
+}
+
+fn helper_command_line(
+    helper: &std::path::Path,
+    program: &std::ffi::OsStr,
+    cmd: &std::process::Command,
+) -> String {
+    let mut parts = Vec::new();
+    parts.push(quote_arg(&helper.to_string_lossy()));
+    parts.push(quote_arg(&program.to_string_lossy()));
+    for arg in cmd.get_args() {
+        parts.push(quote_arg(&arg.to_string_lossy()));
+    }
+    parts.join(" ")
+}
+
+#[cfg(windows)]
+const MSYS_LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/workpen-msys-launch.exe"));
+
+#[cfg(windows)]
+struct MsysLauncher {
+    path: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl MsysLauncher {
+    fn install(dir: &std::path::Path) -> Result<Self, super::KernelError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".wpmsys-{}-{n}.exe", std::process::id()));
+        std::fs::write(&path, MSYS_LAUNCHER).map_err(|err| {
+            super::KernelError::Apply(format!("write msys launcher {}: {err}", path.display()))
+        })?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MsysLauncher {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 fn command_line(program: &std::ffi::OsStr, cmd: &std::process::Command) -> String {
     let mut parts = Vec::new();
     parts.push(quote_arg(&program.to_string_lossy()));
@@ -262,7 +362,10 @@ fn quote_arg(arg: &str) -> String {
 }
 
 #[cfg(windows)]
-fn filesystem_policy(policy: &super::KernelPolicy) -> mxc_sdk::v1::FilesystemPolicy {
+fn filesystem_policy(
+    policy: &super::KernelPolicy,
+    leader: Option<&std::path::Path>,
+) -> mxc_sdk::v1::FilesystemPolicy {
     let mut readwrite_paths = Vec::new();
     let mut readonly_paths = Vec::new();
     for grant in policy.grants() {
@@ -270,6 +373,14 @@ fn filesystem_policy(policy: &super::KernelPolicy) -> mxc_sdk::v1::FilesystemPol
         match grant.access {
             super::KernelAccess::ReadWrite => readwrite_paths.push(path),
             super::KernelAccess::Read => readonly_paths.push(path),
+        }
+    }
+    if let Some(dir) = leader.and_then(|path| path.parent()) {
+        let shown = dir.display().to_string();
+        if !readwrite_paths.iter().any(|path| path == &shown)
+            && !readonly_paths.iter().any(|path| path == &shown)
+        {
+            readonly_paths.push(shown);
         }
     }
     mxc_sdk::v1::FilesystemPolicy {
@@ -392,6 +503,69 @@ mod tests {
         assert_eq!(
             super::command_line(image, &cmd),
             "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"Write-Output PS_OK\""
+        );
+    }
+
+    #[test]
+    fn msys_beside_follows_the_dll() {
+        let dir = tempfile::tempdir().expect("temp");
+        let exe = dir.path().join("printf.exe");
+        std::fs::write(&exe, b"not-a-real-image").expect("exe");
+        assert!(!super::msys_beside(&exe));
+        std::fs::write(dir.path().join("msys-2.0.dll"), b"not-a-real-dll").expect("dll");
+        assert!(super::msys_beside(&exe));
+    }
+
+    #[test]
+    fn helper_command_line_keeps_the_msys_program() {
+        let mut cmd = std::process::Command::new("ignored");
+        cmd.arg("MXC_PRINTF");
+        let line = super::helper_command_line(
+            std::path::Path::new(r"C:\jail\.wpnh-test.exe"),
+            std::ffi::OsStr::new(r"C:\Program Files\Git\usr\bin\printf.exe"),
+            &cmd,
+        );
+        assert_eq!(
+            line,
+            r#"C:\jail\.wpnh-test.exe "C:\Program Files\Git\usr\bin\printf.exe" MXC_PRINTF"#
+        );
+    }
+
+    /// Git `usr\bin` loads `msys-2.0.dll`. On a host whose probe is
+    /// `Mxc`, that image has to print and exit 0. A host with no
+    /// process container, or without this Git install, does not run
+    /// the container. `bash.exe` is not this test.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_git_usr_bin_printf_prints() {
+        if !super::probe_available() {
+            return;
+        }
+        let printf = std::path::Path::new(r"C:\Program Files\Git\usr\bin\printf.exe");
+        if !printf.is_file() || !super::msys_beside(printf) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let mut cmd = std::process::Command::new(printf);
+        cmd.arg("MXC_PRINTF").current_dir(dir.path());
+        let (applied, output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(30))
+            .expect("mxc printf");
+        assert_eq!(applied, super::super::KernelApply::Applied);
+        assert!(!timed_out, "container deadline");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("MXC_PRINTF"),
+            "stdout={stdout} stderr={stderr}"
         );
     }
 }
