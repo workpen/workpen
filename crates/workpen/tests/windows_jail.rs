@@ -2283,10 +2283,13 @@ fn wpacl_snapshot() -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
+    // Token tests in other binaries share this directory. A record from
+    // this process is the only one None could have written.
+    let mine = format!("{:010}-", std::process::id());
     let mut names: Vec<String> = entries
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".wpacl"))
+        .filter(|name| name.ends_with(".wpacl") && name.starts_with(&mine))
         .collect();
     names.sort();
     names
