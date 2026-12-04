@@ -143,6 +143,11 @@ The parent is trusted. The child is not.
   is under a `WindowsApps` directory, it starts
   `Program Files\PowerShell\7\pwsh.exe` when that file exists, and
   otherwise `System32\WindowsPowerShell\v1.0\powershell.exe`.
+  When the program sits beside `msys-2.0.dll`, MXC starts a
+  launcher in the container. That launcher retargets the MSYS
+  directory and the signal pipe into the package namespace and
+  maps the DLL at its preferred base. `usr\bin\printf.exe` then
+  exits 0. `bash.exe` still exits `0xC0000142`.
   `none`, `wslc`, and `docker` keep the path the caller named. The token
   jail still refuses PowerShell before the process is created. `wslc` is explicit.
   Neither writes a journal. Docker does not hide a secret file
