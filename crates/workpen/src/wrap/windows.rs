@@ -621,6 +621,14 @@ unsafe extern "system" {
 struct CloseOnDrop(Handle);
 // SAFETY: exclusive kernel HANDLE; drain threads take ownership.
 unsafe impl Send for CloseOnDrop {}
+
+impl CloseOnDrop {
+    /// The raw handle. Call this inside the owning thread so the
+    /// closure captures `CloseOnDrop`, which is `Send`, not `*mut c_void`.
+    fn raw(&self) -> Handle {
+        self.0
+    }
+}
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
@@ -7796,7 +7804,7 @@ fn forward_to_parent(
             // SAFETY: `src` is a readable pipe owned by this thread.
             let ok = unsafe {
                 ReadFile(
-                    src.0,
+                    src.raw(),
                     buf.as_mut_ptr(),
                     buf.len() as Dword,
                     &mut n,
@@ -7812,7 +7820,7 @@ fn forward_to_parent(
                 // SAFETY: `dst` is a writable parent std handle owned by this thread.
                 let ok = unsafe {
                     WriteFile(
-                        dst.0,
+                        dst.raw(),
                         buf[off..].as_ptr(),
                         (n as usize - off) as Dword,
                         &mut wrote,

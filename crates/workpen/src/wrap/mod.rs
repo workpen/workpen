@@ -30,7 +30,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 use std::time::Instant;
 
 use crate::deny::{
