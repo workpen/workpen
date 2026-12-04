@@ -117,8 +117,9 @@ The parent is trusted. The child is not.
   adds an inheritable allow for the user and `S-1-5-12`. An
   existing `SID.1` gets the same allow. Concurrent jails take
   `Local\workpen-msys-grant` for that update, so one write cannot
-  drop another jail's ACE. An existing `shared.5` section in that
-  directory gets the same allow. MSYS then creates its
+  drop another jail's ACE. Every existing section and mutant in
+  that directory, including `shared.5` and `tty_list::mutex.0`,
+  gets the same allow. MSYS then creates its
   signal pipe during `msys-2.0.dll` startup with a user security
   descriptor that does not name `S-1-5-12`, then opens the write end.
   For that program the jail patches `NtCreateNamedPipeFile` so the
