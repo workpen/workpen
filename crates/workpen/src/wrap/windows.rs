@@ -2977,6 +2977,20 @@ unsafe extern "system" {
         desired_access: u32,
         object_attributes: *mut ObjectAttributes,
     ) -> i32;
+    fn NtOpenMutant(
+        mutant_handle: *mut Handle,
+        desired_access: u32,
+        object_attributes: *mut ObjectAttributes,
+    ) -> i32;
+    fn NtQueryDirectoryObject(
+        directory_handle: Handle,
+        buffer: *mut core::ffi::c_void,
+        length: u32,
+        return_single_entry: u8,
+        restart_scan: u8,
+        context: *mut u32,
+        return_length: *mut u32,
+    ) -> i32;
     fn NtOpenFile(
         file_handle: *mut Handle,
         desired_access: u32,
@@ -4892,22 +4906,18 @@ fn secure_msys_directory(
     } else {
         Ok(())
     };
-    // `shared.5` is created by an earlier Git bash. Its DACL does not
-    // name this jail, and `CreateFileMapping` then returns error 5.
-    let shared = if name.contains("msys-") {
-        grant_open_section(&format!(r"{name}\shared.5"), restricted, package)
-    } else {
-        Ok(())
-    };
+    // An earlier Git bash creates `shared.5` and `tty_list::mutex.0`
+    // with a DACL that does not name this jail. The next bash then
+    // gets Win32 error 5.
+    if name.contains("msys-") {
+        grant_existing_children(dir, name, restricted, package);
+    }
     unsafe { CloseHandle(dir) };
     granted.map_err(|err| KernelError::Apply(format!("msys shared ACE {name}: {err}")))?;
     packaged.map_err(|err| KernelError::Apply(format!("msys package ACE {name}: {err}")))?;
     inherited.map_err(|err| KernelError::Apply(format!("msys inherit {name}: {err}")))?;
     if let Err(err) = existing {
         eprintln!("workpen: msys user section skipped: {name}: {err}");
-    }
-    if let Err(err) = shared {
-        eprintln!("workpen: msys shared.5 skipped: {name}: {err}");
     }
     Ok(())
 }
@@ -5130,6 +5140,125 @@ fn grant_open_section(path: &str, restricted: Handle, package: Handle) -> Result
             Ok(())
         }
     }
+}
+
+fn grant_open_mutant(path: &str, restricted: Handle, package: Handle) -> Result<(), KernelError> {
+    match open_mutant_status(path, 0x0006_0000) {
+        Ok(mutant) => {
+            let inherited = append_inheritable_section_allows(mutant, restricted, package);
+            let packaged = if package.is_null() {
+                Ok(())
+            } else {
+                grant_sid_on_directory(mutant, package, MSYS_SECTION_ACCESS)
+            };
+            unsafe { CloseHandle(mutant) };
+            inherited?;
+            packaged
+        }
+        Err(status)
+            if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND =>
+        {
+            Ok(())
+        }
+        Err(status) => {
+            eprintln!("workpen: msys mutant open {path} ntstatus {status:#x}");
+            Ok(())
+        }
+    }
+}
+
+fn grant_existing_children(dir: Handle, dir_name: &str, restricted: Handle, package: Handle) {
+    for (name, type_name) in list_directory_objects(dir) {
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let path = format!(r"{dir_name}\{name}");
+        let result = match type_name.as_str() {
+            "Section" => grant_open_section(&path, restricted, package),
+            "Mutant" => grant_open_mutant(&path, restricted, package),
+            _ => Ok(()),
+        };
+        if let Err(err) = result {
+            eprintln!("workpen: msys child {path} skipped: {err}");
+        }
+    }
+}
+
+fn list_directory_objects(dir: Handle) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut context = 0u32;
+    let mut restart = 1u8;
+    // `u64` keeps the directory entry aligned for its string pointers.
+    let mut buf = vec![0u64; 128];
+    for _ in 0..64 {
+        buf.fill(0);
+        let mut returned = 0u32;
+        let status = unsafe {
+            NtQueryDirectoryObject(
+                dir,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                1,
+                restart,
+                &mut context,
+                &mut returned,
+            )
+        };
+        restart = 0;
+        // STATUS_NO_MORE_ENTRIES
+        if status == 0x8000_001A_u32 as i32 {
+            break;
+        }
+        if status != 0 {
+            eprintln!("workpen: NtQueryDirectoryObject ntstatus {status:#x}");
+            break;
+        }
+        let info = unsafe { &*buf.as_ptr().cast::<ObjectDirectoryInformation>() };
+        found.push((
+            unicode_string_to_owned(&info.name),
+            unicode_string_to_owned(&info.type_name),
+        ));
+    }
+    found
+}
+
+fn unicode_string_to_owned(value: &UnicodeString) -> String {
+    if value.buffer.is_null() || value.length < 2 {
+        return String::new();
+    }
+    let len = (value.length as usize) / 2;
+    let slice = unsafe { std::slice::from_raw_parts(value.buffer, len) };
+    String::from_utf16_lossy(slice)
+}
+
+fn open_mutant_status(name: &str, access: u32) -> Result<Handle, i32> {
+    let mut wide: Vec<u16> = OsStr::new(name).encode_wide().collect();
+    let bytes = u16::try_from(wide.len() * 2).unwrap_or(u16::MAX);
+    let mut us = UnicodeString {
+        length: bytes,
+        maximum_length: bytes,
+        buffer: wide.as_mut_ptr(),
+    };
+    let mut attrs = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: ptr::null_mut(),
+        object_name: &mut us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: ptr::null_mut(),
+        security_quality_of_service: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let status = unsafe { NtOpenMutant(&mut handle, access, &mut attrs) };
+    if status != 0 || handle.is_null() {
+        return Err(status);
+    }
+    Ok(handle)
+}
+
+#[repr(C)]
+struct ObjectDirectoryInformation {
+    name: UnicodeString,
+    type_name: UnicodeString,
 }
 
 fn sid_to_string(sid: &[u8]) -> Result<String, KernelError> {
