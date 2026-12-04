@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/workpen/workpen/compare/v0.12.0...v0.13.0) (2026-12-04)
+
+
+### Features
+
+* link mxc-sdk for the Windows process container ([#452](https://github.com/workpen/workpen/issues/452)) ([38ff9c8](https://github.com/workpen/workpen/commit/38ff9c821cfe4d324d630f18eded2858cfbdfb91))
+
 ## [0.12.0](https://github.com/workpen/workpen/compare/v0.11.9...v0.12.0) (2026-12-04)
 
 
