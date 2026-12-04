@@ -36,7 +36,7 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor> ...
 
 On Unix the child cannot use the network. It may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. Windows auto does not apply an OS jail unless --windows-backend token.
 why reports whether one path is dest-denied under the root. It does not spawn.
-run dest-denies argv, then starts one child. On Windows, auto is no OS jail unless --windows-backend token.
+run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto is no OS jail unless --windows-backend token.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
 Exit status 0 is success. 1 is a why denial. 2 is usage or a setup failure. 3 is a policy refusal before the child starts. 4 means descendants were not fully stopped. 124 is a timeout. 127 means the program was not found. The child status is passed through, including 2, 3, and 127.";
 
