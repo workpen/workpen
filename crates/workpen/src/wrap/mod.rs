@@ -2,8 +2,9 @@
 //!
 //! Unix uses pinned nono (Landlock / Seatbelt). Windows `run_child`
 //! follows [`crate::WindowsBackend`]. `None` is userspace only.
-//! `Token` uses a write-restricted token. `Mxc`, `Wslc`, and `Docker`
-//! are not built. [`KernelPolicy::spawn_reexec`] is a
+//! `Token` uses a write-restricted token. `Mxc` and `Wslc` need feature
+//! `mxc` and do not link an SDK. `Docker` is not built.
+//! [`KernelPolicy::spawn_reexec`] is a
 //! separate long-lived AppContainer with outbound network. Never grant
 //! filesystem root (`/` or a
 //! Windows drive root) or the current user's home directory. Inspect
@@ -48,6 +49,10 @@ mod pty;
 mod reaper;
 #[cfg(windows)]
 mod windows;
+// Windows hosts compile this with feature `mxc`. Unit tests also
+// compile it off Windows so one process can see both probe answers.
+#[cfg(all(feature = "mxc", any(windows, test)))]
+mod windows_mxc;
 
 /// Access granted for one path. Hosts branch on this; do not parse messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +153,8 @@ pub struct KernelPolicy {
     dest_denies: Vec<DestDeny>,
     deny_policy: DenyPolicy,
     network_blocked: bool,
-    /// Selected by [`Self::with_windows_backend`]. Unix `run_child` ignores it.
+    /// Selected by [`Self::with_windows_backend`], or [`crate::default_windows_backend`].
+    /// Unix `run_child` ignores it.
     windows_backend: crate::WindowsBackend,
     /// Read by [`Self::require_spawn`] on Unix. Windows has no remount.
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -1266,7 +1272,7 @@ pub fn process_jail_with_policy(
         dest_denies,
         deny_policy: policy.clone(),
         network_blocked: true,
-        windows_backend: crate::WindowsBackend::None,
+        windows_backend: default_windows_backend(),
         require_dest_hide: false,
         #[cfg(windows)]
         traverse_dirs: Vec::new(),
@@ -1457,13 +1463,55 @@ enum WindowsChildIo {
     Forward,
 }
 
-/// `None` means this backend may spawn. Unbuilt containers name the feature.
+/// Windows backend for a new policy when the caller did not set one.
+///
+/// This release stays [`crate::WindowsBackend::None`]. Feature `mxc`
+/// may select [`crate::WindowsBackend::Mxc`] only when `run_mxc` can
+/// return `Ok`.
+#[must_use]
+pub fn default_windows_backend() -> crate::WindowsBackend {
+    #[cfg(all(feature = "mxc", any(windows, test)))]
+    {
+        windows_mxc::default_backend()
+    }
+    #[cfg(not(all(feature = "mxc", any(windows, test))))]
+    {
+        crate::WindowsBackend::None
+    }
+}
+
+/// `None` means this backend may spawn. `Docker` names its feature.
+/// `Mxc` and `Wslc` name the feature, or the missing SDK when `mxc` is on.
+#[cfg(any(windows, test))]
+fn mxc_backend_detail() -> &'static str {
+    #[cfg(feature = "mxc")]
+    {
+        windows_mxc::MXC_SDK_MISSING
+    }
+    #[cfg(not(feature = "mxc"))]
+    {
+        "feature mxc is off"
+    }
+}
+
+#[cfg(any(windows, test))]
+fn wslc_backend_detail() -> &'static str {
+    #[cfg(feature = "mxc")]
+    {
+        windows_mxc::WSLC_SDK_MISSING
+    }
+    #[cfg(not(feature = "mxc"))]
+    {
+        "feature wslc is off"
+    }
+}
+
 #[cfg(any(windows, test))]
 fn windows_backend_run_error(backend: crate::WindowsBackend) -> Option<&'static str> {
     match backend {
         crate::WindowsBackend::None | crate::WindowsBackend::Token => None,
-        crate::WindowsBackend::Mxc => Some("feature mxc is off"),
-        crate::WindowsBackend::Wslc => Some("feature wslc is off"),
+        crate::WindowsBackend::Mxc => Some(mxc_backend_detail()),
+        crate::WindowsBackend::Wslc => Some(wslc_backend_detail()),
         crate::WindowsBackend::Docker => Some("feature docker is off"),
     }
 }
@@ -1512,6 +1560,10 @@ fn dispatch_windows_child(
                 }
             }
         }
+        #[cfg(feature = "mxc")]
+        crate::WindowsBackend::Mxc => windows_mxc::run_mxc(policy, cmd, timeout),
+        #[cfg(feature = "mxc")]
+        crate::WindowsBackend::Wslc => windows_mxc::run_wslc(policy, cmd, timeout),
         other => Err(KernelError::WindowsBackend(
             windows_backend_run_error(other)
                 .expect("unbuilt windows backend names its feature")
@@ -1575,7 +1627,7 @@ impl KernelPolicy {
         self
     }
 
-    /// Choose the Windows jail. A new policy is [`crate::WindowsBackend::None`].
+    /// Choose the Windows jail. A new policy uses [`crate::default_windows_backend`].
     ///
     /// Unix `run_child` stores this and still uses Landlock or Seatbelt.
     #[must_use]
@@ -1584,7 +1636,7 @@ impl KernelPolicy {
         self
     }
 
-    /// Backend from [`Self::with_windows_backend`], or [`crate::WindowsBackend::None`].
+    /// Backend from [`Self::with_windows_backend`], or [`crate::default_windows_backend`].
     #[must_use]
     pub fn windows_backend(&self) -> crate::WindowsBackend {
         self.windows_backend
@@ -5917,13 +5969,35 @@ mod windows_backend_tests {
 
     #[test]
     fn unbuilt_backends_name_the_feature() {
+        #[cfg(not(feature = "mxc"))]
+        {
+            assert_eq!(
+                windows_backend_run_error(crate::WindowsBackend::Mxc),
+                Some("feature mxc is off")
+            );
+            assert_eq!(
+                windows_backend_run_error(crate::WindowsBackend::Wslc),
+                Some("feature wslc is off")
+            );
+        }
+        #[cfg(feature = "mxc")]
+        {
+            assert_eq!(
+                windows_backend_run_error(crate::WindowsBackend::Mxc),
+                Some("mxc sdk is not linked")
+            );
+            assert_eq!(
+                windows_backend_run_error(crate::WindowsBackend::Wslc),
+                Some("wslc sdk is not linked")
+            );
+        }
         assert_eq!(
-            windows_backend_run_error(crate::WindowsBackend::Mxc),
-            Some("feature mxc is off")
+            windows_backend_reexec_error(crate::WindowsBackend::Mxc),
+            windows_backend_run_error(crate::WindowsBackend::Mxc)
         );
         assert_eq!(
-            windows_backend_run_error(crate::WindowsBackend::Wslc),
-            Some("feature wslc is off")
+            windows_backend_reexec_error(crate::WindowsBackend::Wslc),
+            windows_backend_run_error(crate::WindowsBackend::Wslc)
         );
         assert_eq!(
             windows_backend_run_error(crate::WindowsBackend::Docker),
