@@ -2212,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "workpen"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "dunce",
  "landlock",
@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "workpen-cli"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "tempfile",
  "workpen",
