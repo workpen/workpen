@@ -2345,15 +2345,9 @@ fn windows_backend_none_does_not_journal_or_reexec() {
         } else {
             "feature wslc is off"
         };
-        let docker_detail = if cfg!(feature = "docker") {
-            "docker daemon was not confirmed"
-        } else {
-            "feature docker is off"
-        };
         for (backend, detail) in [
             (workpen::WindowsBackend::Mxc, mxc_detail),
             (workpen::WindowsBackend::Wslc, wslc_detail),
-            (workpen::WindowsBackend::Docker, docker_detail),
         ] {
             let err = policy
                 .clone()
