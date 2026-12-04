@@ -800,6 +800,38 @@ impl Drop for AclRestore {
     }
 }
 
+/// `SetNamedSecurityInfoW` returns 122 (`ERROR_INSUFFICIENT_BUFFER`)
+/// when the directory DACL is large, and when another process is
+/// editing it. The same arguments then succeed. Profile directories
+/// such as `.docker` do this on a shared CI image.
+fn set_named_file_dacl(
+    path: &mut [u16],
+    object_type: u32,
+    security_info: Dword,
+    dacl: Handle,
+) -> Dword {
+    const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
+    let mut applied = 0;
+    for _ in 0..5 {
+        applied = unsafe {
+            SetNamedSecurityInfoW(
+                path.as_mut_ptr(),
+                object_type,
+                security_info,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        if applied != ERROR_INSUFFICIENT_BUFFER {
+            return applied;
+        }
+        std::thread::yield_now();
+    }
+    applied
+}
+
 fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), KernelError> {
     let err = if object_type == WINDOW_STATION_RESTORE {
         let name = String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
@@ -871,17 +903,7 @@ fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), 
         err
     } else {
         let mut path = path.to_vec();
-        unsafe {
-            SetNamedSecurityInfoW(
-                path.as_mut_ptr(),
-                object_type,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        }
+        set_named_file_dacl(&mut path, object_type, DACL_SECURITY_INFORMATION, dacl)
     };
     if err != 0 {
         return Err(win32_error("restore DACL", err));
@@ -1062,17 +1084,12 @@ fn lock_journal_dir(dir: &Path) -> Result<(), KernelError> {
     }
     let new_acl = LocalMem(new_acl);
     let mut wide = wide_path(dir);
-    let applied = unsafe {
-        SetNamedSecurityInfoW(
-            wide.as_mut_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            new_acl.0,
-            ptr::null_mut(),
-        )
-    };
+    let applied = set_named_file_dacl(
+        &mut wide,
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        new_acl.0,
+    );
     if applied != 0 {
         return Err(win32_error("SetNamedSecurityInfoW journal", applied));
     }
@@ -7105,18 +7122,9 @@ fn set_security_aces(
             return Err(err);
         }
     } else {
-        // SAFETY: `wide` is a writable NUL-terminated path; `new_acl` is a valid ACL.
-        let applied = unsafe {
-            SetNamedSecurityInfoW(
-                wide.as_mut_ptr(),
-                object_type,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                new_acl.0,
-                ptr::null_mut(),
-            )
-        };
+        // `wide` is a writable NUL-terminated path; `new_acl` is a valid ACL.
+        let applied =
+            set_named_file_dacl(&mut wide, object_type, DACL_SECURITY_INFORMATION, new_acl.0);
         if applied != 0 {
             forget_journal(&journal);
             return Err(win32_error("SetNamedSecurityInfoW", applied));
