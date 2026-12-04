@@ -34,9 +34,9 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor> ...
   init [--root DIR]
   doctor
 
-On Unix the child cannot use the network. It may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. Windows auto does not apply an OS jail unless --windows-backend token.
+On Unix the child cannot use the network. It may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
-run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto is no OS jail unless --windows-backend token.
+run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto uses a process container when the host reports one.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
 Exit status 0 is success. 1 is a why denial. 2 is usage or a setup failure. 3 is a policy refusal before the child starts. 4 means descendants were not fully stopped. 124 is a timeout. 127 means the program was not found. The child status is passed through, including 2, 3, and 127.";
 
@@ -265,14 +265,14 @@ const RUN_HELP: &str = "\
 usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] \
 [--windows-backend none|mxc|wslc|docker|token] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
-The network is blocked unless --net is set. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted is none. On non-Windows the flag is ignored and one stderr line is printed.";
+The network is blocked unless --net is set. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows the flag is ignored and one stderr line is printed.";
 
 const POLICY_USAGE: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--json] [--] [CMD...]";
 
 const POLICY_HELP: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--json] [--] [CMD...]
-Prints the jail and does not start the child. A command after -- is checked only. would-deny names an argv the jail would refuse. --json formats a refusal. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted is none. On non-Windows the flag is ignored and one stderr line is printed.";
+Prints the jail and does not start the child. A command after -- is checked only. would-deny names an argv the jail would refuse. --json formats a refusal. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows the flag is ignored and one stderr line is printed.";
 
 fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let (valued, switches): (&[&str], &[&str]) = if force_report {

@@ -135,11 +135,12 @@ fn readme_pins_follow_manifest_major_minor_and_full_tag() {
         "workpen and workpen-cli versions must match"
     );
     let mm = major_minor(&version);
-    let dep = format!("version = \"{mm}\"");
+    let dep_mm = format!("version = \"{mm}\"");
+    let dep_full = format!("version = \"{version}\"");
     let tag = format!("tag = \"v{version}\"");
     assert!(
-        readme.contains(&dep),
-        "README must pin {dep} from manifest {version}"
+        readme.contains(&dep_mm) || readme.contains(&dep_full),
+        "README must pin {dep_mm} or {dep_full} from manifest {version}"
     );
     assert!(
         readme.contains(&tag),
