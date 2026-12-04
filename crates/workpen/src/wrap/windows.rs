@@ -7568,9 +7568,11 @@ pub(super) fn run_userspace(
     }
     let signaled = process_signaled(process.0);
     let status = finished_status(process.0, signaled || !timed_out);
-    if timed_out && status.is_none() {
-        // The child is still alive. Cancel the copy threads and do not
-        // join one that is still blocked in ReadFile or WriteFile.
+    if timed_out && !join_userspace_stdio(capture, status.is_some()) {
+        // A killed child closes its stdout write end, so ReadFile
+        // finishes. WriteFile to the parent pipe does not. Joining that
+        // forward thread would hide the deadline.
+        let missing = status.is_none();
         cancel_userspace_stdio(
             &io_threads,
             &stdout_drain,
@@ -7578,23 +7580,24 @@ pub(super) fn run_userspace(
             &stdout_fwd,
             &stderr_fwd,
         );
+        let status = status.unwrap_or(ExitStatus::from_raw(STILL_ACTIVE));
         let output = finish_userspace_io(
             capture,
-            ExitStatus::from_raw(STILL_ACTIVE),
+            status,
             stdout_drain,
             stderr_drain,
             stdout_fwd,
             stderr_fwd,
             false,
         );
-        if capture == StdioCapture::Collect {
-            return Ok(UserspaceExit {
-                status: ExitStatus::from_raw(STILL_ACTIVE),
-                output,
-                timed_out: true,
-            });
+        if missing && capture != StdioCapture::Collect {
+            return Err(KernelError::Timeout);
         }
-        return Err(KernelError::Timeout);
+        return Ok(UserspaceExit {
+            status,
+            output,
+            timed_out: true,
+        });
     }
     let status = status.ok_or_else(|| KernelError::Apply("GetExitCodeProcess failed".into()))?;
     let output = finish_userspace_io(
@@ -7614,6 +7617,12 @@ pub(super) fn run_userspace(
         output,
         timed_out,
     })
+}
+
+/// Join stdio after a timeout only when the process is signaled and the
+/// copy cannot sit in `WriteFile` on the parent pipe.
+fn join_userspace_stdio(capture: StdioCapture, status_known: bool) -> bool {
+    status_known && capture != StdioCapture::Forward
 }
 
 fn assign_suspended(process: Handle) -> Result<UserspaceKillJob, KernelError> {
@@ -8510,5 +8519,23 @@ mod env_block_tests {
                 "SystemRoot was not restored"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod userspace_timeout_tests {
+    use super::{StdioCapture, join_userspace_stdio};
+
+    #[test]
+    fn timeout_forward_does_not_join_after_the_kill() {
+        assert!(
+            !join_userspace_stdio(StdioCapture::Forward, true),
+            "a signaled forward copy can still be blocked in WriteFile"
+        );
+        assert!(!join_userspace_stdio(StdioCapture::Forward, false));
+        assert!(!join_userspace_stdio(StdioCapture::Collect, false));
+        assert!(join_userspace_stdio(StdioCapture::Collect, true));
+        assert!(join_userspace_stdio(StdioCapture::Inherit, true));
+        assert!(!join_userspace_stdio(StdioCapture::Inherit, false));
     }
 }
