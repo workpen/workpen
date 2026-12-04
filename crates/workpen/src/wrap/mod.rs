@@ -53,10 +53,10 @@ mod reaper;
 mod windows;
 // Windows hosts compile this with feature `mxc`. Unit tests also
 // compile it off Windows so one process can see both probe answers.
-#[cfg(all(feature = "mxc", any(windows, test)))]
-mod windows_mxc;
 #[cfg(all(feature = "docker", any(windows, test)))]
 mod windows_docker;
+#[cfg(all(feature = "mxc", any(windows, test)))]
+mod windows_mxc;
 
 /// Access granted for one path. Hosts branch on this; do not parse messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
