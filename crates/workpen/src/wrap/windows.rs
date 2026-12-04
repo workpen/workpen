@@ -8208,20 +8208,36 @@ where
 fn append_batch_arg(out: &mut Vec<u16>, arg: &OsStr) {
     let wide: Vec<u16> = arg.encode_wide().collect();
     let needs_quotes = wide.is_empty() || wide.iter().copied().any(batch_meta);
-    if !needs_quotes {
-        out.extend_from_slice(&wide);
-        return;
+    if needs_quotes {
+        out.push(0x22);
     }
-    out.push(0x22);
     for &unit in &wide {
         if unit == 0x22 {
             out.push(0x22);
             out.push(0x22);
+        } else if unit == u16::from(b'%') {
+            // cmd expands `%VAR%` before it splits arguments, including
+            // inside quotes. `%%cd:~,%` is a percent plus an empty
+            // substring of `cd`, so the percent stays and the name is
+            // not expanded. Command extensions must be on, which is
+            // the default. `/e:OFF` breaks this.
+            out.extend_from_slice(&[
+                u16::from(b'%'),
+                u16::from(b'%'),
+                u16::from(b'c'),
+                u16::from(b'd'),
+                u16::from(b':'),
+                u16::from(b'~'),
+                u16::from(b','),
+                u16::from(b'%'),
+            ]);
         } else {
             out.push(unit);
         }
     }
-    out.push(0x22);
+    if needs_quotes {
+        out.push(0x22);
+    }
 }
 
 fn batch_meta(unit: u16) -> bool {
@@ -8478,6 +8494,21 @@ mod batch_line_tests {
                 Path::new("echoarg.cmd"),
                 vec![OsStr::new(r"hello\")],
                 "\"echoarg.cmd hello\\\"",
+            ),
+            (
+                Path::new("echoarg.cmd"),
+                vec![OsStr::new("%NAME%")],
+                r#""echoarg.cmd %%cd:~,%NAME%%cd:~,%""#,
+            ),
+            (
+                Path::new("echoarg.cmd"),
+                vec![OsStr::new("100%"), OsStr::new("NEXT")],
+                r#""echoarg.cmd 100%%cd:~,% NEXT""#,
+            ),
+            (
+                Path::new("echoarg.cmd"),
+                vec![OsStr::new("a&echo%NAME%"), OsStr::new("NEXT")],
+                r#""echoarg.cmd "a&echo%%cd:~,%NAME%%cd:~,%" NEXT""#,
             ),
         ];
         for (program, args, expect) in cases {

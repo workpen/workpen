@@ -1929,6 +1929,35 @@ fn windows_jail_spaced_batch_keeps_a_spaced_argument() {
 }
 
 #[test]
+fn windows_jail_batch_percent_is_not_expanded() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let script = ws.path().join("echoarg.cmd");
+        fs::write(&script, ECHOARG).expect("script");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let make = || {
+            let mut command = Command::new(&script);
+            command
+                .args(["%NAME%", "NEXT"])
+                .env("NAME", "x\" & echo INJECTED & \"")
+                .current_dir(ws.path());
+            command
+        };
+        for output in [
+            run_echoarg(&policy, make()),
+            run_echoarg_child(&policy, make()),
+        ] {
+            let text = output_text(&output);
+            assert!(text.contains("%NAME%"), "{text}");
+            assert!(text.contains("NEXT"), "{text}");
+            assert_no_exact_line(&output, "INJECTED");
+        }
+    });
+}
+
+#[test]
 fn windows_jail_sibling_acl_failure_still_starts() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
