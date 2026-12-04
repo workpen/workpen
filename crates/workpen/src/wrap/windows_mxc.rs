@@ -177,8 +177,8 @@ pub fn run_wslc(
             &program,
             None,
         );
-        finish_sdk_run(mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default()).map_err(
-            |err| {
+        finish_sdk_run(
+            mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default()).map_err(|err| {
                 if err.code == mxc_sdk::v1::ErrorCode::UnsupportedContainment
                     && err.message.starts_with("WSLC backend not compiled")
                 {
@@ -186,8 +186,8 @@ pub fn run_wslc(
                 } else {
                     super::KernelError::WindowsBackend(err.to_string())
                 }
-            },
-        ))
+            }),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -249,9 +249,7 @@ fn sdk_network(policy: &super::KernelPolicy) -> Option<mxc_sdk::v1::NetworkPolic
 }
 
 #[cfg(windows)]
-fn finish_sdk_run(
-    result: Result<mxc_sdk::v1::ExecutionResult, super::KernelError>,
-) -> ChildRun {
+fn finish_sdk_run(result: Result<mxc_sdk::v1::ExecutionResult, super::KernelError>) -> ChildRun {
     let result = result?;
     let (code, timed_out) = match result.outcome {
         mxc_sdk::v1::WaitResult::Exited(code) => (code, false),
@@ -676,7 +674,10 @@ mod tests {
             !line.to_ascii_lowercase().contains(r"powershell\7\pwsh.exe"),
             "wslc must not rewrite PowerShell, got {line}"
         );
-        assert!(!line.contains(".wpmsys-"), "wslc must not use the launcher, got {line}");
+        assert!(
+            !line.contains(".wpmsys-"),
+            "wslc must not use the launcher, got {line}"
+        );
         let files = request.filesystem.expect("filesystem");
         assert_eq!(files.readwrite_paths, vec![rw.display().to_string()]);
         assert_eq!(files.readonly_paths, vec![ro.display().to_string()]);
@@ -738,12 +739,8 @@ mod tests {
         let mut cmd = std::process::Command::new("cmd");
         cmd.args(["/C", &script]).current_dir(dir.path());
         assert_wslc_not_compiled(
-            super::run_wslc(
-                &policy,
-                &mut cmd,
-                Some(std::time::Duration::from_secs(1)),
-            )
-            .expect_err("run_wslc"),
+            super::run_wslc(&policy, &mut cmd, Some(std::time::Duration::from_secs(1)))
+                .expect_err("run_wslc"),
         );
         assert!(!marker.exists(), "run_wslc started the child");
         assert_wslc_not_compiled(
@@ -793,10 +790,7 @@ mod tests {
             matches!(err, super::super::KernelError::Apply(_)),
             "{shown}"
         );
-        assert!(
-            shown.contains("tty is not available on Windows"),
-            "{shown}"
-        );
+        assert!(shown.contains("tty is not available on Windows"), "{shown}");
         assert!(!shown.contains("wslc backend is not compiled"), "{shown}");
         assert!(!marker.exists(), "pty started the child");
     }

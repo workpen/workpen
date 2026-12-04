@@ -1517,7 +1517,14 @@ fn mxc_backend_detail() -> Option<&'static str> {
 ///
 /// There is no workpen feature named `wslc`. `mxc-sdk` feature `wslc`
 /// stays off, so the build does not download `wslcsdk.dll`.
-#[cfg(any(windows, test))]
+///
+/// Workspace tests turn feature `mxc` on through the CLI. A Linux test
+/// build then uses `wslc sdk is not linked` and must not compile this
+/// const. The feature-off arm and the Windows SDK map are the callers.
+#[cfg(any(
+    all(not(feature = "mxc"), any(windows, test)),
+    all(feature = "mxc", windows)
+))]
 pub(crate) const WSLC_NOT_COMPILED: &str = "wslc backend is not compiled";
 
 #[cfg(any(windows, test))]

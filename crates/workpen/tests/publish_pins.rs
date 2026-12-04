@@ -390,7 +390,9 @@ fn wslc_sdk_feature_stays_off_manifests() {
         "mxc feature must stay {features}"
     );
     assert!(
-        features.lines().all(|line| !line.trim().starts_with("wslc")),
+        features
+            .lines()
+            .all(|line| !line.trim().starts_with("wslc")),
         "workpen must not grow a wslc feature: {features}"
     );
     let sdk = manifest
@@ -426,7 +428,15 @@ fn wslc_sdk_feature_stays_off_manifests() {
         root.join("crates/workpen/src/threat_model.rs"),
     ] {
         let text = prose(&read(&path));
-        assert!(text.contains(sentence_a), "{} missing sentence A", path.display());
-        assert!(text.contains(sentence_b), "{} missing sentence B", path.display());
+        assert!(
+            text.contains(sentence_a),
+            "{} missing sentence A",
+            path.display()
+        );
+        assert!(
+            text.contains(sentence_b),
+            "{} missing sentence B",
+            path.display()
+        );
     }
 }

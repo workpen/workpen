@@ -219,9 +219,9 @@ jobs:
           set -euo pipefail
           out=$(cargo test -p workpen --locked --lib --features gc,nono wrap::windows_backend_tests::unbuilt_backends_name_the_feature -- --exact 2>&1)
           printf '%s\n' "$out"
-          printf '%s\n' "$out" | grep -q "test wrap::windows_backend_tests::unbuilt_backends_name_the_feature ... ok"
-          printf '%s\n' "$out" | grep -q "running 1 test"
-          if printf '%s\n' "$out" | grep -q "running 0 tests"; then
+          grep -q "test wrap::windows_backend_tests::unbuilt_backends_name_the_feature ... ok" <<<"$out"
+          grep -q "running 1 test" <<<"$out"
+          if grep -q "running 0 tests" <<<"$out"; then
             echo "filter matched nothing"
             exit 1
           fi
