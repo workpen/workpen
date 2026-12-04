@@ -2335,40 +2335,67 @@ fn windows_backend_none_does_not_journal_or_reexec() {
         assert!(!marker.exists(), "none reexec started the child");
         assert_eq!(wpacl_snapshot(), before, "none reexec wrote a wpacl record");
 
-        let mxc_detail = if cfg!(feature = "mxc") {
-            "mxc sdk is not linked"
-        } else {
-            "feature mxc is off"
-        };
-        let wslc_detail = if cfg!(feature = "mxc") {
-            "wslc sdk is not linked"
-        } else {
-            "feature wslc is off"
-        };
-        for (backend, detail) in [
-            (workpen::WindowsBackend::Mxc, mxc_detail),
-            (workpen::WindowsBackend::Wslc, wslc_detail),
-        ] {
+        // This file is Windows-only. Feature `mxc` links the SDK, so
+        // run_child reaches v1::run. A hosted runner without PSEC
+        // returns that host error. Re-exec stays the token helper.
+        for backend in [workpen::WindowsBackend::Mxc, workpen::WindowsBackend::Wslc] {
             let err = policy
                 .clone()
                 .with_windows_backend(backend)
                 .run_child(com(|command| {
                     command.args(["/C", "echo no"]);
                 }))
-                .expect_err("unbuilt run_child");
+                .expect_err("container run_child");
             match err {
-                KernelError::WindowsBackend(got) => assert_eq!(got, detail),
+                KernelError::WindowsBackend(got) => {
+                    #[cfg(not(feature = "mxc"))]
+                    {
+                        let expected = match backend {
+                            workpen::WindowsBackend::Mxc => "feature mxc is off",
+                            workpen::WindowsBackend::Wslc => "feature wslc is off",
+                            _ => panic!("loop is mxc or wslc"),
+                        };
+                        assert_eq!(got, expected);
+                    }
+                    #[cfg(feature = "mxc")]
+                    {
+                        assert!(
+                            !got.is_empty()
+                                && got != "mxc sdk is not linked"
+                                && got != "wslc sdk is not linked"
+                                && !got.starts_with("feature "),
+                            "{backend:?} linked run_child: {got}"
+                        );
+                    }
+                }
                 other => panic!("{backend:?} run_child fell through: {other}"),
             }
+            let reexec_detail = match backend {
+                workpen::WindowsBackend::Mxc => {
+                    if cfg!(feature = "mxc") {
+                        "windows backend mxc does not re-exec"
+                    } else {
+                        "feature mxc is off"
+                    }
+                }
+                workpen::WindowsBackend::Wslc => {
+                    if cfg!(feature = "mxc") {
+                        "windows backend wslc does not re-exec"
+                    } else {
+                        "feature wslc is off"
+                    }
+                }
+                _ => panic!("loop is mxc or wslc"),
+            };
             let err = policy
                 .clone()
                 .with_windows_backend(backend)
                 .spawn_reexec(com(|command| {
                     command.args(["/C", "echo no"]);
                 }))
-                .expect_err("unbuilt reexec");
+                .expect_err("container reexec");
             match err {
-                KernelError::WindowsBackend(got) => assert_eq!(got, detail),
+                KernelError::WindowsBackend(got) => assert_eq!(got, reexec_detail),
                 other => panic!("{backend:?} reexec fell through: {other}"),
             }
         }
