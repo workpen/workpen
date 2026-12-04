@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/workpen/workpen/compare/v0.13.0...v0.13.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* serialize the MSYS shared-directory grant ([#454](https://github.com/workpen/workpen/issues/454)) ([c7edf10](https://github.com/workpen/workpen/commit/c7edf100e4be134cb2bde7effb61caff8bef74d4))
+
 ## [0.13.0](https://github.com/workpen/workpen/compare/v0.12.0...v0.13.0) (2026-12-04)
 
 
