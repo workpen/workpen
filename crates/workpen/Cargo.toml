@@ -19,6 +19,8 @@ gc = []
 # That file lives under `wrap`, so hosts also enable `nono`.
 mxc = []
 nono = ["dep:nono"]
+# Windows `docker run` argv. No extra crate. Not the default backend.
+docker = []
 
 [dependencies]
 dunce = "1"
