@@ -182,6 +182,13 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   global grant fails, the child is not started. `ls.exe` from
   that directory lists the workspace. Its stderr does not report
   `NtSetInformationToken (TokenDefaultDacl)`.
+  Fork of Git bash, when the program is not last, is unsupported in
+  this jail. `with_network(false)` keeps the network open. A caller
+  that needs a Windows program runs `cmd.exe` or that program as the
+  jail root. This does not say that Git bash starts, and it does not
+  say that bash started by cmd starts. A single bash builtin is not
+  named here. A later ntdll, or a later Git for Windows, does not by
+  itself make a forked bash command supported.
   The job blocks clipboard use. The jailed child cannot open the
   clipboard, including when the session has no interactive desktop.
   Another process of this user can open it while the jail runs, and

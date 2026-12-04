@@ -107,6 +107,13 @@ The parent is trusted. The child is not.
   `Restricted` needs `SeTakeOwnershipPrivilege` (win32 1300).
   Git `usr\bin\ls.exe` lists the workspace. Its stderr does not
   report `NtSetInformationToken (TokenDefaultDacl)`.
+  Fork of Git bash, when the program is not last, is unsupported in
+  this jail. `with_network(false)` keeps the network open. A caller
+  that needs a Windows program runs `cmd.exe` or that program as the
+  jail root. This does not say that Git bash starts, and it does not
+  say that bash started by cmd starts. A single bash builtin is not
+  named here. A later ntdll, or a later Git for Windows, does not by
+  itself make a forked bash command supported.
   MSYS opens that directory with `OBJ_OPENIF`. The jail grants the
   restricted SID on that directory.
   The key is the MSYS hash of `msys-2.0.dll`, not a fixed id. The same
