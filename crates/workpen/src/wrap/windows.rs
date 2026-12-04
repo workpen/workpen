@@ -8159,14 +8159,13 @@ fn command_line(cmd: &Command) -> Result<(Vec<u16>, Vec<u16>, Option<Vec<u16>>),
     let cwd = cmd.get_current_dir().map(child_cwd_wide);
     // CreateProcess runs a PE image. A batch file is not one, so Windows
     // starts it by handing the path to cmd.exe.
+    // An argument stays an argument. A path that contains a space still
+    // runs when another argument contains a space. `cmd.exe /d /c`
+    // without `/s`, and without quoting `&`, `|`, `<`, `>`, and `^`,
+    // does not do that.
     if is_windows_batch(&program) {
         let cmd_exe = windows_cmd_exe()?;
-        let mut line = Vec::new();
-        append_quoted(&mut line, cmd_exe.as_os_str());
-        line.extend_from_slice(&[0x20, 0x2f, 0x64, 0x20, 0x2f, 0x63, 0x20]);
-        append_quoted(&mut line, program.as_os_str());
-        append_command_args(&mut line, cmd);
-        line.push(0);
+        let line = batch_command_line(&cmd_exe, &program, cmd.get_args())?;
         return Ok((wide_path(&cmd_exe), line, cwd));
     }
     let mut line = Vec::new();
@@ -8174,6 +8173,56 @@ fn command_line(cmd: &Command) -> Result<(Vec<u16>, Vec<u16>, Option<Vec<u16>>),
     append_command_args(&mut line, cmd);
     line.push(0);
     Ok((wide_path(Path::new(&program)), line, cwd))
+}
+
+fn batch_command_line<I, S>(
+    cmd_exe: &Path,
+    program: &Path,
+    args: I,
+) -> Result<Vec<u16>, KernelError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut line = Vec::new();
+    append_quoted(&mut line, cmd_exe.as_os_str());
+    // `/s` strips the wrapper quote pair below. `/d` keeps AutoRun off.
+    line.extend_from_slice(&[0x20, 0x2f, 0x64, 0x20, 0x2f, 0x73, 0x20, 0x2f, 0x63, 0x20]);
+    line.push(0x22);
+    append_batch_arg(&mut line, program.as_os_str());
+    for arg in args {
+        line.push(0x20);
+        append_batch_arg(&mut line, arg.as_ref());
+    }
+    line.push(0x22);
+    line.push(0);
+    Ok(line)
+}
+
+fn append_batch_arg(out: &mut Vec<u16>, arg: &OsStr) {
+    let wide: Vec<u16> = arg.encode_wide().collect();
+    let needs_quotes = wide.is_empty() || wide.iter().copied().any(batch_meta);
+    if !needs_quotes {
+        out.extend_from_slice(&wide);
+        return;
+    }
+    out.push(0x22);
+    for &unit in &wide {
+        if unit == 0x22 {
+            out.push(0x22);
+            out.push(0x22);
+        } else {
+            out.push(unit);
+        }
+    }
+    out.push(0x22);
+}
+
+fn batch_meta(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x20 | 0x09 | 0x22 | 0 | 0x26 | 0x7c | 0x3c | 0x3e | 0x5e | 0x28 | 0x29 | 0x40
+    )
 }
 
 fn append_command_args(line: &mut Vec<u16>, cmd: &Command) {
@@ -8375,6 +8424,81 @@ fn append_quoted(out: &mut Vec<u16>, arg: &OsStr) {
     }
     out.extend(std::iter::repeat_n(0x5c, slashes * 2));
     out.push(0x22);
+}
+
+#[cfg(test)]
+mod batch_line_tests {
+    use super::*;
+
+    fn line_text(line: &[u16]) -> String {
+        let end = line
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(line.len());
+        String::from_utf16_lossy(&line[..end])
+    }
+
+    fn tail(line: &str) -> &str {
+        line.split_once(" /d /s /c ")
+            .map(|(_, rest)| rest)
+            .unwrap_or(line)
+    }
+
+    #[test]
+    fn batch_line_quotes_the_two_failures_and_the_residuals() {
+        let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+        let cases = [
+            (
+                Path::new("echoarg.cmd"),
+                vec![OsStr::new("a&echo"), OsStr::new("INJECTED")],
+                r#""echoarg.cmd "a&echo" INJECTED""#,
+            ),
+            (
+                Path::new(r"C:\has space\echoarg.cmd"),
+                vec![OsStr::new("hello world")],
+                r#"""C:\has space\echoarg.cmd" "hello world"""#,
+            ),
+            (
+                Path::new("echoarg.cmd"),
+                vec![OsStr::new("")],
+                r#""echoarg.cmd """"#,
+            ),
+            (
+                Path::new("echoarg.cmd"),
+                vec![OsStr::new("hello\"world")],
+                r#""echoarg.cmd "hello""world"""#,
+            ),
+            (
+                Path::new("echoarg.cmd"),
+                vec![OsStr::new(r"hello\")],
+                "\"echoarg.cmd hello\\\"",
+            ),
+        ];
+        for (program, args, expect) in cases {
+            let line = batch_command_line(cmd_exe, program, args).expect("line");
+            let text = line_text(&line);
+            assert!(text.contains(" /d /s /c "), "{text}");
+            assert_eq!(tail(&text), expect, "{text}");
+        }
+    }
+
+    #[test]
+    fn exe_line_does_not_use_cmd_s_switch() {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let host = PathBuf::from(root).join(r"System32\hostname.exe");
+        let mut command = Command::new(&host);
+        command.args(["a&echo", "INJECTED"]);
+        let (app, line, _) = command_line(&command).expect("exe line");
+        let app_text = line_text(&app);
+        assert!(
+            app_text.to_ascii_lowercase().ends_with(r"hostname.exe"),
+            "{app_text}"
+        );
+        let text = line_text(&line);
+        assert!(!text.contains(" /s /c "), "{text}");
+        assert!(text.contains("a&echo"), "{text}");
+        assert!(!text.contains("\"a&echo\""), "{text}");
+    }
 }
 
 #[cfg(test)]

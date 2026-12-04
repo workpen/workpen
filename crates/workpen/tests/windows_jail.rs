@@ -1836,6 +1836,98 @@ fn windows_jail_bare_cmd_name_runs() {
     });
 }
 
+const ECHOARG: &[u8] = b"@echo off\r\necho RAW=%*\r\necho A=%~1\r\necho B=%~2\r\n";
+
+fn assert_no_exact_line(output: &std::process::Output, needle: &str) {
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        for line in text.lines() {
+            assert_ne!(
+                line.trim_end_matches('\r'),
+                needle,
+                "unexpected line {needle:?} in {text}"
+            );
+        }
+    }
+}
+
+fn run_echoarg(policy: &workpen::KernelPolicy, command: Command) -> std::process::Output {
+    let (applied, output, timed_out) = policy
+        .spawn_reexec_timeout_output(command, Duration::from_secs(20))
+        .unwrap_or_else(|err| panic!("reexec: {err}"));
+    assert!(!timed_out, "reexec timed out: {}", output_text(&output));
+    assert_ok(&format!("reexec {applied:?}"), &output);
+    output
+}
+
+fn run_echoarg_child(policy: &workpen::KernelPolicy, command: Command) -> std::process::Output {
+    let (applied, output) = policy
+        .run_child_output(command)
+        .unwrap_or_else(|err| panic!("run: {err}"));
+    assert_ok(&format!("run {applied:?}"), &output);
+    output
+}
+
+#[test]
+fn windows_jail_batch_argument_is_not_a_second_command() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let dir = ws.path();
+        assert!(
+            !dir.to_string_lossy().contains(' '),
+            "this case needs a path with no space: {}",
+            dir.display()
+        );
+        let script = dir.join("echoarg.cmd");
+        fs::write(&script, ECHOARG).expect("script");
+        let policy = token_jail(dir, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let make = || {
+            let mut command = Command::new(&script);
+            command.args(["a&echo", "INJECTED"]).current_dir(dir);
+            command
+        };
+        for output in [
+            run_echoarg(&policy, make()),
+            run_echoarg_child(&policy, make()),
+        ] {
+            let text = output_text(&output);
+            assert!(text.contains("a&echo"), "{text}");
+            assert_no_exact_line(&output, "INJECTED");
+        }
+    });
+}
+
+#[test]
+fn windows_jail_spaced_batch_keeps_a_spaced_argument() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let dir = ws.path().join("has space");
+        fs::create_dir(&dir).expect("spaced dir");
+        let script = dir.join("echoarg.cmd");
+        fs::write(&script, ECHOARG).expect("script");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let make = || {
+            let mut command = Command::new(&script);
+            command.arg("hello world").current_dir(&dir);
+            command
+        };
+        for output in [
+            run_echoarg(&policy, make()),
+            run_echoarg_child(&policy, make()),
+        ] {
+            let text = output_text(&output);
+            assert!(
+                output.status.success() && text.contains("hello world"),
+                "{text}"
+            );
+        }
+    });
+}
+
 #[test]
 fn windows_jail_sibling_acl_failure_still_starts() {
     with_jail_lock(|| {
