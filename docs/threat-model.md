@@ -123,12 +123,13 @@ The parent is trusted. The child is not.
 - The workspace jail scanned the user profile. It denies `.ssh`,
   `.aws`, `.gnupg`, `.azure`, `.config\gh`, `.docker`, and `.kube`
   with the restricted SID. Only a Token spawn writes those jail
-  ACEs or a `*.wpacl` record. None does not. `mxc` and `wslc` are
-  not built and do not journal. Docker does not hide a secret file
+  ACEs or a `*.wpacl` record. None does not. Feature `mxc` links
+  `mxc-sdk` on Windows. Auto is Mxc when that probe reports a
+  process container, and None otherwise. `wslc` is explicit.
+  Neither writes a journal. Docker does not hide a secret file
   inside a read-write mount, and it is not the default backend.
   `with_write_file` may
-  still set an owner-only DACL. Auto is None unless the host sets
-  Token. `Drop` restores Token ACLs on a normal
+  still set an owner-only DACL. `Drop` restores Token ACLs on a normal
   return. A killed process leaves a journal under
   `%LOCALAPPDATA%\workpen\acl-journal`. The next `workpen` process,
   and any host that calls `repair_abandoned_acl_journals`, puts

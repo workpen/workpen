@@ -24,7 +24,7 @@ pkg-fmt = "tgz"
 bin-dir = "workpen{ binary-ext }"
 
 [dependencies]
-workpen = { version = "0.12.0", path = "../workpen", features = ["gc", "nono", "docker"] }
+workpen = { version = "0.12.0", path = "../workpen", features = ["gc", "nono", "docker", "mxc"] }
 
 [dev-dependencies]
 tempfile = "3"

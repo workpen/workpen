@@ -5,6 +5,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "transitive via pinned mxc-sdk 1.1.0; workpen does not call chrono" },
+]
 
 [licenses]
 version = 2

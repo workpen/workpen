@@ -10,9 +10,9 @@ pub enum WindowsBackend {
     /// No OS jail after argv dest-deny and child-env scrub.
     #[default]
     None,
-    /// Microsoft extension container. Not built.
+    /// Microsoft process container. Feature `mxc` links `mxc-sdk` on Windows.
     Mxc,
-    /// WSL container. Not built.
+    /// WSL container through the same SDK. Not the automatic choice.
     Wslc,
     /// Docker CLI (`docker run`, feature `docker`). Not the default.
     /// A read-write mount does not hide a secret file inside it.
