@@ -11,8 +11,10 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// `run_mxc` detail when the SDK is not linked.
+#[cfg(not(windows))]
 pub const MXC_SDK_MISSING: &str = "mxc sdk is not linked";
 /// `run_wslc` detail when the SDK is not linked.
+#[cfg(not(windows))]
 pub const WSLC_SDK_MISSING: &str = "wslc sdk is not linked";
 
 #[cfg(test)]

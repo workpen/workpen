@@ -28,7 +28,7 @@ is not a VM.
 Library:
 
 ```toml
-workpen = { version = "0.11", features = ["gc", "nono"] }
+workpen = { version = "0.12", features = ["gc", "nono"] }
 ```
 
 CLI:

@@ -1622,6 +1622,9 @@ fn dispatch_windows_child(
         crate::WindowsBackend::Wslc => windows_mxc::run_wslc(policy, cmd, timeout),
         #[cfg(feature = "docker")]
         crate::WindowsBackend::Docker => spawn_confirmed_docker(policy, cmd, timeout, io),
+        // With mxc and docker both on, every variant is already named.
+        // The catch-all is the backend this build left uncompiled.
+        #[cfg(not(all(feature = "mxc", feature = "docker")))]
         other => Err(KernelError::WindowsBackend(
             windows_backend_run_error(other)
                 .expect("unbuilt windows backend names its feature")
