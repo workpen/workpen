@@ -110,6 +110,68 @@ The map shell, once the slot is non-zero, always requests `parent_dll`. It no lo
 
 Issue 421 stays open. Do not `Closes` it. Do not open a product pull from this worktree.
 
-The retest above is the current result. Do not add another hook until someone asks for the hunt. The name-check shell now runs on a real `SEC_IMAGE` create and the child dies `0xC0000005` before `LOAD_DLL`. Do not go back to a PEB or `RCX` write.
+The retest below is the current result. The name-check shell completes. The child still dies before `CHILD`. Do not go back to a PEB or `RCX` write.
 
 Issues 405, 431, 432, 212, and 183 were not fixed by this record. Do not grant all of `%LOCALAPPDATA%`, edit `%SystemRoot%\Microsoft.NET`, drop `WRITE_RESTRICTED`, walk an existing read root, set `safe.directory=*`, fork nono, or post an announcement.
+
+## Map shell, 2026-12-03 evening
+
+The name-check shell was not the instruction that died. After the `SEC_IMAGE` immediate fix, the slot at process exit was:
+
+```text
+handle 0xbc
+query status 0
+arg5 0x10
+arg6 0x01000000
+file 0xb8
+```
+
+`NtQueryInformationFile` returned success, `repe cmpsq` matched `msys-2.0.dll`, and the section handle was stored. There was still no exception debug event. The process exit `0xC0000005` was the status our map shell returned to the loader.
+
+`map_at_parent_shellcode` had `4C 89 F0` where the comment said `mov rax, rsi`. Those bytes are `mov rax, r14`. `49 89 C0` then put the caller's `r14` in `r8`, so `NtMapViewOfSection` probed a bad base pointer and returned `0xC0000005`. The following compare still saw the pre-written parent base and returned that failure. `48 89 F0` is `mov rax, rsi`. nasm confirmed both encodings.
+
+With that byte changed, the same jail test got `LOAD_DLL` for `msys-2.0.dll` at the parent base (`0x1ab08630000` both sides is one example). `cygheap release ok=1`. Slot read: `handle=0xbc create=0x0 status=0x0 arg6=0x1000000`. Bash still printed `START`, then five dofork lines, exit code `0xC000000D`, errno 11, then `fork: Resource temporarily unavailable`. Exit 254. `CHILD` and `AFTER` did not print. No exception event was delivered, including when the debugger was left attached through `DllMain`.
+
+The child executable was not at the parent base (`child=0x245c4dc0000`, `parent=0x1ab08020000` on one run). Unmapping it after detach, mapping it at the parent base (`status=0x40000003`), and writing the PEB image base and the loader `DllBase` all succeeded. The exit code stayed `0xC000000D`. Do not repeat that PEB write.
+
+`CreateRemoteThread` for the fault recorder, after detach, still waited `0x102` and registered no handler. The suspended thread is inside the loader. Do not call it there.
+
+`section_sd_shellcode` is still `F7 C0 00 00 01 00`. It was not changed. The trial tree is still `C:\Users\sebta\AppData\Local\Temp\workpen-421`, uncommitted. The map shell also clears the remembered section handle after the forced view, so a recycled handle is not mapped onto `msys-2.0.dll`. That clear did not change the `0xC000000D` exit.
+
+### Map syscall status
+
+The forced `NtMapViewOfSection` stores its `eax` at `slot+20h` and sets `slot+24h` to 1 before it compares the landed base. The parent reads that word after resume. All five children printed `map syscall eax=0x40000003`. That is `STATUS_IMAGE_NOT_AT_BASE`: the view exists at the requested parent base, and that base is not the DLL's preferred base. The real `ntdll` stub on this machine is `mov r10, rcx; mov eax, imm; test byte [7ffe0308], 1; syscall; ret`. It returns that status unchanged. `0xC000000D` is not this return value. It happens after the hook returns to the loader. Do not file that as a Windows or MSYS bug until a later reading shows their code failing on this success status.
+
+### Last create status
+
+The parent kept reading the section slot until `GetExitCodeProcess` was not `STILL_ACTIVE`. `slot+4` is the create status. `slot+8` is the stage. A new `NtCreateSection` writes 7 there before the syscall. All five children exited `0xC000000D` with one unchanged sample: `last_create=0x0`, `last_stage=0x0`, `arg6=0x01000000`, `map_eax=0x40000003`. Nothing called `NtCreateSection` again after the image map. The failure is between that return and the next section create.
+
+### msys entry breakpoint
+
+The debugger stayed attached. At the `msys-2.0.dll` load the parent wrote `0xCC` at the PE entry. One run: base `0x12ee22c0000`, entry `0x12ee22f3cb0`, saved byte `0x55` (`push rbp`). All five children printed `msys entry not hit` and exited `0xC000000D`. The loader does not call that entry. Do not file that as a Windows bug until a later reading shows the loader rejecting a map the unhooked stub would accept.
+
+### Base pointer encoding
+
+`map_at_parent_shellcode` saved the caller's `r8` with `49 89 C6`. Those bytes are `mov r14, rax`, not `mov rsi, r8`. `mov rsi, r8` is `4C 89 C6`. The shell then wrote the parent DLL base through the caller's `rsi` (the loader context) and passed that pointer as `BaseAddress`. The view still landed on the parent base, and the child exited `0xC000000D` before `DllMain`.
+
+After `4C 89 C6`, the same bar gets to DLL initialization. Five children exit `0xC0000142` (`STATUS_DLL_INIT_FAILED`). `START` prints. `CHILD` and `AFTER` do not. Bash exits 254.
+
+`msys-2.0.dll` on this machine has preferred base `0x210040000`, `DllCharacteristics` 0, and 17887 `DIR64` relocations. `NtMapViewOfSection` of that `SEC_IMAGE` does not apply them. It returns `0x40000003` when the view is not the preferred base. The parent now applies that delta while the child is stopped in the map syscall, sets `slot+30h` to 1, and the shell returns 0 so the loader does not add the delta again. That did not change the `0xC0000142` exit.
+
+Mapping the child exe with `NtMapViewOfSection` while it is still a debuggee deadlocks: the kernel waits for the debugger, and the debugger is inside that call. Do not do that. A post-detach remap was removed after it stopped the jail test. PID 34192 (`windows_jail-428746c8e17a1750.exe`) was still holding `Local\workpen-clipboard-station` and `TerminateProcess` returned win32 5.
+
+### 2026-12-04, after the base-pointer fix
+
+The earlier "do not repeat the PEB write" line is about the `0xC000000D` stop, when `49 89 C6` was still corrupting the loader context. After `4C 89 C6` the same write is a different experiment.
+
+`89 78 34` stores the status the shell returns at `slot+34h` before `mov eax, edi`. Seeding that dword with `0xEEEEEEEE` made the later read 0, while `map_eax` stayed `0x40000003`. The shell really returns 0. One relocated DLL qword stayed `0x1cf57114700` after resume, so the kernel did not wipe that write. The child still exited `0xC0000142`. `START` printed. Bash exited 254.
+
+The fork exe is not at the parent exe base. After detach, mapping `bash.exe` at the parent base returns `0x40000003` at that address. Relocating it applies 4442 `DIR64` slots (preferred `0x100400000`). Writing `PEB+0x10`, the loader `DllBase` and entry, and copying the bound IAT (RVA `0x264830`, size `0x7e0`) changes the exit to `0xC0000005`. Skipping the unmap of the old exe view does not change that fault. Do not port this pin.
+
+That `0xC0000005` is a CPU exception. `KiUserExceptionDispatcher` on this ntdll begins `FC 48 8B 05`. CONTEXT is at `rsp`. `EXCEPTION_RECORD` is at `rsp+0x4F0`. ExceptionAddress and `Context.Rip` were both `0x7ffbf00cc607` (ntdll RVA `0x3C607`, function `0x3C220` through `0x3D20E`). The instruction is `mov qword ptr [rcx], rsi`, and `rcx` was loaded from `[rsp+0xa0]`. `[rsp+0x10]` is not the exception address. The nearest export below that function is `RtlReleaseSRWLockExclusive`. The next reading is that function, not another hook.
+
+PIDs 34192, 23828, and 30856 were already terminating (`NtTerminateProcess` status `0xC000010A`). This medium token has no `SeDebugPrivilege` (win32 1300). `NtRemoveProcessDebug` on the bash debuggees, opened with `PROCESS_SUSPEND_RESUME`, returned 0 and the three processes left the task list. While they were stuck, Git bash outside the jail exited `0xC0000142` with no output. After the detach, `echo START; cmd //c echo CHILD; echo AFTER` outside the jail printed all three lines and exited 0.
+
+An empty jail failure in about 8 seconds, with the text "kernel wrap child was killed after the deadline", is `Local\workpen-clipboard-station`. `CLIPBOARD_LOCK_WAIT` is 8000. Do not rename that mutex in product code. The trial rename used during the stuck wait was put back.
+
+The bar is still not met. The trial tree is still uncommitted. Do not commit these notes as the product fix.

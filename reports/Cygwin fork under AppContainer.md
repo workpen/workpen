@@ -131,4 +131,4 @@ The test immediate was `00 00 01 00`, which is `0x00010000`. `SEC_IMAGE` is `0x0
 
 The jail test was then run. It failed in 15.45 seconds. The hooks installed and the cygheap was reserved, five times, parent DLL `0x22c18280000`. The `msys-2.0.dll` load event did not arrive. dofork reported `0xC0000005` five times (child pids 10280, 14848, 29036, 11484, 28796). START printed. Exit 254. Before the immediate fix, that same test reached the load and died `0xC0000142`. The name check now runs, and the child dies inside it.
 
-`NtCreateSection` and `NtCreateSectionEx` both received the same shell. Both stubs resolved. The next session should rerun the one bash test before writing another hook. The lab record is [session-trial.md](../research_notes/Cygwin%20fork%20under%20AppContainer/session-trial.md).
+`NtCreateSection` and `NtCreateSectionEx` both received the same shell. Both stubs resolved. The paragraphs above stop at that name-check run. Later stops, including the 2026-12-04 fault at ntdll RVA `0x3C607`, are in the lab record [session-trial.md](../research_notes/Cygwin%20fork%20under%20AppContainer/session-trial.md).
