@@ -1485,32 +1485,41 @@ pub fn default_windows_backend() -> crate::WindowsBackend {
 }
 
 /// `None` means this backend may spawn. `Docker` names its feature.
-/// `Mxc` and `Wslc` name the feature, or the missing SDK when `mxc` is on.
+/// On Windows with `mxc`, `Mxc` and `Wslc` reach `v1::run`. Off Windows
+/// the same feature still reports that the SDK is not linked.
 ///
 /// Feature `docker` returns `None` here. The spawn path still builds
 /// argv and refuses until the daemon hook says the daemon is up.
 /// The default hook does not spawn.
 #[cfg(any(windows, test))]
-fn mxc_backend_detail() -> &'static str {
-    #[cfg(feature = "mxc")]
-    {
-        windows_mxc::MXC_SDK_MISSING
-    }
+fn mxc_backend_detail() -> Option<&'static str> {
     #[cfg(not(feature = "mxc"))]
     {
-        "feature mxc is off"
+        Some("feature mxc is off")
+    }
+    #[cfg(all(feature = "mxc", windows))]
+    {
+        None
+    }
+    #[cfg(all(feature = "mxc", not(windows)))]
+    {
+        Some(windows_mxc::MXC_SDK_MISSING)
     }
 }
 
 #[cfg(any(windows, test))]
-fn wslc_backend_detail() -> &'static str {
-    #[cfg(feature = "mxc")]
-    {
-        windows_mxc::WSLC_SDK_MISSING
-    }
+fn wslc_backend_detail() -> Option<&'static str> {
     #[cfg(not(feature = "mxc"))]
     {
-        "feature wslc is off"
+        Some("feature wslc is off")
+    }
+    #[cfg(all(feature = "mxc", windows))]
+    {
+        None
+    }
+    #[cfg(all(feature = "mxc", not(windows)))]
+    {
+        Some(windows_mxc::WSLC_SDK_MISSING)
     }
 }
 
@@ -1518,8 +1527,8 @@ fn wslc_backend_detail() -> &'static str {
 fn windows_backend_run_error(backend: crate::WindowsBackend) -> Option<&'static str> {
     match backend {
         crate::WindowsBackend::None | crate::WindowsBackend::Token => None,
-        crate::WindowsBackend::Mxc => Some(mxc_backend_detail()),
-        crate::WindowsBackend::Wslc => Some(wslc_backend_detail()),
+        crate::WindowsBackend::Mxc => mxc_backend_detail(),
+        crate::WindowsBackend::Wslc => wslc_backend_detail(),
         crate::WindowsBackend::Docker => {
             #[cfg(feature = "docker")]
             {
@@ -1542,9 +1551,34 @@ fn windows_backend_reexec_error(backend: crate::WindowsBackend) -> Option<&'stat
     match backend {
         crate::WindowsBackend::Token => None,
         crate::WindowsBackend::None => Some("windows backend none does not re-exec"),
-        #[cfg(feature = "docker")]
-        crate::WindowsBackend::Docker => Some("docker backend does not re-exec"),
-        other => windows_backend_run_error(other),
+        // Re-exec is the token helper. The container backends must not take it.
+        crate::WindowsBackend::Docker => docker_reexec_detail(),
+        crate::WindowsBackend::Mxc => {
+            if mxc_backend_detail().is_none() {
+                Some("windows backend mxc does not re-exec")
+            } else {
+                mxc_backend_detail()
+            }
+        }
+        crate::WindowsBackend::Wslc => {
+            if wslc_backend_detail().is_none() {
+                Some("windows backend wslc does not re-exec")
+            } else {
+                wslc_backend_detail()
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn docker_reexec_detail() -> Option<&'static str> {
+    #[cfg(feature = "docker")]
+    {
+        Some("docker backend does not re-exec")
+    }
+    #[cfg(not(feature = "docker"))]
+    {
+        Some("feature docker is off")
     }
 }
 
@@ -6055,7 +6089,7 @@ mod windows_backend_tests {
                 Some("feature wslc is off")
             );
         }
-        #[cfg(feature = "mxc")]
+        #[cfg(all(feature = "mxc", not(windows)))]
         {
             assert_eq!(
                 windows_backend_run_error(crate::WindowsBackend::Mxc),
@@ -6065,15 +6099,39 @@ mod windows_backend_tests {
                 windows_backend_run_error(crate::WindowsBackend::Wslc),
                 Some("wslc sdk is not linked")
             );
+            assert_eq!(
+                windows_backend_reexec_error(crate::WindowsBackend::Mxc),
+                windows_backend_run_error(crate::WindowsBackend::Mxc)
+            );
+            assert_eq!(
+                windows_backend_reexec_error(crate::WindowsBackend::Wslc),
+                windows_backend_run_error(crate::WindowsBackend::Wslc)
+            );
         }
-        assert_eq!(
-            windows_backend_reexec_error(crate::WindowsBackend::Mxc),
-            windows_backend_run_error(crate::WindowsBackend::Mxc)
-        );
-        assert_eq!(
-            windows_backend_reexec_error(crate::WindowsBackend::Wslc),
-            windows_backend_run_error(crate::WindowsBackend::Wslc)
-        );
+        #[cfg(all(feature = "mxc", windows))]
+        {
+            assert_eq!(windows_backend_run_error(crate::WindowsBackend::Mxc), None);
+            assert_eq!(windows_backend_run_error(crate::WindowsBackend::Wslc), None);
+            assert_eq!(
+                windows_backend_reexec_error(crate::WindowsBackend::Mxc),
+                Some("windows backend mxc does not re-exec")
+            );
+            assert_eq!(
+                windows_backend_reexec_error(crate::WindowsBackend::Wslc),
+                Some("windows backend wslc does not re-exec")
+            );
+        }
+        #[cfg(not(feature = "mxc"))]
+        {
+            assert_eq!(
+                windows_backend_reexec_error(crate::WindowsBackend::Mxc),
+                windows_backend_run_error(crate::WindowsBackend::Mxc)
+            );
+            assert_eq!(
+                windows_backend_reexec_error(crate::WindowsBackend::Wslc),
+                windows_backend_run_error(crate::WindowsBackend::Wslc)
+            );
+        }
         #[cfg(not(feature = "docker"))]
         {
             assert_eq!(

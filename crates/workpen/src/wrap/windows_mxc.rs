@@ -1,10 +1,9 @@
 //! MXC and WSLC child dispatch.
 //!
-//! Windows release builds compile this with feature `mxc`. Unit tests
-//! also compile it off Windows so one process can see both probe
-//! answers. Feature `nono` owns the parent module. No MXC SDK crate is
-//! linked. These functions do not spawn the token jail and do not write
-//! an ACL journal.
+//! Windows release builds compile this with feature `mxc` and link
+//! `mxc-sdk` 1.1.0. Unit tests also compile it off Windows. Those
+//! builds do not link the SDK. These functions do not spawn the token
+//! jail and do not write an ACL journal.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -61,10 +60,11 @@ pub(crate) fn set_probe_hook(available: Option<bool>) {
     }
 }
 
-/// Whether MXC can jail a child. False while the SDK is not linked.
+/// Whether a process container can jail a child.
 ///
 /// A test hook on this thread can force either answer. The first call
-/// does not stick.
+/// does not stick. Off Windows the SDK is not linked, so the real probe
+/// is false.
 #[must_use]
 pub fn probe_available() -> bool {
     #[cfg(test)]
@@ -74,13 +74,32 @@ pub fn probe_available() -> bool {
             return HOOK_VALUE.load(Ordering::SeqCst);
         }
     }
-    false
+    #[cfg(windows)]
+    {
+        let support = mxc_sdk::v1::platform_support();
+        support.is_supported
+            && support
+                .available_methods
+                .iter()
+                .any(|method| method.eq_ignore_ascii_case("processcontainer"))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
-/// [`crate::WindowsBackend::None`] while `run_mxc` cannot return `Ok`.
+/// [`crate::WindowsBackend::Mxc`] when this build can run a container and
+/// the probe says the host can. Otherwise [`crate::WindowsBackend::None`].
 #[must_use]
 pub fn default_backend() -> crate::WindowsBackend {
-    // The probe may select Mxc only when `run_mxc` can return Ok.
+    // `run_mxc` calls `v1::run` only on Windows. A macOS test build must
+    // not report `Mxc` from a forced probe.
+    #[cfg(windows)]
+    if probe_available() {
+        return crate::WindowsBackend::Mxc;
+    }
+    #[cfg(not(windows))]
     let _ = probe_available();
     crate::WindowsBackend::None
 }
@@ -95,30 +114,126 @@ type ChildRun = Result<
     super::KernelError,
 >;
 
-/// Fail closed. Does not start `cmd`, apply a token, or write a journal.
+/// Run `cmd` in a process container. Does not apply a token or write a journal.
 pub fn run_mxc(
     policy: &super::KernelPolicy,
     cmd: &mut std::process::Command,
     timeout: Option<std::time::Duration>,
 ) -> ChildRun {
-    // The SDK is not linked. Do not call the token spawn.
-    let _ = (policy, cmd, timeout);
-    Err(super::KernelError::WindowsBackend(MXC_SDK_MISSING.into()))
+    #[cfg(windows)]
+    {
+        run_sdk(policy, cmd, timeout, mxc_sdk::v1::Containment::Process)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (policy, cmd, timeout);
+        Err(super::KernelError::WindowsBackend(MXC_SDK_MISSING.into()))
+    }
 }
 
-/// Fail closed. Does not start `cmd`, apply a token, or write a journal.
+/// Run `cmd` in a WSL container. Does not apply a token or write a journal.
 pub fn run_wslc(
     policy: &super::KernelPolicy,
     cmd: &mut std::process::Command,
     timeout: Option<std::time::Duration>,
 ) -> ChildRun {
-    let _ = (policy, cmd, timeout);
-    Err(super::KernelError::WindowsBackend(WSLC_SDK_MISSING.into()))
+    #[cfg(windows)]
+    {
+        run_sdk(
+            policy,
+            cmd,
+            timeout,
+            mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (policy, cmd, timeout);
+        Err(super::KernelError::WindowsBackend(WSLC_SDK_MISSING.into()))
+    }
+}
+
+#[cfg(windows)]
+fn run_sdk(
+    policy: &super::KernelPolicy,
+    cmd: &mut std::process::Command,
+    timeout: Option<std::time::Duration>,
+    containment: mxc_sdk::v1::Containment,
+) -> ChildRun {
+    let mut request = mxc_sdk::v1::ContainerRequest::new(command_line(cmd));
+    request.containment = containment;
+    request.timeout_ms = timeout.and_then(|limit| u32::try_from(limit.as_millis()).ok());
+    request.working_directory = cmd.get_current_dir().map(|dir| dir.display().to_string());
+    request.filesystem = Some(filesystem_policy(policy));
+    if policy.network_blocked() {
+        request.network = Some(mxc_sdk::v1::NetworkPolicy {
+            egress: Some(mxc_sdk::v1::NetworkEgressPolicy {
+                default: Some(mxc_sdk::v1::NetworkAction::Deny),
+                ..mxc_sdk::v1::NetworkEgressPolicy::default()
+            }),
+            ..mxc_sdk::v1::NetworkPolicy::default()
+        });
+    }
+    let result = mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default())
+        .map_err(|err| super::KernelError::WindowsBackend(err.to_string()))?;
+    let (code, timed_out) = match result.outcome {
+        mxc_sdk::v1::WaitResult::Exited(code) => (code, false),
+        mxc_sdk::v1::WaitResult::TimedOut => (1, true),
+    };
+    let status = std::os::windows::process::ExitStatusExt::from_raw(code as u32);
+    let output = std::process::Output {
+        status,
+        stdout: result.stdout,
+        stderr: result.stderr,
+    };
+    Ok((super::KernelApply::Applied, status, Some(output), timed_out))
+}
+
+fn command_line(cmd: &std::process::Command) -> String {
+    let mut parts = Vec::new();
+    parts.push(quote_arg(&cmd.get_program().to_string_lossy()));
+    for arg in cmd.get_args() {
+        parts.push(quote_arg(&arg.to_string_lossy()));
+    }
+    parts.join(" ")
+}
+
+fn quote_arg(arg: &str) -> String {
+    if arg.is_empty() || arg.contains([' ', '\t', '"']) {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn filesystem_policy(policy: &super::KernelPolicy) -> mxc_sdk::v1::FilesystemPolicy {
+    let mut readwrite_paths = Vec::new();
+    let mut readonly_paths = Vec::new();
+    for grant in policy.grants() {
+        let path = grant.path.display().to_string();
+        match grant.access {
+            super::KernelAccess::ReadWrite => readwrite_paths.push(path),
+            super::KernelAccess::Read => readonly_paths.push(path),
+        }
+    }
+    mxc_sdk::v1::FilesystemPolicy {
+        readwrite_paths,
+        readonly_paths,
+        denied_paths: policy
+            .dest_denies()
+            .iter()
+            .map(|deny| deny.path.display().to_string())
+            .collect(),
+        clear_policy_on_exit: Some(true),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{KernelError, default_windows_backend, process_jail};
+    #[cfg(not(windows))]
+    use super::super::KernelError;
+    use super::super::{default_windows_backend, process_jail};
     use super::{default_backend, probe_available, run_mxc, run_wslc, set_probe_hook};
 
     #[test]
@@ -133,11 +248,24 @@ mod tests {
 
         set_probe_hook(Some(true));
         assert!(probe_available());
-        assert_eq!(default_backend(), crate::WindowsBackend::None);
-        assert_eq!(default_windows_backend(), crate::WindowsBackend::None);
+        // The SDK call exists only on Windows. A forced probe there may
+        // select Mxc. A macOS build still cannot return Ok from run_mxc.
+        #[cfg(windows)]
+        {
+            assert_eq!(default_backend(), crate::WindowsBackend::Mxc);
+            assert_eq!(default_windows_backend(), crate::WindowsBackend::Mxc);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(default_backend(), crate::WindowsBackend::None);
+            assert_eq!(default_windows_backend(), crate::WindowsBackend::None);
+        }
         let dir = tempfile::tempdir().expect("temp");
         let policy =
             process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
+        #[cfg(windows)]
+        assert_eq!(policy.windows_backend(), crate::WindowsBackend::Mxc);
+        #[cfg(not(windows))]
         assert_eq!(policy.windows_backend(), crate::WindowsBackend::None);
 
         set_probe_hook(Some(false));
@@ -148,21 +276,31 @@ mod tests {
             process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
         assert_eq!(disarmed.windows_backend(), crate::WindowsBackend::None);
 
-        let mut cmd = std::process::Command::new("workpen-mxc-not-spawned");
-        let err = run_mxc(&policy, &mut cmd, Some(std::time::Duration::from_millis(1)))
-            .expect_err("unlinked mxc");
-        match err {
-            KernelError::WindowsBackend(detail) => {
-                assert_eq!(detail, "mxc sdk is not linked");
+        #[cfg(not(windows))]
+        {
+            let mut cmd = std::process::Command::new("workpen-mxc-not-spawned");
+            let err = run_mxc(&policy, &mut cmd, Some(std::time::Duration::from_millis(1)))
+                .expect_err("unlinked mxc");
+            match err {
+                KernelError::WindowsBackend(detail) => {
+                    assert_eq!(detail, "mxc sdk is not linked");
+                }
+                other => panic!("expected WindowsBackend, got {other}"),
             }
-            other => panic!("expected WindowsBackend, got {other}"),
-        }
-        let err = run_wslc(&disarmed, &mut cmd, None).expect_err("unlinked wslc");
-        match err {
-            KernelError::WindowsBackend(detail) => {
-                assert_eq!(detail, "wslc sdk is not linked");
+            let err = run_wslc(&disarmed, &mut cmd, None).expect_err("unlinked wslc");
+            match err {
+                KernelError::WindowsBackend(detail) => {
+                    assert_eq!(detail, "wslc sdk is not linked");
+                }
+                other => panic!("expected WindowsBackend, got {other}"),
             }
-            other => panic!("expected WindowsBackend, got {other}"),
         }
+    }
+
+    #[test]
+    fn command_line_quotes_spaces() {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.arg("/c").arg("echo hi");
+        assert_eq!(super::command_line(&cmd), "cmd /c \"echo hi\"");
     }
 }

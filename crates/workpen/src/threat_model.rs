@@ -136,12 +136,14 @@
 //!   `.aws`, `.gnupg`, `.azure`, `.config\gh`, `.docker`, and `.kube`
 //!   with the restricted SID. Only a [`crate::WindowsBackend::Token`]
 //!   spawn writes those jail ACEs or a `*.wpacl` record.
-//!   [`crate::WindowsBackend::None`] does not. `mxc` and `wslc` are
-//!   not built and do not journal. Docker does not hide a secret file
+//!   [`crate::WindowsBackend::None`] does not. Feature `mxc` links
+//!   `mxc-sdk` on Windows. Auto is [`crate::WindowsBackend::Mxc`] when
+//!   that probe reports a process container, and
+//!   [`crate::WindowsBackend::None`] otherwise. `wslc` is explicit.
+//!   Neither writes a journal. Docker does not hide a secret file
 //!   inside a read-write mount, and it is not the default backend.
 //!   [`crate::KernelPolicy::with_write_file`] may still set an
-//!   owner-only DACL. Auto is [`crate::WindowsBackend::None`] unless
-//!   the host sets [`crate::WindowsBackend::Token`]. `Drop` restores
+//!   owner-only DACL. `Drop` restores
 //!   Token ACLs on a normal
 //!   return. A killed process leaves a journal under
 //!   `%LOCALAPPDATA%\workpen\acl-journal`. The next `workpen` process,

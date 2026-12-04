@@ -14,10 +14,11 @@ categories = ["os", "command-line-utilities"]
 [features]
 default = []
 gc = []
-# No MXC SDK crate is fetched. The integration point is
-# `src/wrap/windows_mxc.rs` (`cfg(all(windows, feature = "mxc"))`).
-# That file lives under `wrap`, so hosts also enable `nono`.
-mxc = []
+# Process container. Unix enables `nono` and does not compile `mxc-sdk`.
+# The crate is target-gated below. `wslc` is not enabled: that feature
+# downloads `wslcsdk.dll`. WSLC still goes through `v1::run` and the
+# SDK reports when that backend is absent.
+mxc = ["nono", "dep:mxc-sdk"]
 nono = ["dep:nono"]
 # Windows `docker run` argv. No extra crate. Not the default backend.
 docker = []
@@ -32,6 +33,9 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "=0.4.8"
+
+[target.'cfg(windows)'.dependencies]
+mxc-sdk = { version = "=1.1.0", optional = true, default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

@@ -19,7 +19,9 @@ Workpen runs one untrusted command in a project directory. By default
 the child cannot read secret files, cannot read your home directory,
 cannot use the network, and cannot write outside that directory.
 On Windows that OS jail is `--windows-backend token`. Auto on this
-release does not apply it. The parent is trusted. This is not a VM.
+release uses Microsoft Execution Containers when that probe succeeds,
+and otherwise does not apply an OS jail. The parent is trusted. This
+is not a VM.
 
 ## Install
 
@@ -114,12 +116,12 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 | Backend | What `run` does |
 | --- | --- |
 | `none` | No OS jail. Argv dest-deny and child-env scrub, then the child starts. |
-| `mxc` | Not built. The child does not start. |
-| `wslc` | Not built. The child does not start. |
+| `mxc` | Feature `mxc`. A process container when the host probe succeeds. Otherwise the child does not start. |
+| `wslc` | Feature `mxc`. A WSL container through the same SDK. Not the automatic choice. |
 | `docker` | Feature `docker`. The child does not start until the daemon is confirmed. |
 | `token` | Write-restricted token, AppContainer, and WFP. |
 
-`token` mutates DACLs and restores them from a journal. Auto on this release is `None` unless `--windows-backend token`.
+`token` mutates DACLs and restores them from a journal. Auto is `mxc` when the process-container probe succeeds, and `none` otherwise. `token` is used only when `--windows-backend token` is passed.
 
 Docker does not hide a secret file inside a read-write mount, and it is not the default backend.
 
