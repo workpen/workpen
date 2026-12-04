@@ -236,7 +236,9 @@ mod tests {
     #[cfg(not(windows))]
     use super::super::KernelError;
     use super::super::{default_windows_backend, process_jail};
-    use super::{default_backend, probe_available, run_mxc, run_wslc, set_probe_hook};
+    use super::{default_backend, probe_available, set_probe_hook};
+    #[cfg(not(windows))]
+    use super::{run_mxc, run_wslc};
 
     #[test]
     fn probe_hook_stays_none_until_run_mxc_can_succeed() {
