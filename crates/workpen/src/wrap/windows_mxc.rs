@@ -124,7 +124,14 @@ pub fn run_mxc(
 ) -> ChildRun {
     #[cfg(windows)]
     {
-        run_sdk(policy, cmd, timeout, mxc_sdk::v1::Containment::Process)
+        let program = mxc_launch_program(cmd.get_program());
+        run_sdk(
+            policy,
+            cmd,
+            timeout,
+            mxc_sdk::v1::Containment::Process,
+            &program,
+        )
     }
     #[cfg(not(windows))]
     {
@@ -141,11 +148,15 @@ pub fn run_wslc(
 ) -> ChildRun {
     #[cfg(windows)]
     {
+        // WSLC does not rewrite a Windows PowerShell path. The
+        // packaged-image swap is the process container only.
+        let program = cmd.get_program().to_os_string();
         run_sdk(
             policy,
             cmd,
             timeout,
             mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
+            &program,
         )
     }
     #[cfg(not(windows))]
@@ -161,8 +172,9 @@ fn run_sdk(
     cmd: &mut std::process::Command,
     timeout: Option<std::time::Duration>,
     containment: mxc_sdk::v1::Containment,
+    program: &std::ffi::OsStr,
 ) -> ChildRun {
-    let mut request = mxc_sdk::v1::ContainerRequest::new(command_line(cmd));
+    let mut request = mxc_sdk::v1::ContainerRequest::new(command_line(program, cmd));
     request.containment = containment;
     request.timeout_ms = timeout.and_then(|limit| u32::try_from(limit.as_millis()).ok());
     request.working_directory = cmd.get_current_dir().map(|dir| dir.display().to_string());
@@ -191,9 +203,50 @@ fn run_sdk(
     Ok((super::KernelApply::Applied, status, Some(output), timed_out))
 }
 
-fn command_line(cmd: &std::process::Command) -> String {
+#[cfg(windows)]
+fn mxc_launch_program(program: &std::ffi::OsStr) -> std::ffi::OsString {
+    let resolved = super::windows::resolve_program(program)
+        .unwrap_or_else(|_| std::path::PathBuf::from(program));
+    let msi = powershell_msi();
+    let inbox = powershell_inbox();
+    super::mxc_powershell::mxc_powershell_program(
+        crate::WindowsBackend::Mxc,
+        std::path::Path::new(program),
+        &resolved,
+        msi.is_file(),
+        &msi,
+        &inbox,
+    )
+    .into_os_string()
+}
+
+/// PowerShell 7 from the MSI layout. `ProgramW6432` stays the 64-bit
+/// Program Files directory when this process is 32-bit.
+#[cfg(windows)]
+fn powershell_msi() -> std::path::PathBuf {
+    let root = std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Program Files"));
+    std::path::PathBuf::from(root)
+        .join("PowerShell")
+        .join("7")
+        .join("pwsh.exe")
+}
+
+#[cfg(windows)]
+fn powershell_inbox() -> std::path::PathBuf {
+    let root =
+        std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    std::path::PathBuf::from(root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+fn command_line(program: &std::ffi::OsStr, cmd: &std::process::Command) -> String {
     let mut parts = Vec::new();
-    parts.push(quote_arg(&cmd.get_program().to_string_lossy()));
+    parts.push(quote_arg(&program.to_string_lossy()));
     for arg in cmd.get_args() {
         parts.push(quote_arg(&arg.to_string_lossy()));
     }
@@ -305,6 +358,40 @@ mod tests {
     fn command_line_quotes_spaces() {
         let mut cmd = std::process::Command::new("cmd");
         cmd.arg("/c").arg("echo hi");
-        assert_eq!(super::command_line(&cmd), "cmd /c \"echo hi\"");
+        assert_eq!(
+            super::command_line(cmd.get_program(), &cmd),
+            "cmd /c \"echo hi\""
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mxc_launch_program_rewrites_a_missing_store_path() {
+        let store = std::ffi::OsStr::new(
+            r"C:\Program Files\WindowsApps\Microsoft.PowerShell_9.9.9.9_x64__8wekyb3d8bbwe\pwsh.exe",
+        );
+        let got = super::mxc_launch_program(store);
+        let text = got.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            !text.contains("windowsapps"),
+            "packaged path must be replaced, got {text}"
+        );
+        assert!(
+            text.ends_with(r"powershell\7\pwsh.exe") || text.ends_with(r"powershell.exe"),
+            "got {text}"
+        );
+    }
+
+    #[test]
+    fn command_line_keeps_powershell_args() {
+        let mut cmd = std::process::Command::new(
+            r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.6.1.0_x64__8wekyb3d8bbwe\pwsh.exe",
+        );
+        cmd.arg("-Command").arg("Write-Output PS_OK");
+        let image = std::ffi::OsStr::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        assert_eq!(
+            super::command_line(image, &cmd),
+            "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"Write-Output PS_OK\""
+        );
     }
 }

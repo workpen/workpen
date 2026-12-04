@@ -123,6 +123,8 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 
 `token` mutates DACLs and restores them from a journal. Auto is `mxc` when the process-container probe succeeds, and `none` otherwise. `token` is used only when `--windows-backend token` is passed.
 
+When `mxc` is asked to start `pwsh` or `powershell` and the program, or the file it resolves to, is under a `WindowsApps` directory, it starts `Program Files\PowerShell\7\pwsh.exe` when that file exists, and otherwise `System32\WindowsPowerShell\v1.0\powershell.exe`. `none`, `wslc`, and `docker` keep the path the caller named. The token jail still refuses PowerShell before the process is created.
+
 Docker does not hide a secret file inside a read-write mount, and it is not the default backend.
 
 ## Library
