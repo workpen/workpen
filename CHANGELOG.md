@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.12.0](https://github.com/workpen/workpen/compare/v0.11.9...v0.12.0) (2026-12-04)
+
+
+### Features
+
+* add a Docker CLI Windows backend ([#447](https://github.com/workpen/workpen/issues/447)) ([0f57fd1](https://github.com/workpen/workpen/commit/0f57fd1cb3abca74cb7616f29119ca787e17912f))
+* add MXC process container and WSL containers ([#446](https://github.com/workpen/workpen/issues/446)) ([9c71932](https://github.com/workpen/workpen/commit/9c71932469591655cbb181b3b2405f84724b7ad3))
+* select a Windows jail backend ([#445](https://github.com/workpen/workpen/issues/445)) ([2ca39b8](https://github.com/workpen/workpen/commit/2ca39b872dd772daa0492037fc399e2dac8b27e7))
+
 ## [0.11.9](https://github.com/workpen/workpen/compare/v0.11.8...v0.11.9) (2026-12-03)
 
 
