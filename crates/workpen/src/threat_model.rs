@@ -145,7 +145,14 @@
 //!   [`crate::WindowsBackend::None`] does not. Feature `mxc` links
 //!   `mxc-sdk` on Windows. Auto is [`crate::WindowsBackend::Mxc`] when
 //!   that probe reports a process container, and
-//!   [`crate::WindowsBackend::None`] otherwise. `wslc` is explicit.
+//!   [`crate::WindowsBackend::None`] otherwise. When `mxc` is asked to
+//!   start `pwsh` or `powershell` and the program, or the file it
+//!   resolves to, is under a `WindowsApps` directory, it starts
+//!   `Program Files\PowerShell\7\pwsh.exe` when that file exists, and
+//!   otherwise `System32\WindowsPowerShell\v1.0\powershell.exe`.
+//!   `none`, `wslc`, and `docker` keep the path the caller named. The
+//!   token jail still refuses PowerShell before the process is created.
+//!   `wslc` is explicit.
 //!   Neither writes a journal. Docker does not hide a secret file
 //!   inside a read-write mount, and it is not the default backend.
 //!   [`crate::KernelPolicy::with_write_file`] may still set an

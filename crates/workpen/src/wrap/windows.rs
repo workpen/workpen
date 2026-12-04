@@ -8330,7 +8330,7 @@ fn strip_dos_prefix(path: &[u16]) -> Vec<u16> {
     path.to_vec()
 }
 
-fn resolve_program(program: &OsStr) -> Result<PathBuf, KernelError> {
+pub(super) fn resolve_program(program: &OsStr) -> Result<PathBuf, KernelError> {
     let path = Path::new(program);
     if path.components().count() > 1 || path.is_absolute() {
         if path.exists() {

@@ -57,6 +57,11 @@ mod windows;
 mod windows_docker;
 #[cfg(all(feature = "mxc", any(windows, test)))]
 mod windows_mxc;
+// The decision is tested without feature `mxc`. The MXC launch calls it
+// only when that feature is on, so a Windows lib build without `mxc`
+// does not compile an unused helper.
+#[cfg(any(all(windows, feature = "mxc"), test))]
+mod mxc_powershell;
 
 /// Access granted for one path. Hosts branch on this; do not parse messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
