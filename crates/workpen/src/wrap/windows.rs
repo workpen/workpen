@@ -3503,7 +3503,13 @@ fn wait_debugged_root(
             let file = event.words[0] as usize as Handle;
             let process = event.words[1] as usize as Handle;
             let thread = event.words[2] as usize as Handle;
-            if event.pid != root_pid && system_msys_descendant(file, &prepared.jail_temp) {
+            // Only a private MSYS root is stopped from starting a system
+            // MSYS image. `cmd /c` can run `Git\usr\bin\timeout.exe` when
+            // that directory is on PATH. That is not `bash -c ls`.
+            if prepared.private_msys.is_some()
+                && event.pid != root_pid
+                && system_msys_descendant(file, &prepared.jail_temp)
+            {
                 unsafe { TerminateProcess(process, 1) };
                 close_debug_handle(file);
                 close_debug_handle(thread);
