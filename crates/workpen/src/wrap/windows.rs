@@ -3101,10 +3101,45 @@ fn allow_msys_shared_dirs(
         match null_directory_dacl(&name, restricted, world) {
             Ok(Some(guard)) => guards.push(guard),
             Ok(None) => {}
-            Err(err) => eprintln!("workpen: msys restricted dir skipped: {name}: {err}"),
+            Err(err) => log_msys_skip(&format!("msys restricted dir skipped: {name}"), &err),
         }
     }
     Ok(())
+}
+
+/// AppContainer is denied the named-pipe device and ownership of
+/// `Restricted`. Those skips are normal. Other failures still print.
+fn msys_status_is_access_denied(status: i32) -> bool {
+    status == 0xC000_0022_u32 as i32
+}
+
+fn msys_skip_is_expected(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("win32 1300") || lower.contains("0xc0000022")
+}
+
+fn log_msys_skip(prefix: &str, err: &KernelError) {
+    let text = err.to_string();
+    if msys_skip_is_expected(&text) {
+        return;
+    }
+    eprintln!("workpen: {prefix}: {text}");
+}
+
+#[cfg(test)]
+#[test]
+fn expected_msys_denials_stay_quiet() {
+    assert!(msys_status_is_access_denied(0xC000_0022_u32 as i32));
+    assert!(!msys_status_is_access_denied(0xC000_0005_u32 as i32));
+    assert!(msys_skip_is_expected(
+        "AdjustTokenPrivileges SeTakeOwnershipPrivilege failed (win32 1300)"
+    ));
+    assert!(msys_skip_is_expected(
+        "npfs open skipped ntstatus 0xc0000022"
+    ));
+    assert!(!msys_skip_is_expected(
+        "CreateFileMapping shared.5, Win32 error 5"
+    ));
 }
 
 fn msys_grant_failed(err: KernelError) -> KernelError {
@@ -3118,7 +3153,9 @@ fn allow_signal_pipe(restricted: Handle, guards: &mut Vec<AclRestore>) {
     let file = match open_nt_file(r"\Device\NamedPipe", 0x0006_0000, FILE_DIRECTORY_FILE) {
         Ok(file) => file,
         Err(status) => {
-            eprintln!("workpen: npfs open skipped ntstatus {status:#x}");
+            if !msys_status_is_access_denied(status) {
+                eprintln!("workpen: npfs open skipped ntstatus {status:#x}");
+            }
             return;
         }
     };
@@ -5795,7 +5832,9 @@ fn list_directory_objects(dir: Handle) -> Vec<(String, String)> {
             break;
         }
         if status != 0 {
-            eprintln!("workpen: NtQueryDirectoryObject ntstatus {status:#x}");
+            if !msys_status_is_access_denied(status) {
+                eprintln!("workpen: NtQueryDirectoryObject ntstatus {status:#x}");
+            }
             break;
         }
         let info = unsafe { &*buf.as_ptr().cast::<ObjectDirectoryInformation>() };
