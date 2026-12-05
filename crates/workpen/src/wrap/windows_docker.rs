@@ -1450,6 +1450,22 @@ fn materialize_hide(hide_dir: &Path, argv: &[String]) -> Result<(), KernelError>
     Ok(())
 }
 
+/// Keep a spawn error unless the CLI ran and cleanup failed.
+///
+/// `Ok` and [`KernelError::Timeout`] mean `docker` was started, so a
+/// failed `rm` replaces that result. CreateProcess and other setup
+/// errors stay, after `rm` was still attempted.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn finish_docker_attempt<T>(
+    ran: Result<T, KernelError>,
+    cleanup: Result<(), KernelError>,
+) -> Result<T, KernelError> {
+    if ran.is_ok() || matches!(ran, Err(KernelError::Timeout)) {
+        cleanup?;
+    }
+    ran
+}
+
 /// `docker rm -f` and delete the hide directory.
 ///
 /// `spawned` false skips `rm`. A missing container is success.
@@ -2751,5 +2767,33 @@ mod tests {
             .unwrap_or("");
         assert!(name.starts_with("workpen-docker-hide-"), "{fallback:?}");
         assert_ne!(fallback, PathBuf::from(r"C:\data"));
+    }
+
+    #[test]
+    fn timeout_cleanup_failure_replaces_the_spawn_result() {
+        let cleanup = Err(KernelError::WindowsBackend(
+            "docker container was not removed".into(),
+        ));
+        let timed_out: Result<(), KernelError> = Err(KernelError::Timeout);
+        match super::finish_docker_attempt(timed_out, cleanup) {
+            Err(KernelError::WindowsBackend(detail)) => {
+                assert_eq!(detail, "docker container was not removed");
+            }
+            other => panic!("{other:?}"),
+        }
+        let started: Result<u8, KernelError> = Ok(0);
+        let removed = Ok(());
+        assert_eq!(
+            super::finish_docker_attempt(started, removed).expect("ok"),
+            0
+        );
+        let setup: Result<(), KernelError> = Err(KernelError::Apply("CreateProcessW".into()));
+        let cleanup = Err(KernelError::WindowsBackend(
+            "docker container was not removed".into(),
+        ));
+        match super::finish_docker_attempt(setup, cleanup) {
+            Err(KernelError::Apply(detail)) => assert_eq!(detail, "CreateProcessW"),
+            other => panic!("{other:?}"),
+        }
     }
 }

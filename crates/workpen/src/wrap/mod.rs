@@ -1730,9 +1730,10 @@ fn spawn_confirmed_docker(
     }
     docker.current_dir(&prepared.workspace);
     let ran = windows::run_userspace(&mut docker, timeout, capture);
-    let cleanup = windows_docker::cleanup_docker_run(&prepared, ran.is_ok());
-    let ran = ran?;
-    cleanup?;
+    // Timeout is Err after the CLI has run. Always rm; a missing name
+    // is success. Cleanup failure replaces that timeout and a success.
+    let cleanup = windows_docker::cleanup_docker_run(&prepared, true);
+    let ran = windows_docker::finish_docker_attempt(ran, cleanup)?;
     if ran.timed_out && matches!(io, WindowsChildIo::Inherit) {
         return Err(KernelError::Timeout);
     }
