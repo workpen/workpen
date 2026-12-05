@@ -2878,6 +2878,26 @@ fn windows_jail_private_msys_copy_while_bash_is_loaded() {
 }
 
 #[test]
+fn windows_jail_private_bash_does_not_warn_about_tmp() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let ws = TempDir::new().expect("workspace");
+        let policy = open_policy(ws.path());
+        let (_applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(bash_cmd(&bash, "echo ok"), Duration::from_secs(45))
+            .unwrap_or_else(|err| panic!("echo: {err}"));
+        assert!(!timed_out, "echo timed out");
+        assert!(output.status.success() && !code_is_av(&output.status));
+        let text = output_text(&output);
+        assert!(text.contains("ok"), "{text}");
+        assert!(!text.contains("could not find /tmp"), "{text}");
+    });
+}
+
+#[test]
 fn windows_jail_msys_copy_failure_does_not_start() {
     with_jail_lock(|| {
         let Some(bash) = git_bash() else {

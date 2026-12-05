@@ -2572,7 +2572,7 @@ fn spawn_write_restricted_io(
             .map_err(|err| annotate_path(&program, err))?;
         // After `grant_default_temp`, so the copy inherits execute.
         // `grant_program_execute` stays on the original path.
-        prepared.private_msys = stage_private_msys(&program, &prepared.jail_temp)?;
+        prepared.private_msys = stage_private_msys(&mut prepared, &program)?;
     }
     spawn_prepared(prepared, cmd, timeout, capture)
 }
@@ -5700,7 +5700,7 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
     prepared.helper = None;
     prepared.wfp_skipped = false;
     prepared._net = None;
-    prepared.private_msys = stage_private_msys(program, &prepared.jail_temp)?;
+    prepared.private_msys = stage_private_msys(&mut prepared, program)?;
     Ok(prepared)
 }
 
@@ -6500,9 +6500,15 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(&format!("{root}\\"))
 }
 
-/// Byte-copy the image and sibling `msys-2.0.dll` into this spawn's jail temp.
+/// Byte-copy the image and sibling `msys-2.0.dll` into `jail_temp\usr\bin`.
+///
+/// MSYS treats the DLL directory as `/usr/bin` and the root as two levels
+/// up. A flat copy would put `/` outside this jail. `/tmp` is `jail_temp\tmp`.
 /// A hard link still shares `.cygwin_`, so the same file index is refused.
-fn stage_private_msys(program: &Path, jail_temp: &Path) -> Result<Option<PathBuf>, KernelError> {
+fn stage_private_msys(
+    prepared: &mut Prepared,
+    program: &Path,
+) -> Result<Option<PathBuf>, KernelError> {
     let Some(dll) = msys_dll_beside(program) else {
         return Ok(None);
     };
@@ -6512,8 +6518,33 @@ fn stage_private_msys(program: &Path, jail_temp: &Path) -> Result<Option<PathBuf
     let Some(name) = program.file_name() else {
         return Err(msys_child_not_started());
     };
-    let dest_exe = jail_temp.join(name);
-    let dest_dll = jail_temp.join("msys-2.0.dll");
+    let jail_temp = prepared.jail_temp.clone();
+    let bin = jail_temp.join("usr").join("bin");
+    let tmp = jail_temp.join("tmp");
+    let usr = jail_temp.join("usr");
+    std::fs::create_dir_all(&bin)
+        .map_err(|err| KernelError::Apply(format!("msys bin {}: {err}", bin.display())))?;
+    match std::fs::create_dir(&tmp) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(KernelError::Apply(format!(
+                "msys tmp {}: {err}",
+                tmp.display()
+            )));
+        }
+    }
+    // Grant before the copy so `usr\bin` files inherit the file allow.
+    grant_default_temp(prepared._sid.0, &usr, &mut prepared.acl_guards)?;
+    grant_default_temp(prepared._sid.0, &bin, &mut prepared.acl_guards)?;
+    grant_default_temp(prepared._sid.0, &tmp, &mut prepared.acl_guards)?;
+    if !prepared.package.is_null() {
+        grant_default_temp(prepared.package, &usr, &mut prepared.acl_guards)?;
+        grant_default_temp(prepared.package, &bin, &mut prepared.acl_guards)?;
+        grant_default_temp(prepared.package, &tmp, &mut prepared.acl_guards)?;
+    }
+    let dest_exe = bin.join(name);
+    let dest_dll = bin.join("msys-2.0.dll");
     let mut sources = vec![program.to_path_buf(), dll.clone()];
     sources.extend(imported_sibling_dlls(program, &dll));
     let mut copied = Vec::new();
@@ -6521,7 +6552,7 @@ fn stage_private_msys(program: &Path, jail_temp: &Path) -> Result<Option<PathBuf
         let Some(file_name) = source.file_name() else {
             continue;
         };
-        let dest = jail_temp.join(file_name);
+        let dest = bin.join(file_name);
         if std::fs::copy(&source, &dest).is_err() || msys_same_file(&source, &dest) {
             for path in copied {
                 let _ = std::fs::remove_file(path);
@@ -6828,6 +6859,8 @@ fn spawn_prepared_child(
     }
     // Parent TEMP and TMP were scrubbed. Point them at this jail's
     // directory, not at the parent's temp path.
+    // The private bash also gets an MSYS `/tmp` directory, so it does not
+    // warn that `/tmp` is missing.
     cmd.env("TEMP", &prepared.jail_temp);
     cmd.env("TMP", &prepared.jail_temp);
     let mut env_block = environment_block(cmd);
