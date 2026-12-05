@@ -621,7 +621,7 @@ fn guest_workdir(
     let mut best: Option<(usize, &DockerPlannedMount)> = None;
     for mount in mounts {
         let source = normalize_mount(&mount.host);
-        let inside = current_norm == source || strictly_inside(&current_norm, &source);
+        let inside = norm_eq(&current_norm, &source) || strictly_inside(&current_norm, &source);
         if !inside {
             continue;
         }
@@ -633,7 +633,7 @@ fn guest_workdir(
         return Err(backend("docker working directory is outside the mounts"));
     };
     let source = normalize_mount(&mount.host);
-    if current_norm == source {
+    if norm_eq(&current_norm, &source) {
         return Ok(mount.guest.clone());
     }
     let rel = current_norm[source.len()..]
@@ -2253,6 +2253,28 @@ mod tests {
         let argv = docker_child_argv(&policy, &cmd).expect("argv");
         let workdir = argv.windows(2).find(|pair| pair[0] == "-w").expect("-w");
         assert_eq!(workdir[1], "/work/sub");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn working_directory_drive_letter_case_maps_to_work() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let raw = dir.path().to_string_lossy().into_owned();
+        let mut chars = raw.chars();
+        let first = chars.next().expect("drive");
+        let flipped = if first.is_ascii_uppercase() {
+            first.to_ascii_lowercase()
+        } else {
+            first.to_ascii_uppercase()
+        };
+        let cwd = format!("{flipped}{}", chars.as_str());
+        let mut cmd = Command::new("bash");
+        cmd.args(["-lc", "true"]);
+        cmd.current_dir(&cwd);
+        let argv = docker_child_argv(&policy, &cmd).expect("argv");
+        let workdir = argv.windows(2).find(|pair| pair[0] == "-w").expect("-w");
+        assert_eq!(workdir[1], "/work");
     }
 
     #[test]
