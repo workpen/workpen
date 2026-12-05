@@ -909,23 +909,9 @@ fn preferred_image_chunks(dll: &[u8]) -> Result<(u64, Vec<PreferredChunk>), Stri
     Ok((image_base, chunks))
 }
 
-/// `ProcessASLRPolicy` bit `EnableForceRelocateImages`.
-pub(crate) fn force_relocate_images(process: *mut core::ffi::c_void) -> bool {
-    unsafe extern "system" {
-        fn GetProcessMitigationPolicy(
-            process: *mut core::ffi::c_void,
-            policy: u32,
-            buffer: *mut u32,
-            length: usize,
-        ) -> i32;
-    }
-    let mut flags = 0u32;
-    let ok = unsafe { GetProcessMitigationPolicy(process, 1, &mut flags, 4) };
-    ok != 0 && flags & 2 != 0
-}
-
 /// Map a read-only copy of the preferred image into `process`.
-/// A failed allocation leaves the process unchanged and returns the error.
+/// A later write frees every chunk already allocated. A failed map must
+/// not resume a system `msys-2.0.dll`.
 pub(crate) fn map_preferred_image(
     process: *mut core::ffi::c_void,
     dll: &[u8],
@@ -960,13 +946,21 @@ pub(crate) fn map_preferred_image(
         ) -> i32;
     }
     let (base, chunks) = preferred_image_chunks(dll)?;
+    let mut mapped = Vec::new();
+    let free_mapped = |mapped: &mut Vec<*mut core::ffi::c_void>| {
+        for address in mapped.drain(..) {
+            unsafe { VirtualFreeEx(process, address, 0, 0x8000) };
+        }
+    };
     for chunk in chunks {
         let Some(address) = base.checked_add(chunk.offset as u64) else {
+            free_mapped(&mut mapped);
             return Err("preferred address overflow".into());
         };
         let wanted = address as *mut core::ffi::c_void;
         let mem = unsafe { VirtualAllocEx(process, wanted, chunk.bytes.len(), 0x3000, 0x04) };
         if mem.is_null() {
+            free_mapped(&mut mapped);
             return Err(format!(
                 "alloc {address:#x} {}",
                 std::io::Error::last_os_error()
@@ -974,8 +968,10 @@ pub(crate) fn map_preferred_image(
         }
         if mem != wanted {
             unsafe { VirtualFreeEx(process, mem, 0, 0x8000) };
+            free_mapped(&mut mapped);
             return Err(format!("alloc moved to {mem:?}"));
         }
+        mapped.push(mem);
         let wrote = unsafe {
             WriteProcessMemory(
                 process,
@@ -986,10 +982,17 @@ pub(crate) fn map_preferred_image(
             )
         };
         if wrote == 0 {
+            free_mapped(&mut mapped);
             return Err(format!("write {address:#x} {}", std::io::Error::last_os_error()));
         }
         let mut old = 0u32;
-        unsafe { VirtualProtectEx(process, mem, chunk.bytes.len(), 0x02, &mut old) };
+        if unsafe { VirtualProtectEx(process, mem, chunk.bytes.len(), 0x02, &mut old) } == 0 {
+            free_mapped(&mut mapped);
+            return Err(format!(
+                "protect {address:#x} {}",
+                std::io::Error::last_os_error()
+            ));
+        }
     }
     Ok(())
 }
@@ -1138,10 +1141,10 @@ mod tests {
         dll[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
         let pe = 0x80;
         dll[pe..pe + 4].copy_from_slice(b"PE\0\0");
-        dll[pe + 6..pe + 8].copy_from_slice(&2u16.to_le_bytes());
+        dll[pe + 6..pe + 8].copy_from_slice(&4u16.to_le_bytes());
         dll[pe + 20..pe + 22].copy_from_slice(&0xF0u16.to_le_bytes());
         let opt = pe + 24;
-        dll.resize(opt + 0xF0 + 80, 0);
+        dll.resize(0x320, 0);
         dll[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
         dll[opt + 24..opt + 32].copy_from_slice(&0x2100_4000_0u64.to_le_bytes());
         dll[opt + 56..opt + 60].copy_from_slice(&0x4_0000u32.to_le_bytes());
@@ -1156,15 +1159,40 @@ mod tests {
         dll[shared + 8..shared + 12].copy_from_slice(&0x10u32.to_le_bytes());
         dll[shared + 12..shared + 16].copy_from_slice(&0x3_0000u32.to_le_bytes());
         dll[shared + 16..shared + 20].copy_from_slice(&4u32.to_le_bytes());
-        dll[shared + 20..shared + 24].copy_from_slice(&0x184u32.to_le_bytes());
+        dll[shared + 20..shared + 24].copy_from_slice(&0x300u32.to_le_bytes());
+        let reloc = table + 80;
+        dll[reloc..reloc + 8].copy_from_slice(b".reloc\0\0");
+        dll[reloc + 8..reloc + 12].copy_from_slice(&4u32.to_le_bytes());
+        dll[reloc + 12..reloc + 16].copy_from_slice(&0x3_1000u32.to_le_bytes());
+        dll[reloc + 16..reloc + 20].copy_from_slice(&4u32.to_le_bytes());
+        dll[reloc + 20..reloc + 24].copy_from_slice(&0x304u32.to_le_bytes());
+        let idata = table + 120;
+        dll[idata..idata + 8].copy_from_slice(b".idata\0\0");
+        dll[idata + 8..idata + 12].copy_from_slice(&4u32.to_le_bytes());
+        dll[idata + 12..idata + 16].copy_from_slice(&0x3_2000u32.to_le_bytes());
+        dll[idata + 16..idata + 20].copy_from_slice(&4u32.to_le_bytes());
+        dll[idata + 20..idata + 24].copy_from_slice(&0x308u32.to_le_bytes());
         dll[0x180..0x184].copy_from_slice(&[9, 8, 7, 6]);
-        dll[0x184..0x188].copy_from_slice(&[1, 2, 3, 4]);
+        dll[0x300..0x304].copy_from_slice(&[0xC1, 0xC2, 0xC3, 0xC4]);
+        dll[0x304..0x308].copy_from_slice(&[0xA1, 0xA2, 0xA3, 0xA4]);
+        dll[0x308..0x30C].copy_from_slice(&[0xB1, 0xB2, 0xB3, 0xB4]);
         let (base, chunks) = preferred_image_chunks(&dll).expect("chunks");
         assert_eq!(base, 0x2100_4000_0);
         assert!(
             chunks.iter().all(|chunk| chunk.offset < 0x3_0000),
             "shared section range was reserved"
         );
+        let flat: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.bytes.iter().copied()).collect();
+        for marker in [
+            [0xC1, 0xC2, 0xC3, 0xC4],
+            [0xA1, 0xA2, 0xA3, 0xA4],
+            [0xB1, 0xB2, 0xB3, 0xB4],
+        ] {
+            assert!(
+                !flat.windows(4).any(|window| window == marker),
+                "hole section {marker:?} was claimed as covered"
+            );
+        }
         let rdata = chunks
             .iter()
             .find(|chunk| chunk.offset <= 0x1_0000 && chunk.offset + chunk.bytes.len() > 0x1_0004)
