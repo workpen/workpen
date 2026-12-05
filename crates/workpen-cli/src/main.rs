@@ -34,7 +34,7 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor> ...
   init [--root DIR]
   doctor [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME]
 
-On Unix the child cannot use the network. It may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
+The network is blocked unless --net is set. The child may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
 run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto uses a process container when the host reports one.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
@@ -1308,6 +1308,18 @@ mod policy_usage_tests {
         assert!(
             TOP_USAGE.contains(line),
             "top usage must list the same policy flags"
+        );
+    }
+
+    #[test]
+    fn top_usage_says_net_opens_the_network() {
+        assert!(
+            TOP_USAGE.contains("The network is blocked unless --net is set."),
+            "{TOP_USAGE}"
+        );
+        assert!(
+            !TOP_USAGE.contains("cannot use the network"),
+            "top usage still says the network cannot be opened"
         );
     }
 }

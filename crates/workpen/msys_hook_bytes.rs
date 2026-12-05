@@ -29,6 +29,27 @@ const DOS_PIPE: &str = "\\??\\PIPE\\";
 const NT_PIPE: &str = "\\Device\\NamedPipe\\";
 
 pub(crate) fn sd_replace_shellcode(sd: u64, syscall: u32) -> Vec<u8> {
+    let mut code = sd_replace_prefix(sd);
+    code.extend_from_slice(&syscall_tail(syscall));
+    code
+}
+
+/// Named sections get `sd`. `SEC_IMAGE` is the sixth argument and stays
+/// on the real descriptor so the loader can map `\KnownDlls`.
+pub(crate) fn section_sd_shellcode(sd: u64, syscall: u32) -> Vec<u8> {
+    let replace = sd_replace_prefix(sd);
+    let skip = u8::try_from(replace.len()).expect("section hook fits in a rel8");
+    let mut code = vec![
+        0x8B, 0x44, 0x24, 0x30, // mov eax, [rsp+30h]
+        0xA9, 0x00, 0x00, 0x00, 0x01, // test eax, SEC_IMAGE
+        0x75, skip, // jnz syscall setup
+    ];
+    code.extend_from_slice(&replace);
+    code.extend_from_slice(&syscall_tail(syscall));
+    code
+}
+
+fn sd_replace_prefix(sd: u64) -> Vec<u8> {
     let mut code = vec![
         0x4D, 0x85, 0xC0, // test r8, r8
         0x74, 0x0E, // jz to the syscall setup
@@ -37,9 +58,15 @@ pub(crate) fn sd_replace_shellcode(sd: u64, syscall: u32) -> Vec<u8> {
     code.extend_from_slice(&sd.to_le_bytes());
     code.extend_from_slice(&[
         0x49, 0x89, 0x40, 0x20, // mov [r8+20h], rax
+    ]);
+    code
+}
+
+fn syscall_tail(syscall: u32) -> Vec<u8> {
+    let mut code = vec![
         0x4C, 0x8B, 0xD1, // mov r10, rcx
         0xB8, // mov eax, imm32
-    ]);
+    ];
     code.extend_from_slice(&syscall.to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x05, 0xC3]);
     code
@@ -1000,6 +1027,16 @@ pub(crate) fn map_preferred_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_hook_leaves_image_maps_on_the_real_syscall() {
+        let code = section_sd_shellcode(0x1122_3344_5566_7788, 0x41);
+        assert_eq!(&code[..4], &[0x8B, 0x44, 0x24, 0x30]);
+        let skip = code[10] as usize;
+        let land = 11 + skip;
+        assert_eq!(&code[land..land + 3], &[0x4C, 0x8B, 0xD1]);
+        assert!(code.ends_with(&[0x0F, 0x05, 0xC3]));
+    }
 
     #[repr(C)]
     struct TestUnicode {

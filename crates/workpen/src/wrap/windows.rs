@@ -354,6 +354,9 @@ unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> Handle;
     fn LoadLibraryW(lp_file_name: *const u16) -> Handle;
     fn GetProcAddress(h_module: Handle, lp_proc_name: *const u8) -> *mut core::ffi::c_void;
+    fn OpenThread(access: Dword, inherit: Bool, thread_id: Dword) -> Handle;
+    fn GetThreadContext(thread: Handle, context: *mut u8) -> Bool;
+    fn SetThreadContext(thread: Handle, context: *const u8) -> Bool;
     fn CreatePipe(
         h_read_pipe: *mut Handle,
         h_write_pipe: *mut Handle,
@@ -2572,7 +2575,7 @@ fn spawn_write_restricted_io(
             .map_err(|err| annotate_path(&program, err))?;
         // After `grant_default_temp`, so the copy inherits execute.
         // `grant_program_execute` stays on the original path.
-        prepared.private_msys = stage_private_msys(&program, &prepared.jail_temp)?;
+        prepared.private_msys = stage_private_msys(&mut prepared, &program)?;
     }
     spawn_prepared(prepared, cmd, timeout, capture)
 }
@@ -3061,9 +3064,7 @@ fn allow_msys_shared_dirs(
     };
     #[cfg(test)]
     if TEST_MSYS_LEAF_FAIL.with(|cell| cell.get()) {
-        return Err(KernelError::Apply(
-            "MSYS grant failed: msys shared directory is not writable (ntstatus 0xc0000022)".into(),
-        ));
+        return Err(msys_leaf_grant_test_failure());
     }
     ensure_msys_shared_dir(
         &format!(r"\BaseNamedObjects\{leaf}"),
@@ -3098,10 +3099,67 @@ fn allow_msys_shared_dirs(
         match null_directory_dacl(&name, restricted, world) {
             Ok(Some(guard)) => guards.push(guard),
             Ok(None) => {}
-            Err(err) => eprintln!("workpen: msys restricted dir skipped: {name}: {err}"),
+            Err(err) => log_msys_skip(&format!("msys restricted dir skipped: {name}"), &err),
         }
     }
     Ok(())
+}
+
+/// AppContainer is denied the named-pipe device and ownership of
+/// `Restricted`. Those skips are normal. Other failures still print.
+fn msys_status_is_access_denied(status: i32) -> bool {
+    status == 0xC000_0022_u32 as i32
+}
+
+fn msys_text_has_code(text: &str, code: &str) -> bool {
+    let mut rest = text;
+    while let Some(index) = rest.find(code) {
+        let after = index + code.len();
+        let boundary = rest[after..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_ascii_hexdigit());
+        if boundary {
+            return true;
+        }
+        rest = &rest[index + 1..];
+    }
+    false
+}
+
+fn msys_skip_is_expected(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    msys_text_has_code(&lower, "win32 1300") || msys_text_has_code(&lower, "0xc0000022")
+}
+
+fn log_msys_skip(prefix: &str, err: &KernelError) {
+    let text = err.to_string();
+    if msys_skip_is_expected(&text) {
+        return;
+    }
+    eprintln!("workpen: {prefix}: {text}");
+}
+
+#[cfg(test)]
+#[test]
+fn expected_msys_denials_stay_quiet() {
+    assert!(msys_status_is_access_denied(0xC000_0022_u32 as i32));
+    assert!(!msys_status_is_access_denied(0xC000_0005_u32 as i32));
+    assert!(msys_skip_is_expected(
+        "AdjustTokenPrivileges SeTakeOwnershipPrivilege failed (win32 1300)"
+    ));
+    assert!(msys_skip_is_expected(
+        "npfs open skipped ntstatus 0xc0000022"
+    ));
+    assert!(!msys_skip_is_expected(
+        "AdjustTokenPrivileges SeTakeOwnershipPrivilege failed (win32 13000)"
+    ));
+    assert!(!msys_skip_is_expected(
+        "npfs open skipped ntstatus 0xc00000220"
+    ));
+    assert!(!msys_skip_is_expected(
+        "CreateFileMapping shared.5, Win32 error 5"
+    ));
 }
 
 fn msys_grant_failed(err: KernelError) -> KernelError {
@@ -3115,7 +3173,9 @@ fn allow_signal_pipe(restricted: Handle, guards: &mut Vec<AclRestore>) {
     let file = match open_nt_file(r"\Device\NamedPipe", 0x0006_0000, FILE_DIRECTORY_FILE) {
         Ok(file) => file,
         Err(status) => {
-            eprintln!("workpen: npfs open skipped ntstatus {status:#x}");
+            if !msys_status_is_access_denied(status) {
+                eprintln!("workpen: npfs open skipped ntstatus {status:#x}");
+            }
             return;
         }
     };
@@ -3397,6 +3457,84 @@ fn debug_image_is_conhost(file: Handle) -> bool {
     })
 }
 
+fn private_msys_image(file: Handle, jail_temp: &Path) -> bool {
+    if debug_image_is_conhost(file) {
+        return false;
+    }
+    let Some(path) = debug_image_path(file) else {
+        return false;
+    };
+    path_is_under(&path, jail_temp) && msys_dll_beside(&path).is_some()
+}
+
+fn arm_private_msys_child(
+    process: Handle,
+    file: Handle,
+    prepared: &mut Prepared,
+) -> Result<(), KernelError> {
+    let Some(path) = debug_image_path(file) else {
+        return Err(msys_descendant_not_started());
+    };
+    allow_msys_shared_dirs(
+        &path,
+        prepared._sid.0,
+        prepared._world.0,
+        prepared.package,
+        &mut prepared.acl_guards,
+    )?;
+    // The debugger handle cannot `SetSecurityInfo` this process. MSYS
+    // would replace the DACL and `CreateFileMapping shared.5` returns
+    // Win32 error 5. A second open still has `WRITE_DAC`.
+    let opened = open_process_for_dac(process)?;
+    lock_suspended_token(opened.0, prepared._sid.0, prepared.package)?;
+    deny_process_write_dac(opened.0, prepared.package)?;
+    let namespace = open_appcontainer_namespace(prepared.token.0, prepared.package);
+    let remote_ns = duplicate_into(process, namespace.0);
+    install_msys_creator_hooks(process, prepared._sid.0, prepared.package, remote_ns)?;
+    if let Some(leaf) = msys_leaf_name(&path)? {
+        grant_isolated_msys(
+            process,
+            &leaf,
+            prepared._sid.0,
+            prepared._world.0,
+            prepared.package,
+        )?;
+    }
+    // The write end of the signal pipe is opened under the original
+    // name. Retarget that open the same way the MSYS root does, or
+    // create reports Win32 error 2.
+    if !namespace.0.is_null() {
+        let duplicate = duplicate_handle_addr()?;
+        let prefix = pipe_prefix_for(prepared.package);
+        let nul = prepared.nul.0 as u64;
+        let volume = prepared.volume.0 as u64;
+        let ksec = prepared.ksec.0 as u64;
+        for export in [&b"NtCreateFile\0"[..], &b"NtOpenFile\0"[..]] {
+            let syscall = host_syscall(export)?;
+            let code = pipe_and_nul_hook(&prefix, syscall, duplicate, nul, volume, ksec);
+            retarget_ntdll_hook(process, export, &code)?;
+        }
+    }
+    Ok(())
+}
+
+fn open_process_for_dac(process: Handle) -> Result<CloseOnDrop, KernelError> {
+    unsafe extern "system" {
+        fn GetProcessId(process: Handle) -> u32;
+        fn OpenProcess(access: Dword, inherit: Bool, pid: Dword) -> Handle;
+    }
+    let pid = unsafe { GetProcessId(process) };
+    if pid == 0 {
+        return Err(last_error("GetProcessId"));
+    }
+    // `PROCESS_ALL_ACCESS`. `WRITE_DAC` is the right `SetSecurityInfo` needs.
+    let opened = unsafe { OpenProcess(0x001F_FFFF, 0, pid) };
+    if opened.is_null() {
+        return Err(last_error("OpenProcess"));
+    }
+    Ok(CloseOnDrop(opened))
+}
+
 fn system_msys_descendant(file: Handle, jail_temp: &Path) -> bool {
     if debug_image_is_conhost(file) {
         return false;
@@ -3463,6 +3601,346 @@ struct DebugChild {
 /// and that process opens `/dev/null`. The NUL hook has to be installed
 /// there before the entry point. `DEBUG_PROCESS` reports the new process
 /// while it is still stopped.
+struct CreateBreak {
+    pid: u32,
+    address: usize,
+    original: u8,
+    armed: bool,
+}
+
+/// `CONTEXT` fields used at a `CreateProcessW` entry breakpoint.
+/// Offsets are the stable x64 `CONTEXT` layout (`Rip` at `0xF8`).
+#[repr(C, align(16))]
+struct ThreadCtx([u8; 1232]);
+
+impl ThreadCtx {
+    const FLAGS: u32 = 0x0010_0003;
+    const FLAGS_AT: usize = 0x30;
+    const EFLAGS_AT: usize = 0x44;
+    const RCX_AT: usize = 0x80;
+    const RDX_AT: usize = 0x88;
+    const RSP_AT: usize = 0x98;
+    const RIP_AT: usize = 0xF8;
+
+    fn new() -> Self {
+        let mut ctx = Self([0; 1232]);
+        ctx.write_u32(Self::FLAGS_AT, Self::FLAGS);
+        ctx
+    }
+
+    fn read_u32(&self, at: usize) -> u32 {
+        u32::from_le_bytes(self.0[at..at + 4].try_into().unwrap())
+    }
+
+    fn write_u32(&mut self, at: usize, value: u32) {
+        self.0[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn read_u64(&self, at: usize) -> u64 {
+        u64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
+    }
+
+    fn write_u64(&mut self, at: usize, value: u64) {
+        self.0[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn create_process_rva() -> Option<usize> {
+    let module_name = wide_os(OsStr::new("kernelbase.dll"));
+    let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let proc = unsafe { GetProcAddress(module, c"CreateProcessW".as_ptr().cast()) };
+    if proc.is_null() {
+        return None;
+    }
+    Some(proc as usize - module as usize)
+}
+
+fn process_for_pid(
+    pid: u32,
+    root_pid: u32,
+    root_process: Handle,
+    children: &[DebugChild],
+) -> Handle {
+    if pid == root_pid {
+        return root_process;
+    }
+    children
+        .iter()
+        .find(|child| child.pid == pid)
+        .map(|child| child.process)
+        .unwrap_or(ptr::null_mut())
+}
+
+fn arm_kernelbase_break(process: Handle, base: usize, pid: u32, breaks: &mut Vec<CreateBreak>) {
+    if breaks.iter().any(|item| item.pid == pid) {
+        return;
+    }
+    let Some(rva) = create_process_rva() else {
+        return;
+    };
+    let address = base.wrapping_add(rva);
+    let Some(original) = read_remote_byte(process, address) else {
+        return;
+    };
+    if original == 0xCC {
+        return;
+    }
+    if !write_remote(process, address as *mut _, &[0xCC]) {
+        return;
+    }
+    unsafe { FlushInstructionCache(process, address as *const _, 1) };
+    breaks.push(CreateBreak {
+        pid,
+        address,
+        original,
+        armed: true,
+    });
+}
+
+fn read_remote_byte(process: Handle, address: usize) -> Option<u8> {
+    let mut byte = 0u8;
+    let ok =
+        unsafe { ReadProcessMemory(process, address as *const _, &mut byte, 1, ptr::null_mut()) };
+    if ok == 0 { None } else { Some(byte) }
+}
+
+fn read_remote_wide(process: Handle, address: u64) -> Option<String> {
+    if address == 0 {
+        return None;
+    }
+    let mut units = vec![0u16; 1024];
+    let ok = unsafe {
+        ReadProcessMemory(
+            process,
+            address as *const _,
+            units.as_mut_ptr().cast(),
+            units.len() * 2,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    Some(String::from_utf16_lossy(&units[..end]))
+}
+
+fn write_remote_wide(process: Handle, text: &str) -> Result<u64, KernelError> {
+    let mut bytes = Vec::new();
+    for unit in text.encode_utf16().chain(std::iter::once(0)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let remote = unsafe { VirtualAllocEx(process, ptr::null_mut(), bytes.len(), 0x3000, 0x04) };
+    if remote.is_null() {
+        return Err(last_error("VirtualAllocEx"));
+    }
+    if !write_remote(process, remote, &bytes) {
+        return Err(last_error("WriteProcessMemory"));
+    }
+    Ok(remote as u64)
+}
+
+fn open_thread_context(tid: u32) -> Result<(Handle, ThreadCtx), KernelError> {
+    let thread = unsafe { OpenThread(0x001F_FFFF, 0, tid) };
+    if thread.is_null() {
+        return Err(last_error("OpenThread"));
+    }
+    let mut ctx = ThreadCtx::new();
+    if unsafe { GetThreadContext(thread, ctx.0.as_mut_ptr()) } == 0 {
+        unsafe { CloseHandle(thread) };
+        return Err(last_error("GetThreadContext"));
+    }
+    Ok((thread, ctx))
+}
+
+fn system_msys_exe(text: &str, jail_temp: &Path) -> Option<PathBuf> {
+    let text = text.trim().trim_matches('"');
+    if text.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    if !path.is_file() || path_is_under(&path, jail_temp) || msys_dll_beside(&path).is_none() {
+        return None;
+    }
+    Some(path)
+}
+
+fn first_cmdline_token(line: &str) -> &str {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('"') {
+        let end = rest.find('"').unwrap_or(rest.len());
+        return &rest[..end];
+    }
+    line.split_whitespace().next().unwrap_or("")
+}
+
+fn read_remote(process: Handle, address: u64, buf: &mut [u8]) -> Result<(), KernelError> {
+    let ok = unsafe {
+        ReadProcessMemory(
+            process,
+            address as *const _,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("ReadProcessMemory"));
+    }
+    Ok(())
+}
+
+/// `STARTUPINFOW.cbReserved2` is at offset 66 and `lpReserved2` at 72.
+fn drop_cygwin_reserved(process: Handle, ctx: &ThreadCtx) -> Result<(), KernelError> {
+    let rsp = ctx.read_u64(ThreadCtx::RSP_AT);
+    if rsp == 0 {
+        return Ok(());
+    }
+    let mut ptr_bytes = [0u8; 8];
+    read_remote(process, rsp + 0x48, &mut ptr_bytes)?;
+    let info = u64::from_le_bytes(ptr_bytes);
+    if info == 0 {
+        return Ok(());
+    }
+    if !write_remote(process, (info + 66) as *mut _, &[0, 0]) {
+        return Err(last_error("WriteProcessMemory"));
+    }
+    if !write_remote(process, (info + 72) as *mut _, &[0u8; 8]) {
+        return Err(last_error("WriteProcessMemory"));
+    }
+    Ok(())
+}
+
+/// `ls` is resolved inside bash, so the jail command line never names
+/// `ls.exe`. Rewrite `CreateProcessW` before the system image is created.
+fn redirect_create_break(
+    pid: u32,
+    tid: u32,
+    address: usize,
+    root_process: Handle,
+    root_pid: u32,
+    children: &[DebugChild],
+    prepared: &mut Prepared,
+    breaks: &mut [CreateBreak],
+) -> Result<bool, KernelError> {
+    let Some(item) = breaks.iter_mut().find(|item| {
+        item.pid == pid
+            && item.armed
+            && (item.address == address || item.address.wrapping_add(1) == address)
+    }) else {
+        return Ok(false);
+    };
+    let original = item.original;
+    let break_at = item.address;
+    let process = process_for_pid(pid, root_pid, root_process, children);
+    if process.is_null() {
+        return Ok(false);
+    }
+    let (thread, mut ctx) = open_thread_context(tid)?;
+    let rcx = ctx.read_u64(ThreadCtx::RCX_AT);
+    let rdx = ctx.read_u64(ThreadCtx::RDX_AT);
+    let image = read_remote_wide(process, rcx)
+        .as_deref()
+        .and_then(|text| system_msys_exe(text, &prepared.jail_temp))
+        .or_else(|| {
+            read_remote_wide(process, rdx)
+                .as_deref()
+                .and_then(|text| system_msys_exe(first_cmdline_token(text), &prepared.jail_temp))
+        });
+    let spawned_msys = image.is_some();
+    if let Some(path) = image {
+        let private = match stage_private_msys(prepared, &path) {
+            Ok(Some(dest)) => dest,
+            Ok(None) | Err(_) => {
+                unsafe { CloseHandle(thread) };
+                return Err(msys_descendant_not_started());
+            }
+        };
+        let private_text = private.to_string_lossy();
+        let app = write_remote_wide(process, &private_text)?;
+        ctx.write_u64(ThreadCtx::RCX_AT, app);
+        if let Some(line) = read_remote_wide(process, rdx) {
+            let old = path.to_string_lossy();
+            let replaced = if line.contains(old.as_ref()) {
+                line.replace(old.as_ref(), private_text.as_ref())
+            } else {
+                let token = first_cmdline_token(&line);
+                if token.eq_ignore_ascii_case(old.as_ref()) {
+                    line.replacen(token, private_text.as_ref(), 1)
+                } else {
+                    format!("{private_text} {line}")
+                }
+            };
+            let remote_line = write_remote_wide(process, &replaced)?;
+            ctx.write_u64(ThreadCtx::RDX_AT, remote_line);
+        }
+    }
+    // Cygwin passes the parent's pointer-sized spawn record in
+    // `lpReserved2`. The child then fixes up that record. Force-relocate
+    // puts this DLL at another base, so those pointers fault. A Windows
+    // `CreateProcess` still has the working directory and the environment.
+    if spawned_msys {
+        if let Err(err) = drop_cygwin_reserved(process, &ctx) {
+            unsafe { CloseHandle(thread) };
+            return Err(err);
+        }
+    }
+    if !write_remote(process, break_at as *mut _, &[original]) {
+        unsafe { CloseHandle(thread) };
+        return Err(last_error("WriteProcessMemory"));
+    }
+    unsafe { FlushInstructionCache(process, break_at as *const _, 1) };
+    ctx.write_u64(ThreadCtx::RIP_AT, break_at as u64);
+    let flags = ctx.read_u32(ThreadCtx::EFLAGS_AT) | 0x100;
+    ctx.write_u32(ThreadCtx::EFLAGS_AT, flags);
+    ctx.write_u32(ThreadCtx::FLAGS_AT, ThreadCtx::FLAGS);
+    if unsafe { SetThreadContext(thread, ctx.0.as_ptr()) } == 0 {
+        unsafe { CloseHandle(thread) };
+        return Err(last_error("SetThreadContext"));
+    }
+    unsafe { CloseHandle(thread) };
+    item.armed = false;
+    Ok(true)
+}
+
+fn rearm_create_break(
+    tid: u32,
+    pid: u32,
+    root_process: Handle,
+    root_pid: u32,
+    children: &[DebugChild],
+    breaks: &mut [CreateBreak],
+) -> bool {
+    let Some(item) = breaks
+        .iter_mut()
+        .find(|item| item.pid == pid && !item.armed)
+    else {
+        return false;
+    };
+    let process = process_for_pid(pid, root_pid, root_process, children);
+    if process.is_null() || !write_remote(process, item.address as *mut _, &[0xCC]) {
+        return false;
+    }
+    unsafe { FlushInstructionCache(process, item.address as *const _, 1) };
+    item.armed = true;
+    if let Ok((thread, mut ctx)) = open_thread_context(tid) {
+        let flags = ctx.read_u32(ThreadCtx::EFLAGS_AT) & !0x100;
+        ctx.write_u32(ThreadCtx::EFLAGS_AT, flags);
+        ctx.write_u32(ThreadCtx::FLAGS_AT, ThreadCtx::FLAGS);
+        unsafe {
+            SetThreadContext(thread, ctx.0.as_ptr());
+            CloseHandle(thread);
+        }
+    }
+    true
+}
+
 fn wait_debugged_root(
     root_process: Handle,
     root_pid: u32,
@@ -3471,6 +3949,10 @@ fn wait_debugged_root(
     started: std::time::Instant,
 ) -> Result<bool, KernelError> {
     let mut children: Vec<DebugChild> = Vec::new();
+    // Held until this wait returns, so a `cmd.exe` child can create its
+    // MSYS objects without overlapping another jail's grant.
+    let mut msys_lock = None;
+    let mut create_breaks: Vec<CreateBreak> = Vec::new();
     loop {
         let slice = match timeout {
             None => INFINITE,
@@ -3493,6 +3975,44 @@ fn wait_debugged_root(
             close_debug_children(&mut children, root_process);
             return Err(last_error("WaitForDebugEvent"));
         }
+        if event.code == EXCEPTION_DEBUG_EVENT {
+            let code = event.words[0] as u32;
+            let address = event.words[2] as usize;
+            if code == STATUS_BREAKPOINT {
+                match redirect_create_break(
+                    event.pid,
+                    event.tid,
+                    address,
+                    root_process,
+                    root_pid,
+                    &children,
+                    prepared,
+                    &mut create_breaks,
+                ) {
+                    Ok(true) => {
+                        continue_debug(&event, DBG_CONTINUE)?;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                        return Err(err);
+                    }
+                }
+            } else if code == STATUS_SINGLE_STEP
+                && rearm_create_break(
+                    event.tid,
+                    event.pid,
+                    root_process,
+                    root_pid,
+                    &children,
+                    &mut create_breaks,
+                )
+            {
+                continue_debug(&event, DBG_CONTINUE)?;
+                continue;
+            }
+        }
         let mut status = DBG_CONTINUE;
         if event.code == EXCEPTION_DEBUG_EVENT {
             let code = event.words[0] as u32;
@@ -3503,9 +4023,10 @@ fn wait_debugged_root(
             let file = event.words[0] as usize as Handle;
             let process = event.words[1] as usize as Handle;
             let thread = event.words[2] as usize as Handle;
-            // Only a private MSYS root is stopped from starting a system
-            // MSYS image. `cmd /c` can run `Git\usr\bin\timeout.exe` when
-            // that directory is on PATH. That is not `bash -c ls`.
+            // A child whose directory contains `msys-2.0.dll` is started
+            // from a private copy in the jail temp, the same way the root
+            // program is. That includes a `cmd.exe` root. The system image
+            // is not started. `bash -c ls` lists the workspace.
             if prepared.private_msys.is_some()
                 && event.pid != root_pid
                 && system_msys_descendant(file, &prepared.jail_temp)
@@ -3523,6 +4044,32 @@ fn wait_debugged_root(
             if event.pid != root_pid && !debug_image_is_conhost(file) {
                 hook_debugged_process(process, prepared);
             }
+            // The network helper hooks its MSYS child. Arming that
+            // process again sees the jump that helper already wrote.
+            if event.pid != root_pid
+                && prepared.helper.is_none()
+                && private_msys_image(file, &prepared.jail_temp)
+            {
+                if msys_lock.is_none() {
+                    msys_lock = Some(lock_msys_grant()?);
+                    let _ = msys_lock.is_some();
+                }
+                if let Err(err) = arm_private_msys_child(process, file, prepared) {
+                    // The root image was hooked before this event. A jump
+                    // is that hook, not a failed apply.
+                    if !err.to_string().contains("stub [e9") {
+                        unsafe { TerminateProcess(process, 1) };
+                        close_debug_handle(file);
+                        close_debug_handle(thread);
+                        if !process.is_null() && process != root_process {
+                            close_debug_handle(process);
+                        }
+                        let _ = continue_debug(&event, DBG_CONTINUE);
+                        let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                        return Err(err);
+                    }
+                }
+            }
             let block_clipboard = !debug_image_is_conhost(file);
             close_debug_handle(file);
             children.push(DebugChild {
@@ -3534,12 +4081,22 @@ fn wait_debugged_root(
         } else if event.code == LOAD_DLL_DEBUG_EVENT {
             let file = event.words[0] as usize as Handle;
             let base = event.words[1] as usize;
-            if let Some(path) = debug_image_path(file)
-                && path
+            if let Some(path) = debug_image_path(file) {
+                if path
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case("msys-2.0.dll"))
-            {
-                note_mapped_msys(&path);
+                {
+                    note_mapped_msys(&path);
+                }
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("kernelbase.dll"))
+                {
+                    let process = process_for_pid(event.pid, root_pid, root_process, &children);
+                    if !process.is_null() {
+                        arm_kernelbase_break(process, base, event.pid, &mut create_breaks);
+                    }
+                }
             }
             if let Some(child) = children.iter().find(|child| child.pid == event.pid) {
                 maybe_install_long_path(child.process, file, base);
@@ -4321,8 +4878,8 @@ fn duplicate_into(process: Handle, source: Handle) -> Handle {
 /// A null namespace only replaces the security descriptor.
 ///
 /// Directory create and the named pipe are the calls MSYS makes from
-/// `DllMain`. `NtCreateSection` stays on the real stub: the loader
-/// opens `\KnownDlls` and maps the image before that leaf exists.
+/// `DllMain`. Named `NtCreateSection` gets the same descriptor.
+/// `SEC_IMAGE` stays on the real stub: the loader opens `\KnownDlls`.
 fn pipe_prefix_for(package: Handle) -> String {
     let Ok(text) = sid_handle_string(package) else {
         return r"LOCAL\".to_string();
@@ -4361,6 +4918,23 @@ fn install_msys_creator_hooks(
         msys_hook::pipe_local_shellcode(&pipe_prefix_for(package), sd_addr, pipe_syscall)
     };
     install_ntdll_hook(process, pipe_export, &pipe_code)?;
+    // A null DACL does not grant the package SID. The second MSYS image
+    // then fails `CreateFileMapping shared.5` with Win32 error 5.
+    let section = &b"NtCreateSection\0"[..];
+    let section_syscall = ntdll_syscall(process, section)?;
+    let section_code = msys_hook::section_sd_shellcode(sd_addr, section_syscall);
+    install_ntdll_hook(process, section, &section_code)?;
+    if let Ok(syscall) = ntdll_syscall(process, &b"NtCreateSectionEx\0"[..]) {
+        let code = msys_hook::section_sd_shellcode(sd_addr, syscall);
+        install_ntdll_hook(process, &b"NtCreateSectionEx\0"[..], &code)?;
+    }
+    // `tty_list::mutex.0` is a named mutant. A null DACL does not grant
+    // the package SID, so the second image gets Win32 error 5.
+    for export in [&b"NtCreateMutant\0"[..]] {
+        let syscall = ntdll_syscall(process, export)?;
+        let code = msys_hook::sd_replace_shellcode(sd_addr, syscall);
+        install_ntdll_hook(process, export, &code)?;
+    }
     Ok(())
 }
 
@@ -5278,7 +5852,9 @@ fn list_directory_objects(dir: Handle) -> Vec<(String, String)> {
             break;
         }
         if status != 0 {
-            eprintln!("workpen: NtQueryDirectoryObject ntstatus {status:#x}");
+            if !msys_status_is_access_denied(status) {
+                eprintln!("workpen: NtQueryDirectoryObject ntstatus {status:#x}");
+            }
             break;
         }
         let info = unsafe { &*buf.as_ptr().cast::<ObjectDirectoryInformation>() };
@@ -5700,7 +6276,7 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
     prepared.helper = None;
     prepared.wfp_skipped = false;
     prepared._net = None;
-    prepared.private_msys = stage_private_msys(program, &prepared.jail_temp)?;
+    prepared.private_msys = stage_private_msys(&mut prepared, program)?;
     Ok(prepared)
 }
 
@@ -6500,20 +7076,143 @@ fn path_is_under(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(&format!("{root}\\"))
 }
 
-/// Byte-copy the image and sibling `msys-2.0.dll` into this spawn's jail temp.
+/// Copy one private MSYS file.
+///
+/// `Ok(true)` means this call created `dest`. `Ok(false)` means `dest`
+/// already held the same bytes. The running private bash maps
+/// `msys-2.0.dll` from this directory, and Windows refuses to replace
+/// that file. A later image from the same install uses the copy already
+/// there. A hard link still shares `.cygwin_` and is refused.
+fn copy_private_msys_file(source: &Path, dest: &Path) -> Result<bool, ()> {
+    if private_image_already_staged(source, dest) {
+        return Ok(false);
+    }
+    let replacing = dest.exists();
+    if std::fs::copy(source, dest).is_err() || msys_same_file(source, dest) {
+        if !replacing {
+            let _ = std::fs::remove_file(dest);
+        }
+        return Err(());
+    }
+    Ok(!replacing)
+}
+
+/// `.cygwin_` is a shared section of absolute pointers. Force-relocate
+/// gives the child another base, so `bash -c ls` faults on the parent's
+/// pointer. A private section is filled for that process.
+fn unshare_cygwin_section(path: &Path) -> Result<(), KernelError> {
+    let Some(name) = path.file_name() else {
+        return Ok(());
+    };
+    if !name.eq_ignore_ascii_case("msys-2.0.dll") {
+        return Ok(());
+    }
+    let mut bytes = std::fs::read(path)
+        .map_err(|err| KernelError::Apply(format!("msys image {}: {err}", path.display())))?;
+    if let Err(err) = clear_cygwin_shared_flag(&mut bytes) {
+        return Err(KernelError::Apply(format!(
+            "msys image {}: {err}",
+            path.display()
+        )));
+    }
+    std::fs::write(path, bytes)
+        .map_err(|err| KernelError::Apply(format!("msys image {}: {err}", path.display())))
+}
+
+fn clear_cygwin_shared_flag(bytes: &mut [u8]) -> Result<(), String> {
+    if bytes.len() < 0x40 || bytes[0] != b'M' || bytes[1] != b'Z' {
+        return Err("not a PE".into());
+    }
+    let pe = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
+    if pe.saturating_add(24) >= bytes.len() || bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Err("bad PE".into());
+    }
+    let sections = u16::from_le_bytes(bytes[pe + 6..pe + 8].try_into().unwrap()) as usize;
+    let optional = u16::from_le_bytes(bytes[pe + 20..pe + 22].try_into().unwrap()) as usize;
+    let mut header = pe + 24 + optional;
+    for _ in 0..sections {
+        if header + 40 > bytes.len() {
+            return Err("section header past end".into());
+        }
+        if &bytes[header..header + 8] == b".cygwin_" {
+            let at = header + 36;
+            let chars = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            bytes[at..at + 4].copy_from_slice(&(chars & !0x1000_0000).to_le_bytes());
+            return Ok(());
+        }
+        header += 40;
+    }
+    Err("msys-2.0.dll has no .cygwin_ section".into())
+}
+
+fn private_image_already_staged(source: &Path, dest: &Path) -> bool {
+    if !dest.is_file() {
+        return false;
+    }
+    if let (Ok(left), Ok(right)) = (msys_file_id(source), msys_file_id(dest))
+        && left == right
+    {
+        return false;
+    }
+    match (std::fs::metadata(source), std::fs::metadata(dest)) {
+        (Ok(source_meta), Ok(dest_meta)) => {
+            source_meta.len() == dest_meta.len() && source_meta.len() > 0
+        }
+        _ => false,
+    }
+}
+
+/// Byte-copy the image and sibling `msys-2.0.dll` into `jail_temp\usr\bin`.
+///
+/// MSYS treats the DLL directory as `/usr/bin` and the root as two levels
+/// up. A flat copy would put `/` outside this jail. `/tmp` is `jail_temp\tmp`.
 /// A hard link still shares `.cygwin_`, so the same file index is refused.
-fn stage_private_msys(program: &Path, jail_temp: &Path) -> Result<Option<PathBuf>, KernelError> {
+fn stage_private_msys(
+    prepared: &mut Prepared,
+    program: &Path,
+) -> Result<Option<PathBuf>, KernelError> {
     let Some(dll) = msys_dll_beside(program) else {
         return Ok(None);
     };
+    // The grant test plants a marker DLL that is not a PE. Refuse
+    // before the copy parses that file, so the child still does not start.
+    #[cfg(test)]
+    if TEST_MSYS_LEAF_FAIL.with(|cell| cell.get()) {
+        return Err(msys_leaf_grant_test_failure());
+    }
     if test_msys_flag("WORKPEN_TEST_MSYS_COPY_FAIL") {
         return Err(msys_child_not_started());
     }
     let Some(name) = program.file_name() else {
         return Err(msys_child_not_started());
     };
-    let dest_exe = jail_temp.join(name);
-    let dest_dll = jail_temp.join("msys-2.0.dll");
+    let jail_temp = prepared.jail_temp.clone();
+    let bin = jail_temp.join("usr").join("bin");
+    let tmp = jail_temp.join("tmp");
+    let usr = jail_temp.join("usr");
+    std::fs::create_dir_all(&bin)
+        .map_err(|err| KernelError::Apply(format!("msys bin {}: {err}", bin.display())))?;
+    match std::fs::create_dir(&tmp) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(KernelError::Apply(format!(
+                "msys tmp {}: {err}",
+                tmp.display()
+            )));
+        }
+    }
+    // Grant before the copy so `usr\bin` files inherit the file allow.
+    grant_default_temp(prepared._sid.0, &usr, &mut prepared.acl_guards)?;
+    grant_default_temp(prepared._sid.0, &bin, &mut prepared.acl_guards)?;
+    grant_default_temp(prepared._sid.0, &tmp, &mut prepared.acl_guards)?;
+    if !prepared.package.is_null() {
+        grant_default_temp(prepared.package, &usr, &mut prepared.acl_guards)?;
+        grant_default_temp(prepared.package, &bin, &mut prepared.acl_guards)?;
+        grant_default_temp(prepared.package, &tmp, &mut prepared.acl_guards)?;
+    }
+    let dest_exe = bin.join(name);
+    let dest_dll = bin.join("msys-2.0.dll");
     let mut sources = vec![program.to_path_buf(), dll.clone()];
     sources.extend(imported_sibling_dlls(program, &dll));
     let mut copied = Vec::new();
@@ -6521,21 +7220,103 @@ fn stage_private_msys(program: &Path, jail_temp: &Path) -> Result<Option<PathBuf
         let Some(file_name) = source.file_name() else {
             continue;
         };
-        let dest = jail_temp.join(file_name);
-        if std::fs::copy(&source, &dest).is_err() || msys_same_file(&source, &dest) {
-            for path in copied {
-                let _ = std::fs::remove_file(path);
+        let dest = bin.join(file_name);
+        match copy_private_msys_file(&source, &dest) {
+            Ok(true) => {
+                if let Err(err) = unshare_cygwin_section(&dest) {
+                    for path in copied {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(err);
+                }
+                copied.push(dest);
             }
-            let _ = std::fs::remove_file(&dest);
-            return Err(msys_child_not_started());
+            Ok(false) => {}
+            Err(()) => {
+                for path in copied {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(msys_child_not_started());
+            }
         }
-        copied.push(dest);
     }
     if let Some(trace) = std::env::var_os("WORKPEN_TEST_MSYS_TRACE") {
         let text = format!("{}\n{}\n", dest_exe.display(), dest_dll.display());
         let _ = std::fs::write(trace, text);
     }
     Ok(Some(dest_exe))
+}
+
+/// Replace a command-line path whose directory contains `msys-2.0.dll`
+/// with the private copy. `cmd.exe` would otherwise start the system image.
+fn rewrite_command_msys_paths(
+    prepared: &mut Prepared,
+    cmd: &Command,
+) -> Result<Option<Command>, KernelError> {
+    let args: Vec<std::ffi::OsString> = cmd.get_args().map(|arg| arg.to_os_string()).collect();
+    let mut changed = false;
+    let mut next_args = Vec::with_capacity(args.len());
+    for arg in &args {
+        let rewritten = rewrite_msys_arg(prepared, arg)?;
+        if rewritten != *arg {
+            changed = true;
+        }
+        next_args.push(rewritten);
+    }
+    if !changed {
+        return Ok(None);
+    }
+    Ok(Some(command_with_args(cmd, &next_args)))
+}
+
+fn rewrite_msys_arg(
+    prepared: &mut Prepared,
+    arg: &std::ffi::OsStr,
+) -> Result<std::ffi::OsString, KernelError> {
+    if let Some(path) = msys_program_arg(arg) {
+        return private_msys_arg(prepared, &path);
+    }
+    let text = arg.to_string_lossy();
+    if !text.to_ascii_lowercase().contains(".exe") {
+        return Ok(arg.to_os_string());
+    }
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for token in text.split_whitespace() {
+        if let Some(path) = msys_program_arg(std::ffi::OsStr::new(token)) {
+            let private = private_msys_arg(prepared, &path)?;
+            parts.push(private.to_string_lossy().into_owned());
+            changed = true;
+            continue;
+        }
+        parts.push(token.to_string());
+    }
+    if !changed {
+        return Ok(arg.to_os_string());
+    }
+    Ok(std::ffi::OsString::from(parts.join(" ")))
+}
+
+fn private_msys_arg(
+    prepared: &mut Prepared,
+    path: &Path,
+) -> Result<std::ffi::OsString, KernelError> {
+    if path_is_under(path, &prepared.jail_temp) {
+        return Ok(path.as_os_str().to_os_string());
+    }
+    match stage_private_msys(prepared, path) {
+        Ok(Some(dest)) => Ok(dest.into_os_string()),
+        Ok(None) | Err(_) => Err(msys_descendant_not_started()),
+    }
+}
+
+fn msys_program_arg(token: &std::ffi::OsStr) -> Option<PathBuf> {
+    let path = PathBuf::from(token);
+    if !path.is_file() || msys_dll_beside(&path).is_none() {
+        return None;
+    }
+    Some(path)
 }
 
 /// Sibling DLLs the image needs besides `msys-2.0.dll`.
@@ -6628,6 +7409,25 @@ fn msys_file_id(path: &Path) -> Result<(u32, u32, u32), ()> {
         info.file_index_high,
         info.file_index_low,
     ))
+}
+
+fn command_with_args(cmd: &Command, args: &[std::ffi::OsString]) -> Command {
+    let mut next = Command::new(cmd.get_program());
+    next.args(args);
+    if let Some(dir) = cmd.get_current_dir() {
+        next.current_dir(dir);
+    }
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => {
+                next.env(key, value);
+            }
+            None => {
+                next.env_remove(key);
+            }
+        }
+    }
+    next
 }
 
 fn command_with_program(cmd: &Command, program: &Path) -> Command {
@@ -6738,13 +7538,19 @@ fn spawn_prepared_child(
     timeout: Option<Duration>,
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
+    let rewritten = rewrite_command_msys_paths(prepared, cmd)?;
+    let mut rewritten = rewritten;
+    let base: &mut Command = match rewritten.as_mut() {
+        Some(next) => next,
+        None => cmd,
+    };
     let mut replacement = None;
     if let Some(program) = prepared.private_msys.clone() {
-        replacement = Some(command_with_program(cmd, &program));
+        replacement = Some(command_with_program(base, &program));
     }
     let cmd: &mut Command = match replacement.as_mut() {
         Some(next) => next,
-        None => cmd,
+        None => base,
     };
     let (app, mut cmdline, cwd) = match prepared.helper.as_deref() {
         Some(helper) => wrap_command_line(helper, cmd)?,
@@ -6828,6 +7634,8 @@ fn spawn_prepared_child(
     }
     // Parent TEMP and TMP were scrubbed. Point them at this jail's
     // directory, not at the parent's temp path.
+    // The private bash also gets an MSYS `/tmp` directory, so it does not
+    // warn that `/tmp` is missing.
     cmd.env("TEMP", &prepared.jail_temp);
     cmd.env("TMP", &prepared.jail_temp);
     let mut env_block = environment_block(cmd);
@@ -7506,6 +8314,13 @@ thread_local! {
 #[cfg(test)]
 fn fail_msys_leaf_grant(fail: bool) {
     TEST_MSYS_LEAF_FAIL.with(|cell| cell.set(fail));
+}
+
+#[cfg(test)]
+fn msys_leaf_grant_test_failure() -> KernelError {
+    KernelError::Apply(
+        "MSYS grant failed: msys shared directory is not writable (ntstatus 0xc0000022)".into(),
+    )
 }
 
 #[cfg(test)]
