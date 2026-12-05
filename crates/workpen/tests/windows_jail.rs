@@ -3031,6 +3031,48 @@ fn windows_jail_bash_ls_lists_the_workspace() {
     });
 }
 
+/// `workpen run` defaults to a blocked network (`with_network(true)`).
+#[test]
+fn windows_jail_blocked_network_bash_ls_lists_the_workspace() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let ws = TempDir::new().expect("workspace");
+        fs::write(ws.path().join("inside.txt"), b"x\n").expect("inside");
+        let trace = ws.path().join("trace.txt");
+        unsafe { std::env::set_var("WORKPEN_TEST_MSYS_TRACE", &trace) };
+        struct ClearTrace;
+        impl Drop for ClearTrace {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var("WORKPEN_TEST_MSYS_TRACE") };
+            }
+        }
+        let _clear = ClearTrace;
+        let policy = blocked_policy(ws.path());
+        let mut command = bash_ls(&bash);
+        command.current_dir(ws.path());
+        let (_applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(command, Duration::from_secs(45))
+            .unwrap_or_else(|err| panic!("blocked ls: {err}"));
+        assert!(!timed_out, "blocked ls timed out");
+        let text = output_text(&output);
+        let traced = fs::read_to_string(&trace).unwrap_or_default();
+        assert!(
+            output.status.success() && !code_is_av(&output.status),
+            "status {:?} {text} trace={traced}",
+            output.status.code()
+        );
+        assert!(text.contains("inside.txt"), "{text}");
+        assert!(!text.contains("msys descendant was not started"), "{text}");
+        let lower = traced.to_ascii_lowercase();
+        assert!(lower.contains("ls.exe"), "{traced}");
+        assert!(lower.contains("workpen-"), "{traced}");
+        assert!(!lower.contains("\\git\\usr\\bin\\"), "{traced}");
+    });
+}
+
 #[test]
 fn windows_jail_bash_git_version_still_runs() {
     with_jail_lock(|| {
