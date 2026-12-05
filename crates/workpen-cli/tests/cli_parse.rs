@@ -2420,6 +2420,36 @@ fn doctor_rejects_arguments() {
 }
 
 #[test]
+fn docker_image_requires_docker_backend() {
+    let out = workpen()
+        .args(["run", "--docker-image", "debian:12", "--", "true"])
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("docker image is only used with windows backend docker"),
+        "{stderr}"
+    );
+}
+
+#[test]
+#[cfg(not(windows))]
+fn doctor_docker_flag_is_ignored_off_windows() {
+    let out = workpen()
+        .args(["doctor", "--windows-backend", "docker"])
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("windows backend is not used on this platform."),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("docker:"), "{stdout}");
+}
+
+#[test]
 fn doctor_live_reports_this_machine() {
     let cwd = TempDir::new().expect("cwd");
     let env_path = cwd.path().join(".env");
@@ -2433,6 +2463,7 @@ fn doctor_live_reports_this_machine() {
     assert!(stdout.contains("os:"), "{stdout} {stderr}");
     assert!(stdout.contains("version:"), "{stdout}");
     assert!(!stdout.contains("SECRET"));
+    assert!(!stdout.contains("docker:"), "{stdout}");
     assert!(!env_path.exists(), "doctor must not plant .env");
     assert!(
         !stdout.contains("network: open") && !stdout.contains("network: allowed"),

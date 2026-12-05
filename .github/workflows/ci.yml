@@ -53,7 +53,9 @@ jobs:
         if: >-
           github.event_name != 'pull_request' ||
           !startsWith(github.head_ref, 'release-please')
-        run: cargo clippy --locked --workspace --all-targets --features gc,nono -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets --features gc,nono -- -D warnings
+          cargo clippy -p workpen --locked --all-targets --features nono,docker -- -D warnings
       - name: Rustdoc
         if: >-
           github.event_name != 'pull_request' ||
@@ -105,7 +107,7 @@ jobs:
           save-if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
       - name: Compile workpen with mxc-sdk
         shell: bash
-        run: cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker
+        run: cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests
 
   test:
     name: Test (${{ matrix.os }})
@@ -151,6 +153,8 @@ jobs:
           mkdir -p "$out"
           cargo nextest run --locked --workspace --features gc,nono --profile ci
           cp target/nextest/ci/junit.xml "${out}/default.xml"
+          cargo test -p workpen --locked --features nono,docker --lib windows_docker::
+          cargo test -p workpen --locked --features nono,docker --test windows_docker
       - name: mxc-sdk stays off Unix
         if: runner.os != 'Windows'
         shell: bash

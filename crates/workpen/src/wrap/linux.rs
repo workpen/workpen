@@ -463,49 +463,13 @@ impl Drop for OccupiedDests {
     }
 }
 
-/// Literal dest-deny basenames (`**/.env`, `**/.ssh/**`). Globs in the
-/// last component (`**/.env.*`, `**/*.pem`) are not occupied.
-pub(super) fn occupy_basenames(globs: &[String]) -> Vec<(String, bool)> {
-    let mut out = Vec::new();
-    for glob in globs {
-        let rest = glob.strip_prefix("**/").unwrap_or(glob.as_str());
-        if let Some(dir) = rest.strip_suffix("/**") {
-            if !dir.contains('/') && is_occupy_name(dir) {
-                push_occupy_name(&mut out, dir, true);
-            }
-            continue;
-        }
-        if !rest.contains('/') && is_occupy_name(rest) {
-            push_occupy_name(&mut out, rest, false);
-        }
-    }
-    out
-}
-
-fn is_occupy_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('*')
-        && !name.contains('?')
-        && !name.contains('[')
-}
-
-fn push_occupy_name(out: &mut Vec<(String, bool)>, name: &str, is_dir: bool) {
-    if let Some((_, dir)) = out.iter_mut().find(|(n, _)| n == name) {
-        *dir |= is_dir;
-        return;
-    }
-    out.push((name.to_string(), is_dir));
-}
-
 /// Create missing dest-deny basenames at `roots` when remount can apply.
 /// Not `create_dir_all` on a nested deny path.
 pub(super) fn occupy_missing(roots: &[PathBuf], globs: &[String]) -> io::Result<OccupiedDests> {
     if !remount_available() {
         return Ok(OccupiedDests::default());
     }
-    let names = occupy_basenames(globs);
+    let names = super::occupy_basenames(globs);
     let mut occupied = OccupiedDests::default();
     for root in roots {
         for (name, is_dir) in &names {
@@ -690,7 +654,7 @@ mod tests {
 
     #[test]
     fn occupy_basenames_takes_literal_files_and_dirs() {
-        let got = super::occupy_basenames(&[
+        let got = super::super::occupy_basenames(&[
             "**/.env".into(),
             "**/.env.*".into(),
             "**/*.pem".into(),

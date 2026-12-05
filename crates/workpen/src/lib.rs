@@ -61,6 +61,11 @@ pub use wrap::{
     require_applied, require_dest_hide, scrub_child_command, shutdown_process_jail,
     spawn_after_setup, with_bash_noprofile, write_timeout_notice,
 };
+#[cfg(all(feature = "nono", feature = "docker"))]
+pub use wrap::{
+    DockerDoctorReport, collect_docker_doctor, docker_doctor_fails, docker_doctor_lines,
+    docker_policy_lines,
+};
 #[cfg(all(feature = "nono", windows))]
 pub use wrap::{
     WindowsClipboardStationLock, acl_journal_directory, lock_windows_clipboard_station,

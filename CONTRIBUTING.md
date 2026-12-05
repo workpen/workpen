@@ -59,6 +59,9 @@ vendor bubblewrap.
 The CLI enables the `nono` feature. That feature is the kernel wrap.
 Do not drop it, and do not turn nono's default features back on.
 
+Feature `docker` adds no crate and no engine client. Hermetic Docker
+tests need `--features nono,docker`. Do not vendor an engine client.
+
 `reqwest` and `aws-lc-sys` are not packages in `Cargo.lock`.
 nono 0.82.0 still depends on `sigstore-verify` 0.15.1, and nono has no
 feature to omit it. `sigstore-verify` 0.15 dropped `rustls-webpki`'s
