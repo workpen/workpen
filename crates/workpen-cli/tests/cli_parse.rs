@@ -750,6 +750,81 @@ fn windows_backend_flag_is_ignored_off_windows() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_backend_wslc_run_does_not_start() {
+    let dir = TempDir::new().expect("workspace");
+    let marker = dir.path().join("wslc-ran.txt");
+    let script = format!("echo ran>{}", marker.display());
+    let out = workpen()
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--windows-backend", "wslc", "--", "cmd", "/C", &script])
+        .output()
+        .expect("spawn");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("wslc backend is not compiled") && err.contains("failed to spawn"),
+        "{err}"
+    );
+    assert!(!err.contains("Rebuild with --features wslc"), "{err}");
+    assert!(!err.contains("feature wslc is off"), "{err}");
+    assert!(!marker.exists(), "wslc run started the child");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_backend_wslc_policy_does_not_start() {
+    let dir = TempDir::new().expect("workspace");
+    let marker = dir.path().join("wslc-ran.txt");
+    let script = format!("echo ran>{}", marker.display());
+    let out = workpen()
+        .args(["policy", "--root"])
+        .arg(dir.path())
+        .args(["--windows-backend", "wslc", "--", "cmd", "/C", &script])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("network: blocked"), "{stdout}");
+    assert!(!stdout.contains("wslc backend is not compiled"), "{stdout}");
+    assert!(!stderr.contains("wslc backend is not compiled"), "{stderr}");
+    assert!(!marker.exists(), "wslc policy started the child");
+}
+
+#[cfg(unix)]
+#[test]
+fn windows_backend_wslc_flag_is_ignored_off_windows() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["run", "--windows-backend", "wslc", "--root"])
+        .arg(dir.path())
+        .args(["--", "/bin/echo", "ok"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "wslc on unix must still run: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(stdout.trim(), "ok", "stdout={stdout} stderr={stderr}");
+    assert_eq!(
+        stderr
+            .matches("windows backend is not used on this platform.")
+            .count(),
+        1,
+        "stderr={stderr}"
+    );
+}
+
 #[test]
 fn run_leading_dash_flag_names_separator_and_cmd() {
     for args in [

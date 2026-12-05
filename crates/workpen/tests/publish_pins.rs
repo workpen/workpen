@@ -370,3 +370,73 @@ fn applied_does_not_mean_omits_promises() {
         );
     }
 }
+
+fn toml_table<'a>(text: &'a str, header: &str) -> &'a str {
+    let start = text
+        .find(header)
+        .unwrap_or_else(|| panic!("missing {header}"));
+    let body = &text[start + header.len()..];
+    let end = body.find("\n[").unwrap_or(body.len());
+    &body[..end]
+}
+
+#[test]
+fn wslc_sdk_feature_stays_off_manifests() {
+    let root = repo_root();
+    let manifest = read(&root.join("crates/workpen/Cargo.toml"));
+    let features = toml_table(&manifest, "[features]");
+    assert!(
+        features.contains("mxc = [\"nono\", \"dep:mxc-sdk\"]"),
+        "mxc feature must stay {features}"
+    );
+    assert!(
+        features
+            .lines()
+            .all(|line| !line.trim().starts_with("wslc")),
+        "workpen must not grow a wslc feature: {features}"
+    );
+    let sdk = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("mxc-sdk"))
+        .expect("mxc-sdk dependency");
+    assert!(
+        sdk.contains("default-features = false") && !sdk.contains("wslc"),
+        "mxc-sdk line must not enable wslc: {sdk}"
+    );
+    let docs = toml_table(&manifest, "[package.metadata.docs.rs]");
+    assert!(docs.contains("gc") && docs.contains("nono"), "{docs}");
+    assert!(!docs.contains("wslc") && !docs.contains("mxc"), "{docs}");
+    let cli = read(&root.join("crates/workpen-cli/Cargo.toml"));
+    assert!(cli.contains("features = [\"gc\", \"nono\", \"docker\", \"mxc\"]"));
+    assert!(!cli.contains("wslc"), "cli must not enable wslc");
+    let ci = read(&root.join(".github/workflows/ci.yml"));
+    assert!(ci.contains("--features gc,nono,mxc,docker"));
+    for line in ci.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("cargo check") || trimmed.contains("cargo nextest") {
+            assert!(
+                !trimmed.contains("wslc"),
+                "cargo line must not enable wslc: {trimmed}"
+            );
+        }
+    }
+    let sentence_a = "Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child.";
+    let sentence_b = "On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`.";
+    for path in [
+        root.join("README.md"),
+        root.join("docs/threat-model.md"),
+        root.join("crates/workpen/src/threat_model.rs"),
+    ] {
+        let text = prose(&read(&path));
+        assert!(
+            text.contains(sentence_a),
+            "{} missing sentence A",
+            path.display()
+        );
+        assert!(
+            text.contains(sentence_b),
+            "{} missing sentence B",
+            path.display()
+        );
+    }
+}

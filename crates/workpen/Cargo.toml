@@ -17,7 +17,8 @@ gc = []
 # Process container. Unix enables `nono` and does not compile `mxc-sdk`.
 # The crate is target-gated below. `wslc` is not enabled: that feature
 # downloads `wslcsdk.dll`. WSLC still goes through `v1::run` and the
-# SDK reports when that backend is absent.
+# SDK reports when that backend is absent. Callers see
+# `wslc backend is not compiled`, not a prompt to enable the feature.
 mxc = ["nono", "dep:mxc-sdk"]
 nono = ["dep:nono"]
 # Windows `docker run` argv. No extra crate. Not the default backend.

@@ -165,7 +165,11 @@
 //!   `none`, `wslc`, and `docker` keep the path the caller named. The
 //!   token jail still refuses PowerShell before the process is created.
 //!   `wslc` is explicit.
-//!   Neither writes a journal. Docker does not hide a secret file
+//!   Neither writes a journal. Explicit `wslc` is not the automatic backend.
+//!   This build does not download `wslcsdk.dll`. That run does not start a child.
+//!   On Windows the error is `wslc backend is not compiled`. A non-Windows
+//!   build with feature `mxc` reports `wslc sdk is not linked`.
+//!   Docker does not hide a secret file
 //!   inside a read-write mount, and it is not the default backend.
 //!   [`crate::KernelPolicy::with_write_file`] may still set an
 //!   owner-only DACL. `Drop` restores

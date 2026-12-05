@@ -156,6 +156,8 @@ pub fn run_mxc(
 }
 
 /// Run `cmd` in a WSL container. Does not apply a token or write a journal.
+///
+/// Does not install the MXC MSYS launcher. `leader` stays `None`.
 pub fn run_wslc(
     policy: &super::KernelPolicy,
     cmd: &mut std::process::Command,
@@ -164,15 +166,27 @@ pub fn run_wslc(
     #[cfg(windows)]
     {
         // WSLC does not rewrite a Windows PowerShell path. The
-        // packaged-image swap is the process container only.
+        // packaged-image swap and the MSYS launcher are the process
+        // container only.
         let program = cmd.get_program().to_os_string();
-        run_sdk(
+        let request = sdk_container_request(
             policy,
             cmd,
             timeout,
             mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
             &program,
             None,
+        );
+        finish_sdk_run(
+            mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default()).map_err(|err| {
+                if err.code == mxc_sdk::v1::ErrorCode::UnsupportedContainment
+                    && err.message.starts_with("WSLC backend not compiled")
+                {
+                    super::KernelError::WindowsBackend(super::WSLC_NOT_COMPILED.into())
+                } else {
+                    super::KernelError::WindowsBackend(err.to_string())
+                }
+            }),
         )
     }
     #[cfg(not(windows))]
@@ -191,6 +205,22 @@ fn run_sdk(
     program: &std::ffi::OsStr,
     leader: Option<&std::path::Path>,
 ) -> ChildRun {
+    let request = sdk_container_request(policy, cmd, timeout, containment, program, leader);
+    finish_sdk_run(
+        mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default())
+            .map_err(|err| super::KernelError::WindowsBackend(err.to_string())),
+    )
+}
+
+#[cfg(windows)]
+fn sdk_container_request(
+    policy: &super::KernelPolicy,
+    cmd: &std::process::Command,
+    timeout: Option<std::time::Duration>,
+    containment: mxc_sdk::v1::Containment,
+    program: &std::ffi::OsStr,
+    leader: Option<&std::path::Path>,
+) -> mxc_sdk::v1::ContainerRequest {
     let line = match leader {
         Some(helper) => helper_command_line(helper, program, cmd),
         None => command_line(program, cmd),
@@ -200,17 +230,27 @@ fn run_sdk(
     request.timeout_ms = timeout.and_then(|limit| u32::try_from(limit.as_millis()).ok());
     request.working_directory = cmd.get_current_dir().map(|dir| dir.display().to_string());
     request.filesystem = Some(filesystem_policy(policy, leader));
-    if policy.network_blocked() {
-        request.network = Some(mxc_sdk::v1::NetworkPolicy {
-            egress: Some(mxc_sdk::v1::NetworkEgressPolicy {
-                default: Some(mxc_sdk::v1::NetworkAction::Deny),
-                ..mxc_sdk::v1::NetworkEgressPolicy::default()
-            }),
-            ..mxc_sdk::v1::NetworkPolicy::default()
-        });
+    request.network = sdk_network(policy);
+    request
+}
+
+#[cfg(windows)]
+fn sdk_network(policy: &super::KernelPolicy) -> Option<mxc_sdk::v1::NetworkPolicy> {
+    if !policy.network_blocked() {
+        return None;
     }
-    let result = mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default())
-        .map_err(|err| super::KernelError::WindowsBackend(err.to_string()))?;
+    Some(mxc_sdk::v1::NetworkPolicy {
+        egress: Some(mxc_sdk::v1::NetworkEgressPolicy {
+            default: Some(mxc_sdk::v1::NetworkAction::Deny),
+            ..mxc_sdk::v1::NetworkEgressPolicy::default()
+        }),
+        ..mxc_sdk::v1::NetworkPolicy::default()
+    })
+}
+
+#[cfg(windows)]
+fn finish_sdk_run(result: Result<mxc_sdk::v1::ExecutionResult, super::KernelError>) -> ChildRun {
+    let result = result?;
     let (code, timed_out) = match result.outcome {
         mxc_sdk::v1::WaitResult::Exited(code) => (code, false),
         mxc_sdk::v1::WaitResult::TimedOut => (1, true),
@@ -395,6 +435,55 @@ fn filesystem_policy(
     }
 }
 
+/// Grants the test built itself, so the filesystem lists are exact.
+#[cfg(all(test, windows))]
+fn wslc_request_parts(
+    workspace: &std::path::Path,
+    blocked: bool,
+) -> (
+    mxc_sdk::v1::ContainerRequest,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let rw = workspace.join("rw");
+    let ro = workspace.join("ro");
+    let denied = workspace.join("secret.env");
+    let mut policy =
+        super::process_jail(workspace, std::iter::empty::<&std::path::Path>()).expect("jail");
+    policy.grants = vec![
+        super::KernelGrant {
+            path: rw.clone(),
+            access: super::KernelAccess::ReadWrite,
+        },
+        super::KernelGrant {
+            path: ro.clone(),
+            access: super::KernelAccess::Read,
+        },
+    ];
+    policy.dest_denies = vec![crate::deny::DestDeny {
+        kind: crate::deny::DestDenyKind::DenyGlob,
+        path: denied.clone(),
+        display: denied.display().to_string(),
+        matched: Some("secret".into()),
+    }];
+    policy.network_blocked = blocked;
+    let program = std::ffi::OsStr::new(
+        r"C:\Program Files\WindowsApps\Microsoft.PowerShell_9.9.9.9_x64__8wekyb3d8bbwe\pwsh.exe",
+    );
+    let mut cmd = std::process::Command::new(program);
+    cmd.current_dir(workspace);
+    let request = sdk_container_request(
+        &policy,
+        &cmd,
+        Some(std::time::Duration::from_secs(1)),
+        mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
+        program,
+        None,
+    );
+    (request, rw, ro, denied)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(not(windows))]
@@ -428,6 +517,7 @@ mod tests {
             assert_eq!(default_backend(), crate::WindowsBackend::None);
             assert_eq!(default_windows_backend(), crate::WindowsBackend::None);
         }
+        assert_ne!(default_backend(), crate::WindowsBackend::Wslc);
         let dir = tempfile::tempdir().expect("temp");
         let policy =
             process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
@@ -440,6 +530,7 @@ mod tests {
         assert!(!probe_available());
         assert_eq!(default_backend(), crate::WindowsBackend::None);
         assert_eq!(default_windows_backend(), crate::WindowsBackend::None);
+        assert_ne!(default_backend(), crate::WindowsBackend::Wslc);
         let disarmed =
             process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
         assert_eq!(disarmed.windows_backend(), crate::WindowsBackend::None);
@@ -567,5 +658,140 @@ mod tests {
             stdout.contains("MXC_PRINTF"),
             "stdout={stdout} stderr={stderr}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wslc_request_keeps_caller_program_and_grants() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (request, rw, ro, denied) = super::wslc_request_parts(dir.path(), true);
+        let line = request.command.clone();
+        assert!(
+            line.contains("WindowsApps"),
+            "caller path must stay, got {line}"
+        );
+        assert!(
+            !line.to_ascii_lowercase().contains(r"powershell\7\pwsh.exe"),
+            "wslc must not rewrite PowerShell, got {line}"
+        );
+        assert!(
+            !line.contains(".wpmsys-"),
+            "wslc must not use the launcher, got {line}"
+        );
+        let files = request.filesystem.expect("filesystem");
+        assert_eq!(files.readwrite_paths, vec![rw.display().to_string()]);
+        assert_eq!(files.readonly_paths, vec![ro.display().to_string()]);
+        assert_eq!(files.denied_paths, vec![denied.display().to_string()]);
+        assert_eq!(files.clear_policy_on_exit, Some(true));
+        let network = request.network.expect("blocked network");
+        assert!(network.ingress.is_none());
+        assert_eq!(
+            network.egress.and_then(|egress| egress.default),
+            Some(mxc_sdk::v1::NetworkAction::Deny)
+        );
+        match request.containment {
+            mxc_sdk::v1::Containment::Wslc(config) => {
+                assert_eq!(config.image, "alpine:latest");
+                assert!(config.image_tar_path.is_none());
+                assert!(config.port_mappings.is_empty());
+                assert!(!config.gpu);
+            }
+            other => panic!("expected Wslc, got {other:?}"),
+        }
+        assert!(request.environment.is_none());
+        assert_eq!(request.timeout_ms, Some(1000));
+        assert_eq!(
+            request.working_directory.as_deref(),
+            Some(dir.path().display().to_string()).as_deref()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wslc_open_network_sets_no_policy() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (request, _, _, _) = super::wslc_request_parts(dir.path(), false);
+        assert!(request.network.is_none());
+    }
+
+    #[cfg(windows)]
+    fn assert_wslc_not_compiled(err: super::super::KernelError) {
+        match err {
+            super::super::KernelError::WindowsBackend(detail) => {
+                assert_eq!(detail, "wslc backend is not compiled");
+                assert!(!detail.contains("Rebuild"), "{detail}");
+                assert!(!detail.contains("--features"), "{detail}");
+                assert!(!detail.contains("feature wslc"), "{detail}");
+            }
+            other => panic!("expected WindowsBackend, got {other}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wslc_explicit_run_does_not_start_a_child() {
+        let dir = tempfile::tempdir().expect("temp");
+        let marker = dir.path().join("wslc-ran.txt");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Wslc);
+        let script = format!("echo ran>{}", marker.display());
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", &script]).current_dir(dir.path());
+        assert_wslc_not_compiled(
+            super::run_wslc(&policy, &mut cmd, Some(std::time::Duration::from_secs(1)))
+                .expect_err("run_wslc"),
+        );
+        assert!(!marker.exists(), "run_wslc started the child");
+        assert_wslc_not_compiled(
+            policy
+                .run_child({
+                    let mut command = std::process::Command::new("cmd");
+                    command.args(["/C", &script]).current_dir(dir.path());
+                    command
+                })
+                .expect_err("run_child"),
+        );
+        assert_wslc_not_compiled(
+            policy
+                .run_child_output({
+                    let mut command = std::process::Command::new("cmd");
+                    command.args(["/C", &script]).current_dir(dir.path());
+                    command
+                })
+                .expect_err("run_child_output"),
+        );
+        assert_wslc_not_compiled(
+            policy
+                .run_child_forward({
+                    let mut command = std::process::Command::new("cmd");
+                    command.args(["/C", &script]).current_dir(dir.path());
+                    command
+                })
+                .expect_err("run_child_forward"),
+        );
+        assert!(!marker.exists(), "a wslc entry started the child");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wslc_pty_does_not_call_the_sdk_when_linked() {
+        let dir = tempfile::tempdir().expect("temp");
+        let marker = dir.path().join("wslc-pty.txt");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Wslc);
+        let script = format!("echo ran>{}", marker.display());
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", &script]).current_dir(dir.path());
+        let err = policy.run_child_forward_pty(cmd).expect_err("pty");
+        let shown = err.to_string();
+        assert!(
+            matches!(err, super::super::KernelError::Apply(_)),
+            "{shown}"
+        );
+        assert!(shown.contains("tty is not available on Windows"), "{shown}");
+        assert!(!shown.contains("wslc backend is not compiled"), "{shown}");
+        assert!(!marker.exists(), "pty started the child");
     }
 }
