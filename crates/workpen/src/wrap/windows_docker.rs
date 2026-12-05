@@ -1489,9 +1489,7 @@ fn execute_docker(
         for (key, value) in env {
             cmd.env(key, value);
         }
-        if cwd.as_os_str().is_empty() {
-            // keep the parent directory
-        } else {
+        if !cwd.as_os_str().is_empty() {
             cmd.current_dir(cwd);
         }
         match super::windows::run_userspace(
@@ -1500,25 +1498,87 @@ fn execute_docker(
             super::windows::StdioCapture::Collect,
         ) {
             Ok(ran) => Ok(output_from_status(ran.timed_out, ran.output)),
-            Err(_) => Ok(DockerCliOutput {
-                not_found: true,
-                status_ok: false,
-                timed_out: false,
-                stdout: String::new(),
-                stderr: String::new(),
-            }),
+            Err(_) => Ok(missing_cli()),
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (program, args, env, cwd, timeout);
-        Ok(DockerCliOutput {
-            not_found: true,
-            status_ok: false,
-            timed_out: false,
-            stdout: String::new(),
-            stderr: String::new(),
-        })
+        execute_docker_command(program, args, env, cwd, timeout)
+    }
+}
+
+fn missing_cli() -> DockerCliOutput {
+    DockerCliOutput {
+        not_found: true,
+        status_ok: false,
+        timed_out: false,
+        stdout: String::new(),
+        stderr: String::new(),
+    }
+}
+
+/// Probe runner for hosts that are not Windows. `run_child` does not call this.
+#[cfg(not(windows))]
+fn execute_docker_command(
+    program: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<DockerCliOutput, KernelError> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd.env_clear();
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    if !cwd.as_os_str().is_empty() {
+        cmd.current_dir(cwd);
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return Ok(missing_cli()),
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = String::new();
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stdout.take() {
+                    let _ = pipe.read_to_string(&mut stdout);
+                }
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                return Ok(DockerCliOutput {
+                    not_found: false,
+                    status_ok: status.success(),
+                    timed_out: false,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(DockerCliOutput {
+                    not_found: false,
+                    status_ok: false,
+                    timed_out: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return Ok(missing_cli()),
+        }
     }
 }
 
