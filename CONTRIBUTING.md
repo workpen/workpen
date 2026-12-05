@@ -64,7 +64,7 @@ Feature `docker` adds no crate and no engine client. Hermetic Docker
 tests need `--features nono,docker`. Do not vendor an engine client.
 
 `reqwest` and `aws-lc-sys` are not packages in `Cargo.lock`.
-nono 0.82.0 still depends on `sigstore-verify` 0.15.1, and nono has no
+nono 0.83.0 still depends on `sigstore-verify` 0.17.0, and nono has no
 feature to omit it. `sigstore-verify` 0.15 dropped `rustls-webpki`'s
 `aws-lc-rs` feature, so `aws-lc-sys` left the lock. `rustls-webpki`
 0.103.16 stays, through `ring`.
