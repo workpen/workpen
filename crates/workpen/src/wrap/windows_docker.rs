@@ -388,7 +388,7 @@ fn plan_mounts(policy: &KernelPolicy) -> Result<Planned, KernelError> {
     if !policy.create_files().is_empty() {
         return Err(backend("docker backend does not grant create-files"));
     }
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
     let mut mounts = Vec::new();
     let mut write_index = 0usize;
     let mut read_index = 0usize;
@@ -404,7 +404,7 @@ fn plan_mounts(policy: &KernelPolicy) -> Result<Planned, KernelError> {
         }
         refuse_mount_path(&grant.path)?;
         let norm = normalize_mount(&grant.path);
-        if seen.iter().any(|existing| norm_eq(existing, &norm)) {
+        if mount_already_seen(&seen, &grant.path) {
             continue;
         }
         let is_dir = grant_is_directory(&grant.path);
@@ -422,7 +422,7 @@ fn plan_mounts(policy: &KernelPolicy) -> Result<Planned, KernelError> {
                 write_index += 1;
                 guest
             };
-            seen.push(norm.clone());
+            seen.push(grant.path.clone());
             dir_hosts.push((norm, grant.path.clone(), guest.clone()));
             mounts.push(DockerPlannedMount {
                 guest,
@@ -434,12 +434,12 @@ fn plan_mounts(policy: &KernelPolicy) -> Result<Planned, KernelError> {
                 .iter()
                 .any(|(parent, _, _)| strictly_inside(&norm, parent))
             {
-                seen.push(norm);
+                seen.push(grant.path.clone());
                 continue;
             }
             let guest = format!("/mnt/file/{file_index}");
             file_index += 1;
-            seen.push(norm);
+            seen.push(grant.path.clone());
             mounts.push(DockerPlannedMount {
                 guest,
                 host: grant.path.clone(),
@@ -576,6 +576,13 @@ fn grant_is_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|meta| meta.file_type().is_dir())
         .unwrap_or(false)
+}
+
+fn mount_already_seen(seen: &[PathBuf], path: &Path) -> bool {
+    let norm = normalize_mount(path);
+    seen.iter().any(|existing| {
+        norm_eq(&normalize_mount(existing), &norm) || super::same_existing_path(existing, path)
+    })
 }
 
 fn strictly_inside(child: &str, parent: &str) -> bool {
@@ -1042,6 +1049,7 @@ pub(super) fn docker_host_override_from_pairs<'a>(
     Ok(())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn docker_host_override_from_env() -> Result<(), KernelError> {
     for name in HOST_OVERRIDE_NAMES {
         if std::env::var_os(name).is_some() {
@@ -1117,6 +1125,7 @@ pub(super) enum ProbeVerdict {
 }
 
 impl ProbeVerdict {
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn spawn_error(self) -> Option<KernelError> {
         let detail = match self {
             Self::CliMissing => "docker cli is missing",
