@@ -1384,24 +1384,27 @@ fn workspace_of(policy: &KernelPolicy) -> Result<PathBuf, KernelError> {
 }
 
 #[cfg(windows)]
+fn is_managed_hide_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("workpen-docker-hide-"))
+}
+
+#[cfg(windows)]
 fn hide_dir_from_argv(argv: &[String]) -> Result<PathBuf, KernelError> {
     for arg in argv {
         let Some(source) = arg.strip_prefix("type=bind,source=") else {
             continue;
         };
-        let Some((source, target)) = source.split_once(",target=") else {
+        let Some((source, _)) = source.split_once(",target=") else {
             continue;
         };
-        let Some(name) = Path::new(source).file_name().and_then(|name| name.to_str()) else {
+        let Some(parent) = Path::new(source).parent() else {
             continue;
         };
-        if !(name.starts_with('f') || name.starts_with('d')) {
-            continue;
-        }
-        if !(target.contains("/work/") || target.contains("/mnt/")) {
-            continue;
-        }
-        if let Some(parent) = Path::new(source).parent() {
+        // Exclusion binds live in this directory. A user directory named
+        // `files` is also a bind and must not be selected.
+        if is_managed_hide_dir(parent) {
             return Ok(parent.to_path_buf());
         }
     }
@@ -1412,6 +1415,9 @@ fn hide_dir_from_argv(argv: &[String]) -> Result<PathBuf, KernelError> {
 
 #[cfg(windows)]
 fn materialize_hide(hide_dir: &Path, argv: &[String]) -> Result<(), KernelError> {
+    if !is_managed_hide_dir(hide_dir) {
+        return Err(backend("docker dest-deny path is not excluded"));
+    }
     std::fs::create_dir_all(hide_dir)
         .map_err(|_| backend("docker dest-deny path is not excluded"))?;
     for arg in argv {
@@ -1457,7 +1463,9 @@ pub(super) fn cleanup_docker_run(
     } else {
         Ok(())
     };
-    let _ = std::fs::remove_dir_all(&prepared.hide_dir);
+    if is_managed_hide_dir(&prepared.hide_dir) {
+        let _ = std::fs::remove_dir_all(&prepared.hide_dir);
+    }
     rm
 }
 
@@ -2697,5 +2705,29 @@ mod tests {
         );
         assert!(lines.iter().any(|line| line == "docker-network: blocked"));
         assert!(!lines.iter().any(|line| line.contains("docker.sock")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn hide_dir_does_not_use_a_directory_named_files() {
+        let argv = vec![
+            "type=bind,source=C:\\data\\files,target=/mnt/write/0".to_string(),
+            "type=bind,source=C:\\Temp\\workpen-docker-hide-9-1\\f0,target=/work/.env,readonly"
+                .to_string(),
+        ];
+        let hide = super::hide_dir_from_argv(&argv).expect("hide");
+        assert_eq!(
+            hide,
+            PathBuf::from(r"C:\Temp\workpen-docker-hide-9-1"),
+            "{hide:?}"
+        );
+        let only_user = vec!["type=bind,source=C:\\data\\files,target=/mnt/write/0".to_string()];
+        let fallback = super::hide_dir_from_argv(&only_user).expect("fallback");
+        let name = fallback
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        assert!(name.starts_with("workpen-docker-hide-"), "{fallback:?}");
+        assert_ne!(fallback, PathBuf::from(r"C:\data"));
     }
 }
