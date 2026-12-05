@@ -3064,9 +3064,7 @@ fn allow_msys_shared_dirs(
     };
     #[cfg(test)]
     if TEST_MSYS_LEAF_FAIL.with(|cell| cell.get()) {
-        return Err(KernelError::Apply(
-            "MSYS grant failed: msys shared directory is not writable (ntstatus 0xc0000022)".into(),
-        ));
+        return Err(msys_leaf_grant_test_failure());
     }
     ensure_msys_shared_dir(
         &format!(r"\BaseNamedObjects\{leaf}"),
@@ -7176,6 +7174,12 @@ fn stage_private_msys(
     let Some(dll) = msys_dll_beside(program) else {
         return Ok(None);
     };
+    // The grant test plants a marker DLL that is not a PE. Refuse
+    // before the copy parses that file, so the child still does not start.
+    #[cfg(test)]
+    if TEST_MSYS_LEAF_FAIL.with(|cell| cell.get()) {
+        return Err(msys_leaf_grant_test_failure());
+    }
     if test_msys_flag("WORKPEN_TEST_MSYS_COPY_FAIL") {
         return Err(msys_child_not_started());
     }
@@ -8310,6 +8314,13 @@ thread_local! {
 #[cfg(test)]
 fn fail_msys_leaf_grant(fail: bool) {
     TEST_MSYS_LEAF_FAIL.with(|cell| cell.set(fail));
+}
+
+#[cfg(test)]
+fn msys_leaf_grant_test_failure() -> KernelError {
+    KernelError::Apply(
+        "MSYS grant failed: msys shared directory is not writable (ntstatus 0xc0000022)".into(),
+    )
 }
 
 #[cfg(test)]
