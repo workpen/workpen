@@ -5,9 +5,10 @@
 //! `Token` uses a write-restricted token. `Mxc` and `Wslc` need feature
 //! `mxc`. On Windows that links `mxc-sdk` and does not enable SDK feature
 //! `wslc`, so the build does not download `wslcsdk.dll`. `Docker` (feature `docker`) builds
-//! `docker run` argv and does not spawn while the daemon is unconfirmed.
-//! It is not the default. Docker does not hide a secret file inside a
-//! read-write mount. [`KernelPolicy::spawn_reexec`] is a
+//! `docker run` argv. Spawn probes the local CLI and daemon, and it
+//! does not pull. It is not the default. A read-write mount does not
+//! hide a secret file inside it. A later read-only mount covers that
+//! name, or the child is not started. [`KernelPolicy::spawn_reexec`] is a
 //! separate long-lived AppContainer with outbound network. Never grant
 //! filesystem root (`/` or a
 //! Windows drive root) or the current user's home directory. Inspect
@@ -54,8 +55,13 @@ mod reaper;
 mod windows;
 // Windows hosts compile this with feature `mxc`. Unit tests also
 // compile it off Windows so one process can see both probe answers.
-#[cfg(all(feature = "docker", any(windows, test)))]
+#[cfg(feature = "docker")]
 mod windows_docker;
+#[cfg(feature = "docker")]
+pub use windows_docker::{
+    DockerDoctorReport, collect_docker_doctor, docker_doctor_fails, docker_doctor_lines,
+    docker_policy_lines,
+};
 #[cfg(all(feature = "mxc", any(windows, test)))]
 mod windows_mxc;
 // The decision is tested without feature `mxc`. The MXC launch calls it
@@ -143,6 +149,45 @@ pub fn reset_windows_appcontainer_creates() {
     windows::reset_appcontainer_creates();
 }
 
+/// Literal dest-deny basenames (`**/.env`, `**/.ssh/**`). Globs in the
+/// last component (`**/.env.*`, `**/*.pem`) are not occupied.
+#[cfg(any(target_os = "linux", feature = "docker"))]
+pub(super) fn occupy_basenames(globs: &[String]) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for glob in globs {
+        let rest = glob.strip_prefix("**/").unwrap_or(glob.as_str());
+        if let Some(dir) = rest.strip_suffix("/**") {
+            if !dir.contains('/') && is_occupy_name(dir) {
+                push_occupy_name(&mut out, dir, true);
+            }
+            continue;
+        }
+        if !rest.contains('/') && is_occupy_name(rest) {
+            push_occupy_name(&mut out, rest, false);
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", feature = "docker"))]
+fn is_occupy_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('*')
+        && !name.contains('?')
+        && !name.contains('[')
+}
+
+#[cfg(any(target_os = "linux", feature = "docker"))]
+fn push_occupy_name(out: &mut Vec<(String, bool)>, name: &str, is_dir: bool) {
+    if let Some((_, dir)) = out.iter_mut().find(|(n, _)| n == name) {
+        *dir |= is_dir;
+        return;
+    }
+    out.push((name.to_string(), is_dir));
+}
+
 /// Process-jail policy. Workspace RW, extra roots RW, existing system dirs Read.
 ///
 /// Dest-deny names are a second list, not a grant of `/`. Linux Landlock
@@ -166,6 +211,11 @@ pub struct KernelPolicy {
     /// Selected by [`Self::with_windows_backend`], or [`crate::default_windows_backend`].
     /// Unix `run_child` ignores it.
     windows_backend: crate::WindowsBackend,
+    /// Guest image for [`crate::WindowsBackend::Docker`]. Unset means `ubuntu:24.04`.
+    /// Other backends ignore it.
+    docker_image: Option<String>,
+    /// Numeric `--user` for Docker. Other backends ignore it.
+    docker_user: Option<String>,
     /// Read by [`Self::require_spawn`] on Unix. Windows has no remount.
     #[cfg_attr(not(unix), allow(dead_code))]
     require_dest_hide: bool,
@@ -1283,6 +1333,8 @@ pub fn process_jail_with_policy(
         deny_policy: policy.clone(),
         network_blocked: true,
         windows_backend: default_windows_backend(),
+        docker_image: None,
+        docker_user: None,
         require_dest_hide: false,
         #[cfg(windows)]
         traverse_dirs: Vec::new(),
@@ -1664,25 +1716,24 @@ fn spawn_confirmed_docker(
     timeout: Option<Duration>,
     io: WindowsChildIo,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
-    scrub_child_command(cmd);
-    let argv = windows_docker::confirmed_docker_argv(policy, cmd)?;
-    if argv.first().map(String::as_str) != Some("docker") {
-        return Err(KernelError::WindowsBackend(
-            "docker argv is missing the docker program".into(),
-        ));
-    }
-    let mut docker = std::process::Command::new("docker");
-    docker.args(argv.iter().skip(1));
-    if let Some(dir) = cmd.get_current_dir() {
-        docker.current_dir(dir);
-    }
-    scrub_child_command(&mut docker);
+    let prepared = windows_docker::prepare_docker_run(policy, cmd, timeout)?;
     let capture = match io {
         WindowsChildIo::Inherit => windows::StdioCapture::Inherit,
         WindowsChildIo::Collect => windows::StdioCapture::Collect,
         WindowsChildIo::Forward => windows::StdioCapture::Forward,
     };
-    let ran = windows::run_userspace(&mut docker, timeout, capture)?;
+    let mut docker = std::process::Command::new(&prepared.cli);
+    docker.args(&prepared.args);
+    docker.env_clear();
+    for (key, value) in &prepared.cli_env {
+        docker.env(key, value);
+    }
+    docker.current_dir(&prepared.workspace);
+    let ran = windows::run_userspace(&mut docker, timeout, capture);
+    // Timeout is Err after the CLI has run. Always rm; a missing name
+    // is success. Cleanup failure replaces that timeout and a success.
+    let cleanup = windows_docker::cleanup_docker_run(&prepared, true);
+    let ran = windows_docker::finish_docker_attempt(ran, cleanup)?;
     if ran.timed_out && matches!(io, WindowsChildIo::Inherit) {
         return Err(KernelError::Timeout);
     }
@@ -1757,6 +1808,40 @@ impl KernelPolicy {
     #[must_use]
     pub fn windows_backend(&self) -> crate::WindowsBackend {
         self.windows_backend
+    }
+
+    /// Deny globs used to plan Docker exclusions. Not a grant.
+    #[cfg(feature = "docker")]
+    pub(super) fn deny_policy(&self) -> &DenyPolicy {
+        &self.deny_policy
+    }
+
+    /// Guest image for Docker. Unset means `ubuntu:24.04`.
+    ///
+    /// The string is not checked here. `docker run` checks it.
+    #[must_use]
+    pub fn with_docker_image(mut self, image: impl Into<String>) -> Self {
+        self.docker_image = Some(image.into());
+        self
+    }
+
+    /// Image from [`Self::with_docker_image`], or `ubuntu:24.04`.
+    #[must_use]
+    pub fn docker_image(&self) -> &str {
+        self.docker_image.as_deref().unwrap_or("ubuntu:24.04")
+    }
+
+    /// Numeric Docker user. `root` is rejected when the argv is built.
+    #[must_use]
+    pub fn with_docker_user(mut self, user: impl Into<String>) -> Self {
+        self.docker_user = Some(user.into());
+        self
+    }
+
+    /// User from [`Self::with_docker_user`].
+    #[must_use]
+    pub fn docker_user(&self) -> Option<&str> {
+        self.docker_user.as_deref()
     }
 
     /// Downgrade read-write grants to read. The null device stays writable.
@@ -2549,11 +2634,12 @@ impl KernelPolicy {
     /// the token cannot apply, this returns [`KernelError::Apply`] and
     /// does not start the child. `Mxc` and `Wslc` return
     /// [`KernelError::WindowsBackend`] and do not start the child.
-    /// `Docker` does that too. Feature `docker` builds `docker run`
-    /// argv and still does not start the child unless a test hook says
-    /// the daemon is up. The library default does not confirm the
-    /// daemon. Docker does not hide a secret file inside a read-write
-    /// mount, and it is not the default backend.
+    /// `Docker` starts a container only after argv policy succeeds and
+    /// the local CLI, daemon, and image are confirmed. A test hook can
+    /// skip that probe or force it down. `--pull never` does not
+    /// download an image. Docker does not hide a secret file inside a
+    /// read-write mount. A later read-only mount covers that name, or
+    /// the child is not started. It is not the default backend.
     ///
     /// Windows spawn inherits parent stdio or grants NUL so console
     /// children do not block on null handles. [`Command`]
@@ -2924,9 +3010,7 @@ impl KernelPolicy {
         {
             #[cfg(feature = "docker")]
             if self.windows_backend == crate::WindowsBackend::Docker {
-                if let Err(err) = windows_docker::confirmed_docker_argv(self, &cmd) {
-                    return Err(err);
-                }
+                windows_docker::docker_child_argv(self, &cmd)?;
                 let _ = (cmd, timeout);
                 return Err(KernelError::Apply(
                     "tty is not available on Windows; child was not started".into(),

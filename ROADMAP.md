@@ -25,5 +25,8 @@ This is a near-term map, not a promise. Hosts should read
 ## Out of scope until a host asks
 
 - Vendoring bubblewrap
-- Default Docker / Apple `container` / Hyper-V `run_child`
+- Default Docker, Apple `container`, or Hyper-V `run_child`
 - Adding `.git` to `default_secret_denies()`
+
+The opt-in Docker backend (`--windows-backend docker`, feature `docker`)
+is in scope. It is not the automatic jail.

@@ -148,10 +148,24 @@ The parent is trusted. The child is not.
   directory and the signal pipe into the package namespace and
   maps the DLL at its preferred base. `usr\bin\printf.exe` then
   exits 0. `bash.exe` still exits `0xC0000142`.
-  `none`, `wslc`, and `docker` keep the path the caller named. The token
+  `none` and `wslc` keep the path the caller named. The token
   jail still refuses PowerShell before the process is created. `wslc` is explicit.
-  Neither writes a journal. Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child. On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`. Docker does not hide a secret file
+  Docker does not perform the MXC swap. A Windows path, including
+  `pwsh` and `powershell.exe`, is refused before the daemon probe.
+  Git `bash.exe` is not the Docker process root.
+  Neither writes a journal. Explicit `wslc` is not the automatic backend.
+  This build does not download `wslcsdk.dll`. That run does not start a child.
+  On Windows the error is `wslc backend is not compiled`. A non-Windows
+  build with feature `mxc` reports `wslc sdk is not linked`.
+  Docker does not hide a secret file
   inside a read-write mount, and it is not the default backend.
+  An existing secret name inside a mount is covered by a separate
+  read-only mount of an empty file or directory, or the child is
+  not started. `KernelApply::Applied` for this backend means the
+  container was started, not that the read-write mount hid the file.
+  The daemon is trusted. `bash -lc` of `cat .env` is argv dest-deny
+  and does not start a container. The exclusion mount is what stops
+  a later read whose argv does not name `.env`.
   `with_write_file` may
   still set an owner-only DACL. `Drop` restores Token ACLs on a normal
   return. A killed process leaves a journal under

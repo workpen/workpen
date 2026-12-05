@@ -118,14 +118,14 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 | `none` | No OS jail. Argv dest-deny and child-env scrub, then the child starts. |
 | `mxc` | Feature `mxc`. A process container when the host probe succeeds. Otherwise the child does not start. |
 | `wslc` | Feature `mxc`. A WSL container through the same SDK. Not the automatic choice. This build does not download `wslcsdk.dll`, so the child does not start. |
-| `docker` | Feature `docker`. The child does not start until the daemon is confirmed. |
+| `docker` | Feature `docker`. Not the default. The child starts only after the local CLI and daemon are confirmed and `ubuntu:24.04` is already present (`--pull never`). |
 | `token` | Write-restricted token, AppContainer, and WFP. |
 
 `token` mutates DACLs and restores them from a journal. Auto is `mxc` when the process-container probe succeeds, and `none` otherwise. `token` is used only when `--windows-backend token` is passed. Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child. On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`.
 
-When `mxc` is asked to start `pwsh` or `powershell` and the program, or the file it resolves to, is under a `WindowsApps` directory, it starts `Program Files\PowerShell\7\pwsh.exe` when that file exists, and otherwise `System32\WindowsPowerShell\v1.0\powershell.exe`. `none`, `wslc`, and `docker` keep the path the caller named. The token jail still refuses PowerShell before the process is created.
+When `mxc` is asked to start `pwsh` or `powershell` and the program, or the file it resolves to, is under a `WindowsApps` directory, it starts `Program Files\PowerShell\7\pwsh.exe` when that file exists, and otherwise `System32\WindowsPowerShell\v1.0\powershell.exe`. `none` and `wslc` keep the path the caller named. The token jail still refuses PowerShell before the process is created. Docker does not perform that swap. A Windows program path, including `pwsh` and `powershell.exe`, is refused before the daemon probe.
 
-Docker does not hide a secret file inside a read-write mount, and it is not the default backend.
+Docker does not hide a secret file inside a read-write mount, and it is not the default backend. An existing secret name inside a mount is covered by a separate read-only mount of an empty file or directory. The child is not started when that cover cannot be expressed. Names that are not mounted are not in the guest. A secret created under a new subdirectory after start is not covered. `cmd /C` becomes `bash -lc` in the image, except a cmd builtin, which is refused. The guest is that image's Linux userland. `ubuntu:24.04` does not contain `git`, so `git status` is a guest exit after the jail has applied. Without `--net`, Docker gets `--network none`. `--net` leaves Docker's default network. That is not the token profile.
 
 ## Library
 

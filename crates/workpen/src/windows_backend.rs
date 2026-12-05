@@ -16,7 +16,8 @@ pub enum WindowsBackend {
     Wslc,
     /// Docker CLI (`docker run`, feature `docker`). Not the default.
     /// A read-write mount does not hide a secret file inside it.
-    /// The library does not spawn until a test hook says the daemon is up.
+    /// Spawn probes the local CLI, daemon, and image. It does not pull.
+    /// A test hook can skip that probe or force it down.
     Docker,
     /// Write-restricted token, AppContainer, and the ACL journal.
     Token,

@@ -56,5 +56,9 @@ required-features = ["nono"]
 name = "reexec_jail"
 required-features = ["nono"]
 
+[[test]]
+name = "windows_docker"
+required-features = ["nono", "docker"]
+
 [package.metadata.docs.rs]
-features = ["gc", "nono"]
+features = ["gc", "nono", "docker"]
