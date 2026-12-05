@@ -462,7 +462,11 @@ fn threat_model_says_bash_ls_runs_the_private_copy() {
             "{} still refuses to say Git bash starts",
             path.display()
         );
-        assert!(text.contains(lists), "{} missing bash -c ls", path.display());
+        assert!(
+            text.contains(lists),
+            "{} missing bash -c ls",
+            path.display()
+        );
         assert!(text.contains(starts), "{} missing cmd bash", path.display());
     }
 }

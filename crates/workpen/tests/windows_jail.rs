@@ -3031,6 +3031,39 @@ fn windows_jail_bash_ls_lists_the_workspace() {
     });
 }
 
+#[test]
+fn windows_jail_bash_git_version_still_runs() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let ws = TempDir::new().expect("workspace");
+        let policy = open_policy(ws.path());
+        let mut command = bash_cmd(&bash, "git --version");
+        let usr = bash.parent().expect("usr bin");
+        let mut path = std::ffi::OsString::from(usr);
+        path.push(";");
+        if let Some(rest) = std::env::var_os("PATH") {
+            path.push(rest);
+        }
+        command.env("PATH", path);
+        command.current_dir(ws.path());
+        let (_applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(command, Duration::from_secs(45))
+            .unwrap_or_else(|err| panic!("git: {err}"));
+        assert!(!timed_out, "git timed out");
+        let text = output_text(&output);
+        assert!(
+            output.status.success() && !code_is_av(&output.status),
+            "status {:?} {text}",
+            output.status.code()
+        );
+        assert!(text.contains("git version"), "{text}");
+        assert!(!text.contains("msys descendant was not started"), "{text}");
+    });
+}
+
 fn bash_ls(bash: &Path) -> Command {
     let usr = bash.parent().expect("usr bin");
     let mut path = std::ffi::OsString::from(usr);
