@@ -110,9 +110,8 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
             }
         }
     }
-    let docker_selected = backend == Some(workpen::WindowsBackend::Docker);
     #[cfg(windows)]
-    let docker_effective = docker_selected;
+    let docker_effective = backend == Some(workpen::WindowsBackend::Docker);
     #[cfg(not(windows))]
     let docker_effective = false;
     if docker_image.is_some() && !docker_effective {
