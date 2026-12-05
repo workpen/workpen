@@ -3113,9 +3113,25 @@ fn msys_status_is_access_denied(status: i32) -> bool {
     status == 0xC000_0022_u32 as i32
 }
 
+fn msys_text_has_code(text: &str, code: &str) -> bool {
+    let mut rest = text;
+    while let Some(index) = rest.find(code) {
+        let after = index + code.len();
+        let boundary = rest[after..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_ascii_hexdigit());
+        if boundary {
+            return true;
+        }
+        rest = &rest[index + 1..];
+    }
+    false
+}
+
 fn msys_skip_is_expected(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("win32 1300") || lower.contains("0xc0000022")
+    msys_text_has_code(&lower, "win32 1300") || msys_text_has_code(&lower, "0xc0000022")
 }
 
 fn log_msys_skip(prefix: &str, err: &KernelError) {
@@ -3136,6 +3152,12 @@ fn expected_msys_denials_stay_quiet() {
     ));
     assert!(msys_skip_is_expected(
         "npfs open skipped ntstatus 0xc0000022"
+    ));
+    assert!(!msys_skip_is_expected(
+        "AdjustTokenPrivileges SeTakeOwnershipPrivilege failed (win32 13000)"
+    ));
+    assert!(!msys_skip_is_expected(
+        "npfs open skipped ntstatus 0xc00000220"
     ));
     assert!(!msys_skip_is_expected(
         "CreateFileMapping shared.5, Win32 error 5"
