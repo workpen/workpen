@@ -179,10 +179,12 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   not already allow the restricting SID. `TEMP` from the
   parent is still removed.
   Git `usr\bin` tools need the MSYS shared directory. If that
-  global grant fails, the child is not started. `ls.exe` from
-  that directory lists the workspace. Its stderr does not report
-  `NtSetInformationToken (TokenDefaultDacl)`.
-  Fork of Git bash, when the program is not last, is unsupported in
+  global grant fails, the child is not started. The system image
+  is not resumed. A jail root of `ls.exe` runs the private copy
+  and lists the workspace. Its stderr does not report
+  `NtSetInformationToken (TokenDefaultDacl)`. Bash that starts
+  `Git\usr\bin\ls.exe` does not run that image.
+  Fork, when the program is not last, stays unsupported in
   this jail. `with_network(false)` keeps the network open. A caller
   that needs a Windows program runs `cmd.exe` or that program as the
   jail root. This does not say that Git bash starts, and it does not

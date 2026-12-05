@@ -2682,3 +2682,365 @@ fn windows_backend_none_does_not_journal_or_reexec() {
         );
     });
 }
+
+fn git_bash() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from(r"C:\Program Files\Git\usr\bin\bash.exe")];
+    if let Some(root) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(root).join(r"Git\usr\bin\bash.exe"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn code_is_av(status: &std::process::ExitStatus) -> bool {
+    status.code() == Some(-1_073_741_819)
+}
+
+fn assert_not_started(err: &KernelError) {
+    let text = err.to_string();
+    assert!(text.contains("msys-2.0.dll"), "{text}");
+    assert!(text.contains("child was not started"), "{text}");
+    assert!(!text.contains("C0000005"), "{text}");
+}
+
+fn assert_descendant(err: &KernelError) {
+    let text = err.to_string();
+    assert!(text.contains("msys descendant was not started"), "{text}");
+    assert!(!code_text_is_av(&text), "{text}");
+}
+
+fn code_text_is_av(text: &str) -> bool {
+    text.contains("C0000005") || text.contains("-1073741819")
+}
+
+struct EnvFlag(&'static str);
+
+impl EnvFlag {
+    fn set(name: &'static str) -> Self {
+        unsafe { std::env::set_var(name, "1") };
+        Self(name)
+    }
+}
+
+impl Drop for EnvFlag {
+    fn drop(&mut self) {
+        unsafe { std::env::remove_var(self.0) };
+    }
+}
+
+struct KillChild(Option<std::process::Child>);
+
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn assert_growth(bash: &Path, ws: &Path, index: usize) {
+    let run = || {
+        open_policy(ws)
+            .spawn_reexec_timeout_output(bash_cmd(bash, GROWTH), Duration::from_secs(45))
+            .unwrap_or_else(|err| panic!("growth {index}: {err}"))
+    };
+    let mut ran = run();
+    if !ran.1.status.success() && !code_is_av(&ran.1.status) {
+        ran = run();
+    }
+    let (_applied, output, timed_out) = ran;
+    assert!(!timed_out, "growth {index} timed out");
+    assert!(
+        output.status.success() && !code_is_av(&output.status),
+        "growth {index} {:?} {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.len(), 1 << 26, "growth {index} length");
+}
+
+fn bash_cmd(bash: &Path, script: &str) -> Command {
+    let mut command = Command::new(bash);
+    command.args(["--noprofile", "--norc", "-c", script]);
+    command
+}
+
+const GROWTH: &str =
+    "s=x; i=0; while [ \"$i\" -lt 26 ]; do s=$s$s; i=$((i+1)); done; printf '%s' \"$s\"";
+
+fn open_policy(ws: &Path) -> workpen::KernelPolicy {
+    token_jail(ws, std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_network(false)
+}
+
+fn blocked_policy(ws: &Path) -> workpen::KernelPolicy {
+    token_jail(ws, std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_windows_backend(workpen::WindowsBackend::Token)
+        .with_network(true)
+}
+
+#[test]
+fn windows_jail_private_msys_copy_while_bash_is_loaded() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let holder = bash_cmd(&bash, "sleep 180").spawn().expect("outside bash");
+        let _holder = KillChild(Some(holder));
+        let ws = TempDir::new().expect("workspace");
+        let trace = ws.path().join("trace.txt");
+        unsafe { std::env::set_var("WORKPEN_TEST_MSYS_TRACE", &trace) };
+        struct ClearTrace;
+        impl Drop for ClearTrace {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var("WORKPEN_TEST_MSYS_TRACE") };
+            }
+        }
+        let _clear = ClearTrace;
+        let policy = open_policy(ws.path());
+        let (_applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(bash_cmd(&bash, "echo ok"), Duration::from_secs(45))
+            .unwrap_or_else(|err| panic!("echo: {err}"));
+        assert!(!timed_out, "echo timed out");
+        assert!(output.status.success() && !code_is_av(&output.status));
+        assert!(
+            output_text(&output).contains("ok"),
+            "{}",
+            output_text(&output)
+        );
+        let traced = fs::read_to_string(&trace).unwrap_or_default();
+        let lower = traced.to_ascii_lowercase();
+        assert!(lower.contains("bash.exe"), "{traced}");
+        assert!(lower.contains("msys-2.0.dll"), "{traced}");
+        assert!(lower.contains("workpen-"), "{traced}");
+        assert!(lower.contains("mapped="), "{traced}");
+        assert!(!lower.contains("\\git\\usr\\bin\\"), "{traced}");
+        unsafe { std::env::remove_var("WORKPEN_TEST_MSYS_TRACE") };
+        std::thread::scope(|scope| {
+            for index in 0..6 {
+                let bash = &bash;
+                let ws = ws.path();
+                scope.spawn(move || {
+                    let policy = open_policy(ws);
+                    let (_applied, output, timed_out) = policy
+                        .spawn_reexec_timeout_output(
+                            bash_cmd(bash, "echo ok"),
+                            Duration::from_secs(45),
+                        )
+                        .unwrap_or_else(|err| panic!("echo {index}: {err}"));
+                    assert!(!timed_out, "echo {index} timed out");
+                    assert!(
+                        output.status.success() && !code_is_av(&output.status),
+                        "echo {index} {:?}",
+                        output.status.code()
+                    );
+                    assert!(
+                        output_text(&output).contains("ok"),
+                        "echo {index}: {}",
+                        output_text(&output)
+                    );
+                });
+            }
+        });
+        for _wave in 0..4 {
+            std::thread::scope(|scope| {
+                for index in 0..6 {
+                    let bash = &bash;
+                    let ws = ws.path();
+                    scope.spawn(move || assert_growth(bash, ws, index));
+                }
+            });
+        }
+        let outside = TempDir::new().expect("outside");
+        let hidden = outside.path().join("secret.txt");
+        fs::write(&hidden, b"OUTSIDE-SECRET").expect("outside");
+        let policy = open_policy(ws.path());
+        let (_applied, output) = policy
+            .run_child_output(type_hidden(&hidden))
+            .unwrap_or_else(|err| panic!("outside: {err}"));
+        assert!(!output.status.success(), "{}", output_text(&output));
+        assert!(!output_text(&output).contains("OUTSIDE-SECRET"));
+        let profile = TempDir::new().expect("profile");
+        unsafe { std::env::set_var("USERPROFILE", profile.path()) };
+        let secret = profile.path().join(".ssh").join("secret.txt");
+        fs::create_dir_all(secret.parent().expect("ssh")).expect("ssh");
+        fs::write(&secret, b"secret-bytes").expect("secret");
+        let policy = open_policy(ws.path());
+        let (_applied, output) = policy
+            .run_child_output(type_hidden(&secret))
+            .unwrap_or_else(|err| panic!("secret: {err}"));
+        assert!(!output.status.success(), "{}", output_text(&output));
+        assert!(!output_text(&output).contains("secret-bytes"));
+    });
+}
+
+#[test]
+fn windows_jail_msys_copy_failure_does_not_start() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let ws = TempDir::new().expect("workspace");
+        let policy = open_policy(ws.path());
+        for flag in [
+            "WORKPEN_TEST_MSYS_COPY_FAIL",
+            "WORKPEN_TEST_MSYS_FILEINFO_FAIL",
+        ] {
+            let _flag = EnvFlag::set(flag);
+            let err = policy
+                .spawn_reexec_timeout_output(bash_cmd(&bash, "echo ok"), Duration::from_secs(20))
+                .expect_err(flag);
+            assert_not_started(&err);
+        }
+    });
+}
+
+#[test]
+fn windows_jail_msys_belt_does_not_resume() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let ws = TempDir::new().expect("workspace");
+        let policy = open_policy(ws.path());
+        let _flag = EnvFlag::set("WORKPEN_TEST_MSYS_BELT");
+        let err = policy
+            .spawn_reexec_timeout_output(bash_cmd(&bash, "echo ok"), Duration::from_secs(20))
+            .expect_err("belt");
+        assert_not_started(&err);
+    });
+}
+
+#[test]
+fn windows_jail_bash_ls_descendant_is_not_started() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let ws = TempDir::new().expect("workspace");
+        let policy = open_policy(ws.path());
+        let holder = bash_cmd(&bash, "sleep 60").spawn().expect("outside bash");
+        let mut holder = KillChild(Some(holder));
+        let err = policy
+            .spawn_reexec_timeout_output(bash_ls(&bash), Duration::from_secs(30))
+            .expect_err("ls with sleeper");
+        assert_descendant(&err);
+        if let Some(mut child) = holder.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let err = policy
+            .spawn_reexec_timeout_output(bash_ls(&bash), Duration::from_secs(30))
+            .expect_err("ls without sleeper");
+        assert_descendant(&err);
+    });
+}
+
+fn bash_ls(bash: &Path) -> Command {
+    let usr = bash.parent().expect("usr bin");
+    let mut path = std::ffi::OsString::from(usr);
+    path.push(";");
+    if let Some(rest) = std::env::var_os("PATH") {
+        path.push(rest);
+    }
+    let mut command = bash_cmd(bash, "ls");
+    command.env("PATH", path);
+    command
+}
+
+#[test]
+fn windows_jail_ls_root_uses_private_copy() {
+    with_jail_lock(|| {
+        let Some(ls) = git_ls() else {
+            eprintln!("skip: Git usr\\bin\\ls.exe is not installed");
+            return;
+        };
+        let ws = DriveRootRepo::new();
+        fs::write(ws.path().join("inside.txt"), b"x\n").expect("inside");
+        let trace = ws.path().join("trace.txt");
+        unsafe { std::env::set_var("WORKPEN_TEST_MSYS_TRACE", &trace) };
+        struct ClearTrace;
+        impl Drop for ClearTrace {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var("WORKPEN_TEST_MSYS_TRACE") };
+            }
+        }
+        let _clear = ClearTrace;
+        let policy = open_policy(ws.path());
+        let mut list = Command::new(&ls);
+        list.arg("inside.txt")
+            .current_dir(ws.path())
+            .env("HOME", ws.path())
+            .env("USERPROFILE", ws.path());
+        let (applied, output) = policy
+            .run_child_output(list)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_ok(&format!("ls {applied:?}"), &output);
+        assert!(!code_is_av(&output.status), "{:?}", output.status.code());
+        assert!(output_text(&output).contains("inside.txt"));
+        assert!(!output_text(&output).contains("TokenDefaultDacl"));
+        let traced = fs::read_to_string(&trace).expect("trace");
+        let mut lines = traced.lines();
+        let exe = lines.next().unwrap_or("");
+        let dll = lines.next().unwrap_or("");
+        assert!(exe.to_ascii_lowercase().ends_with("ls.exe"), "{exe}");
+        assert!(dll.to_ascii_lowercase().ends_with("msys-2.0.dll"), "{dll}");
+        assert!(
+            !exe.to_ascii_lowercase().contains("\\git\\usr\\bin\\"),
+            "{exe}"
+        );
+    });
+}
+
+#[test]
+fn windows_jail_blocked_msys_resume_event() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let ws = TempDir::new().expect("workspace");
+        let policy = blocked_policy(ws.path());
+        let (_applied, status) = policy
+            .run_child(bash_cmd(&bash, "echo ok"))
+            .unwrap_or_else(|err| panic!("inherit: {err}"));
+        assert!(status.success(), "{status:?}");
+        let (_applied, status) = policy
+            .run_child_forward(bash_cmd(&bash, "echo ok"))
+            .unwrap_or_else(|err| panic!("forward: {err}"));
+        assert!(status.success(), "{status:?}");
+        {
+            let _flag = EnvFlag::set("WORKPEN_TEST_MSYS_COPY_FAIL");
+            let err = policy
+                .run_child(bash_cmd(&bash, "echo ok"))
+                .expect_err("copy");
+            assert_not_started(&err);
+        }
+        {
+            let _flag = EnvFlag::set("WORKPEN_TEST_MSYS_NO_RESUME_EVENT");
+            let err = policy
+                .run_child(bash_cmd(&bash, "echo ok"))
+                .expect_err("inherit event");
+            assert_not_started(&err);
+            let err = policy
+                .run_child_forward(bash_cmd(&bash, "echo ok"))
+                .expect_err("forward event");
+            assert_not_started(&err);
+        }
+        let script = "printf x > \"$TEMP/msys-not-started\"; exit 1";
+        let (_applied, status) = policy
+            .run_child(bash_cmd(&bash, script))
+            .unwrap_or_else(|err| panic!("exit 1 inherit: {err}"));
+        assert_eq!(status.code(), Some(1), "{status:?}");
+        let (_applied, status) = policy
+            .run_child_forward(bash_cmd(&bash, script))
+            .unwrap_or_else(|err| panic!("exit 1 forward: {err}"));
+        assert_eq!(status.code(), Some(1), "{status:?}");
+    });
+}

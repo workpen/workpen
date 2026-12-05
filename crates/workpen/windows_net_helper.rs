@@ -68,6 +68,90 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
+fn clear_inherited_resumed_event() {
+    let Some(raw) = env::var_os("WORKPEN_MSYS_RESUMED") else {
+        return;
+    };
+    let Some(handle) = parse_nul_handle(&raw) else {
+        return;
+    };
+    unsafe { SetHandleInformation(handle as *mut core::ffi::c_void, 1, 0) };
+}
+
+#[cfg(windows)]
+fn signal_msys_resumed() {
+    if env::var_os("WORKPEN_TEST_MSYS_NO_RESUME_EVENT").is_some() {
+        return;
+    }
+    let Some(raw) = env::var_os("WORKPEN_MSYS_RESUMED") else {
+        return;
+    };
+    let Some(handle) = parse_nul_handle(&raw) else {
+        return;
+    };
+    unsafe { SetEvent(handle as *mut core::ffi::c_void) };
+}
+
+#[cfg(windows)]
+fn image_is_private(cmd0: &OsString) -> bool {
+    let Some(jail) = env::var_os("WORKPEN_JAIL_TEMP") else {
+        return false;
+    };
+    let Some(dir) = std::path::Path::new(cmd0).parent() else {
+        return false;
+    };
+    path_under(dir, std::path::Path::new(&jail)) && dir.join("msys-2.0.dll").is_file()
+}
+
+#[cfg(windows)]
+fn path_under(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let path = normalize_lower(path);
+    let root = normalize_lower(root);
+    path == root || path.starts_with(&format!("{root}\\"))
+}
+
+#[cfg(windows)]
+fn normalize_lower(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let text = text
+        .strip_prefix("\\\\?\\")
+        .unwrap_or(text.as_str())
+        .to_string();
+    text.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn mitigation_blocks(process: *mut core::ffi::c_void) -> bool {
+    let mut flags = 0u32;
+    let ok = unsafe { GetProcessMitigationPolicy(process, 1, &mut flags, 4) };
+    ok == 0 || flags & 2 != 0
+}
+
+/// A private copy is resumed. The system DLL is not, including when the
+/// mitigation bit is clear. A failed preferred-image map does not resume it.
+#[cfg(windows)]
+fn refuse_system_image(cmd0: &OsString, process: *mut core::ffi::c_void) -> bool {
+    let belt = env::var_os("WORKPEN_TEST_MSYS_BELT").is_some();
+    let private = image_is_private(cmd0);
+    let blocks = mitigation_blocks(process);
+    if private && !belt {
+        return false;
+    }
+    if !private {
+        if let Some(dll) = std::path::Path::new(cmd0)
+            .parent()
+            .map(|dir| dir.join("msys-2.0.dll"))
+        {
+            if let Ok(bytes) = std::fs::read(&dll) {
+                let _ = msys_hook::map_preferred_image(process, &bytes);
+            }
+        }
+        return true;
+    }
+    blocks || belt
+}
+
+#[cfg(windows)]
 fn parse_nul_handle(raw: &OsString) -> Option<usize> {
     let text = raw.to_string_lossy();
     text.trim().parse::<usize>().ok()
@@ -77,6 +161,7 @@ fn parse_nul_handle(raw: &OsString) -> Option<usize> {
 fn spawn_hooked(cmd: &[OsString], nul: usize, volume: usize, ksec: usize) -> ExitCode {
     // The handle from CreateProcess can be written by this token.
     // OpenProcess on the same child is access denied.
+    clear_inherited_resumed_event();
     let mut cmdline = Vec::<u16>::new();
     for (index, arg) in cmd.iter().enumerate() {
         if index > 0 {
@@ -161,26 +246,22 @@ fn spawn_hooked(cmd: &[OsString], nul: usize, volume: usize, ksec: usize) -> Exi
             volume as u64,
             ksec as u64,
         ) {
-            eprintln!("workpen: pipe hook skipped: {err}");
+            eprintln!("workpen-net-helper: {err}");
+            unsafe {
+                TerminateProcess(info.process, 1);
+                CloseHandle(info.thread);
+                CloseHandle(info.process);
+            }
+            return ExitCode::from(1);
         }
     }
-
-    if env::var_os("WORKPEN_MSYS").is_some() && msys_hook::force_relocate_images(info.process) {
-        if let Some(dll) = std::path::Path::new(&cmd[0])
-            .parent()
-            .map(|dir| dir.join("msys-2.0.dll"))
-        {
-            if dll.is_file() {
-                match std::fs::read(&dll) {
-                    Ok(bytes) => {
-                        if let Err(err) = msys_hook::map_preferred_image(info.process, &bytes) {
-                            eprintln!("workpen: msys preferred image skipped: {err}");
-                        }
-                    }
-                    Err(err) => eprintln!("workpen: msys preferred image skipped: {err}"),
-                }
-            }
+    if env::var_os("WORKPEN_MSYS").is_some() && refuse_system_image(&cmd[0], info.process) {
+        unsafe {
+            TerminateProcess(info.process, 1);
+            CloseHandle(info.thread);
+            CloseHandle(info.process);
         }
+        return ExitCode::from(1);
     }
     let resumed = unsafe { ResumeThread(info.thread) };
     unsafe { CloseHandle(info.thread) };
@@ -191,6 +272,9 @@ fn spawn_hooked(cmd: &[OsString], nul: usize, volume: usize, ksec: usize) -> Exi
             CloseHandle(info.process);
         }
         return ExitCode::from(1);
+    }
+    if env::var_os("WORKPEN_MSYS").is_some() {
+        signal_msys_resumed();
     }
     let wait = unsafe { WaitForSingleObject(info.process, u32::MAX) };
     if wait != 0 {
@@ -1127,6 +1211,14 @@ unsafe extern "system" {
         info: *mut ProcessInfo,
     ) -> i32;
     fn ResumeThread(thread: *mut core::ffi::c_void) -> u32;
+    fn SetHandleInformation(handle: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
+    fn SetEvent(handle: *mut core::ffi::c_void) -> i32;
+    fn GetProcessMitigationPolicy(
+        process: *mut core::ffi::c_void,
+        policy: u32,
+        buffer: *mut u32,
+        length: usize,
+    ) -> i32;
     fn WaitForSingleObject(handle: *mut core::ffi::c_void, ms: u32) -> u32;
     fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
     fn TerminateProcess(process: *mut core::ffi::c_void, code: u32) -> i32;

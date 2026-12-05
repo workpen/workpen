@@ -415,6 +415,12 @@ unsafe extern "system" {
         lp_overlapped: *mut core::ffi::c_void,
     ) -> Bool;
     fn SetHandleInformation(h_object: Handle, dw_mask: Dword, dw_flags: Dword) -> Bool;
+    fn CreateEventW(
+        attrs: *mut core::ffi::c_void,
+        manual_reset: Bool,
+        initial_state: Bool,
+        name: *const u16,
+    ) -> Handle;
     fn GetFinalPathNameByHandleW(
         h_file: Handle,
         lpsz_file_path: *mut u16,
@@ -770,11 +776,22 @@ impl AclRestore {
                 .take_while(|unit| *unit != 0)
                 .collect();
             let path = PathBuf::from(OsString::from_wide(&units));
-            match std::fs::remove_dir_all(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(KernelError::Restore(format!("{}: {err}", path.display())));
+            // The private image can stay mapped for a moment after the
+            // process handle closes. Retry that delete, then fail.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::PermissionDenied
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(err) => {
+                        return Err(KernelError::Restore(format!("{}: {err}", path.display())));
+                    }
                 }
             }
             self.mark_restored();
@@ -2472,6 +2489,8 @@ struct Prepared {
     wfp_skipped: bool,
     /// Directory the child may create files in. Removed after the child exits.
     jail_temp: PathBuf,
+    /// Copied MSYS image in `jail_temp`. None when the program has no sibling DLL.
+    private_msys: Option<PathBuf>,
 }
 
 struct NetGuards {
@@ -2545,11 +2564,15 @@ fn spawn_write_restricted_io(
     // A directory read grant does not stamp files that already exist.
     // The program and the DLLs beside it still need this package's allow,
     // or the network helper cannot start them (win32 5).
-    if policy.network_blocked() && !prepared.package.is_null() {
-        if let Ok(program) = resolve_program(cmd.get_program()) {
-            grant_program_execute(&program, prepared.package, &mut prepared.acl_guards)
-                .map_err(|err| annotate_path(&program, err))?;
-        }
+    if policy.network_blocked()
+        && !prepared.package.is_null()
+        && let Ok(program) = resolve_program(cmd.get_program())
+    {
+        grant_program_execute(&program, prepared.package, &mut prepared.acl_guards)
+            .map_err(|err| annotate_path(&program, err))?;
+        // After `grant_default_temp`, so the copy inherits execute.
+        // `grant_program_execute` stays on the original path.
+        prepared.private_msys = stage_private_msys(&program, &prepared.jail_temp)?;
     }
     spawn_prepared(prepared, cmd, timeout, capture)
 }
@@ -2595,6 +2618,7 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
         _net: None,
         wfp_skipped: false,
         jail_temp,
+        private_msys: None,
     })
 }
 
@@ -3354,19 +3378,39 @@ fn close_debug_handle(handle: Handle) {
     }
 }
 
-fn debug_image_is_conhost(file: Handle) -> bool {
+fn debug_image_path(file: Handle) -> Option<PathBuf> {
     if file.is_null() || file == INVALID_HANDLE_VALUE {
-        return false;
+        return None;
     }
-    let mut buf = [0u16; 512];
+    let mut buf = [0u16; 1024];
     let n = unsafe { GetFinalPathNameByHandleW(file, buf.as_mut_ptr(), buf.len() as Dword, 0) };
     if n == 0 || n as usize >= buf.len() {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
+}
+
+fn debug_image_is_conhost(file: Handle) -> bool {
+    debug_image_path(file).is_some_and(|path| {
+        path.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe"))
+    })
+}
+
+fn system_msys_descendant(file: Handle, jail_temp: &Path) -> bool {
+    if debug_image_is_conhost(file) {
         return false;
     }
-    let path = String::from_utf16_lossy(&buf[..n as usize]);
-    path.rsplit(['\\', '/'])
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe"))
+    let Some(path) = debug_image_path(file) else {
+        return false;
+    };
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if path_is_under(dir, jail_temp) {
+        return false;
+    }
+    dir.join("msys-2.0.dll").is_file()
 }
 
 fn process_is_wow64(process: Handle) -> bool {
@@ -3459,6 +3503,23 @@ fn wait_debugged_root(
             let file = event.words[0] as usize as Handle;
             let process = event.words[1] as usize as Handle;
             let thread = event.words[2] as usize as Handle;
+            // Only a private MSYS root is stopped from starting a system
+            // MSYS image. `cmd /c` can run `Git\usr\bin\timeout.exe` when
+            // that directory is on PATH. That is not `bash -c ls`.
+            if prepared.private_msys.is_some()
+                && event.pid != root_pid
+                && system_msys_descendant(file, &prepared.jail_temp)
+            {
+                unsafe { TerminateProcess(process, 1) };
+                close_debug_handle(file);
+                close_debug_handle(thread);
+                if !process.is_null() && process != root_process {
+                    close_debug_handle(process);
+                }
+                let _ = continue_debug(&event, DBG_CONTINUE);
+                let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                return Err(msys_descendant_not_started());
+            }
             if event.pid != root_pid && !debug_image_is_conhost(file) {
                 hook_debugged_process(process, prepared);
             }
@@ -3473,6 +3534,13 @@ fn wait_debugged_root(
         } else if event.code == LOAD_DLL_DEBUG_EVENT {
             let file = event.words[0] as usize as Handle;
             let base = event.words[1] as usize;
+            if let Some(path) = debug_image_path(file)
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("msys-2.0.dll"))
+            {
+                note_mapped_msys(&path);
+            }
             if let Some(child) = children.iter().find(|child| child.pid == event.pid) {
                 maybe_install_long_path(child.process, file, base);
                 if child.block_clipboard {
@@ -5632,6 +5700,7 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
     prepared.helper = None;
     prepared.wfp_skipped = false;
     prepared._net = None;
+    prepared.private_msys = stage_private_msys(program, &prepared.jail_temp)?;
     Ok(prepared)
 }
 
@@ -6397,6 +6466,249 @@ fn open_nul(write: bool) -> Result<CloseOnDrop, KernelError> {
     Ok(CloseOnDrop(handle))
 }
 
+fn msys_child_not_started() -> KernelError {
+    KernelError::Apply("msys-2.0.dll child was not started".into())
+}
+
+fn msys_descendant_not_started() -> KernelError {
+    KernelError::Apply("msys descendant was not started".into())
+}
+
+fn test_msys_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
+fn note_mapped_msys(path: &Path) {
+    let Some(trace) = std::env::var_os("WORKPEN_TEST_MSYS_TRACE") else {
+        return;
+    };
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(trace)
+    {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    use std::io::Write;
+    let _ = writeln!(file, "MAPPED={}", path.display());
+}
+
+fn path_is_under(path: &Path, root: &Path) -> bool {
+    let path = normalize_win_path(path);
+    let root = normalize_win_path(root);
+    path == root || path.starts_with(&format!("{root}\\"))
+}
+
+/// Byte-copy the image and sibling `msys-2.0.dll` into this spawn's jail temp.
+/// A hard link still shares `.cygwin_`, so the same file index is refused.
+fn stage_private_msys(program: &Path, jail_temp: &Path) -> Result<Option<PathBuf>, KernelError> {
+    let Some(dll) = msys_dll_beside(program) else {
+        return Ok(None);
+    };
+    if test_msys_flag("WORKPEN_TEST_MSYS_COPY_FAIL") {
+        return Err(msys_child_not_started());
+    }
+    let Some(name) = program.file_name() else {
+        return Err(msys_child_not_started());
+    };
+    let dest_exe = jail_temp.join(name);
+    let dest_dll = jail_temp.join("msys-2.0.dll");
+    let mut sources = vec![program.to_path_buf(), dll.clone()];
+    sources.extend(imported_sibling_dlls(program, &dll));
+    let mut copied = Vec::new();
+    for source in sources {
+        let Some(file_name) = source.file_name() else {
+            continue;
+        };
+        let dest = jail_temp.join(file_name);
+        if std::fs::copy(&source, &dest).is_err() || msys_same_file(&source, &dest) {
+            for path in copied {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = std::fs::remove_file(&dest);
+            return Err(msys_child_not_started());
+        }
+        copied.push(dest);
+    }
+    if let Some(trace) = std::env::var_os("WORKPEN_TEST_MSYS_TRACE") {
+        let text = format!("{}\n{}\n", dest_exe.display(), dest_dll.display());
+        let _ = std::fs::write(trace, text);
+    }
+    Ok(Some(dest_exe))
+}
+
+/// Sibling DLLs the image needs besides `msys-2.0.dll`.
+/// `ls.exe` imports `msys-intl-8.dll`, which imports `msys-iconv-2.dll`.
+/// The runtime DLL is not scanned. Its string table is not a load list.
+fn imported_sibling_dlls(program: &Path, msys_dll: &Path) -> Vec<PathBuf> {
+    let Some(dir) = program.parent() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut queue = vec![program.to_path_buf()];
+    let mut seen = vec![program.to_path_buf(), msys_dll.to_path_buf()];
+    while let Some(path) = queue.pop() {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        for chunk in bytes.split(|byte| *byte == 0) {
+            if chunk.len() < 5 || chunk.len() > 80 || !chunk.is_ascii() {
+                continue;
+            }
+            let name = String::from_utf8_lossy(chunk);
+            if !name.to_ascii_lowercase().ends_with(".dll")
+                || name.as_bytes().contains(&b'\\')
+                || name.eq_ignore_ascii_case("msys-2.0.dll")
+            {
+                continue;
+            }
+            let sibling = dir.join(name.as_ref());
+            if !sibling.is_file() || seen.iter().any(|have| have == &sibling) {
+                continue;
+            }
+            seen.push(sibling.clone());
+            out.push(sibling.clone());
+            queue.push(sibling);
+        }
+    }
+    out
+}
+
+/// `Ok(true)` means the copy is the same file as the source.
+/// A failed query is the same refusal as a hard link.
+fn msys_same_file(left: &Path, right: &Path) -> bool {
+    match (msys_file_id(left), msys_file_id(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => true,
+    }
+}
+
+fn msys_file_id(path: &Path) -> Result<(u32, u32, u32), ()> {
+    if test_msys_flag("WORKPEN_TEST_MSYS_FILEINFO_FAIL") {
+        return Err(());
+    }
+    let wide = wide_path(path);
+    let file = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if file.is_null() || file == INVALID_HANDLE_VALUE {
+        return Err(());
+    }
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_low: 0,
+        creation_high: 0,
+        access_low: 0,
+        access_high: 0,
+        write_low: 0,
+        write_high: 0,
+        volume_serial: 0,
+        size_high: 0,
+        size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    let ok = unsafe { GetFileInformationByHandle(file, &mut info) };
+    unsafe { CloseHandle(file) };
+    if ok == 0 {
+        return Err(());
+    }
+    Ok((
+        info.volume_serial,
+        info.file_index_high,
+        info.file_index_low,
+    ))
+}
+
+fn command_with_program(cmd: &Command, program: &Path) -> Command {
+    let mut next = Command::new(program);
+    next.args(cmd.get_args());
+    if let Some(dir) = cmd.get_current_dir() {
+        next.current_dir(dir);
+    }
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => {
+                next.env(key, value);
+            }
+            None => {
+                next.env_remove(key);
+            }
+        }
+    }
+    next
+}
+
+/// Do not resume a system `msys-2.0.dll`. A test belt pretends the copy is that file.
+fn refuse_system_msys_image(dll: &Option<PathBuf>, prepared: &Prepared, process: Handle) -> bool {
+    let private = dll
+        .as_ref()
+        .is_some_and(|path| path_is_under(path, &prepared.jail_temp));
+    let belt = test_msys_flag("WORKPEN_TEST_MSYS_BELT");
+    // Queried on the suspended child, not the parent. A private copy
+    // resumes even when the bit is set. A clear bit does not select the
+    // system DLL. A failed preferred-image map does not resume that DLL.
+    let blocks = mitigation_blocks_system_dll(process);
+    if private && !belt {
+        return false;
+    }
+    if !private {
+        if let Some(path) = dll {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    if msys_hook::map_preferred_image(process, &bytes).is_err() {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+        return true;
+    }
+    blocks || belt
+}
+
+/// Query failed, or `EnableForceRelocateImages` (bit `0x2`) is set.
+fn mitigation_blocks_system_dll(process: Handle) -> bool {
+    unsafe extern "system" {
+        fn GetProcessMitigationPolicy(
+            process: Handle,
+            policy: u32,
+            buffer: *mut u32,
+            length: usize,
+        ) -> i32;
+    }
+    let mut flags = 0u32;
+    let ok = unsafe { GetProcessMitigationPolicy(process, 1, &mut flags, 4) };
+    ok == 0 || flags & 2 != 0
+}
+
+fn abandon_suspended(
+    process: Handle,
+    stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stdout_fwd: Option<std::thread::JoinHandle<()>>,
+    stderr_fwd: Option<std::thread::JoinHandle<()>>,
+    err: KernelError,
+) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
+    unsafe { TerminateProcess(process, 1) };
+    let _ = join_drain(stdout_drain);
+    let _ = join_drain(stderr_drain);
+    join_copy(stdout_fwd);
+    join_copy(stderr_fwd);
+    Err(err)
+}
+
 fn spawn_prepared(
     mut prepared: Prepared,
     cmd: &mut Command,
@@ -6426,6 +6738,14 @@ fn spawn_prepared_child(
     timeout: Option<Duration>,
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
+    let mut replacement = None;
+    if let Some(program) = prepared.private_msys.clone() {
+        replacement = Some(command_with_program(cmd, &program));
+    }
+    let cmd: &mut Command = match replacement.as_mut() {
+        Some(next) => next,
+        None => cmd,
+    };
     let (app, mut cmdline, cwd) = match prepared.helper.as_deref() {
         Some(helper) => wrap_command_line(helper, cmd)?,
         None => command_line(cmd)?,
@@ -6446,6 +6766,12 @@ fn spawn_prepared_child(
         msys_dll = msys_dll_beside(&program);
         debug_pipe = msys_dll.is_some();
         if debug_pipe {
+            let under = msys_dll
+                .as_ref()
+                .is_some_and(|dll| path_is_under(dll, &prepared.jail_temp));
+            if !under {
+                return Err(msys_child_not_started());
+            }
             msys_lock = Some(lock_msys_grant()?);
             let _ = msys_lock.is_some();
             msys_leaf = msys_leaf_name(&program)?;
@@ -6482,7 +6808,23 @@ fn spawn_prepared_child(
             if !namespace.0.is_null() {
                 cmd.env("WORKPEN_BNO", (namespace.0 as usize).to_string());
             }
+            cmd.env("WORKPEN_JAIL_TEMP", &prepared.jail_temp);
         }
+    }
+    let mut msys_resumed = CloseOnDrop(ptr::null_mut());
+    if prepared.helper.is_some() && debug_pipe {
+        let event = unsafe { CreateEventW(ptr::null_mut(), 1, 0, ptr::null()) };
+        let inherited = !event.is_null()
+            && unsafe { SetHandleInformation(event, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                != 0;
+        if !inherited {
+            if !event.is_null() {
+                unsafe { CloseHandle(event) };
+            }
+            return Err(msys_child_not_started());
+        }
+        cmd.env("WORKPEN_MSYS_RESUMED", (event as usize).to_string());
+        msys_resumed = CloseOnDrop(event);
     }
     // Parent TEMP and TMP were scrubbed. Point them at this jail's
     // directory, not at the parent's temp path.
@@ -6493,10 +6835,9 @@ fn spawn_prepared_child(
     let stdout_read = stdio.stdout_read.take();
     let stderr_read = stdio.stderr_read.take();
     let forward_dst = stdio.forward_dst.take();
-    // No helper on this call, so the MSYS image is the process created
-    // below. The network helper applies the same hooks when it starts
-    // that image. AppContainer still force-relocates msys-2.0.dll. The
-    // preferred-image mirror below is what keeps the shared section valid.
+    // The MSYS image is the private copy. The network helper starts that
+    // copy and signals `WORKPEN_MSYS_RESUMED` only after `ResumeThread`.
+    // A system `msys-2.0.dll` is not resumed.
     let flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | DEBUG_PROCESS;
     let mut info = ProcessInformation {
         h_process: ptr::null_mut(),
@@ -6542,22 +6883,13 @@ fn spawn_prepared_child(
         if !namespace.0.is_null() {
             SetHandleInformation(namespace.0, HANDLE_FLAG_INHERIT, 0);
         }
+        if !msys_resumed.0.is_null() {
+            SetHandleInformation(msys_resumed.0, HANDLE_FLAG_INHERIT, 0);
+        }
     }
     drop(stdio.inherited);
     let process = CloseOnDrop(info.h_process);
     let thread = CloseOnDrop(info.h_thread);
-    if debug_pipe && prepared.helper.is_none() && msys_hook::force_relocate_images(process.0) {
-        if let Some(dll) = &msys_dll {
-            match std::fs::read(dll) {
-                Ok(bytes) => {
-                    if let Err(err) = msys_hook::map_preferred_image(process.0, &bytes) {
-                        eprintln!("workpen: msys preferred image skipped: {err}");
-                    }
-                }
-                Err(err) => eprintln!("workpen: msys preferred image skipped: {err}"),
-            }
-        }
-    }
     // Drain capture pipes before the child runs so a large write cannot
     // fill the pipe and block WaitForSingleObject.
     let forward_stop = Arc::new(AtomicBool::new(false));
@@ -6634,8 +6966,8 @@ fn spawn_prepared_child(
     }
     // `sigproc_init` runs from the MSYS `DllMain`, before the entry point.
     // The helper installs the same hooks when `WORKPEN_MSYS` is set.
-    // A hook miss is logged. The child still starts. NUL hook failure
-    // below still terminates the suspended process.
+    // A missed creator hook or pipe-open retarget does not resume an
+    // MSYS image. NUL hook failure still terminates the suspended process.
     if debug_pipe && prepared.helper.is_none() {
         // The shellcode stores a handle value from the child. Duplicate
         // after create so that value is not the parent's.
@@ -6643,7 +6975,14 @@ fn spawn_prepared_child(
         if let Err(err) =
             install_msys_creator_hooks(process.0, prepared._sid.0, prepared.package, remote_ns)
         {
-            eprintln!("workpen: pipe hook skipped: {err}");
+            return abandon_suspended(
+                process.0,
+                stdout_drain,
+                stderr_drain,
+                stdout_fwd,
+                stderr_fwd,
+                err,
+            );
         }
         if let Some(leaf) = msys_leaf.as_deref() {
             if let Err(err) = grant_isolated_msys(
@@ -6695,19 +7034,59 @@ fn spawn_prepared_child(
                 let volume = prepared.volume.0 as u64;
                 let ksec = prepared.ksec.0 as u64;
                 for export in [&b"NtCreateFile\0"[..], &b"NtOpenFile\0"[..]] {
-                    let Ok(syscall) = host_syscall(export) else {
-                        eprintln!("workpen: pipe open hook skipped: host syscall");
-                        continue;
+                    let syscall = match host_syscall(export) {
+                        Ok(syscall) => syscall,
+                        Err(err) => {
+                            return abandon_suspended(
+                                process.0,
+                                stdout_drain,
+                                stderr_drain,
+                                stdout_fwd,
+                                stderr_fwd,
+                                err,
+                            );
+                        }
                     };
                     let code = pipe_and_nul_hook(&prefix, syscall, duplicate, nul, volume, ksec);
                     if let Err(err) = retarget_ntdll_hook(process.0, export, &code) {
-                        eprintln!("workpen: pipe open hook skipped: {err}");
+                        return abandon_suspended(
+                            process.0,
+                            stdout_drain,
+                            stderr_drain,
+                            stdout_fwd,
+                            stderr_fwd,
+                            err,
+                        );
                     }
                 }
             }
-            Err(err) => eprintln!("workpen: pipe open hook skipped: {err}"),
+            Err(err) => {
+                return abandon_suspended(
+                    process.0,
+                    stdout_drain,
+                    stderr_drain,
+                    stdout_fwd,
+                    stderr_fwd,
+                    err,
+                );
+            }
         }
     }
+    if debug_pipe
+        && prepared.helper.is_none()
+        && refuse_system_msys_image(&msys_dll, prepared, process.0)
+    {
+        return abandon_suspended(
+            process.0,
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+            msys_child_not_started(),
+        );
+    }
+    // One process can wait on only one debug loop. The grant mutex stays
+    // until this child exits so a second jail does not take its events.
     // SAFETY: thread is the primary thread of the suspended process.
     let resumed = unsafe { ResumeThread(thread.0) };
     if resumed == Dword::MAX {
@@ -6751,6 +7130,19 @@ fn spawn_prepared_child(
             return Err(KernelError::Timeout);
         }
         return Err(last_error("GetExitCodeProcess"));
+    }
+    if !timed_out && !msys_resumed.0.is_null() {
+        let signaled = unsafe { WaitForSingleObject(msys_resumed.0, 0) } == 0;
+        if !signaled {
+            return abandon_suspended(
+                process.0,
+                stdout_drain,
+                stderr_drain,
+                stdout_fwd,
+                stderr_fwd,
+                msys_child_not_started(),
+            );
+        }
     }
     let applied = if prepared.wfp_skipped {
         KernelApply::WfpSkipped
