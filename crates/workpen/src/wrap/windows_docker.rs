@@ -561,7 +561,7 @@ fn guest_escapes(guest: &str, name: &str) -> bool {
 /// `is_system_read_extra` compares the grant path to `system_read_dirs`.
 /// Windows grants are `\\?\` paths, so the prefix does not match.
 /// Normalize both sides here. Do not change the token jail's check.
-fn is_docker_system_read(path: &Path) -> bool {
+fn path_is_system_read(path: &Path) -> bool {
     if super::is_system_read_extra(path) {
         return true;
     }
@@ -570,6 +570,19 @@ fn is_docker_system_read(path: &Path) -> bool {
         let other = normalize_mount(dir);
         norm_eq(&norm, &other) || strictly_inside(&norm, &other)
     })
+}
+
+fn is_docker_system_read(path: &Path) -> bool {
+    if path_is_system_read(path) {
+        return true;
+    }
+    // macOS grants both `/etc` and canonical `/private/etc`. The public
+    // path is in the system list. The firmlink must not become a bind.
+    #[cfg(unix)]
+    if let Some(alias) = super::firmlink_alias(path) {
+        return path_is_system_read(&alias);
+    }
+    false
 }
 
 fn grant_is_directory(path: &Path) -> bool {
@@ -2158,15 +2171,25 @@ mod tests {
         assert!(!flat.contains("program files"), "{flat}");
         assert!(!flat.contains("target=/usr"), "{flat}");
         assert!(!flat.contains("target=/bin"), "{flat}");
+        assert!(!flat.contains("/private/etc"), "{flat}");
+        assert!(!flat.contains("target=/etc"), "{flat}");
     }
 
     #[test]
     fn create_files_is_refused() {
         let dir = tempfile::tempdir().expect("temp");
-        let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        let attempt = process_jail(dir.path(), std::iter::empty::<&Path>())
             .expect("jail")
-            .with_create_files(dir.path(), None)
-            .expect("create");
+            .try_create_files(dir.path(), None);
+        let policy = match attempt {
+            super::super::FileGrantAttempt::Granted(policy) => policy,
+            // Linux Landlock cannot express this grant, so Docker never sees it.
+            super::super::FileGrantAttempt::Skipped {
+                reason: super::super::FileGrantReason::Unsupported,
+                ..
+            } => return,
+            other => panic!("{other:?}"),
+        };
         let err = docker_mount_plan(&policy).expect_err("create-files");
         match err {
             KernelError::WindowsBackend(detail) => {
