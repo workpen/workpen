@@ -14,6 +14,8 @@ version = 2
 allow = [
     "Apache-2.0",
     "MIT",
+    # nono 0.83 build script (typify) via jsonschema. Not linked into the binary.
+    "MIT-0",
     "Unicode-3.0",
     "ISC",
     "BSD-3-Clause",
