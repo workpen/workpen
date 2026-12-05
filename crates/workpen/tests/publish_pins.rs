@@ -440,3 +440,29 @@ fn wslc_sdk_feature_stays_off_manifests() {
         );
     }
 }
+
+#[test]
+fn threat_model_says_bash_ls_runs_the_private_copy() {
+    let root = repo_root();
+    let lists = "`bash -c ls` lists the workspace.";
+    let starts = "Git bash starts in this jail, including when `cmd.exe` starts it.";
+    for path in [
+        root.join("README.md"),
+        root.join("docs/threat-model.md"),
+        root.join("crates/workpen/src/threat_model.rs"),
+    ] {
+        let text = prose(&read(&path));
+        assert!(
+            !text.contains("does not run that image"),
+            "{} still says the system ls image is not run",
+            path.display()
+        );
+        assert!(
+            !text.contains("does not say that Git bash starts"),
+            "{} still refuses to say Git bash starts",
+            path.display()
+        );
+        assert!(text.contains(lists), "{} missing bash -c ls", path.display());
+        assert!(text.contains(starts), "{} missing cmd bash", path.display());
+    }
+}

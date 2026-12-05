@@ -183,12 +183,13 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
   is not resumed. A jail root of `ls.exe` runs the private copy
   and lists the workspace. Its stderr does not report
   `NtSetInformationToken (TokenDefaultDacl)`. Bash that starts
-  `Git\usr\bin\ls.exe` does not run that image.
+  `Git\usr\bin\ls.exe` runs the private copy. `bash -c ls` lists
+  the workspace.
   Fork, when the program is not last, stays unsupported in
   this jail. `with_network(false)` keeps the network open. A caller
   that needs a Windows program runs `cmd.exe` or that program as the
-  jail root. This does not say that Git bash starts, and it does not
-  say that bash started by cmd starts. A single bash builtin is not
+  jail root. Git bash starts in this jail, including when `cmd.exe`
+  starts it. A single bash builtin is not
   named here. A later ntdll, or a later Git for Windows, does not by
   itself make a forked bash command supported.
   The job blocks clipboard use. The jailed child cannot open the
