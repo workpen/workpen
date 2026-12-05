@@ -2937,6 +2937,70 @@ fn windows_jail_msys_belt_does_not_resume() {
 }
 
 #[test]
+fn windows_jail_cmd_does_not_start_the_system_bash() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let short = short_path(&bash);
+        let ws = TempDir::new().expect("workspace");
+        let trace = ws.path().join("trace.txt");
+        unsafe { std::env::set_var("WORKPEN_TEST_MSYS_TRACE", &trace) };
+        struct ClearTrace;
+        impl Drop for ClearTrace {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var("WORKPEN_TEST_MSYS_TRACE") };
+            }
+        }
+        let _clear = ClearTrace;
+        let policy = blocked_policy(ws.path());
+        let mut command = Command::new(cmd());
+        command
+            .args(["/d", "/c"])
+            .arg(&short)
+            .args(["--noprofile", "--norc", "-c", "echo FROM_CMD"])
+            .current_dir(ws.path());
+        let (_applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(command, Duration::from_secs(45))
+            .unwrap_or_else(|err| panic!("cmd bash: {err}"));
+        assert!(!timed_out, "cmd bash timed out");
+        let text = output_text(&output);
+        assert!(
+            !code_is_av(&output.status),
+            "status {:?} {text}",
+            output.status.code()
+        );
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("FROM_CMD"), "{text}");
+        let traced = fs::read_to_string(&trace).unwrap_or_default();
+        let lower = traced.to_ascii_lowercase();
+        assert!(lower.contains("bash.exe"), "{traced}");
+        assert!(lower.contains("workpen-"), "{traced}");
+        assert!(!lower.contains("\\git\\usr\\bin\\"), "{traced}");
+    });
+}
+
+fn short_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    unsafe extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, size: u32) -> u32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = vec![0u16; 4096];
+    let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if n == 0 || n as usize >= buf.len() {
+        return path.to_path_buf();
+    }
+    buf.truncate(n as usize);
+    PathBuf::from(std::ffi::OsString::from_wide(&buf))
+}
+
+#[test]
 fn windows_jail_bash_ls_descendant_is_not_started() {
     with_jail_lock(|| {
         let Some(bash) = git_bash() else {

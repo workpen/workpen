@@ -3397,6 +3397,64 @@ fn debug_image_is_conhost(file: Handle) -> bool {
     })
 }
 
+fn private_msys_image(file: Handle, jail_temp: &Path) -> bool {
+    if debug_image_is_conhost(file) {
+        return false;
+    }
+    let Some(path) = debug_image_path(file) else {
+        return false;
+    };
+    path_is_under(&path, jail_temp) && msys_dll_beside(&path).is_some()
+}
+
+fn arm_private_msys_child(
+    process: Handle,
+    file: Handle,
+    prepared: &mut Prepared,
+) -> Result<(), KernelError> {
+    let Some(path) = debug_image_path(file) else {
+        return Err(msys_descendant_not_started());
+    };
+    allow_msys_shared_dirs(
+        &path,
+        prepared._sid.0,
+        prepared._world.0,
+        prepared.package,
+        &mut prepared.acl_guards,
+    )?;
+    // The debugger handle cannot `SetSecurityInfo` this process. The
+    // root image still locks its own token. This child only needs the
+    // creator hooks before `DllMain`.
+    let namespace = open_appcontainer_namespace(prepared.token.0, prepared.package);
+    let remote_ns = duplicate_into(process, namespace.0);
+    install_msys_creator_hooks(process, prepared._sid.0, prepared.package, remote_ns)?;
+    if let Some(leaf) = msys_leaf_name(&path)? {
+        grant_isolated_msys(
+            process,
+            &leaf,
+            prepared._sid.0,
+            prepared._world.0,
+            prepared.package,
+        )?;
+    }
+    // The write end of the signal pipe is opened under the original
+    // name. Retarget that open the same way the MSYS root does, or
+    // create reports Win32 error 2.
+    if !namespace.0.is_null() {
+        let duplicate = duplicate_handle_addr()?;
+        let prefix = pipe_prefix_for(prepared.package);
+        let nul = prepared.nul.0 as u64;
+        let volume = prepared.volume.0 as u64;
+        let ksec = prepared.ksec.0 as u64;
+        for export in [&b"NtCreateFile\0"[..], &b"NtOpenFile\0"[..]] {
+            let syscall = host_syscall(export)?;
+            let code = pipe_and_nul_hook(&prefix, syscall, duplicate, nul, volume, ksec);
+            retarget_ntdll_hook(process, export, &code)?;
+        }
+    }
+    Ok(())
+}
+
 fn system_msys_descendant(file: Handle, jail_temp: &Path) -> bool {
     if debug_image_is_conhost(file) {
         return false;
@@ -3471,6 +3529,9 @@ fn wait_debugged_root(
     started: std::time::Instant,
 ) -> Result<bool, KernelError> {
     let mut children: Vec<DebugChild> = Vec::new();
+    // Held until this wait returns, so a `cmd.exe` child can create its
+    // MSYS objects without overlapping another jail's grant.
+    let mut msys_lock = None;
     loop {
         let slice = match timeout {
             None => INFINITE,
@@ -3503,9 +3564,9 @@ fn wait_debugged_root(
             let file = event.words[0] as usize as Handle;
             let process = event.words[1] as usize as Handle;
             let thread = event.words[2] as usize as Handle;
-            // Only a private MSYS root is stopped from starting a system
-            // MSYS image. `cmd /c` can run `Git\usr\bin\timeout.exe` when
-            // that directory is on PATH. That is not `bash -c ls`.
+            // A child whose directory contains `msys-2.0.dll` is started
+            // from a private copy in the jail temp, including when the
+            // jail root is `cmd.exe`. The system image is not started.
             if prepared.private_msys.is_some()
                 && event.pid != root_pid
                 && system_msys_descendant(file, &prepared.jail_temp)
@@ -3522,6 +3583,32 @@ fn wait_debugged_root(
             }
             if event.pid != root_pid && !debug_image_is_conhost(file) {
                 hook_debugged_process(process, prepared);
+            }
+            // The network helper hooks its MSYS child. Arming that
+            // process again sees the jump that helper already wrote.
+            if event.pid != root_pid
+                && prepared.helper.is_none()
+                && private_msys_image(file, &prepared.jail_temp)
+            {
+                if msys_lock.is_none() {
+                    msys_lock = Some(lock_msys_grant()?);
+                    let _ = msys_lock.is_some();
+                }
+                if let Err(err) = arm_private_msys_child(process, file, prepared) {
+                    // The root image was hooked before this event. A jump
+                    // is that hook, not a failed apply.
+                    if !err.to_string().contains("stub [e9") {
+                        unsafe { TerminateProcess(process, 1) };
+                        close_debug_handle(file);
+                        close_debug_handle(thread);
+                        if !process.is_null() && process != root_process {
+                            close_debug_handle(process);
+                        }
+                        let _ = continue_debug(&event, DBG_CONTINUE);
+                        let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                        return Err(err);
+                    }
+                }
             }
             let block_clipboard = !debug_image_is_conhost(file);
             close_debug_handle(file);
@@ -6569,6 +6656,77 @@ fn stage_private_msys(
     Ok(Some(dest_exe))
 }
 
+/// Replace a command-line path whose directory contains `msys-2.0.dll`
+/// with the private copy. `cmd.exe` would otherwise start the system image.
+fn rewrite_command_msys_paths(
+    prepared: &mut Prepared,
+    cmd: &Command,
+) -> Result<Option<Command>, KernelError> {
+    let args: Vec<std::ffi::OsString> = cmd.get_args().map(|arg| arg.to_os_string()).collect();
+    let mut changed = false;
+    let mut next_args = Vec::with_capacity(args.len());
+    for arg in &args {
+        let rewritten = rewrite_msys_arg(prepared, arg)?;
+        if rewritten != *arg {
+            changed = true;
+        }
+        next_args.push(rewritten);
+    }
+    if !changed {
+        return Ok(None);
+    }
+    Ok(Some(command_with_args(cmd, &next_args)))
+}
+
+fn rewrite_msys_arg(
+    prepared: &mut Prepared,
+    arg: &std::ffi::OsStr,
+) -> Result<std::ffi::OsString, KernelError> {
+    if let Some(path) = msys_program_arg(arg) {
+        return private_msys_arg(prepared, &path);
+    }
+    let text = arg.to_string_lossy();
+    if !text.to_ascii_lowercase().contains(".exe") {
+        return Ok(arg.to_os_string());
+    }
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for token in text.split_whitespace() {
+        if let Some(path) = msys_program_arg(std::ffi::OsStr::new(token)) {
+            let private = private_msys_arg(prepared, &path)?;
+            parts.push(private.to_string_lossy().into_owned());
+            changed = true;
+            continue;
+        }
+        parts.push(token.to_string());
+    }
+    if !changed {
+        return Ok(arg.to_os_string());
+    }
+    Ok(std::ffi::OsString::from(parts.join(" ")))
+}
+
+fn private_msys_arg(
+    prepared: &mut Prepared,
+    path: &Path,
+) -> Result<std::ffi::OsString, KernelError> {
+    if path_is_under(path, &prepared.jail_temp) {
+        return Ok(path.as_os_str().to_os_string());
+    }
+    match stage_private_msys(prepared, path) {
+        Ok(Some(dest)) => Ok(dest.into_os_string()),
+        Ok(None) | Err(_) => Err(msys_descendant_not_started()),
+    }
+}
+
+fn msys_program_arg(token: &std::ffi::OsStr) -> Option<PathBuf> {
+    let path = PathBuf::from(token);
+    if !path.is_file() || msys_dll_beside(&path).is_none() {
+        return None;
+    }
+    Some(path)
+}
+
 /// Sibling DLLs the image needs besides `msys-2.0.dll`.
 /// `ls.exe` imports `msys-intl-8.dll`, which imports `msys-iconv-2.dll`.
 /// The runtime DLL is not scanned. Its string table is not a load list.
@@ -6659,6 +6817,25 @@ fn msys_file_id(path: &Path) -> Result<(u32, u32, u32), ()> {
         info.file_index_high,
         info.file_index_low,
     ))
+}
+
+fn command_with_args(cmd: &Command, args: &[std::ffi::OsString]) -> Command {
+    let mut next = Command::new(cmd.get_program());
+    next.args(args);
+    if let Some(dir) = cmd.get_current_dir() {
+        next.current_dir(dir);
+    }
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => {
+                next.env(key, value);
+            }
+            None => {
+                next.env_remove(key);
+            }
+        }
+    }
+    next
 }
 
 fn command_with_program(cmd: &Command, program: &Path) -> Command {
@@ -6769,13 +6946,19 @@ fn spawn_prepared_child(
     timeout: Option<Duration>,
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
+    let rewritten = rewrite_command_msys_paths(prepared, cmd)?;
+    let mut rewritten = rewritten;
+    let base: &mut Command = match rewritten.as_mut() {
+        Some(next) => next,
+        None => cmd,
+    };
     let mut replacement = None;
     if let Some(program) = prepared.private_msys.clone() {
-        replacement = Some(command_with_program(cmd, &program));
+        replacement = Some(command_with_program(base, &program));
     }
     let cmd: &mut Command = match replacement.as_mut() {
         Some(next) => next,
-        None => cmd,
+        None => base,
     };
     let (app, mut cmdline, cwd) = match prepared.helper.as_deref() {
         Some(helper) => wrap_command_line(helper, cmd)?,
