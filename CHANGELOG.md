@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.14.0](https://github.com/workpen/workpen/compare/v0.13.5...v0.14.0) (2026-12-05)
+
+
+### Features
+
+* **windows:** run the Docker jail after a local daemon probe ([#476](https://github.com/workpen/workpen/issues/476)) ([d9e28ce](https://github.com/workpen/workpen/commit/d9e28ce5ed4bb585ebdfe477e3348ce857a00bba))
+
+
+### Bug Fixes
+
+* **windows:** fail closed when wslc is not compiled ([#473](https://github.com/workpen/workpen/issues/473)) ([17b120c](https://github.com/workpen/workpen/commit/17b120ce5a22c503838c3c77be37b4caab6de456))
+* **windows:** jail an MSYS image on a private msys-2.0.dll copy ([#477](https://github.com/workpen/workpen/issues/477)) ([0d61430](https://github.com/workpen/workpen/commit/0d6143086f9a4f6dbfd66a7a5e426fa1e9000866))
+
 ## [0.13.5](https://github.com/workpen/workpen/compare/v0.13.4...v0.13.5) (2026-12-04)
 
 

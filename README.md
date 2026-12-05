@@ -28,7 +28,7 @@ is not a VM.
 Library:
 
 ```toml
-workpen = { version = "0.13.5", features = ["gc", "nono"] } <!-- x-release-please-version -->
+workpen = { version = "0.14.0", features = ["gc", "nono"] } <!-- x-release-please-version -->
 ```
 
 CLI:
@@ -38,12 +38,12 @@ cargo install workpen-cli --locked
 cargo binstall workpen-cli
 ```
 
-`cargo binstall` fetches the GitHub release archive. 0.13.5 ships Linux and macOS, on x86_64 and arm64. The file inside each archive is `workpen`. <!-- x-release-please-version -->
+`cargo binstall` fetches the GitHub release archive. 0.14.0 ships Linux and macOS, on x86_64 and arm64. The file inside each archive is `workpen`. <!-- x-release-please-version -->
 
 Git pin:
 
 ```toml
-workpen = { git = "https://github.com/workpen/workpen", tag = "v0.13.5", features = ["gc", "nono"] } <!-- x-release-please-version -->
+workpen = { git = "https://github.com/workpen/workpen", tag = "v0.14.0", features = ["gc", "nono"] } <!-- x-release-please-version -->
 ```
 
 MSRV is 1.95.
