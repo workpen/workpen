@@ -1,7 +1,7 @@
 //! MXC and WSLC child dispatch.
 //!
 //! Windows release builds compile this with feature `mxc` and link
-//! `mxc-sdk` 1.1.0. Unit tests also compile it off Windows. Those
+//! `mxc-sdk` 1.2.0. Unit tests also compile it off Windows. Those
 //! builds do not link the SDK. These functions do not spawn the token
 //! jail and do not write an ACL journal.
 
