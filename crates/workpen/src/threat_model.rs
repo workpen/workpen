@@ -165,8 +165,12 @@
 //!   When the program sits beside `msys-2.0.dll`, MXC starts a
 //!   launcher in the container. That launcher retargets the MSYS
 //!   directory and the signal pipe into the package namespace and
-//!   maps the DLL at its preferred base. `usr\bin\printf.exe` then
-//!   exits 0. `bash.exe` still exits `0xC0000142`.
+//!   maps the DLL at its preferred base. The process container
+//!   leaves Win32k enabled and does not isolate USER handles.
+//!   Clipboard access stays blocked. `usr\bin\printf.exe` and
+//!   `usr\bin\bash.exe` then exit 0. A Git `git.exe` that does not
+//!   sit beside `msys-2.0.dll` uses that same container without the
+//!   launcher. `git --version` exits 0.
 //!   `none` and `wslc` keep the path the caller named. The
 //!   token jail still refuses PowerShell before the process is created.
 //!   `wslc` is explicit.
