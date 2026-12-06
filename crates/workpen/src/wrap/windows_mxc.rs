@@ -130,6 +130,14 @@ pub fn run_mxc(
         // off the base its heap expects. The helper retargets the
         // directory and the signal pipe into the package namespace,
         // and maps the DLL at its preferred base.
+        // The default UI policy disables Win32k, so `USER32` fails in
+        // `DllMain` and `bash.exe` or `git.exe` exits `0xC0000142`.
+        // `printf.exe` does not load `USER32`. Container isolation
+        // also sets `JOB_OBJECT_UILIMIT_HANDLES`. This container
+        // leaves Win32k enabled, uses desktop isolation, and keeps
+        // the clipboard block. A Git `git.exe` that does not sit
+        // beside `msys-2.0.dll` uses this container without the
+        // helper. `git --version` exits 0.
         let helper = if msys_beside(std::path::Path::new(&program)) {
             let dir = msys_helper_dir(policy, cmd)?;
             Some(MsysLauncher::install(&dir)?)
@@ -141,7 +149,7 @@ pub fn run_mxc(
             policy,
             cmd,
             timeout,
-            mxc_sdk::v1::Containment::Process,
+            process_containment(),
             &program,
             leader.as_deref(),
         );
@@ -196,6 +204,20 @@ pub fn run_wslc(
     }
 }
 
+/// Process container that can load `USER32`.
+///
+/// Default isolation is `container`, which sets
+/// `JOB_OBJECT_UILIMIT_HANDLES`. Desktop isolation does not.
+/// Clipboard, system-parameter, and logoff limits stay.
+#[cfg(windows)]
+fn process_containment() -> mxc_sdk::v1::Containment {
+    let mut config = mxc_sdk::v1::configs::ProcessContainerConfig::default();
+    if let Some(ui) = config.ui.as_mut() {
+        ui.isolation = mxc_sdk::v1::configs::ProcessContainerUiIsolation::Desktop;
+    }
+    mxc_sdk::v1::Containment::ProcessContainer(config)
+}
+
 #[cfg(windows)]
 fn run_sdk(
     policy: &super::KernelPolicy,
@@ -226,12 +248,43 @@ fn sdk_container_request(
         None => command_line(program, cmd),
     };
     let mut request = mxc_sdk::v1::ContainerRequest::new(line);
+    let allow_user32 = matches!(containment, mxc_sdk::v1::Containment::ProcessContainer(_));
     request.containment = containment;
+    if allow_user32 {
+        // The default UI policy disables Win32k. `USER32` then fails in
+        // `DllMain` (os error 1114) and the process exits `0xC0000142`.
+        // Clipboard stays blocked. `printf` does not need this.
+        let mut ui = mxc_sdk::v1::UiPolicy::default();
+        ui.disable = false;
+        request.ui = Some(ui);
+        // Explicit `Command` entries are the CreateProcess environment.
+        // A cleared environment includes `SYSTEMROOT`. Layer anything
+        // smaller on the user environment so the container can start.
+        let env = command_environment(cmd);
+        let replaces = env
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("SYSTEMROOT"));
+        request.environment = Some(env);
+        request.inherit_default_environment = Some(!replaces);
+    }
     request.timeout_ms = timeout.and_then(|limit| u32::try_from(limit.as_millis()).ok());
     request.working_directory = cmd.get_current_dir().map(|dir| dir.display().to_string());
     request.filesystem = Some(filesystem_policy(policy, leader));
     request.network = sdk_network(policy);
     request
+}
+
+#[cfg(windows)]
+fn command_environment(cmd: &std::process::Command) -> Vec<(String, String)> {
+    cmd.get_envs()
+        .filter_map(|(key, value)| {
+            let value = value?;
+            Some((
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -493,6 +546,14 @@ mod tests {
     #[cfg(not(windows))]
     use super::{run_mxc, run_wslc};
 
+    /// One process container at a time. Overlapping `mxc` runs make
+    /// `printf.exe` exit `0xC0000142` on this host.
+    #[cfg(windows)]
+    fn lock_mxc_container() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     #[test]
     fn probe_hook_stays_none_until_run_mxc_can_succeed() {
         struct Clear;
@@ -636,6 +697,7 @@ mod tests {
         if !printf.is_file() || !super::msys_beside(printf) {
             return;
         }
+        let _one = lock_mxc_container();
         let dir = tempfile::tempdir().expect("temp");
         let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
             .expect("jail")
@@ -658,6 +720,195 @@ mod tests {
             stdout.contains("MXC_PRINTF"),
             "stdout={stdout} stderr={stderr}"
         );
+    }
+
+    /// Git bash loads `USER32`. Desktop UI isolation has to let it print.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_git_usr_bin_bash_prints() {
+        if !super::probe_available() {
+            return;
+        }
+        let bash = std::path::Path::new(r"C:\Program Files\Git\usr\bin\bash.exe");
+        if !bash.is_file() || !super::msys_beside(bash) {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let mut cmd = std::process::Command::new(bash);
+        cmd.args(["--noprofile", "--norc", "-c", "printf BASH_OK"])
+            .current_dir(dir.path());
+        let (applied, output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(45))
+            .expect("mxc bash");
+        assert_eq!(applied, super::super::KernelApply::Applied);
+        assert!(!timed_out, "container deadline");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stdout={stdout} stderr={stderr} code={:?}",
+            output.status.code()
+        );
+        assert!(
+            stdout.contains("BASH_OK"),
+            "stdout={stdout} stderr={stderr}"
+        );
+        let mut git = std::process::Command::new(bash);
+        git.args(["--noprofile", "--norc", "-c", "git --version"])
+            .current_dir(dir.path());
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut git_path = std::ffi::OsString::from(r"C:\Program Files\Git\cmd;");
+        git_path.push(r"C:\Program Files\Git\mingw64\bin;");
+        git_path.push(path);
+        git.env("PATH", git_path);
+        let (_applied, output, timed_out) = policy
+            .run_child_timeout_output(git, std::time::Duration::from_secs(45))
+            .expect("mxc bash git");
+        assert!(!timed_out, "git deadline");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("git version"),
+            "stdout={stdout} stderr={stderr} code={:?}",
+            output.status.code()
+        );
+    }
+
+    /// `mingw64\bin\git.exe` has no sibling `msys-2.0.dll` and loads `USER32`.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_git_version_exits_zero() {
+        if !super::probe_available() {
+            return;
+        }
+        let git = std::path::Path::new(r"C:\Program Files\Git\mingw64\bin\git.exe");
+        if !git.is_file() {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let mut cmd = std::process::Command::new(git);
+        cmd.arg("--version").current_dir(dir.path());
+        let (applied, output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(45))
+            .expect("mxc git");
+        assert_eq!(applied, super::super::KernelApply::Applied);
+        assert!(!timed_out, "container deadline");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_ne!(output.status.code(), Some(-1073741502), "{stdout} {stderr}");
+        assert!(
+            output.status.success(),
+            "stdout={stdout} stderr={stderr} code={:?}",
+            output.status.code()
+        );
+        assert!(
+            stdout.contains("git version"),
+            "stdout={stdout} stderr={stderr}"
+        );
+        let cmd_git = std::path::Path::new(r"C:\Program Files\Git\cmd\git.exe");
+        if cmd_git.is_file() {
+            let mut wrapped = std::process::Command::new(cmd_git);
+            wrapped.arg("--version").current_dir(dir.path());
+            let (_applied, output, timed_out) = policy
+                .run_child_timeout_output(wrapped, std::time::Duration::from_secs(45))
+                .expect("mxc cmd git");
+            assert!(!timed_out, "cmd git deadline");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_ne!(output.status.code(), Some(-1073741502), "{stdout} {stderr}");
+            assert!(
+                output.status.success() && stdout.contains("git version"),
+                "stdout={stdout} stderr={stderr} code={:?}",
+                output.status.code()
+            );
+        }
+    }
+
+    /// Win32k stays on for the process container only. Clipboard stays off.
+    #[cfg(windows)]
+    #[test]
+    fn process_container_enables_win32k_and_blocks_clipboard() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(dir.path());
+        let request = super::sdk_container_request(
+            &policy,
+            &cmd,
+            None,
+            super::process_containment(),
+            cmd.get_program(),
+            None,
+        );
+        let ui = request.ui.expect("process container sets a UI policy");
+        assert!(!ui.disable);
+        assert_eq!(ui.clipboard, mxc_sdk::v1::ClipboardPolicy::None);
+        assert!(!ui.allow_input_injection);
+        match request.containment {
+            mxc_sdk::v1::Containment::ProcessContainer(config) => {
+                assert_eq!(
+                    config.ui.expect("ui").isolation,
+                    mxc_sdk::v1::configs::ProcessContainerUiIsolation::Desktop
+                );
+            }
+            other => panic!("expected ProcessContainer, got {other:?}"),
+        }
+        let wslc = super::sdk_container_request(
+            &policy,
+            &cmd,
+            None,
+            mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
+            cmd.get_program(),
+            None,
+        );
+        assert!(wslc.ui.is_none(), "wslc must not enable Win32k");
+        assert!(
+            wslc.environment.is_none(),
+            "wslc must not replace the environment"
+        );
+        let mut cleared = std::process::Command::new("git");
+        cleared.env_clear();
+        cleared.env("PATH", "MXC_PATH_SENTINEL");
+        cleared.env_remove("NOT_SET");
+        let passed = super::sdk_container_request(
+            &policy,
+            &cleared,
+            None,
+            super::process_containment(),
+            cleared.get_program(),
+            None,
+        );
+        let env = passed
+            .environment
+            .expect("process container keeps the command env");
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "PATH" && value == "MXC_PATH_SENTINEL"),
+            "{env:?}"
+        );
+        assert!(env.iter().all(|(key, _)| key != "NOT_SET"));
+        assert_eq!(passed.inherit_default_environment, Some(true));
+        cleared.env("SYSTEMROOT", r"C:\Windows");
+        let replaced = super::sdk_container_request(
+            &policy,
+            &cleared,
+            None,
+            super::process_containment(),
+            cleared.get_program(),
+            None,
+        );
+        assert_eq!(replaced.inherit_default_environment, Some(false));
     }
 
     #[cfg(windows)]
