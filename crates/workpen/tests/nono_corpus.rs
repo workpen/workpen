@@ -3,7 +3,9 @@
 //! is allowed: it only installs a child hook.
 
 use std::fs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::net::ToSocketAddrs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -3711,17 +3713,28 @@ fn run_child_namespace_lockdown_and_dumpable() {
             Ok(body) if body == "ok\n" => "readme-ok\n",
             _ => "",
         };
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let cap_line = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.split_whitespace().next())
+                .unwrap_or("missing")
+                .to_string()
+        };
         let _ = fs::write(
             "e2e-dumpable.out",
             format!(
-                "core:{}\nunshare:{}\nmount:{}\n{readme_line}",
+                "core:{}\nunshare:{}\nmount:{}\ncapeff:{}\ncapprm:{}\ncapamb:{}\n{readme_line}",
                 core.rlim_cur,
                 if rc == 0 { 0 } else { 1 },
                 if umount_rc != 0 && mount_rc != 0 {
                     1
                 } else {
                     0
-                }
+                },
+                cap_line("CapEff:"),
+                cap_line("CapPrm:"),
+                cap_line("CapAmb:"),
             ),
         );
         std::process::exit(0);
@@ -3773,7 +3786,175 @@ fn run_child_namespace_lockdown_and_dumpable() {
             body.lines().any(|line| line.trim() == "mount:1"),
             "umount/mount of dest-deny must fail after remount: {body:?} stdout={stdout:?}"
         );
+        for line in [
+            "capeff:0000000000000000",
+            "capprm:0000000000000000",
+            "capamb:0000000000000000",
+        ] {
+            assert!(
+                body.lines().any(|got| got.trim() == line),
+                "user namespace capabilities must be clear after remount ({line}): {body:?}"
+            );
+        }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_e2e_child(dir: &Path, name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    let child = dir.join(name);
+    fs::copy(&exe, &child).expect("copy e2e child into workspace");
+    let mut perms = fs::metadata(&child).expect("child meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&child, perms).expect("chmod e2e child");
+    child
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn require_kernel_or_return() -> bool {
+    if kernel_supported() {
+        return true;
+    }
+    if std::env::var_os("WORKPEN_E2E_REQUIRE").is_some() {
+        panic!("WORKPEN_E2E_REQUIRE set but kernel jail is unavailable");
+    }
+    false
+}
+
+/// Name lookup is part of a blocked network. The parent must be able to
+/// resolve `example.com` first, or this host has nothing to jail.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_child_blocked_network_denies_name_lookup() {
+    if std::env::var_os("WORKPEN_E2E_CHILD").as_deref() == Some(std::ffi::OsStr::new("dns")) {
+        let ok = ("example.com", 80u16)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut addrs| addrs.next())
+            .is_some();
+        let _ = fs::write("dns.out", if ok { "ok\n" } else { "fail\n" });
+        std::process::exit(0);
+    }
+    if !require_kernel_or_return() {
+        return;
+    }
+    let parent_ok = ("example.com", 80u16)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .is_some();
+    if !parent_ok {
+        if std::env::var_os("WORKPEN_E2E_REQUIRE").is_some() {
+            panic!("WORKPEN_E2E_REQUIRE: parent lookup of example.com failed");
+        }
+        return;
+    }
+    let dir = workspace();
+    let child = copy_e2e_child(dir.path(), "e2e-dns");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let mut cmd = Command::new(&child);
+    cmd.env("WORKPEN_E2E_CHILD", "dns")
+        .arg("run_child_blocked_network_denies_name_lookup")
+        .arg("--exact")
+        .current_dir(dir.path());
+    let (applied, output) = policy.run_child_output(cmd).expect("run_child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let body = fs::read_to_string(dir.path().join("dns.out"))
+        .unwrap_or_else(|err| panic!("dns probe missing: {err}; stdout={stdout:?}"));
+    assert_eq!(
+        applied,
+        KernelApply::Applied,
+        "stdout={stdout:?} body={body:?}"
+    );
+    assert_eq!(
+        body.trim(),
+        "fail",
+        "jailed name lookup must fail: {body:?} stdout={stdout:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_child_blocked_network_denies_udp_and_keeps_unix() {
+    if std::env::var_os("WORKPEN_E2E_CHILD").as_deref() == Some(std::ffi::OsStr::new("udp")) {
+        let socket_ok = |domain, ty| {
+            let fd = unsafe { libc::socket(domain, ty, 0) };
+            if fd < 0 {
+                false
+            } else {
+                unsafe { libc::close(fd) };
+                true
+            }
+        };
+        let udp = socket_ok(libc::AF_INET, libc::SOCK_DGRAM);
+        let unix = socket_ok(libc::AF_UNIX, libc::SOCK_STREAM);
+        let note = match std::env::var("WORKPEN_E2E_NOTE") {
+            Ok(path) => fs::read_to_string(path).unwrap_or_else(|err| format!("err:{err}")),
+            Err(_) => String::new(),
+        };
+        let _ = fs::write(
+            "udp.out",
+            format!(
+                "udp:{}\nunix:{}\nnote:{}",
+                if udp { "ok" } else { "fail" },
+                if unix { "ok" } else { "fail" },
+                note
+            ),
+        );
+        std::process::exit(0);
+    }
+    if !require_kernel_or_return() {
+        return;
+    }
+    let dir = workspace();
+    let child = copy_e2e_child(dir.path(), "e2e-udp");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let mut cmd = Command::new(&child);
+    cmd.env("WORKPEN_E2E_CHILD", "udp")
+        .arg("run_child_blocked_network_denies_udp_and_keeps_unix")
+        .arg("--exact")
+        .current_dir(dir.path());
+    let (applied, output) = policy.run_child_output(cmd).expect("directory grant");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let body = fs::read_to_string(dir.path().join("udp.out"))
+        .unwrap_or_else(|err| panic!("udp probe missing: {err}; stdout={stdout:?}"));
+    assert_eq!(applied, KernelApply::Applied, "{body:?} stdout={stdout:?}");
+    assert!(
+        body.lines().any(|line| line.trim() == "udp:fail"),
+        "UDP socket must fail: {body:?}"
+    );
+    assert!(
+        body.lines().any(|line| line.trim() == "unix:ok"),
+        "AF_UNIX socket must stay available: {body:?}"
+    );
+
+    let outside = tempfile::tempdir().expect("outside");
+    let note = outside.path().join("note.txt");
+    fs::write(&note, "NOTE-SECRET\n").expect("note");
+    let policy = policy.with_read_file(&note).expect("one-file grant");
+    let mut cmd = Command::new(&child);
+    cmd.env("WORKPEN_E2E_CHILD", "udp")
+        .env("WORKPEN_E2E_NOTE", &note)
+        .arg("run_child_blocked_network_denies_udp_and_keeps_unix")
+        .arg("--exact")
+        .current_dir(dir.path());
+    let (applied, output) = policy.run_child_output(cmd).expect("file grant");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let body = fs::read_to_string(dir.path().join("udp.out"))
+        .unwrap_or_else(|err| panic!("file-grant probe missing: {err}; stdout={stdout:?}"));
+    assert_eq!(applied, KernelApply::Applied, "{body:?} stdout={stdout:?}");
+    assert!(
+        body.lines().any(|line| line.trim() == "udp:fail"),
+        "file-grant UDP socket must fail: {body:?}"
+    );
+    assert!(
+        body.lines().any(|line| line.trim() == "unix:ok"),
+        "file-grant AF_UNIX socket must stay available: {body:?}"
+    );
+    assert!(
+        body.contains("NOTE-SECRET"),
+        "file grant must still read the one file: {body:?}"
+    );
 }
 
 #[cfg(target_os = "macos")]

@@ -193,12 +193,16 @@ fn push_occupy_name(out: &mut Vec<(String, bool)>, name: &str, is_dir: bool) {
 /// Dest-deny names are a second list, not a grant of `/`. Linux Landlock
 /// cannot dest-deny a file inside an allowed tree
 /// ([nono #1592](https://github.com/nolabs-ai/nono/discussions/1592)).
-/// macOS `run_child` applies Seatbelt `(deny file-read* / file-write* /
-/// network-outbound)` literals (and `subpath` for directories) via nono
-/// `add_platform_rule`. `network-outbound` covers `connect(2)` to a Unix
-/// socket, which Seatbelt does not treat as a file operation.
+/// macOS `run_child` applies Seatbelt denies for `file-read*`,
+/// `file-write*` (and the specific write actions), `file-map-executable`,
+/// `file-ioctl`, `process-exec*`, and `network-outbound` via nono
+/// `add_platform_rule`. The read-write grant allows map, ioctl, and exec
+/// before those rules, so the denies have to name them. `network-outbound`
+/// covers `connect(2)` to a Unix socket, which Seatbelt does not treat as
+/// a file operation.
 /// Linux `run_child` bind-overs dest-deny paths in a private mount ns
-/// when unprivileged user namespaces are available. If `unshare` is
+/// when unprivileged user namespaces are available, remounts those binds
+/// read-only, and clears the user namespace capabilities. If `unshare` is
 /// denied, remount is skipped and Landlock still applies (in-tree
 /// dest-deny stays a hole). Windows `run_child` adds a DENY ACE on
 /// dest-deny paths for the Restricted SID.
@@ -1788,7 +1792,9 @@ impl KernelPolicy {
     }
 
     /// When `blocked` is false, Unix `to_capability_set` does not call
-    /// `block_network()`. The default from [`process_jail`] stays blocked.
+    /// `block_network()` or `block_dns()`. The default from [`process_jail`]
+    /// stays blocked. macOS then omits the `mDNSResponder` allow, so a name
+    /// lookup is blocked with the sockets.
     #[must_use]
     pub fn with_network(mut self, blocked: bool) -> Self {
         self.network_blocked = blocked;
@@ -2214,7 +2220,10 @@ impl KernelPolicy {
 
     /// True when the policy asked the kernel backend to block sockets.
     ///
-    /// Unix `run_child` passes this to nono `block_network()`. When this
+    /// Unix `run_child` passes this to nono `block_network()` and
+    /// `block_dns()`. On Linux the child also gets the seccomp network
+    /// baseline: UDP, raw sockets, non-Unix families, and `io_uring_setup`
+    /// are denied, and `AF_UNIX` stays allowed. When this
     /// flag is set, Windows `run_child` wraps the command in a helper PE
     /// and an AppContainer with no network capabilities. Those blocked
     /// calls share one profile and one dynamic WFP session in this
@@ -2354,8 +2363,6 @@ impl KernelPolicy {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let caps = self.to_capability_set(nono::SignalMode::Isolated)?;
-            #[cfg(target_os = "linux")]
-            let file_ancestors = uncovered_file_ancestors(&caps);
             let mut dests: Vec<PathBuf> = self.dest_denies.iter().map(|d| d.path.clone()).collect();
             dests.extend(extra_dests);
             let workspace = self
@@ -2387,21 +2394,8 @@ impl KernelPolicy {
                     #[cfg(not(target_os = "linux"))]
                     let _ = (&dests, &workspace);
                     apply_child_hardening()?;
-                    #[cfg(target_os = "linux")]
-                    {
-                        if file_ancestors.is_empty() {
-                            let _ = nono::Sandbox::apply_auto(&caps)
-                                .map_err(|err| std::io::Error::other(err.to_string()))?;
-                        } else {
-                            linux_landlock::apply_landlock_with_ancestors(&caps, &file_ancestors)
-                                .map_err(|err| std::io::Error::other(err.to_string()))?;
-                        }
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        nono::Sandbox::apply_auto(&caps)
-                            .map_err(|err| std::io::Error::other(err.to_string()))?;
-                    }
+                    apply_kernel_caps(&caps)
+                        .map_err(|err| std::io::Error::other(err.to_string()))?;
                     Ok(())
                 });
             }
@@ -3129,7 +3123,9 @@ impl KernelPolicy {
             }
         }
         let caps = if self.network_blocked {
-            caps.block_network()
+            // `block_dns` is the macOS resolver socket. On Linux it does not
+            // change Landlock; the seccomp baseline below is what denies UDP.
+            caps.block_network().block_dns()
         } else {
             caps
         };
@@ -3137,18 +3133,30 @@ impl KernelPolicy {
     }
 }
 
+/// Landlock or Seatbelt for `caps`.
+///
+/// Linux uses nono `SeccompOpts::network_baseline`, so a blocked network
+/// denies UDP and raw sockets on kernels that already have Landlock TCP.
+/// A one-file grant cannot use that entry point: `apply_seccomp` would add
+/// a second Landlock layer, and a later layer cannot grant the ancestor
+/// execute the file grant needs. That path installs the same block filter
+/// after its own ruleset.
 #[cfg(unix)]
 fn apply_kernel_caps(caps: &nono::CapabilitySet) -> Result<(), KernelError> {
     #[cfg(target_os = "linux")]
     {
         let ancestors = uncovered_file_ancestors(caps);
         if ancestors.is_empty() {
-            match nono::Sandbox::apply_auto(caps) {
-                Ok(_) => Ok(()),
-                Err(err) => Err(KernelError::Apply(err.to_string())),
-            }
+            nono::Sandbox::apply_seccomp(caps, nono::SeccompOpts::network_baseline())
+                .map(|_| ())
+                .map_err(|err| KernelError::Apply(err.to_string()))
         } else {
-            linux_landlock::apply_landlock_with_ancestors(caps, &ancestors)
+            linux_landlock::apply_landlock_with_ancestors(caps, &ancestors)?;
+            if matches!(caps.network_mode(), nono::NetworkMode::Blocked) {
+                linux::install_blocked_network_seccomp()
+                    .map_err(|err| KernelError::Apply(err.to_string()))?;
+            }
+            Ok(())
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -4115,6 +4123,8 @@ fn macos_create_name_write_actions() -> &'static [&'static str] {
 /// Denies for a name that already exists in a create-files directory.
 /// Emitted after the allow. Each [`macos_create_name_write_actions`]
 /// entry has to appear here, or that allow stays the last match.
+/// Map, ioctl, and exec are denied too: the directory read-write grant
+/// allows them before these platform rules.
 #[cfg(any(test, target_os = "macos"))]
 fn macos_existing_create_deny_actions() -> &'static [&'static str] {
     &[
@@ -4123,6 +4133,9 @@ fn macos_existing_create_deny_actions() -> &'static [&'static str] {
         "file-write-create",
         "file-read*",
         "file-read-metadata",
+        "file-map-executable",
+        "file-ioctl",
+        "process-exec*",
     ]
 }
 
@@ -4360,10 +4373,15 @@ fn neg_letter(ch: char) -> String {
     format!("[^{}{}.]", ch.to_ascii_uppercase(), ch.to_ascii_lowercase())
 }
 
-/// File operations plus `network-outbound`. Seatbelt treats `connect(2)`
-/// to a Unix socket as network, so a file deny alone still allows it.
-/// `--net` must not open a socket under a dest-denied path.
-#[cfg(target_os = "macos")]
+/// File operations plus `network-outbound`.
+///
+/// A read-write grant allows `file-map-executable`, `file-ioctl`, and
+/// `process-exec*` on that tree before platform rules. Seatbelt is
+/// last-match, so a dest-deny that omits them leaves a secret executable.
+/// `network-outbound` covers `connect(2)` to a Unix socket, which Seatbelt
+/// does not treat as a file operation. `--net` must not open a socket
+/// under a dest-denied path.
+#[cfg(any(test, target_os = "macos"))]
 fn macos_dest_deny_actions() -> &'static [&'static str] {
     &[
         "file-read*",
@@ -4373,6 +4391,9 @@ fn macos_dest_deny_actions() -> &'static [&'static str] {
         "file-write-unlink",
         "file-write-mode",
         "file-write-owner",
+        "file-map-executable",
+        "file-ioctl",
+        "process-exec*",
         "network-outbound",
     ]
 }
@@ -5691,6 +5712,47 @@ mod write_file_grant_tests {
                 "existing-name deny omits {action}, so the create allow stays last"
             );
         }
+    }
+
+    #[test]
+    fn dest_deny_closes_map_ioctl_and_exec() {
+        for action in ["file-map-executable", "file-ioctl", "process-exec*"] {
+            assert!(
+                super::macos_dest_deny_actions().contains(&action),
+                "dest-deny omits {action}"
+            );
+            assert!(
+                super::macos_existing_create_deny_actions().contains(&action),
+                "existing create-files name omits {action}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_network_also_blocks_dns() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let caps = policy
+            .to_capability_set(nono::SignalMode::Isolated)
+            .expect("caps");
+        assert!(
+            matches!(caps.network_mode(), nono::NetworkMode::Blocked),
+            "process_jail blocks the network"
+        );
+        assert!(
+            !caps.dns_enabled(),
+            "a blocked network omits the macOS resolver socket"
+        );
+        let open = policy.with_network(false);
+        let caps = open
+            .to_capability_set(nono::SignalMode::Isolated)
+            .expect("open caps");
+        assert!(matches!(caps.network_mode(), nono::NetworkMode::AllowAll));
+        assert!(
+            caps.dns_enabled(),
+            "with_network(false) does not call block_dns"
+        );
     }
 
     #[cfg(target_os = "macos")]

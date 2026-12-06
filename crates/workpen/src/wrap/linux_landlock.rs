@@ -10,6 +10,11 @@
 //! Landlock has no access right that walks a directory without that
 //! execute. A path-beneath rule with that right also allows executing
 //! other files beneath the directory. The ancestor rule stays execute.
+//!
+//! A blocked network with an empty `AccessNet` set does not fail this
+//! ruleset. The caller installs the seccomp block that denies non-Unix
+//! sockets. Kernels that do have `AccessNet` still handle TCP here, and
+//! the caller adds the same seccomp block on top.
 
 use std::os::fd::{AsFd, OwnedFd};
 
@@ -34,16 +39,12 @@ pub(super) fn apply_landlock_with_ancestors(
         nono::NetworkMode::AllowAll => {}
         nono::NetworkMode::Blocked => {
             let net = AccessNet::from_all(abi);
-            if net.is_empty() {
-                return Err(KernelError::Apply(
-                    "file grant needs Landlock TCP filtering so the blocked network stays blocked"
-                        .into(),
-                ));
+            if !net.is_empty() {
+                built = built
+                    .set_compatibility(CompatLevel::HardRequirement)
+                    .handle_access(net)
+                    .map_err(|err| KernelError::Apply(format!("network rights: {err}")))?;
             }
-            built = built
-                .set_compatibility(CompatLevel::HardRequirement)
-                .handle_access(net)
-                .map_err(|err| KernelError::Apply(format!("network rights: {err}")))?;
         }
         nono::NetworkMode::ProxyOnly { .. } => {
             return Err(KernelError::Apply(
