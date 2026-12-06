@@ -722,6 +722,40 @@ mod tests {
         );
     }
 
+    /// `ls.exe` is the container root. Bash is not in front of it, so this
+    /// does not fork.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_direct_ls_lists_a_workspace_file() {
+        if !super::probe_available() {
+            return;
+        }
+        let ls = std::path::Path::new(r"C:\Program Files\Git\usr\bin\ls.exe");
+        if !ls.is_file() || !super::msys_beside(ls) {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::write(dir.path().join("inside.txt"), "INSIDE\n").expect("file");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let mut cmd = std::process::Command::new(ls);
+        cmd.arg("inside.txt").current_dir(dir.path());
+        let (applied, output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(45))
+            .expect("mxc ls");
+        assert_eq!(applied, super::super::KernelApply::Applied);
+        assert!(!timed_out, "container deadline");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("inside.txt"),
+            "stdout={stdout} stderr={stderr} code={:?}",
+            output.status.code()
+        );
+    }
+
     /// Git bash loads `USER32`. Desktop UI isolation has to let it print.
     #[cfg(windows)]
     #[test]
