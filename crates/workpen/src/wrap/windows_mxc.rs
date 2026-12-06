@@ -257,12 +257,34 @@ fn sdk_container_request(
         let mut ui = mxc_sdk::v1::UiPolicy::default();
         ui.disable = false;
         request.ui = Some(ui);
+        // Explicit `Command` entries are the CreateProcess environment.
+        // A cleared environment includes `SYSTEMROOT`. Layer anything
+        // smaller on the user environment so the container can start.
+        let env = command_environment(cmd);
+        let replaces = env
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("SYSTEMROOT"));
+        request.environment = Some(env);
+        request.inherit_default_environment = Some(!replaces);
     }
     request.timeout_ms = timeout.and_then(|limit| u32::try_from(limit.as_millis()).ok());
     request.working_directory = cmd.get_current_dir().map(|dir| dir.display().to_string());
     request.filesystem = Some(filesystem_policy(policy, leader));
     request.network = sdk_network(policy);
     request
+}
+
+#[cfg(windows)]
+fn command_environment(cmd: &std::process::Command) -> Vec<(String, String)> {
+    cmd.get_envs()
+        .filter_map(|(key, value)| {
+            let value = value?;
+            Some((
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -851,6 +873,42 @@ mod tests {
             None,
         );
         assert!(wslc.ui.is_none(), "wslc must not enable Win32k");
+        assert!(
+            wslc.environment.is_none(),
+            "wslc must not replace the environment"
+        );
+        let mut cleared = std::process::Command::new("git");
+        cleared.env_clear();
+        cleared.env("PATH", "MXC_PATH_SENTINEL");
+        cleared.env_remove("NOT_SET");
+        let passed = super::sdk_container_request(
+            &policy,
+            &cleared,
+            None,
+            super::process_containment(),
+            cleared.get_program(),
+            None,
+        );
+        let env = passed
+            .environment
+            .expect("process container keeps the command env");
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "PATH" && value == "MXC_PATH_SENTINEL"),
+            "{env:?}"
+        );
+        assert!(env.iter().all(|(key, _)| key != "NOT_SET"));
+        assert_eq!(passed.inherit_default_environment, Some(true));
+        cleared.env("SYSTEMROOT", r"C:\Windows");
+        let replaced = super::sdk_container_request(
+            &policy,
+            &cleared,
+            None,
+            super::process_containment(),
+            cleared.get_program(),
+            None,
+        );
+        assert_eq!(replaced.inherit_default_environment, Some(false));
     }
 
     #[cfg(windows)]
