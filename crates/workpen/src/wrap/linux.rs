@@ -2,9 +2,12 @@
 //!
 //! Landlock cannot dest-deny a file inside an allowed tree. This backend
 //! bind-overs existing dest-deny paths (and hardlink names collected by
-//! the list API). If unshare is denied, remount is skipped unless the
-//! parent probe already returned Applied (`require_remount`). Hide or
-//! bind-over errors after a successful unshare fail closed.
+//! the list API), remounts those binds read-only, and clears the user
+//! namespace capabilities. A mode `000` hide then stays unread even when
+//! the namespace starts with `CAP_DAC_OVERRIDE`. If unshare is denied,
+//! remount is skipped unless the parent probe already returned Applied
+//! (`require_remount`). Hide, bind-over, read-only remount, or capability
+//! drop errors after a successful unshare fail closed.
 
 use std::io;
 use std::os::unix::ffi::OsStringExt;
@@ -72,7 +75,12 @@ fn probe_private_mount_ns() -> bool {
         return false;
     }
     if pid == 0 {
-        let ok = enter_private_mount_ns().unwrap_or(false);
+        // The real enter, not the unit-test stub. A stubbed success would
+        // report the namespace available without calling unshare.
+        let ok = matches!(
+            enter_private_mount_ns_real().unwrap_or(NsEnter::Unavailable),
+            NsEnter::Entered
+        );
         unsafe { libc::_exit(if ok { 0 } else { 1 }) };
     }
     let mut status = 0;
@@ -116,24 +124,41 @@ fn remount_all(
     hide_dir: &Path,
     require_remount: bool,
 ) -> io::Result<()> {
-    if !enter_private_mount_ns()? {
-        if require_remount {
-            return Err(io::Error::other(
-                "dest-deny remount unavailable; child was not started",
-            ));
+    let real_ns = match enter_private_mount_ns()? {
+        NsEnter::Unavailable => {
+            if require_remount {
+                return Err(io::Error::other(
+                    "dest-deny remount unavailable; child was not started",
+                ));
+            }
+            if original.iter().any(|p| !p.starts_with(workspace)) {
+                return Err(io::Error::other(
+                    "extra-root dest-deny remount unavailable; child was not started",
+                ));
+            }
+            return Ok(());
         }
-        if original.iter().any(|p| !p.starts_with(workspace)) {
-            return Err(io::Error::other(
-                "extra-root dest-deny remount unavailable; child was not started",
-            ));
-        }
-        return Ok(());
-    }
+        NsEnter::Entered => true,
+        // Unit tests force this without unshare. Do not remount or drop
+        // capabilities in that process.
+        #[cfg(test)]
+        NsEnter::Stub => false,
+    };
     for path in paths {
         let hide = if path.is_dir() { hide_dir } else { hide_file };
         bind_over(path, hide)?;
     }
+    // `lock_namespaces` EPERMs `mount`, so the read-only remount has to
+    // land first. Capability drop is last: Landlock and seccomp do not
+    // need the user-namespace set, and `CAP_DAC_OVERRIDE` would otherwise
+    // read the mode `000` hide.
+    if real_ns {
+        remount_binds_readonly(paths)?;
+    }
     lock_namespaces()?;
+    if real_ns {
+        drop_user_namespace_caps()?;
+    }
     Ok(())
 }
 
@@ -322,13 +347,190 @@ fn lock_namespaces() -> io::Result<()> {
     Ok(())
 }
 
-/// Returns `Ok(false)` when the private mount ns cannot be created.
-/// Hide or bind-over failure after a successful enter is still an error.
-fn enter_private_mount_ns() -> io::Result<bool> {
+/// Block non-Unix sockets after a one-file Landlock ruleset.
+///
+/// nono `SeccompOpts::network_baseline` installs this for `NetworkMode::Blocked`
+/// with no port grants, but that entry point also adds a Landlock layer.
+/// A second layer cannot grant ancestor execute, so the file-grant path
+/// builds its own ruleset and then this filter. `AF_UNIX` stays allowed.
+/// A non-native audit architecture, including a 32-bit compat syscall,
+/// returns `EPERM`.
+pub(super) fn install_blocked_network_seccomp() -> io::Result<()> {
+    const SECCOMP_SET_MODE_FILTER: u32 = 1;
+    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+
+    let mut filter = blocked_network_filter();
+    let prog = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: this thread is the forked child. no_new_privs, then a filter
+    // on this thread only. Descendants inherit it across clone and exec.
+    let nnp = unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if nnp != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            0u32,
+            &prog as *const libc::sock_fprog,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::other(format!(
+            "blocked-network seccomp failed ({})",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+/// Six-instruction architecture prologue plus the ten-instruction block.
+///
+/// Jump offsets match nono 0.83 `build_seccomp_block_network_filter`:
+/// `socket` and `socketpair` land on the address-family check, and only
+/// `AF_UNIX` is allowed. `io_uring_setup` is `EPERM`.
+fn blocked_network_filter() -> Vec<libc::sock_filter> {
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_JSET: u16 = 0x40;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    let eperm = ret_errno(libc::EPERM as u32);
+    let load = BPF_LD | BPF_W | BPF_ABS;
+    let jeq = BPF_JMP | BPF_JEQ | BPF_K;
+    let ret = BPF_RET | BPF_K;
+    vec![
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 4,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 1,
+            jf: 0,
+            k: expected_audit_arch(),
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 4,
+            jf: 0,
+            k: libc::SYS_socket as u32,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 3,
+            jf: 0,
+            k: libc::SYS_socketpair as u32,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 1,
+            jf: 0,
+            k: libc::SYS_io_uring_setup as u32,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 16,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 1,
+            jf: 0,
+            k: libc::AF_UNIX as u32,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ]
+}
+
+enum NsEnter {
+    Unavailable,
+    Entered,
+    /// [`TEST_ENTER`] forced success without `unshare`.
+    #[cfg(test)]
+    Stub,
+}
+
+/// Returns [`NsEnter::Unavailable`] when the private mount ns cannot be
+/// created. Hide or bind-over failure after a successful enter is still
+/// an error.
+fn enter_private_mount_ns() -> io::Result<NsEnter> {
     #[cfg(test)]
     if let Some(entered) = TEST_ENTER.with(Cell::get) {
-        return Ok(entered);
+        return Ok(if entered {
+            NsEnter::Stub
+        } else {
+            NsEnter::Unavailable
+        });
     }
+    enter_private_mount_ns_real()
+}
+
+fn enter_private_mount_ns_real() -> io::Result<NsEnter> {
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
     // Safety: unshare only this thread, which is the forked child before exec.
@@ -336,13 +538,13 @@ fn enter_private_mount_ns() -> io::Result<bool> {
     if rc != 0 {
         let err = io::Error::last_os_error();
         if is_ns_unavailable(&err) {
-            return Ok(false);
+            return Ok(NsEnter::Unavailable);
         }
         return Err(err);
     }
     if let Err(err) = write_id_maps(uid, gid) {
         if is_ns_unavailable(&err) {
-            return Ok(false);
+            return Ok(NsEnter::Unavailable);
         }
         return Err(err);
     }
@@ -358,11 +560,103 @@ fn enter_private_mount_ns() -> io::Result<bool> {
     if rc != 0 {
         let err = io::Error::last_os_error();
         if is_ns_unavailable(&err) {
-            return Ok(false);
+            return Ok(NsEnter::Unavailable);
         }
         return Err(err);
     }
-    Ok(true)
+    Ok(NsEnter::Entered)
+}
+
+/// Read-only bind remount. A mode `000` node is still readable by uid 0
+/// until the capability drop; the read-only flag stops that uid from
+/// writing the cover.
+fn remount_binds_readonly(paths: &[PathBuf]) -> io::Result<()> {
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        let dest_c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "dest-deny path contains NUL")
+        })?;
+        // SAFETY: `dest_c` is a NUL-terminated path that this namespace
+        // just bind-mounted. `MS_BIND|MS_REMOUNT` changes only this mount.
+        let rc = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                dest_c.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err(io::Error::other(format!(
+                "dest-deny read-only remount failed for {}: {err}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Drop every capability in the user namespace this child just entered.
+///
+/// Ambient capabilities have to be cleared first. `capset` rejects a
+/// permitted set that is not a superset of the ambient set.
+fn drop_user_namespace_caps() -> io::Result<()> {
+    const PR_CAP_AMBIENT: libc::c_int = 47;
+    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+    // `_LINUX_CAPABILITY_VERSION_3` (`linux/capability.h`). Two data
+    // records cover the 64-bit capability words. libc has no wrapper.
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    // SAFETY: `PR_CAP_AMBIENT_CLEAR_ALL` takes no pointers. This thread is
+    // the forked child, before exec.
+    if unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) } != 0 {
+        return Err(io::Error::other(format!(
+            "user namespace ambient capability clear failed ({})",
+            io::Error::last_os_error()
+        )));
+    }
+    let hdr = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [
+        CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+        CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
+    // SAFETY: `hdr` and `data` match `cap_user_header_t` / `cap_user_data_t`
+    // for version 3 and live for the syscall. pid 0 is the calling thread.
+    let rc = unsafe { libc::syscall(libc::SYS_capset, &hdr, data.as_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::other(format!(
+            "user namespace capability drop failed ({})",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 fn write_id_maps(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
@@ -472,6 +766,11 @@ pub(super) fn occupy_missing(roots: &[PathBuf], globs: &[String]) -> io::Result<
     let names = super::occupy_basenames(globs);
     let mut occupied = OccupiedDests::default();
     for root in roots {
+        // `/dev/null` is a read-write file grant. Planting `.env` under a
+        // file returns ENOTDIR and the child never starts.
+        if !root.is_dir() {
+            continue;
+        }
         for (name, is_dir) in &names {
             let path = root.join(name);
             if path.exists() {
@@ -706,6 +1005,20 @@ mod tests {
     }
 
     #[test]
+    fn occupy_missing_skips_a_file_root() {
+        let _guard = Override::enter(true);
+        let dir = tempfile::TempDir::new().expect("dir");
+        let file = dir.path().join("null");
+        std::fs::write(&file, b"").expect("file root");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).expect("ws");
+        let occupied = super::occupy_missing(&[file, ws.clone()], &["**/.env".into()])
+            .expect("a file root must not be planted");
+        assert!(ws.join(".env").is_file(), "directory root still gets .env");
+        assert_eq!(occupied.paths(), &[ws.join(".env")]);
+    }
+
+    #[test]
     fn occupy_missing_is_noop_when_remount_unavailable() {
         let _guard = Override::enter(false);
         let dir = tempfile::TempDir::new().expect("dir");
@@ -817,5 +1130,34 @@ mod tests {
                 other => panic!("native AUDIT_ARCH not cfg'd for {other}"),
             }
         );
+    }
+
+    #[test]
+    fn blocked_network_filter_allows_only_unix_sockets() {
+        const BPF_JMP: u16 = 0x05;
+        const BPF_JEQ: u16 = 0x10;
+        const BPF_JSET: u16 = 0x40;
+        const BPF_K: u16 = 0x00;
+        let filter = super::blocked_network_filter();
+        assert_eq!(filter.len(), 16, "arch prologue plus ten-instruction block");
+        assert_eq!(filter[1].code, BPF_JMP | BPF_JEQ | BPF_K);
+        assert_eq!(filter[1].jt, 1, "native arch skips EPERM");
+        assert_eq!(filter[1].k, super::expected_audit_arch());
+        assert_eq!(filter[4].code, BPF_JMP | BPF_JSET | BPF_K);
+        assert_eq!(filter[4].k, 0x4000_0000, "x32 syscall bit");
+        assert_eq!(filter[4].jt, 0);
+        assert_eq!(filter[4].jf, 1, "native syscall number falls through");
+        assert_eq!(filter[7].k, libc::SYS_socket as u32);
+        assert_eq!(filter[7].jt, 4, "socket() checks the address family");
+        assert_eq!(filter[8].k, libc::SYS_socketpair as u32);
+        assert_eq!(filter[8].jt, 3);
+        assert_eq!(filter[9].k, libc::SYS_io_uring_setup as u32);
+        assert_eq!(filter[9].jt, 1, "io_uring_setup is EPERM");
+        assert_eq!(filter[12].k, 16, "seccomp_data.args[0]");
+        assert_eq!(filter[13].k, libc::AF_UNIX as u32);
+        assert_eq!(filter[13].jt, 1, "AF_UNIX is the only allowed family");
+        let eperm = super::ret_errno(libc::EPERM as u32);
+        assert_eq!(filter[11].k, eperm);
+        assert_eq!(filter[14].k, eperm);
     }
 }

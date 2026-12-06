@@ -51,7 +51,9 @@
 //! * **Userspace dest-deny** refuses secret dests in argv and
 //!   [`crate::check_dest`] before spawn.
 //! * **Kernel dest-deny** hides existing dests after spawn: Linux
-//!   remount bind-over, macOS Seatbelt last-match, Windows DENY ACE.
+//!   remount bind-over (then read-only, with the user-namespace
+//!   capabilities cleared), macOS Seatbelt last-match (read, write,
+//!   map, ioctl, exec, and `network-outbound`), Windows DENY ACE.
 //!
 //! # What `KernelApply::Applied` does not mean
 //!
@@ -335,6 +337,17 @@
 //! contract is `RLIMIT_CORE=0` plus Landlock / remount / seccomp.
 //! Do not inject a constructor or `LD_PRELOAD` to reset dumpable
 //! after exec.
+//!
+//! A blocked network is that Landlock or Seatbelt policy plus, on
+//! Linux, a seccomp baseline. The filter denies UDP, raw sockets,
+//! non-Unix families, and `io_uring_setup`. `AF_UNIX` stays allowed.
+//! A 32-bit compat syscall returns `EPERM`. macOS omits the
+//! `mDNSResponder` socket, so name lookup is blocked with the network.
+//! `with_network(false)` installs no socket filter.
+//!
+//! After a Linux dest-deny remount, the hide mounts are read-only and
+//! the user namespace capabilities are cleared. A hidden file stays
+//! unreadable when the namespace starts with `CAP_DAC_OVERRIDE`.
 //!
 //! # 1.0
 //!
