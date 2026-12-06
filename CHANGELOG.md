@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.14.1](https://github.com/workpen/workpen/compare/v0.14.0...v0.14.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **windows:** give private MSYS bash a /tmp, ls, and cmd start ([#482](https://github.com/workpen/workpen/issues/482)) ([a19fb83](https://github.com/workpen/workpen/commit/a19fb836d616b8a5272157f64403a10543f4813b))
+* **windows:** start Git bash and git in the MXC container ([#488](https://github.com/workpen/workpen/issues/488)) ([7618f0e](https://github.com/workpen/workpen/commit/7618f0e42801f6dd9ddb180f39f4ab4fd3427cc6))
+
 ## [0.14.0](https://github.com/workpen/workpen/compare/v0.13.5...v0.14.0) (2026-12-05)
 
 
