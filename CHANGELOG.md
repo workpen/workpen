@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.2](https://github.com/workpen/workpen/compare/v0.14.1...v0.14.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* **jail:** close Unix network and dest-deny gaps ([#491](https://github.com/workpen/workpen/issues/491)) ([99183af](https://github.com/workpen/workpen/commit/99183af05a2d583f5e15e34452338ba70ab62f82))
+
 ## [0.14.1](https://github.com/workpen/workpen/compare/v0.14.0...v0.14.1) (2026-12-06)
 
 
