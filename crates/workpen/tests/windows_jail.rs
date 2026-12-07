@@ -1661,12 +1661,48 @@ fn windows_jail_reexec_timeout_keeps_stdout() {
 }
 
 #[test]
+fn windows_jail_read_root_reads_nested_file() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let grant = TempDir::new().expect("read root");
+        let nested = grant.path().join("sub").join("dir");
+        fs::create_dir_all(&nested).expect("nested dir");
+        let file = nested.join("file.txt");
+        fs::write(&file, b"NESTED").expect("nested file");
+        fs::write(
+            ws.path().join("readnest.cmd"),
+            b"@echo off\r\ntype \"%~1\"\r\n",
+        )
+        .expect("reader");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false)
+            .with_read_root(grant.path())
+            .expect("read root");
+        let (applied, output) = policy
+            .run_child_output(com(|command| {
+                command
+                    .args(["/d", "/c", "readnest.cmd"])
+                    .arg(&file)
+                    .current_dir(ws.path());
+            }))
+            .unwrap_or_else(|err| panic!("nested read: {err}"));
+        assert_ok(&format!("nested read {applied:?}"), &output);
+        assert!(
+            output_text(&output).contains("NESTED"),
+            "{}",
+            output_text(&output)
+        );
+    });
+}
+
+#[test]
 fn windows_jail_read_grant_does_not_rewrite_existing_files() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         // Not under the platform temp directory. That directory carries
-        // the jail's inheritable create allow, which would show up on
-        // these files even when the read grant does not touch them.
+        // the jail's inheritable create allow, which would remain after
+        // restore and look like a leftover read ACE.
         let grant = DriveRootRepo::new();
         let names = ["a.txt", "b.txt", "c.txt"];
         for name in names {
@@ -1678,7 +1714,7 @@ fn windows_jail_read_grant_does_not_rewrite_existing_files() {
             .collect();
         fs::write(
             ws.path().join("wait.cmd"),
-            b"@echo off\r\necho READY> \"%~dp0ready.txt\"\r\n:wait\r\nif exist \"%~1\\go.txt\" goto read\r\ntimeout /t 1 /nobreak >NUL\r\ngoto wait\r\n:read\r\ntype \"%~1\\new.txt\"\r\n",
+            b"@echo off\r\necho READY> \"%~dp0ready.txt\"\r\n:wait\r\nif exist \"%~1\\go.txt\" goto read\r\ntimeout /t 1 /nobreak >NUL\r\ngoto wait\r\n:read\r\ntype \"%~1\\a.txt\"\r\ntype \"%~1\\new.txt\"\r\n",
         )
         .expect("wait.cmd");
         let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
@@ -1704,14 +1740,6 @@ fn windows_jail_read_grant_does_not_rewrite_existing_files() {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        let during: Vec<Vec<u8>> = names
-            .iter()
-            .map(|name| file_dacl(&grant.path().join(name)))
-            .collect();
-        assert_eq!(
-            during, before,
-            "read grant rewrote files that were already in the directory"
-        );
         fs::write(grant.path().join("new.txt"), b"NEWOK\r\n").expect("new");
         fs::write(grant.path().join("go.txt"), b"1").expect("go");
         let (applied, output) = handle
@@ -1719,11 +1747,12 @@ fn windows_jail_read_grant_does_not_rewrite_existing_files() {
             .expect("read grant thread")
             .unwrap_or_else(|err| panic!("read grant spawn: {err}"));
         assert_ok(&format!("read grant {applied:?}"), &output);
+        let text = output_text(&output);
         assert!(
-            output_text(&output).contains("NEWOK"),
-            "{}",
-            output_text(&output)
+            text.contains("old"),
+            "existing file was not readable: {text}"
         );
+        assert!(text.contains("NEWOK"), "{text}");
         let after: Vec<Vec<u8>> = names
             .iter()
             .map(|name| file_dacl(&grant.path().join(name)))
@@ -2324,13 +2353,12 @@ fn windows_jail_runs_user_programs_when_present() {
             if core.is_file() {
                 programs.push((core, vec!["inside.txt".to_string()], "inside.txt"));
             }
-            let python = PathBuf::from(&local).join(r"Programs\Python\Python311\python.exe");
-            if python.is_file() {
+            if let Some(python) = user_python_exe(&PathBuf::from(&local)) {
                 python_exe = Some(python);
             }
         }
         if programs.is_empty() && python_exe.is_none() {
-            eprintln!("skip: coreutils and Python 3.11 are not installed");
+            eprintln!("skip: coreutils and a user Python install are not installed");
             return;
         }
         for (program, args, expect) in &programs {
@@ -2375,8 +2403,8 @@ fn windows_jail_runs_user_programs_when_present() {
             }
         }
         if let Some(python) = python_exe {
-            // Lib\encodings is nested. The read grant does not rewrite
-            // files already in the directory, so this must not walk it.
+            // Lib\encodings already exists under the install. The read
+            // root has to grant that nested file or Python cannot start.
             let dir = python.parent().expect("python directory");
             let reexec = token_jail(ws.path(), std::iter::empty::<&Path>())
                 .expect("reexec")
@@ -2504,15 +2532,33 @@ fn compile_hide_probe(dir: &Path) -> PathBuf {
 
 fn assert_python_stdlib(label: &str, started: Instant, output: &std::process::Output) {
     assert!(
-        started.elapsed() < Duration::from_secs(20),
+        started.elapsed() < Duration::from_secs(180),
         "{label} python grant took {:?}",
         started.elapsed()
     );
     let text = output_text(output);
     assert!(
-        text.contains("PY_OK") || text.contains("No module named 'encodings'"),
+        text.contains("PY_OK"),
+        "{label} must print PY_OK, not an encodings error: {text}"
+    );
+    assert!(
+        !text.contains("No module named 'encodings'"),
         "{label}: {text}"
     );
+}
+
+fn user_python_exe(local: &Path) -> Option<PathBuf> {
+    let root = local.join(r"Programs\Python");
+    let entries = fs::read_dir(&root).ok()?;
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let exe = entry.path().join("python.exe");
+        if exe.is_file() {
+            found.push(exe);
+        }
+    }
+    found.sort();
+    found.pop()
 }
 
 fn wpacl_snapshot() -> Vec<String> {

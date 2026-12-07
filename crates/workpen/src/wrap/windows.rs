@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -116,6 +117,10 @@ const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
 /// `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`. An AppContainer check does
 /// not treat `GENERIC_READ` as list or execute.
 const FILE_READ_EXECUTE: Dword = 0x0012_00A9;
+/// Files and directories already inside one read root. Not a full disk.
+const READ_GRANT_WALK_LIMIT: usize = 65_536;
+const READ_GRANT_DEPTH_LIMIT: usize = 64;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_SHARE_DELETE: Dword = 0x4;
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore reopens `\Device\NamedPipe`.
@@ -128,6 +133,9 @@ const FILE_NO_PROPAGATE: u32 = 0x4E50_4631;
 const JAIL_TEMP_REMOVE: u32 = 0x4E50_4654;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore drops one shared temp-directory grant.
 const TEMP_GRANT: u32 = 0x4E50_4655;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore removes this SID from files
+/// already under the directory. One record, not one journal per file.
+const READ_TREE_REVOKE: u32 = 0x4E50_4656;
 const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_OPENIF: u32 = 0x80;
@@ -774,6 +782,11 @@ impl AclRestore {
             self.mark_restored();
             return Ok(());
         }
+        if self.object_type == READ_TREE_REVOKE {
+            revoke_registered_tree(&self.path)?;
+            self.mark_restored();
+            return Ok(());
+        }
         if self.object_type == JAIL_TEMP_REMOVE {
             let units: Vec<u16> = self
                 .path
@@ -1023,6 +1036,9 @@ fn dacl_from_bytes(sd: &[u8]) -> Result<Handle, KernelError> {
 }
 
 fn apply_journal_record(record: &acl_journal::Record) -> Result<(), KernelError> {
+    if record.object_type == READ_TREE_REVOKE {
+        return revoke_journal_tree(&record.path, &record.sd);
+    }
     let dacl = dacl_from_bytes(&record.sd)?;
     apply_saved_dacl(&record.path, record.object_type, dacl)
 }
@@ -1396,15 +1412,116 @@ fn set_create_dir_aces(
     })
 }
 
-/// Read allow on `dir`, and on objects created in it later.
+/// Read allow on `dir`, on files and subdirectories already in it, and
+/// on objects created in it later.
 ///
-/// `SetNamedSecurityInfo` copies an inheritable ACE onto files that
-/// already exist. That walk blocks the caller on a toolchain tree.
-/// `SetKernelObjectSecurity` changes this directory only. A file created
-/// afterwards still inherits the ACE. Restore drops that copy. The
-/// profile SID is stable, so a leftover allow would outlive the grant.
-fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
-    let wide = wide_path(dir);
+/// `SetNamedSecurityInfo` copies an inheritable ACE onto every child.
+/// That walk blocks the caller on a toolchain tree, so this does not
+/// call it. `SetKernelObjectSecurity` changes one object. The finite
+/// walk stamps objects that already exist and skips System32 and
+/// Program Files. A file created afterwards still inherits the ACE.
+/// Restore drops the ACEs this call added. The profile SID is stable,
+/// so a leftover allow would outlive the grant.
+fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
+    if is_system_path(dir) || is_system_root_grant(dir) || inherited_allow_covers(dir) {
+        return Ok(Vec::new());
+    }
+    let mut guards = Vec::new();
+    // The directory DACL is journaled. Files already inside share one
+    // revoke record so a killed process does not leave those allows.
+    guards.push(set_kernel_read_entries(dir, sid, true, true)?.expect("journaled read"));
+    guards.push(tree_revoke_guard(dir, sid)?);
+    let mut budget = READ_GRANT_WALK_LIMIT;
+    grant_existing_read_children(dir, sid, &mut guards, &mut budget, 0, true)?;
+    Ok(guards)
+}
+
+fn grant_existing_read_children(
+    dir: &Path,
+    sid: Handle,
+    guards: &mut Vec<AclRestore>,
+    budget: &mut usize,
+    depth: usize,
+    fail_closed: bool,
+) -> Result<(), KernelError> {
+    if depth >= READ_GRANT_DEPTH_LIMIT || *budget == 0 {
+        return Ok(());
+    }
+    if is_system_path(dir) || is_system_root_grant(dir) {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        if *budget == 0 {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        *budget -= 1;
+        if is_reparse_point(&path) || is_system_path(&path) || is_system_root_grant(&path) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let inherit_new = kind.is_dir();
+        if !inherit_new && !kind.is_file() {
+            continue;
+        }
+        match set_kernel_read_entries(&path, sid, inherit_new, false) {
+            Ok(Some(guard)) => guards.push(guard),
+            Ok(None) => {}
+            Err(err) if !fail_closed || acl_is_access_denied(&err) => {}
+            Err(err) => return Err(err),
+        }
+        if inherit_new {
+            grant_existing_read_children(&path, sid, guards, budget, depth + 1, fail_closed)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn inherited_allow_covers(dir: &Path) -> bool {
+    let want = normalize_win_path(dir);
+    inherited_allows()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .any(|item| {
+            let units: Vec<u16> = item
+                .dir
+                .iter()
+                .copied()
+                .take_while(|unit| *unit != 0)
+                .collect();
+            normalize_win_path(&PathBuf::from(OsString::from_wide(&units))) == want
+        })
+}
+
+/// One object. `inherit_new` is for a directory: a file created later
+/// still inherits, and restore strips that copy. A file gets no
+/// inherit ACE. This does not call `SetNamedSecurityInfo`.
+fn set_kernel_read_entries(
+    path: &Path,
+    sid: Handle,
+    inherit_new: bool,
+    remember: bool,
+) -> Result<Option<AclRestore>, KernelError> {
+    let wide = wide_path(path);
     let file = open_create_files_dir(&wide)?;
     let mut owner = ptr::null_mut();
     let mut group = ptr::null_mut();
@@ -1448,37 +1565,192 @@ fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<AclRestore, Kernel
             trustee,
         },
     ];
+    let count = if inherit_new { 2 } else { 1 };
     let mut new_acl = ptr::null_mut();
-    let set = unsafe { SetEntriesInAclW(2, entries.as_mut_ptr(), dacl, &mut new_acl) };
+    let set = unsafe { SetEntriesInAclW(count, entries.as_mut_ptr(), dacl, &mut new_acl) };
     if set != 0 {
         return Err(win32_error("SetEntriesInAclW directory read", set));
     }
     let new_acl = LocalMem(new_acl);
-    let journal = journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0)?;
+    // Child allows stay in this process without a journal file each.
+    // One tree record covers a kill. `remember` is the directory itself.
+    let journal = if remember {
+        journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0)?
+    } else {
+        None
+    };
     if let Err(err) = set_kernel_dacl(file.0, new_acl.0) {
         if let Some(path) = &journal {
             acl_journal::forget(path);
         }
         return Err(err);
     }
-    let since = std::time::SystemTime::now();
-    let sid_copy = copy_sid_words(sid)?;
-    inherited_allows()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .push(InheritedAllow {
-            dir: wide.clone(),
-            sid: sid_copy,
-            since,
-        });
-    Ok(AclRestore {
+    if remember && inherit_new {
+        let since = std::time::SystemTime::now();
+        let sid_copy = copy_sid_words(sid)?;
+        inherited_allows()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(InheritedAllow {
+                dir: wide.clone(),
+                sid: sid_copy,
+                since,
+            });
+    }
+    Ok(Some(AclRestore {
         path: wide,
         object_type: FILE_NO_PROPAGATE,
         _sd: sd,
         dacl,
         restored: false,
         journal,
+    }))
+}
+
+struct TreeRevoke {
+    dir: Vec<u16>,
+    sid: Vec<u32>,
+    /// Files created after this still inherit. Live restore only revokes
+    /// those. A journal replay has no clock and revokes the whole tree.
+    since: Option<std::time::SystemTime>,
+}
+
+fn tree_revokes() -> &'static Mutex<Vec<TreeRevoke>> {
+    static REVOKES: OnceLock<Mutex<Vec<TreeRevoke>>> = OnceLock::new();
+    REVOKES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn tree_revoke_guard(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
+    let words = copy_sid_words(sid)?;
+    let bytes = sid_byte_vec(&words)?;
+    let wide = wide_path(dir);
+    let record = acl_journal::write(
+        std::process::id(),
+        acl_journal::next_order(),
+        &wide,
+        READ_TREE_REVOKE,
+        &bytes,
+    )?;
+    tree_revokes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(TreeRevoke {
+            dir: wide.clone(),
+            sid: words,
+            since: Some(std::time::SystemTime::now()),
+        });
+    Ok(AclRestore {
+        path: wide,
+        object_type: READ_TREE_REVOKE,
+        _sd: LocalMem(ptr::null_mut()),
+        dacl: ptr::null_mut(),
+        restored: false,
+        journal: Some(record),
     })
+}
+
+fn revoke_registered_tree(dir_wide: &[u16]) -> Result<(), KernelError> {
+    let item = {
+        let mut rows = tree_revokes().lock().unwrap_or_else(|err| err.into_inner());
+        let Some(index) = rows.iter().position(|item| item.dir.as_slice() == dir_wide) else {
+            return Ok(());
+        };
+        rows.remove(index)
+    };
+    let units: Vec<u16> = item
+        .dir
+        .iter()
+        .copied()
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let dir = PathBuf::from(OsString::from_wide(&units));
+    let sid = item.sid.as_ptr().cast_mut().cast();
+    let result = revoke_sid_children(&dir, sid, item.since);
+    if result.is_err() {
+        tree_revokes()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(item);
+    }
+    result
+}
+
+fn revoke_journal_tree(path: &[u16], sid_bytes: &[u8]) -> Result<(), KernelError> {
+    let words = aligned_sid_words(sid_bytes)?;
+    let units: Vec<u16> = path.iter().copied().take_while(|unit| *unit != 0).collect();
+    let dir = PathBuf::from(OsString::from_wide(&units));
+    let sid = words.as_ptr().cast_mut().cast();
+    revoke_sid_children(&dir, sid, None)
+}
+
+fn aligned_sid_words(bytes: &[u8]) -> Result<Vec<u32>, KernelError> {
+    if bytes.len() < 8 || bytes.len() > 256 {
+        return Err(KernelError::Apply("SID length is not usable".into()));
+    }
+    let mut words = vec![0u32; bytes.len().div_ceil(4)];
+    // SAFETY: `words` is aligned and at least `bytes.len()` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len());
+    }
+    Ok(words)
+}
+
+fn revoke_sid_children(
+    dir: &Path,
+    sid: Handle,
+    since: Option<std::time::SystemTime>,
+) -> Result<(), KernelError> {
+    let mut budget = READ_GRANT_WALK_LIMIT;
+    revoke_sid_under(dir, sid, since, &mut budget, 0)
+}
+
+fn revoke_sid_under(
+    dir: &Path,
+    sid: Handle,
+    since: Option<std::time::SystemTime>,
+    budget: &mut usize,
+    depth: usize,
+) -> Result<(), KernelError> {
+    if depth >= READ_GRANT_DEPTH_LIMIT || *budget == 0 {
+        return Ok(());
+    }
+    if is_system_path(dir) || is_system_root_grant(dir) {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        if *budget == 0 {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        *budget -= 1;
+        if is_reparse_point(&path) || is_system_path(&path) || is_system_root_grant(&path) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let born = since.is_none_or(|since| born_since(&path, since));
+        if born {
+            match revoke_sid_ace(&path, sid) {
+                Ok(()) => {}
+                Err(err) if acl_is_access_denied(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if kind.is_dir() {
+            revoke_sid_under(&path, sid, since, budget, depth + 1)?;
+        }
+    }
+    Ok(())
 }
 
 struct InheritedAllow {
@@ -2567,14 +2839,14 @@ fn spawn_write_restricted_io(
     } else {
         prepare_write_restricted(policy)?
     };
-    // A directory read grant does not stamp files that already exist.
-    // The program and the DLLs beside it still need this package's allow,
-    // or the network helper cannot start them (win32 5).
+    // The program and the DLLs beside it still need this package's allow
+    // when that directory was not already a read root, or the network
+    // helper cannot start them (win32 5).
     if policy.network_blocked()
         && !prepared.package.is_null()
         && let Ok(program) = resolve_program(cmd.get_program())
     {
-        grant_program_execute(&program, prepared.package, &mut prepared.acl_guards)
+        grant_program_execute(policy, &program, prepared.package, &mut prepared.acl_guards)
             .map_err(|err| annotate_path(&program, err))?;
         // After `grant_default_temp`, so the copy inherits execute.
         // `grant_program_execute` stays on the original path.
@@ -6255,7 +6527,7 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
             Err(err) => return Err(annotate_path(&path, err)),
         }
     }
-    grant_program_execute(program, package_sid, &mut prepared.acl_guards)
+    grant_program_execute(policy, program, package_sid, &mut prepared.acl_guards)
         .map_err(|err| annotate_path(program, err))?;
     let jail_temp = prepared.jail_temp.clone();
     grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
@@ -6302,8 +6574,9 @@ fn grant_package_read(
         return Ok(());
     }
     // The workspace is the first grant. read-only turns it into a read
-    // grant, and files already in it must stay readable. A directory the
-    // host passes later is not walked.
+    // grant, and files already in it must stay readable. A later
+    // directory is walked, except System32 and Program Files.
+    // `SetNamedSecurityInfo` is not used for that walk.
     let anchor = policy
         .grants()
         .first()
@@ -6319,11 +6592,12 @@ fn grant_package_read(
                 (FILE_READ_EXECUTE, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
             ],
         )
+        .map(|guard| vec![guard])
     } else {
-        set_grant_aces(path, sid, &[(FILE_READ_EXECUTE, NO_INHERITANCE)])
+        set_grant_aces(path, sid, &[(FILE_READ_EXECUTE, NO_INHERITANCE)]).map(|guard| vec![guard])
     };
     match result {
-        Ok(guard) => guards.push(guard),
+        Ok(extra) => guards.extend(extra),
         // System directories are already readable by ALL APPLICATION
         // PACKAGES. Editing System32's DACL is not required.
         Err(err) if acl_is_access_denied(&err) && is_system_path(path) => {}
@@ -6333,10 +6607,16 @@ fn grant_package_read(
 }
 
 fn grant_program_execute(
+    policy: &super::KernelPolicy,
     program: &Path,
     sid: Handle,
     guards: &mut Vec<AclRestore>,
 ) -> Result<(), KernelError> {
+    // System32 and Program Files are already readable. Do not call
+    // `SetNamedSecurityInfo` on those trees.
+    if is_system_path(program) || is_system_root_grant(program) {
+        return Ok(());
+    }
     match set_acl_entry(
         program,
         sid,
@@ -6345,45 +6625,42 @@ fn grant_program_execute(
         NO_INHERITANCE,
     ) {
         Ok(guard) => guards.push(guard),
-        Err(err) if acl_is_access_denied(&err) && is_system_path(program) => {}
+        Err(err) if acl_is_access_denied(&err) => {}
         Err(err) => return Err(err),
     }
-    // The executable's directory is not walked recursively. A DLL next
-    // to the program still gets a direct allow when the stamp works.
+    // Files and subdirectories that already exist get a direct allow.
     // One sibling that cannot take the ACE, or a listing that fails,
-    // must not abort the spawn before CreateProcess. System32 and
-    // Program Files are already readable, and listing them would
-    // rewrite that tree.
-    if is_system_path(program) {
+    // must not abort the spawn before CreateProcess.
+    if read_tree_covers(policy, program) {
         return Ok(());
     }
     let Some(dir) = program.parent() else {
         return Ok(());
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    if is_system_path(dir) || is_system_root_grant(dir) || inherited_allow_covers(dir) {
         return Ok(());
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let path = entry.path();
-        if path == program {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if !kind.is_file() {
-            continue;
-        }
-        if let Ok(guard) =
-            set_acl_entry(&path, sid, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE)
-        {
-            guards.push(guard);
-        }
     }
+    if let Ok(Some(guard)) = set_kernel_read_entries(dir, sid, true, true) {
+        guards.push(guard);
+    }
+    if let Ok(guard) = tree_revoke_guard(dir, sid) {
+        guards.push(guard);
+    }
+    let mut budget = READ_GRANT_WALK_LIMIT;
+    let _ = grant_existing_read_children(dir, sid, guards, &mut budget, 0, false);
     Ok(())
+}
+
+fn read_tree_covers(policy: &super::KernelPolicy, program: &Path) -> bool {
+    let Some(dir) = program.parent() else {
+        return false;
+    };
+    rw_grant_paths(policy)
+        .iter()
+        .chain(read_grant_paths(policy).iter())
+        .any(|root| {
+            !is_system_path(root) && !is_system_root_grant(root) && path_is_under(dir, root)
+        })
 }
 
 fn annotate_path(path: &Path, err: KernelError) -> KernelError {
