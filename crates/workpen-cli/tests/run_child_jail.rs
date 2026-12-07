@@ -563,7 +563,7 @@ fn run_timeout_streaming_stdout_is_captured() {
         .arg(dir.path())
         .args([
             "--timeout",
-            "3s",
+            "1s",
             "--",
             "python3",
             "-c",
@@ -1583,7 +1583,7 @@ fn background_writer_dies_when_early_exit_beats_timeout() {
 #[cfg(unix)]
 #[test]
 fn background_stdout_holder_does_not_stretch_timeout() {
-    background_writer_is_gone(Some("3s"), "inherit", Some(6000));
+    background_writer_is_gone(Some("1s"), "inherit", Some(3000));
 }
 
 #[cfg(unix)]

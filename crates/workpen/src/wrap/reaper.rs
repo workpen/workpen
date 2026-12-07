@@ -18,9 +18,13 @@
 //! writes one handshake byte before Seatbelt or nono run. If that
 //! byte is still missing when the wait bound passes, the reaper kills
 //! the command so spawn returns. A `--timeout` that expires before
-//! exec is that same kill, and the report byte tells the parent to
-//! exit 124. A missed wait is continued only while that process is
-//! stopped and has not called exec. The reaper
+//! the handshake is that same kill. The handshake is written before
+//! Seatbelt or nono. When the byte arrives, that limit starts again
+//! so apply can finish. Apply that is still running when the new
+//! limit expires is killed the same way, and the report byte tells
+//! the parent to exit 124. After exec, the caller's wait is a new
+//! full timeout for the command. A missed wait is continued only
+//! while that process is stopped and has not called exec. The reaper
 //! records descendants from that watch and from walks, and signals those
 //! pids. On macOS the report waits until each signaled pid no longer
 //! answers `kill(pid, 0)`. A recorded pid that is still running is
@@ -74,6 +78,10 @@ static mut MISSED: u8 = 0;
 /// Zero means the caller did not set a timeout.
 #[cfg(target_os = "macos")]
 static mut SPAWN_DEADLINE_NS: u64 = 0;
+/// The caller's timeout, in nanoseconds. Copied with the deadline so
+/// the handshake can start the apply window over.
+#[cfg(target_os = "macos")]
+static mut SPAWN_LIMIT_NS: u64 = 0;
 /// Set when that deadline expires before exec.
 #[cfg(target_os = "macos")]
 static mut SPAWN_DEADLINE_HIT: u8 = 0;
@@ -84,6 +92,7 @@ static mut PREEXEC_KILLED: u8 = 0;
 #[cfg(target_os = "macos")]
 thread_local! {
     static SPAWN_DEADLINE_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SPAWN_LIMIT_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Remember a timeout across `fork` so the reaper can enforce it
@@ -93,7 +102,10 @@ pub(super) struct SpawnDeadlineGuard;
 impl Drop for SpawnDeadlineGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        SPAWN_DEADLINE_TLS.with(|cell| cell.set(0));
+        {
+            SPAWN_DEADLINE_TLS.with(|cell| cell.set(0));
+            SPAWN_LIMIT_TLS.with(|cell| cell.set(0));
+        }
     }
 }
 
@@ -101,6 +113,7 @@ pub(super) fn arm_spawn_deadline(limit: Duration) -> SpawnDeadlineGuard {
     #[cfg(target_os = "macos")]
     if let Some(now) = mono_ns() {
         let add = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+        SPAWN_LIMIT_TLS.with(|cell| cell.set(add));
         SPAWN_DEADLINE_TLS.with(|cell| cell.set(now.saturating_add(add)));
     }
     #[cfg(not(target_os = "macos"))]
@@ -725,6 +738,10 @@ fn await_handshake(cmd: libc::pid_t, hand_fd: i32) -> bool {
         let n = unsafe { libc::read(hand_fd, buf.as_mut_ptr().cast(), 1) };
         if n >= 0 {
             unsafe { libc::close(hand_fd) };
+            // Seatbelt has not run yet. A startup that finishes gets a
+            // new full limit. One that is still running when that limit
+            // expires is killed below and does not reach exec.
+            restart_deadline_for_apply();
             return true;
         }
         if errno() == libc::EINTR {
@@ -777,7 +794,27 @@ fn enforce_user_deadline(cmd: libc::pid_t) {
 #[cfg(target_os = "macos")]
 fn capture_spawn_deadline() {
     let ns = SPAWN_DEADLINE_TLS.with(|cell| cell.get());
-    unsafe { std::ptr::addr_of_mut!(SPAWN_DEADLINE_NS).write(ns) };
+    let limit = SPAWN_LIMIT_TLS.with(|cell| cell.get());
+    unsafe {
+        std::ptr::addr_of_mut!(SPAWN_DEADLINE_NS).write(ns);
+        std::ptr::addr_of_mut!(SPAWN_LIMIT_NS).write(limit);
+    }
+}
+
+/// Handshake arrived before Seatbelt. Start the caller's limit again.
+#[cfg(target_os = "macos")]
+fn restart_deadline_for_apply() {
+    let limit = unsafe { std::ptr::addr_of!(SPAWN_LIMIT_NS).read() };
+    if limit == 0 {
+        return;
+    }
+    let Some(now) = mono_ns() else {
+        return;
+    };
+    unsafe {
+        std::ptr::addr_of_mut!(SPAWN_DEADLINE_NS).write(now.saturating_add(limit));
+        std::ptr::addr_of_mut!(SPAWN_DEADLINE_HIT).write(0);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2454,6 +2491,7 @@ fn reset_tracking() {
         #[cfg(target_os = "macos")]
         {
             std::ptr::addr_of_mut!(SPAWN_DEADLINE_NS).write(0);
+            std::ptr::addr_of_mut!(SPAWN_LIMIT_NS).write(0);
             std::ptr::addr_of_mut!(SPAWN_DEADLINE_HIT).write(0);
             std::ptr::addr_of_mut!(PREEXEC_KILLED).write(0);
         }
