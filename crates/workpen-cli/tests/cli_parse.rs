@@ -1967,13 +1967,21 @@ fn policy_net_proxy_names_the_port_and_rejects_open_net() {
         .arg(dir.path())
         .output()
         .expect("spawn");
-    let stdout = String::from_utf8_lossy(&allowed.stdout);
     let stderr = String::from_utf8_lossy(&allowed.stderr);
-    assert!(allowed.status.success(), "{stderr}");
-    assert!(
-        stdout.contains("network: proxy-only localhost:9"),
-        "{stdout}"
-    );
+    #[cfg(windows)]
+    {
+        assert_eq!(allowed.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("not supported on Windows"), "{stderr}");
+    }
+    #[cfg(not(windows))]
+    {
+        let stdout = String::from_utf8_lossy(&allowed.stdout);
+        assert!(allowed.status.success(), "{stderr}");
+        assert!(
+            stdout.contains("network: proxy-only localhost:9"),
+            "{stdout}"
+        );
+    }
     let both = workpen()
         .args(["policy", "--net", "--net-proxy", "9", "--root"])
         .arg(dir.path())
