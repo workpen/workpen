@@ -830,6 +830,11 @@ impl AclRestore {
 }
 impl Drop for AclRestore {
     fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        // Another jail may be restoring the same shared directory.
+        let _hold = lock_msys_grant();
         if let Err(err) = self.restore() {
             eprintln!("workpen: {err}");
         }
@@ -1155,8 +1160,11 @@ unsafe extern "system" fn acl_ctrl_handler(kind: u32) -> i32 {
 
 // Unwind in reverse. Two ACEs on one path each saved the DACL from
 // before that ACE. Restoring the later save first would put the earlier
-// ACE back. Drop only eprintln-swallows leftovers.
+// ACE back. The grant mutex is not held while the child runs, so two
+// jails can exit together. Their restores must not edit one DACL at once.
+// Drop only eprintln-swallows leftovers.
 fn restore_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
+    let _hold = lock_msys_grant()?;
     for guard in guards.iter_mut().rev() {
         guard.restore()?;
     }
