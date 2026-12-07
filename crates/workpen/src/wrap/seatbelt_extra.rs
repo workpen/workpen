@@ -47,6 +47,25 @@ pub(super) fn add_container_denies(caps: &mut nono::CapabilitySet) -> Result<(),
     Ok(())
 }
 
+fn home_socket_paths() -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(home) = std::env::var_os("HOME") else {
+        return out;
+    };
+    let home = PathBuf::from(home);
+    for rel in [
+        ".docker/run/docker.sock",
+        ".docker/run/docker.sock.raw",
+        ".colima/default/docker.sock",
+        ".colima/docker.sock",
+        ".orbstack/run/docker.sock",
+        ".rd/docker.sock",
+    ] {
+        out.push(home.join(rel).to_string_lossy().to_string());
+    }
+    out
+}
+
 fn canonical_socket_targets() -> Vec<String> {
     const SOCKETS: &[&str] = &[
         "/var/run/docker.sock",
@@ -160,7 +179,9 @@ pub(super) fn container_deny_rules() -> Vec<String> {
         lit("/private/var/run/docker.sock"),
         lit("/private/var/run/docker.sock.raw"),
     ];
-    net_filters.extend(file_filters.iter().cloned());
+    for path in home_socket_paths() {
+        net_filters.push(lit(&path));
+    }
     for path in canonical_socket_targets() {
         net_filters.push(lit(&path));
     }
