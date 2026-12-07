@@ -15,12 +15,18 @@
 //! armed, then continues it. `raise(SIGSTOP)` is not used: it is
 //! `pthread_kill`, which can stay runnable without `SSTOP` and block
 //! `Command::spawn` on the exec pipe. After the continue, the command
-//! writes one handshake byte before Seatbelt or nono run. If that
-//! byte is still missing when the wait bound passes, the reaper kills
-//! the command so spawn returns. A `--timeout` that expires before
-//! exec is that same kill, and the report byte tells the parent to
-//! exit 124. A missed wait is continued only while that process is
-//! stopped and has not called exec. The reaper
+//! writes one handshake byte before Seatbelt or nono run, then a
+//! second byte once apply is about to start. If the first byte is
+//! still missing when the wait bound passes, the reaper kills the
+//! command so spawn returns. A `--timeout` that expires before the
+//! handshake is that same kill. When the first byte arrives, that
+//! limit starts again. A startup that never writes the second byte
+//! still dies at that limit. The second byte means Seatbelt may run
+//! longer than the caller's limit, up to at least the pre-exec stop
+//! cap, and the command is not killed for being inside apply. After
+//! exec, the caller's wait is a new full timeout for the command. A
+//! missed wait is continued only
+//! while that process is stopped and has not called exec. The reaper
 //! records descendants from that watch and from walks, and signals those
 //! pids. On macOS the report waits until each signaled pid no longer
 //! answers `kill(pid, 0)`. A recorded pid that is still running is
@@ -55,10 +61,11 @@ const EMPTY_CHILD_POLLS: u32 = 4;
 #[cfg(target_os = "macos")]
 const IDENTITY_POLLS: usize = 4096;
 /// A pre-exec stop that is still invisible after this long is killed.
-/// The handshake byte is written before Seatbelt or nono, so this
-/// bound does not cover a slow sandbox apply. A loaded machine can
-/// take more than a couple of seconds to schedule the stop, so the
-/// bound stays well above that and well under an unbounded spawn.
+/// It is also the floor for the deadline after the apply byte. A
+/// caller timeout shorter than Seatbelt on a slow runner must not
+/// kill that apply. A loaded machine can take more than a couple of
+/// seconds to schedule the stop, so the bound stays well above that
+/// and well under an unbounded spawn.
 #[cfg(target_os = "macos")]
 const PREEXEC_STOP_BOUND_NS: u64 = 30_000_000_000;
 /// Tests that pause instead of stopping use a shorter bound.
@@ -74,6 +81,10 @@ static mut MISSED: u8 = 0;
 /// Zero means the caller did not set a timeout.
 #[cfg(target_os = "macos")]
 static mut SPAWN_DEADLINE_NS: u64 = 0;
+/// The caller's timeout, in nanoseconds. Copied with the deadline so
+/// the handshake can start that limit again before apply.
+#[cfg(target_os = "macos")]
+static mut SPAWN_LIMIT_NS: u64 = 0;
 /// Set when that deadline expires before exec.
 #[cfg(target_os = "macos")]
 static mut SPAWN_DEADLINE_HIT: u8 = 0;
@@ -84,6 +95,7 @@ static mut PREEXEC_KILLED: u8 = 0;
 #[cfg(target_os = "macos")]
 thread_local! {
     static SPAWN_DEADLINE_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SPAWN_LIMIT_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Remember a timeout across `fork` so the reaper can enforce it
@@ -93,7 +105,10 @@ pub(super) struct SpawnDeadlineGuard;
 impl Drop for SpawnDeadlineGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        SPAWN_DEADLINE_TLS.with(|cell| cell.set(0));
+        {
+            SPAWN_DEADLINE_TLS.with(|cell| cell.set(0));
+            SPAWN_LIMIT_TLS.with(|cell| cell.set(0));
+        }
     }
 }
 
@@ -101,6 +116,7 @@ pub(super) fn arm_spawn_deadline(limit: Duration) -> SpawnDeadlineGuard {
     #[cfg(target_os = "macos")]
     if let Some(now) = mono_ns() {
         let add = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+        SPAWN_LIMIT_TLS.with(|cell| cell.set(add));
         SPAWN_DEADLINE_TLS.with(|cell| cell.set(now.saturating_add(add)));
     }
     #[cfg(not(target_os = "macos"))]
@@ -427,12 +443,11 @@ pub(super) fn supervise_or_continue(report_fd: i32, expected_comm: [u8; 16]) -> 
                 }
             }
             let previous = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-            let token = [1u8];
-            loop {
-                let n = libc::write(hand[1], token.as_ptr().cast(), 1);
-                if n >= 0 || errno() != libc::EINTR {
-                    break;
-                }
+            // First byte: stopped, and Seatbelt has not started. A
+            // missing second byte is the stuck-startup test.
+            write_preexec_byte(hand[1]);
+            if !stall_after_handshake() {
+                write_preexec_byte(hand[1]);
             }
             if previous != libc::SIG_ERR {
                 libc::signal(libc::SIGPIPE, previous);
@@ -442,6 +457,13 @@ pub(super) fn supervise_or_continue(report_fd: i32, expected_comm: [u8; 16]) -> 
                 loop {
                     libc::pause();
                 }
+            }
+            if hold_apply() {
+                let req = libc::timespec {
+                    tv_sec: 2,
+                    tv_nsec: 0,
+                };
+                libc::nanosleep(&req, std::ptr::null_mut());
             }
         }
         return Ok(());
@@ -711,28 +733,43 @@ fn wait_until_stopped(cmd: libc::pid_t) -> Option<libc::c_int> {
 }
 
 #[cfg(target_os = "macos")]
-fn await_handshake(cmd: libc::pid_t, hand_fd: i32) -> bool {
-    if hand_fd < 0 {
-        return true;
+enum PreexecByte {
+    Got,
+    Closed,
+    Killed,
+}
+
+#[cfg(target_os = "macos")]
+fn write_preexec_byte(fd: i32) {
+    let token = [1u8];
+    loop {
+        let n = unsafe { libc::write(fd, token.as_ptr().cast(), 1) };
+        if n >= 0 || errno() != libc::EINTR {
+            break;
+        }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn read_preexec_byte(cmd: libc::pid_t, hand_fd: i32) -> PreexecByte {
     let started = mono_ns().unwrap_or(0);
     loop {
         if STOP.load(Ordering::Relaxed) != 0 {
-            unsafe { libc::close(hand_fd) };
-            return true;
+            return PreexecByte::Closed;
         }
         let mut buf = [0u8; 1];
         let n = unsafe { libc::read(hand_fd, buf.as_mut_ptr().cast(), 1) };
-        if n >= 0 {
-            unsafe { libc::close(hand_fd) };
-            return true;
+        if n > 0 {
+            return PreexecByte::Got;
+        }
+        if n == 0 {
+            return PreexecByte::Closed;
         }
         if errno() == libc::EINTR {
             continue;
         }
         if errno() != libc::EAGAIN && errno() != libc::EWOULDBLOCK {
-            unsafe { libc::close(hand_fd) };
-            return true;
+            return PreexecByte::Closed;
         }
         let Some(now) = mono_ns() else {
             sleep_scan();
@@ -740,18 +777,39 @@ fn await_handshake(cmd: libc::pid_t, hand_fd: i32) -> bool {
         };
         if preexec_bound_hit(started, now) {
             if bsdinfo(cmd).is_some_and(|info| exec_flag_set(&info)) {
-                unsafe { libc::close(hand_fd) };
-                return true;
+                return PreexecByte::Closed;
             }
             kill_preexec(cmd, user_deadline_reached(now));
-            unsafe { libc::close(hand_fd) };
-            return false;
+            return PreexecByte::Killed;
         }
         if bsdinfo(cmd).is_some_and(|info| preexec_stop_needs_continue(&info)) {
             unsafe { libc::kill(cmd, libc::SIGCONT) };
         }
         sleep_scan();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn await_handshake(cmd: libc::pid_t, hand_fd: i32) -> bool {
+    if hand_fd < 0 {
+        return true;
+    }
+    if !matches!(read_preexec_byte(cmd, hand_fd), PreexecByte::Got) {
+        unsafe { libc::close(hand_fd) };
+        return !preexec_killed();
+    }
+    // Seatbelt has not run yet. Restart so a stall before apply still
+    // dies at the caller limit. The second byte is apply starting.
+    restart_deadline_for_apply();
+    let apply_started = matches!(read_preexec_byte(cmd, hand_fd), PreexecByte::Got);
+    unsafe { libc::close(hand_fd) };
+    if preexec_killed() {
+        return false;
+    }
+    if apply_started {
+        relax_deadline_while_apply_runs();
+    }
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -777,7 +835,45 @@ fn enforce_user_deadline(cmd: libc::pid_t) {
 #[cfg(target_os = "macos")]
 fn capture_spawn_deadline() {
     let ns = SPAWN_DEADLINE_TLS.with(|cell| cell.get());
-    unsafe { std::ptr::addr_of_mut!(SPAWN_DEADLINE_NS).write(ns) };
+    let limit = SPAWN_LIMIT_TLS.with(|cell| cell.get());
+    unsafe {
+        std::ptr::addr_of_mut!(SPAWN_DEADLINE_NS).write(ns);
+        std::ptr::addr_of_mut!(SPAWN_LIMIT_NS).write(limit);
+    }
+}
+
+/// Handshake arrived before Seatbelt. Start the caller's limit again.
+#[cfg(target_os = "macos")]
+fn restart_deadline_for_apply() {
+    let limit = unsafe { std::ptr::addr_of!(SPAWN_LIMIT_NS).read() };
+    if limit == 0 {
+        return;
+    }
+    let Some(now) = mono_ns() else {
+        return;
+    };
+    unsafe {
+        std::ptr::addr_of_mut!(SPAWN_DEADLINE_NS).write(now.saturating_add(limit));
+        std::ptr::addr_of_mut!(SPAWN_DEADLINE_HIT).write(0);
+    }
+}
+
+/// Apply is about to start. A short caller limit must not kill Seatbelt.
+/// The floor is the pre-exec stop cap. A longer caller limit stays.
+#[cfg(target_os = "macos")]
+fn relax_deadline_while_apply_runs() {
+    let limit = unsafe { std::ptr::addr_of!(SPAWN_LIMIT_NS).read() };
+    if limit == 0 {
+        return;
+    }
+    let Some(now) = mono_ns() else {
+        return;
+    };
+    let cap = limit.max(PREEXEC_STOP_BOUND_NS);
+    unsafe {
+        std::ptr::addr_of_mut!(SPAWN_DEADLINE_NS).write(now.saturating_add(cap));
+        std::ptr::addr_of_mut!(SPAWN_DEADLINE_HIT).write(0);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -928,6 +1024,40 @@ fn stall_after_handshake() -> bool {
     #[cfg(not(test))]
     {
         false
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static HOLD_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sleep after the apply byte so a 1s timeout would fire inside apply.
+#[cfg(target_os = "macos")]
+fn hold_apply() -> bool {
+    #[cfg(test)]
+    {
+        HOLD_APPLY.with(|flag| flag.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+struct HoldApplyGuard;
+
+#[cfg(all(test, target_os = "macos"))]
+fn arm_hold_apply() -> HoldApplyGuard {
+    HOLD_APPLY.with(|flag| flag.set(true));
+    HoldApplyGuard
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for HoldApplyGuard {
+    fn drop(&mut self) {
+        HOLD_APPLY.with(|flag| flag.set(false));
     }
 }
 
@@ -2454,6 +2584,7 @@ fn reset_tracking() {
         #[cfg(target_os = "macos")]
         {
             std::ptr::addr_of_mut!(SPAWN_DEADLINE_NS).write(0);
+            std::ptr::addr_of_mut!(SPAWN_LIMIT_NS).write(0);
             std::ptr::addr_of_mut!(SPAWN_DEADLINE_HIT).write(0);
             std::ptr::addr_of_mut!(PREEXEC_KILLED).write(0);
         }
@@ -3053,6 +3184,41 @@ mod tests {
             "timeout did not cover post-handshake pre-exec: {elapsed:?}"
         );
         assert!(!marker.exists(), "command reached exec: {err}");
+    }
+
+    /// Seatbelt on a slow runner can take longer than 1 second. That
+    /// window must not consume the caller timeout. The hold sleeps 2
+    /// seconds after the apply byte, then the command runs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn slow_apply_is_not_cut_by_one_second_timeout() {
+        if !crate::kernel_supported() {
+            return;
+        }
+        let _hold = super::arm_hold_apply();
+        let dir = tempfile::tempdir().expect("temp");
+        let marker = dir.path().join("ran");
+        let policy = crate::process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("policy");
+        let mut cmd = std::process::Command::new("/usr/bin/touch");
+        cmd.arg(&marker);
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        let started = std::time::Instant::now();
+        let outcome = policy
+            .run_child_timeout(cmd, std::time::Duration::from_secs(1))
+            .expect("apply longer than the timeout");
+        let elapsed = started.elapsed();
+        assert!(outcome.1.success(), "command did not run: {outcome:?}");
+        assert!(marker.exists(), "command did not reach exec");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1500),
+            "hold did not run: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "apply window ran away: {elapsed:?}"
+        );
     }
 
     /// `--timeout` covers the pre-exec stop. A stall must be exit 124,

@@ -228,7 +228,12 @@ The parent is trusted. The child is not.
   `KernelError::Timeout`. `spawn_reexec_timeout_output` stops the
   child, keeps the stdout and stderr already written, and reports
   the deadline with its flag. Network-open `run_child` uses that
-  same container.
+  same container. On macOS, `run_child_timeout` starts that duration
+  again when the pre-exec handshake arrives, before Seatbelt. A
+  startup that never reaches apply still ends at that limit. Apply
+  itself may run longer than the limit. After exec, the duration is
+  a new wait for the command. Unix `spawn_reexec_timeout` returns
+  `Apply` and does not start the child.
 - Renaming the dest-deny parent is in scope. Parent-rename is out of
   scope. Leaf `mv .env leaked` is a macOS last-match contract.
 - Windows `Stdio::piped` on `run_child` does not capture stdout.

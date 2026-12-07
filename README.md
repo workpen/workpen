@@ -101,9 +101,9 @@ allowed, the same way `/dev/null` does on Unix.
 `explain` reports allowed for that null device. `NUL.txt` stays an
 ordinary file.
 
-`--timeout 1s` stops the command when that time is up, including
-startup on macOS. The process exits 124. Units are `s`, `m`, `h`,
-and `d`.
+`--timeout 1s` is how long the command may run after Seatbelt apply
+returns. A startup that never reaches apply still ends at that limit.
+The process exits 124. Units are `s`, `m`, `h`, and `d`.
 
 Commands: `why`, `run`, `policy`, `gc`, `init`, `doctor`. `workpen --help` prints usage. `workpen doctor` reports whether this machine can jail a child and does not start one.
 

@@ -3245,9 +3245,11 @@ impl KernelPolicy {
 
     /// Spawn `cmd` under the kernel jail and kill it after `timeout`.
     ///
-    /// On macOS the deadline includes pre-exec. A command that has not
-    /// reached exec by then is killed, and this returns
-    /// [`KernelError::Timeout`].
+    /// On macOS the deadline is armed again when the pre-exec handshake
+    /// arrives, which is before Seatbelt. A startup that never reaches
+    /// apply is killed at that limit, and this returns
+    /// [`KernelError::Timeout`]. Apply itself may run longer than that
+    /// limit. After exec, `timeout` is a new full wait for the command.
     ///
     /// Same fail-closed setup as [`Self::run_child`]. Unix places the
     /// child in its own process group and `killpg`s that group when the

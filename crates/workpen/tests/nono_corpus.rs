@@ -2100,7 +2100,7 @@ fn run_child_timeout_kills_sleep() {
     cmd.args(["-c", &script]).current_dir(dir.path());
     let start = Instant::now();
     let err = policy
-        .run_child_timeout(cmd, Duration::from_secs(3))
+        .run_child_timeout(cmd, Duration::from_secs(1))
         .expect_err("timeout");
     assert!(
         start.elapsed() < Duration::from_secs(10),
@@ -2867,7 +2867,7 @@ fn run_child_timeout_removes_private_temp() {
     let mut cmd = Command::new("/bin/bash");
     cmd.args(["-c", script]).current_dir(dir.path());
     let err = policy
-        .run_child_timeout(cmd, Duration::from_secs(3))
+        .run_child_timeout(cmd, Duration::from_secs(1))
         .expect_err("deadline");
     assert!(matches!(err, KernelError::Timeout), "{err}");
     let temp = std::fs::read_to_string(dir.path().join("temp.path")).expect("path");
@@ -4073,7 +4073,7 @@ fn run_child_timeout_output_keeps_streaming_stdout() {
     ])
     .current_dir(dir.path());
     let (_applied, output, timed_out) = policy
-        .run_child_timeout_output(cmd, Duration::from_secs(3))
+        .run_child_timeout_output(cmd, Duration::from_secs(1))
         .expect("streaming timeout");
     assert!(timed_out, "deadline must fire for an infinite writer");
     assert!(

@@ -247,7 +247,14 @@
 //!   [`crate::KernelPolicy::spawn_reexec_timeout_output`] keeps the
 //!   stdout and stderr already written and reports the deadline with
 //!   its flag. Network-open [`crate::KernelPolicy::run_child`] uses
-//!   that same container.
+//!   that same container. On macOS,
+//!   [`crate::KernelPolicy::run_child_timeout`] starts that duration
+//!   again when the pre-exec handshake arrives, before Seatbelt. A
+//!   startup that never reaches apply still ends at that limit.
+//!   Apply itself may run longer than the limit. After exec, the
+//!   duration is a new wait for the command. Unix
+//!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
+//!   [`crate::KernelError::Apply`] and does not start the child.
 //! * Renaming the dest-deny parent is in scope. Parent-rename of a
 //!   dest-deny ancestor (`mv workspace out`) is out of scope. Leaf
 //!   `mv .env leaked` is a Seatbelt last-match contract on macOS.
