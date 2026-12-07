@@ -16,6 +16,9 @@ use super::{KernelAccess, KernelApply, KernelError, KernelPolicy, combine_spawn_
 mod acl_journal;
 #[path = "windows_net.rs"]
 mod windows_net;
+// The launcher is a separate binary. This library build does not call
+// the layout shellcode, and `-D warnings` would reject it.
+#[cfg_attr(not(test), allow(dead_code))]
 mod msys_hook {
     include!("../../msys_hook_bytes.rs");
 }
