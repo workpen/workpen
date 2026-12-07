@@ -4224,12 +4224,253 @@ fn rearm_create_break(
     true
 }
 
+/// One process has one debug queue. The thread that dequeues an event
+/// for another jail must hand that event over. Closing its process
+/// handle makes `GetExitCodeProcess` return Win32 error 6.
+struct DebugMail {
+    boxes: std::sync::Mutex<std::collections::HashMap<u32, std::sync::mpsc::Sender<DebugEvent>>>,
+    parked: std::sync::Mutex<Vec<DebugEvent>>,
+}
+
+fn debug_mail() -> &'static DebugMail {
+    static MAIL: std::sync::OnceLock<DebugMail> = std::sync::OnceLock::new();
+    MAIL.get_or_init(|| DebugMail {
+        boxes: std::sync::Mutex::new(std::collections::HashMap::new()),
+        parked: std::sync::Mutex::new(Vec::new()),
+    })
+}
+
+struct DebugInbox {
+    rx: std::sync::mpsc::Receiver<DebugEvent>,
+    tx: std::sync::mpsc::Sender<DebugEvent>,
+    pids: Vec<u32>,
+}
+
+impl DebugInbox {
+    fn claim(pid: u32) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut inbox = Self {
+            rx,
+            tx,
+            pids: vec![pid],
+        };
+        inbox.publish();
+        inbox.pull_related();
+        inbox
+    }
+
+    fn claim_more(&mut self, pid: u32) {
+        if self.pids.contains(&pid) {
+            return;
+        }
+        self.pids.push(pid);
+        self.publish();
+        self.pull_related();
+    }
+
+    fn owns(&self, pid: u32) -> bool {
+        self.pids.contains(&pid)
+    }
+
+    fn publish(&self) {
+        let mut boxes = debug_mail().boxes.lock().expect("debug mail");
+        for pid in &self.pids {
+            boxes.insert(*pid, self.tx.clone());
+        }
+    }
+
+    fn pull_related(&mut self) {
+        let mut parked = debug_mail().parked.lock().expect("debug parked");
+        let taken: Vec<DebugEvent> = parked.drain(..).collect();
+        drop(parked);
+        let mut keep = Vec::new();
+        let mut mine = Vec::new();
+        for event in taken {
+            let related = self.pids.contains(&event.pid)
+                || parent_pid(event.pid).is_some_and(|parent| self.pids.contains(&parent));
+            if related {
+                if !self.pids.contains(&event.pid) {
+                    self.pids.push(event.pid);
+                }
+                mine.push(event);
+            } else {
+                keep.push(event);
+            }
+        }
+        if !keep.is_empty() {
+            debug_mail()
+                .parked
+                .lock()
+                .expect("debug parked")
+                .extend(keep);
+        }
+        self.publish();
+        for event in mine {
+            let _ = self.tx.send(event);
+        }
+    }
+
+    fn try_take(&self) -> Option<DebugEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for DebugInbox {
+    fn drop(&mut self) {
+        let mut boxes = debug_mail().boxes.lock().expect("debug mail");
+        for pid in &self.pids {
+            boxes.remove(pid);
+        }
+        drop(boxes);
+        while let Ok(event) = self.rx.try_recv() {
+            release_foreign_debug_event(&event);
+            let _ = continue_debug(&event, DBG_CONTINUE);
+        }
+    }
+}
+
+fn handoff_foreign_debug_event(event: DebugEvent) {
+    let mail = debug_mail();
+    let owner = mail
+        .boxes
+        .lock()
+        .expect("debug mail")
+        .get(&event.pid)
+        .cloned();
+    if let Some(tx) = owner {
+        if let Err(err) = tx.send(event) {
+            release_foreign_debug_event(&err.0);
+            let _ = continue_debug(&err.0, DBG_CONTINUE);
+        }
+        return;
+    }
+    let parent = parent_pid(event.pid);
+    let inherited =
+        parent.and_then(|parent| mail.boxes.lock().expect("debug mail").get(&parent).cloned());
+    if let Some(tx) = inherited {
+        mail.boxes
+            .lock()
+            .expect("debug mail")
+            .insert(event.pid, tx.clone());
+        if let Err(err) = tx.send(event) {
+            release_foreign_debug_event(&err.0);
+            let _ = continue_debug(&err.0, DBG_CONTINUE);
+        }
+        return;
+    }
+    mail.parked.lock().expect("debug parked").push(event);
+}
+
+fn release_foreign_debug_event(event: &DebugEvent) {
+    if event.code == CREATE_PROCESS_DEBUG_EVENT
+        || event.code == LOAD_DLL_DEBUG_EVENT
+        || event.code == CREATE_THREAD_DEBUG_EVENT
+    {
+        close_debug_handle(event.words[0] as usize as Handle);
+    }
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+        fn Process32FirstW(snap: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snap: Handle, entry: *mut ProcessEntry32W) -> i32;
+    }
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        default_heap: usize,
+        module_id: u32,
+        threads: u32,
+        parent_pid: u32,
+        pri: i32,
+        flags: u32,
+        exe: [u16; 260],
+    }
+    const SNAP_PROCESS: u32 = 2;
+    let snap = unsafe { CreateToolhelp32Snapshot(SNAP_PROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    let mut found = None;
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            if entry.pid == pid {
+                found = Some(entry.parent_pid);
+                break;
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+    found
+}
+
+fn debug_event_is_ours(pid: u32, root_pid: u32, children: &[DebugChild]) -> bool {
+    if pid == root_pid || children.iter().any(|child| child.pid == pid) {
+        return true;
+    }
+    match parent_pid(pid) {
+        Some(parent) => parent == root_pid || children.iter().any(|child| child.pid == parent),
+        None => false,
+    }
+}
+
+fn next_owned_debug_event(
+    inbox: &mut DebugInbox,
+    root_pid: u32,
+    children: &[DebugChild],
+    slice: Dword,
+) -> Result<Option<DebugEvent>, KernelError> {
+    let deadline = if slice == INFINITE {
+        None
+    } else {
+        Some(std::time::Instant::now() + Duration::from_millis(u64::from(slice)))
+    };
+    loop {
+        inbox.pull_related();
+        if let Some(event) = inbox.try_take() {
+            return Ok(Some(event));
+        }
+        let poll = match deadline {
+            None => 50,
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Ok(None);
+                }
+                left.as_millis().min(50).max(1) as Dword
+            }
+        };
+        let mut event: DebugEvent = unsafe { std::mem::zeroed() };
+        let ok = unsafe { WaitForDebugEvent(&mut event, poll) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_SEM_TIMEOUT {
+                continue;
+            }
+            return Err(last_error("WaitForDebugEvent"));
+        }
+        if inbox.owns(event.pid) || debug_event_is_ours(event.pid, root_pid, children) {
+            return Ok(Some(event));
+        }
+        handoff_foreign_debug_event(event);
+    }
+}
+
 fn wait_debugged_root(
     root_process: Handle,
     root_pid: u32,
     prepared: &mut Prepared,
     timeout: Option<Duration>,
     started: std::time::Instant,
+    inbox: &mut DebugInbox,
 ) -> Result<bool, KernelError> {
     let mut children: Vec<DebugChild> = Vec::new();
     let mut create_breaks: Vec<CreateBreak> = Vec::new();
@@ -4244,17 +4485,16 @@ fn wait_debugged_root(
                 (limit - elapsed).as_millis().min(u32::MAX as u128 - 1) as Dword
             }
         };
-        let mut event: DebugEvent = unsafe { std::mem::zeroed() };
-        let ok = unsafe { WaitForDebugEvent(&mut event, slice) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_SEM_TIMEOUT {
-                break;
+        let event = match next_owned_debug_event(inbox, root_pid, &children, slice) {
+            Ok(Some(event)) => event,
+            Ok(None) => break,
+            Err(err) => {
+                unsafe { TerminateProcess(root_process, 1) };
+                close_debug_children(&mut children, root_process);
+                return Err(err);
             }
-            unsafe { TerminateProcess(root_process, 1) };
-            close_debug_children(&mut children, root_process);
-            return Err(last_error("WaitForDebugEvent"));
-        }
+        };
+        inbox.claim_more(event.pid);
         if event.code == EXCEPTION_DEBUG_EVENT {
             let code = event.words[0] as u32;
             let address = event.words[2] as usize;
@@ -4275,7 +4515,8 @@ fn wait_debugged_root(
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                        let _ =
+                            finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
                         return Err(err);
                     }
                 }
@@ -4318,7 +4559,7 @@ fn wait_debugged_root(
                     close_debug_handle(process);
                 }
                 let _ = continue_debug(&event, DBG_CONTINUE);
-                let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                let _ = finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
                 return Err(msys_descendant_not_started());
             }
             if event.pid != root_pid && !debug_image_is_conhost(file) {
@@ -4341,7 +4582,8 @@ fn wait_debugged_root(
                             close_debug_handle(process);
                         }
                         let _ = continue_debug(&event, DBG_CONTINUE);
-                        let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                        let _ =
+                            finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
                         return Err(err);
                     }
                 }
@@ -4402,7 +4644,7 @@ fn wait_debugged_root(
         &mut prepared.job,
         CloseOnDrop(ptr::null_mut()),
     ));
-    let killed = finish_debugged_timeout(root_process, root_pid, &mut children);
+    let killed = finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
     close_debug_children(&mut children, root_process);
     if !killed {
         return Err(KernelError::Timeout);
@@ -4428,12 +4670,13 @@ fn finish_debugged_timeout(
     root_process: Handle,
     root_pid: u32,
     children: &mut Vec<DebugChild>,
+    inbox: &mut DebugInbox,
 ) -> bool {
     terminate_debugged(root_process, children);
-    let mut saw_exit = reap_debugged_root(root_process, root_pid, children);
+    let mut saw_exit = reap_debugged_root(root_process, root_pid, children, inbox);
     if !saw_exit {
         terminate_debugged(root_process, children);
-        saw_exit = reap_debugged_root(root_process, root_pid, children);
+        saw_exit = reap_debugged_root(root_process, root_pid, children, inbox);
     }
     // The exit event was continued. The process handle can still look
     // unsignaled for a moment. Returning false here becomes `Err` and
@@ -4441,7 +4684,12 @@ fn finish_debugged_timeout(
     saw_exit
 }
 
-fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<DebugChild>) -> bool {
+fn reap_debugged_root(
+    root_process: Handle,
+    root_pid: u32,
+    children: &mut Vec<DebugChild>,
+    inbox: &mut DebugInbox,
+) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut root_done = false;
     loop {
@@ -4453,11 +4701,11 @@ fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<De
             return false;
         }
         let slice = left.as_millis().min(u32::MAX as u128 - 1) as Dword;
-        let mut event: DebugEvent = unsafe { std::mem::zeroed() };
-        let ok = unsafe { WaitForDebugEvent(&mut event, slice.max(1)) };
-        if ok == 0 {
-            return false;
-        }
+        let event = match next_owned_debug_event(inbox, root_pid, children, slice.max(1)) {
+            Ok(Some(event)) => event,
+            _ => return false,
+        };
+        inbox.claim_more(event.pid);
         // Continue every event. `DBG_EXCEPTION_NOT_HANDLED` retries a
         // fault and the terminate never becomes an exit event.
         if event.code == CREATE_PROCESS_DEBUG_EVENT {
@@ -7956,6 +8204,8 @@ fn spawn_prepared_child(
     if created == 0 {
         return Err(last_error("CreateProcessAsUserW"));
     }
+    // Claim the pid before any other jail can dequeue its debug events.
+    let mut debug_inbox = DebugInbox::claim(info.dw_process_id);
     // The child already inherited the device handle. Later parent
     // spawns must not inherit it too.
     unsafe {
@@ -8186,17 +8436,23 @@ fn spawn_prepared_child(
         return Err(last_error("ResumeThread"));
     }
     let started = std::time::Instant::now();
-    let mut timed_out =
-        match wait_debugged_root(process.0, info.dw_process_id, prepared, timeout, started) {
-            Ok(fired) => fired,
-            Err(err) => {
-                let _ = join_drain(stdout_drain);
-                let _ = join_drain(stderr_drain);
-                join_copy(stdout_fwd);
-                join_copy(stderr_fwd);
-                return Err(err);
-            }
-        };
+    let mut timed_out = match wait_debugged_root(
+        process.0,
+        info.dw_process_id,
+        prepared,
+        timeout,
+        started,
+        &mut debug_inbox,
+    ) {
+        Ok(fired) => fired,
+        Err(err) => {
+            let _ = join_drain(stdout_drain);
+            let _ = join_drain(stderr_drain);
+            join_copy(stdout_fwd);
+            join_copy(stderr_fwd);
+            return Err(err);
+        }
+    };
     let mut code: Dword = 1;
     // SAFETY: process has exited; exit code pointer is valid.
     let got = unsafe { GetExitCodeProcess(process.0, &mut code) };
