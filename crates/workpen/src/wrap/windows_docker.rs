@@ -308,6 +308,11 @@ pub(super) fn docker_child_argv(
     policy: &KernelPolicy,
     cmd: &Command,
 ) -> Result<Vec<String>, KernelError> {
+    if let Some(program) = cmd.get_program().to_str()
+        && host_tool_path(program)
+    {
+        return Err(backend("docker child program is a host path"));
+    }
     let planned = plan_mounts(policy)?;
     let (name, hide_dir) = next_identity();
     let workdir = guest_workdir(cmd.get_current_dir(), &planned.mounts)?;
@@ -320,6 +325,9 @@ pub(super) fn docker_child_argv(
         .get_program()
         .to_str()
         .ok_or_else(|| backend("docker child program is not utf-8"))?;
+    if host_tool_path(program) {
+        return Err(backend("docker child program is a host path"));
+    }
     let mut owned_args = Vec::new();
     for arg in cmd.get_args() {
         let Some(arg) = arg.to_str() else {
@@ -385,6 +393,12 @@ struct Planned {
 }
 
 fn plan_mounts(policy: &KernelPolicy) -> Result<Planned, KernelError> {
+    if policy.network_proxy_port().is_some() {
+        return Err(backend("docker backend does not grant a proxy port"));
+    }
+    if !policy.write_denies().is_empty() {
+        return Err(backend("docker backend does not grant a write deny"));
+    }
     if !policy.create_files().is_empty() {
         return Err(backend("docker backend does not grant create-files"));
     }
@@ -612,6 +626,14 @@ fn strictly_inside(child: &str, parent: &str) -> bool {
     child.as_bytes().get(parent.len()) == Some(&b'\\')
 }
 
+fn strip_private_prefix(text: &str) -> String {
+    let prefix = "\\private\\";
+    if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return text[prefix.len() - 1..].to_string();
+    }
+    text.to_string()
+}
+
 fn norm_eq(left: &str, right: &str) -> bool {
     #[cfg(windows)]
     {
@@ -630,10 +652,10 @@ fn guest_workdir(
     let Some(current) = current else {
         return Ok("/work".to_string());
     };
-    let current_norm = normalize_mount(current);
+    let current_norm = strip_private_prefix(&normalize_mount(current));
     let mut best: Option<(usize, &DockerPlannedMount)> = None;
     for mount in mounts {
-        let source = normalize_mount(&mount.host);
+        let source = strip_private_prefix(&normalize_mount(&mount.host));
         let inside = norm_eq(&current_norm, &source) || strictly_inside(&current_norm, &source);
         if !inside {
             continue;
@@ -645,7 +667,7 @@ fn guest_workdir(
     let Some((_, mount)) = best else {
         return Err(backend("docker working directory is outside the mounts"));
     };
-    let source = normalize_mount(&mount.host);
+    let source = strip_private_prefix(&normalize_mount(&mount.host));
     if norm_eq(&current_norm, &source) {
         return Ok(mount.guest.clone());
     }
@@ -922,6 +944,9 @@ fn is_daemon_socket_text(text: &str) -> bool {
 }
 
 fn container_command(program: &str, args: &[&str]) -> Result<Vec<String>, KernelError> {
+    if host_tool_path(program) {
+        return Err(backend("docker child program is a host path"));
+    }
     if is_cmd_program(program) {
         let script = cmd_script(args)?;
         if script.trim().is_empty() {
@@ -951,6 +976,15 @@ fn container_command(program: &str, args: &[&str]) -> Result<Vec<String>, Kernel
     out.push(program.to_string());
     out.extend(args.iter().map(|arg| (*arg).to_string()));
     Ok(out)
+}
+
+fn host_tool_path(program: &str) -> bool {
+    let unified = program.replace('\\', "/");
+    let lower = unified.to_ascii_lowercase();
+    lower.starts_with("/opt/homebrew/")
+        || lower.starts_with("/usr/local/")
+        || lower.starts_with("/applications/")
+        || lower == "/usr/bin/git"
 }
 
 fn windows_program(program: &str) -> bool {
@@ -1315,7 +1349,6 @@ fn probe_or_cleanup_arg(first: Option<&str>) -> bool {
 }
 
 /// Spawn inputs after argv policy, the host-override check, and the probe.
-#[cfg(windows)]
 pub(super) struct DockerPrepared {
     /// `docker run` arguments without the program name.
     pub args: Vec<String>,
@@ -1331,7 +1364,6 @@ pub(super) struct DockerPrepared {
     pub cli_env: Vec<(String, String)>,
 }
 
-#[cfg(windows)]
 pub(super) fn prepare_docker_run(
     policy: &KernelPolicy,
     cmd: &Command,
@@ -1381,7 +1413,6 @@ pub(super) fn prepare_docker_run(
     })
 }
 
-#[cfg(windows)]
 fn workspace_of(policy: &KernelPolicy) -> Result<PathBuf, KernelError> {
     policy
         .grants()
@@ -1396,14 +1427,12 @@ fn workspace_of(policy: &KernelPolicy) -> Result<PathBuf, KernelError> {
         .ok_or_else(|| backend("docker backend needs a workspace"))
 }
 
-#[cfg(windows)]
 fn is_managed_hide_dir(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("workpen-docker-hide-"))
 }
 
-#[cfg(windows)]
 fn hide_dir_from_argv(argv: &[String]) -> Result<PathBuf, KernelError> {
     for arg in argv {
         let Some(source) = arg.strip_prefix("type=bind,source=") else {
@@ -1426,7 +1455,6 @@ fn hide_dir_from_argv(argv: &[String]) -> Result<PathBuf, KernelError> {
     Ok(std::env::temp_dir().join(format!("workpen-docker-hide-{}-{seq}", std::process::id())))
 }
 
-#[cfg(windows)]
 fn materialize_hide(hide_dir: &Path, argv: &[String]) -> Result<(), KernelError> {
     if !is_managed_hide_dir(hide_dir) {
         return Err(backend("docker dest-deny path is not excluded"));
@@ -1482,7 +1510,6 @@ pub(super) fn finish_docker_attempt<T>(
 /// `docker rm -f` and delete the hide directory.
 ///
 /// `spawned` false skips `rm`. A missing container is success.
-#[cfg(windows)]
 pub(super) fn cleanup_docker_run(
     prepared: &DockerPrepared,
     spawned: bool,
@@ -1498,7 +1525,6 @@ pub(super) fn cleanup_docker_run(
     rm
 }
 
-#[cfg(windows)]
 fn remove_container(prepared: &DockerPrepared) -> Result<(), KernelError> {
     let runner = ProcessDockerCli {
         program: prepared.cli.clone(),
@@ -2157,6 +2183,71 @@ mod tests {
         cmd.args(["-lc", "true"]);
         let argv = docker_child_argv(&policy, &cmd).expect("argv");
         assert!(!argv.iter().any(|arg| arg.contains("sub/.env")), "{argv:?}");
+    }
+
+    #[test]
+    fn host_homebrew_program_is_refused_before_a_probe() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let mut cmd = Command::new("/opt/homebrew/bin/git");
+        cmd.arg("status");
+        let err = docker_child_argv(&policy, &cmd).expect_err("host path");
+        assert!(err.to_string().contains("host path"), "{err}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn proxy_port_does_not_build_docker_argv() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network_proxy(9)
+            .expect("proxy");
+        let cmd = Command::new("/bin/echo");
+        let err = docker_child_argv(&policy, &cmd).expect_err("proxy");
+        assert!(err.to_string().contains("proxy port"), "{err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn write_deny_does_not_build_docker_argv() {
+        let dir = tempfile::tempdir().expect("temp");
+        let git = dir.path().join(".git");
+        std::fs::create_dir(&git).expect("git");
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&git)
+            .expect("deny");
+        let cmd = Command::new("/bin/echo");
+        let err = docker_child_argv(&policy, &cmd).expect_err("write deny");
+        assert!(err.to_string().contains("write deny"), "{err}");
+    }
+
+    #[test]
+    fn open_network_argv_omits_the_daemon_socket() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let cmd = Command::new("/bin/echo");
+        let argv = docker_child_argv(&policy, &cmd).expect("argv");
+        let flat = argv.join("\n");
+        assert!(flat.contains("--pull"), "{flat}");
+        assert!(flat.contains("never"), "{flat}");
+        assert!(!flat.contains("docker.sock"), "{flat}");
+        assert!(!flat.contains("--network\nnone"), "{flat}");
+    }
+
+    #[test]
+    fn blocked_network_argv_uses_network_none() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let cmd = Command::new("/bin/echo");
+        let argv = docker_child_argv(&policy, &cmd).expect("argv");
+        let flat = argv.join("\n");
+        assert!(flat.contains("--network\nnone"), "{flat}");
+        assert!(!flat.contains("docker.sock"), "{flat}");
+        assert!(!flat.contains("/private/etc"), "{flat}");
     }
 
     #[test]

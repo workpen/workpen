@@ -1960,6 +1960,83 @@ fn why_json_names_an_outside_path() {
 }
 
 #[test]
+fn policy_net_proxy_names_the_port_and_rejects_open_net() {
+    let dir = TempDir::new().expect("workspace");
+    let allowed = workpen()
+        .args(["policy", "--net-proxy", "9", "--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&allowed.stderr);
+    #[cfg(windows)]
+    {
+        assert_eq!(allowed.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("not supported on Windows"), "{stderr}");
+    }
+    #[cfg(not(windows))]
+    {
+        let stdout = String::from_utf8_lossy(&allowed.stdout);
+        assert!(allowed.status.success(), "{stderr}");
+        assert!(
+            stdout.contains("network: proxy-only localhost:9"),
+            "{stdout}"
+        );
+    }
+    let both = workpen()
+        .args(["policy", "--net", "--net-proxy", "9", "--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn");
+    assert_eq!(both.status.code(), Some(2), "{both:?}");
+    let err = String::from_utf8_lossy(&both.stderr);
+    assert!(err.contains("--net and --net-proxy"), "{err}");
+    let zero = workpen()
+        .args(["policy", "--net-proxy", "0", "--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn");
+    assert_eq!(zero.status.code(), Some(2), "{zero:?}");
+    let err = String::from_utf8_lossy(&zero.stderr);
+    assert!(err.contains("1 through 65535"), "{err}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn policy_write_deny_prints_the_path() {
+    let dir = TempDir::new().expect("workspace");
+    let git = dir.path().join(".git");
+    std::fs::create_dir(&git).expect("git");
+    let out = workpen()
+        .args(["policy", "--write-deny"])
+        .arg(&git)
+        .args(["--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains("write-deny:"), "{stdout}");
+    assert!(stdout.contains(".git"), "{stdout}");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn policy_write_deny_is_refused() {
+    let dir = TempDir::new().expect("workspace");
+    let git = dir.path().join(".git");
+    std::fs::create_dir(&git).expect("git");
+    let out = workpen()
+        .args(["policy", "--write-deny"])
+        .arg(&git)
+        .args(["--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+}
+
+#[test]
 fn policy_net_is_allowed_and_dashdash_net_is_the_child() {
     let dir = TempDir::new().expect("workspace");
     let allowed = workpen()
@@ -2435,18 +2512,41 @@ fn docker_image_requires_docker_backend() {
 
 #[test]
 #[cfg(not(windows))]
-fn doctor_docker_flag_is_ignored_off_windows() {
+fn doctor_docker_flag_probes_on_unix() {
     let out = workpen()
         .args(["doctor", "--windows-backend", "docker"])
         .output()
         .expect("spawn");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("windows backend is not used on this platform."),
+        !stderr.contains("windows backend is not used on this platform."),
         "{stderr}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("docker:"), "{stdout}");
+    assert!(stdout.contains("docker:"), "{stdout}");
+}
+
+#[test]
+#[cfg(not(windows))]
+fn docker_run_refuses_a_host_program() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["run", "--windows-backend", "docker", "--root"])
+        .arg(dir.path())
+        .args(["--", "/opt/homebrew/bin/git", "status"])
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("host path"),
+        "stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        !stderr.contains("windows backend is not used on this platform."),
+        "{stderr}"
+    );
+    assert_ne!(out.status.code(), Some(0));
 }
 
 #[test]

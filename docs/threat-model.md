@@ -249,7 +249,12 @@ The parent is trusted. The child is not.
   (`-a.env`, clustered `-la.env`).
 - Wrapper skip is `timeout`, `nohup`, `nice`, `time`, and `stdbuf`.
 - The child environment removes `TMPDIR`, `TEMP`, and `TMP`, so a host
-  cannot point the child at an arbitrary directory. On Windows the jail
+  cannot point the child at an arbitrary directory by inheritance. An
+  explicit value still reaches the child and is not granted a write
+  root by that value. On macOS and Linux, when those names are unset,
+  the jail creates one private directory outside the workspace, mode
+  0700, sets all three names to it, and removes it when the call
+  returns. The platform temp directory is not granted. On Windows the jail
   creates a private directory under the platform default temp directory,
   sets `TEMP` and `TMP` to that directory, and also allows the child to
   create a new file in the platform default temp directory and read it
@@ -310,6 +315,21 @@ The parent is trusted. The child is not.
   A 32-bit compat syscall returns `EPERM`. macOS omits the
   `mDNSResponder` socket, so name lookup is blocked with the network.
   `with_network(false)` installs no socket filter.
+  `with_network_proxy(port)` allows outbound TCP only to that
+  localhost port. macOS uses the Seatbelt rule from nono `proxy_only`
+  and still omits the resolver socket. Linux uses the Landlock port
+  rule and does not install the blocked-network seccomp filter.
+  Windows returns `KernelError::Apply`. Workpen does not listen.
+- `--write-deny` keeps a path inside a read-write root readable and
+  refuses writes on macOS, including `file-write-create`. Linux and
+  Windows return `FileGrantReason::Unsupported`. It is not a secret
+  deny. `.git` stays out of the default secret list.
+- A macOS jail denies container sockets, those CLIs, Docker Mach
+  services, and Docker shared-memory names in every network mode.
+  The rules are platform rules. There is no `.sb` file.
+- `--windows-backend docker` on macOS and Linux runs the guest when
+  feature `docker` is on. The other names still print one line and
+  use Seatbelt or Landlock. Omitting the flag does not start Docker.
 - After a Linux dest-deny remount, the hide mounts are read-only and
   the user namespace capabilities are cleared. A hidden file stays
   unreadable when the namespace starts with `CAP_DAC_OVERRIDE`.

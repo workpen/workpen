@@ -33,7 +33,7 @@ use std::process::{Command, ExitStatus};
 #[cfg(unix)]
 use std::sync::Arc;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
@@ -51,6 +51,8 @@ mod linux_landlock;
 mod pty;
 #[cfg(unix)]
 mod reaper;
+#[cfg(target_os = "macos")]
+mod seatbelt_extra;
 #[cfg(windows)]
 mod windows;
 // Windows hosts compile this with feature `mxc`. Unit tests also
@@ -213,8 +215,17 @@ pub struct KernelPolicy {
     deny_policy: DenyPolicy,
     network_blocked: bool,
     /// Selected by [`Self::with_windows_backend`], or [`crate::default_windows_backend`].
-    /// Unix `run_child` ignores it.
+    /// Unix `run_child` uses Seatbelt or Landlock unless this is
+    /// [`crate::WindowsBackend::Docker`], which starts the guest.
     windows_backend: crate::WindowsBackend,
+    /// `Some` is localhost TCP to that port. It replaces [`Self::network_blocked`].
+    network_proxy: Option<u16>,
+    /// Directories kept readable while writes are denied. macOS only.
+    #[cfg(target_os = "macos")]
+    write_denies: Vec<PathBuf>,
+    /// Ancestors the child may search, without a read or write of the directory.
+    #[cfg(target_os = "macos")]
+    search_only: Vec<PathBuf>,
     /// Guest image for [`crate::WindowsBackend::Docker`]. Unset means `ubuntu:24.04`.
     /// Other backends ignore it.
     docker_image: Option<String>,
@@ -1337,6 +1348,11 @@ pub fn process_jail_with_policy(
         deny_policy: policy.clone(),
         network_blocked: true,
         windows_backend: default_windows_backend(),
+        network_proxy: None,
+        #[cfg(target_os = "macos")]
+        write_denies: Vec::new(),
+        #[cfg(target_os = "macos")]
+        search_only: Vec::new(),
         docker_image: None,
         docker_user: None,
         require_dest_hide: false,
@@ -1795,10 +1811,121 @@ impl KernelPolicy {
     /// `block_network()` or `block_dns()`. The default from [`process_jail`]
     /// stays blocked. macOS then omits the `mDNSResponder` allow, so a name
     /// lookup is blocked with the sockets.
+    ///
+    /// This clears [`Self::with_network_proxy`].
     #[must_use]
     pub fn with_network(mut self, blocked: bool) -> Self {
         self.network_blocked = blocked;
+        self.network_proxy = None;
         self
+    }
+
+    /// Allow outbound TCP only to `localhost:port`.
+    ///
+    /// macOS uses nono `proxy_only` (`network-outbound` to that TCP port)
+    /// and `block_dns`, so the resolver socket stays closed. Linux uses
+    /// the Landlock port rule from the same helper and does not install
+    /// the blocked-network seccomp filter. A one-file grant on Linux
+    /// cannot carry this mode and fails before the child starts.
+    ///
+    /// Port `0` is [`KernelError::Apply`]. Windows returns
+    /// [`KernelError::Apply`] and does not start a child.
+    /// Workpen does not listen and does not set proxy variables.
+    /// A later [`Self::with_network`] clears this mode.
+    pub fn with_network_proxy(self, port: u16) -> Result<Self, KernelError> {
+        if port == 0 {
+            return Err(KernelError::Apply(
+                "network proxy port must be 1 through 65535".into(),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let _ = self;
+            Err(KernelError::Apply(
+                "network proxy is not supported on Windows".into(),
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            let mut policy = self;
+            policy.network_blocked = false;
+            policy.network_proxy = Some(port);
+            Ok(policy)
+        }
+    }
+
+    /// Localhost TCP port from [`Self::with_network_proxy`].
+    #[must_use]
+    pub fn network_proxy_port(&self) -> Option<u16> {
+        self.network_proxy
+    }
+
+    /// Refuse writes under `path` while leaving reads in place.
+    ///
+    /// `path` must sit strictly inside a read-write grant. The grant
+    /// root itself is refused. A missing path is not created. macOS
+    /// emits write denies, including `file-write-create`, after the
+    /// workspace allow. Linux and Windows return
+    /// [`FileGrantReason::Unsupported`] and do not start the child.
+    pub fn with_write_deny(self, path: &Path) -> Result<Self, KernelError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(KernelError::FileGrant {
+                path: path.to_path_buf(),
+                reason: FileGrantReason::Unsupported,
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut policy = self;
+            policy.push_write_deny(path)?;
+            Ok(policy)
+        }
+    }
+
+    /// Paths from [`Self::with_write_deny`]. Empty off macOS.
+    #[must_use]
+    pub fn write_denies(&self) -> &[PathBuf] {
+        #[cfg(target_os = "macos")]
+        {
+            &self.write_denies
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &[]
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn push_write_deny(&mut self, path: &Path) -> Result<(), KernelError> {
+        if is_fs_root(path) {
+            return Err(KernelError::FsRoot(path.to_path_buf()));
+        }
+        if let Some(raw) = std::env::var_os("HOME") {
+            let home = PathBuf::from(raw);
+            if path == home {
+                return Err(KernelError::Home(home));
+            }
+        }
+        let resolved = resolve_write_deny_path(path);
+        let inside = self.grants.iter().any(|grant| {
+            grant.access == KernelAccess::ReadWrite && path_strictly_inside(&resolved, &grant.path)
+        });
+        if !inside {
+            return Err(KernelError::Apply(format!(
+                "write deny must sit inside a read-write grant: {}",
+                resolved.display()
+            )));
+        }
+        if self
+            .write_denies
+            .iter()
+            .any(|got| public_spelling(got) == public_spelling(&resolved))
+        {
+            return Ok(());
+        }
+        self.write_denies.push(resolved);
+        Ok(())
     }
 
     /// Choose the Windows jail. A new policy uses [`crate::default_windows_backend`].
@@ -2118,19 +2245,18 @@ impl KernelPolicy {
 
     #[cfg(not(target_os = "linux"))]
     fn add_create_files(&mut self, dir: &Path, prefix: Option<&str>) -> Result<(), KernelError> {
-        if let Some(prefix) = prefix {
-            if prefix.is_empty()
+        if let Some(prefix) = prefix
+            && (prefix.is_empty()
                 || prefix.contains('/')
                 || prefix.contains('\\')
                 || prefix.contains('\0')
                 || prefix == "."
-                || prefix == ".."
-            {
-                return Err(KernelError::Apply(format!(
-                    "create-files prefix is not a single name: {prefix} ({})",
-                    dir.display()
-                )));
-            }
+                || prefix == "..")
+        {
+            return Err(KernelError::Apply(format!(
+                "create-files prefix is not a single name: {prefix} ({})",
+                dir.display()
+            )));
         }
         // The reported path is the directory. A synthetic child would
         // make the host create `dir/name` when it retries.
@@ -2607,6 +2733,33 @@ impl KernelPolicy {
         }
     }
 
+    #[cfg(unix)]
+    fn begin_unix(
+        &self,
+        cmd: &mut Command,
+        timeout: Option<Duration>,
+        io: UnixDockerIo,
+    ) -> Result<UnixStart, KernelError> {
+        if self.windows_backend == crate::WindowsBackend::Docker {
+            return Ok(UnixStart::Docker(run_unix_docker(self, cmd, timeout, io)?));
+        }
+        #[cfg(target_os = "linux")]
+        if self.network_proxy.is_some() {
+            let caps = self.to_capability_set(nono::SignalMode::Isolated)?;
+            if !uncovered_file_ancestors(&caps).is_empty() {
+                return Err(KernelError::Apply(
+                    "file grant does not combine with a proxy-only network".into(),
+                ));
+            }
+        }
+        let mut policy = self.clone();
+        let temp = attach_private_temp(&mut policy, cmd)?;
+        Ok(UnixStart::Seatbelt(UnixHold {
+            policy,
+            _temp: temp,
+        }))
+    }
+
     /// Spawn `cmd` under the kernel jail and wait for it.
     ///
     /// Dest-denies the `Command` program plus args with
@@ -2656,10 +2809,20 @@ impl KernelPolicy {
 
             let mut cmd = cmd;
             scrub_child_command(&mut cmd);
+            let start = self.begin_unix(&mut cmd, None, UnixDockerIo::Inherit)?;
+            let hold = match start {
+                UnixStart::Docker((applied, status, _, timed_out)) => {
+                    if timed_out {
+                        return Err(KernelError::Timeout);
+                    }
+                    return Ok((applied, status));
+                }
+                UnixStart::Seatbelt(hold) => hold,
+            };
             #[cfg(target_os = "linux")]
-            let (applied, _occupy) = self.occupy_and_hook(&mut cmd)?;
+            let (applied, _occupy) = hold.policy.occupy_and_hook(&mut cmd)?;
             #[cfg(not(target_os = "linux"))]
-            let applied = self.hook_ready(&mut cmd)?;
+            let applied = hold.policy.hook_ready(&mut cmd)?;
             cmd.process_group(0);
             let mut child = spawn_jailed(&mut cmd)?;
             let (status, _) = reap_process_group(&mut child, None)?;
@@ -2701,10 +2864,24 @@ impl KernelPolicy {
 
             let mut cmd = cmd;
             scrub_child_command(&mut cmd);
+            let start = self.begin_unix(&mut cmd, None, UnixDockerIo::Collect)?;
+            let hold = match start {
+                UnixStart::Docker((applied, status, output, _)) => {
+                    return Ok((
+                        applied,
+                        output.unwrap_or(std::process::Output {
+                            status,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        }),
+                    ));
+                }
+                UnixStart::Seatbelt(hold) => hold,
+            };
             #[cfg(target_os = "linux")]
-            let (applied, _occupy) = self.occupy_and_hook(&mut cmd)?;
+            let (applied, _occupy) = hold.policy.occupy_and_hook(&mut cmd)?;
             #[cfg(not(target_os = "linux"))]
-            let applied = self.hook_ready(&mut cmd)?;
+            let applied = hold.policy.hook_ready(&mut cmd)?;
             cmd.stdin(std::process::Stdio::inherit());
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
@@ -2770,10 +2947,25 @@ impl KernelPolicy {
             }
             let mut cmd = cmd;
             scrub_child_command(&mut cmd);
+            let start = self.begin_unix(&mut cmd, Some(timeout), UnixDockerIo::Collect)?;
+            let hold = match start {
+                UnixStart::Docker((applied, status, output, timed_out)) => {
+                    return Ok((
+                        applied,
+                        output.unwrap_or(std::process::Output {
+                            status,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        }),
+                        timed_out,
+                    ));
+                }
+                UnixStart::Seatbelt(hold) => hold,
+            };
             #[cfg(target_os = "linux")]
-            let (applied, _occupy) = self.occupy_and_hook(&mut cmd)?;
+            let (applied, _occupy) = hold.policy.occupy_and_hook(&mut cmd)?;
             #[cfg(not(target_os = "linux"))]
-            let applied = self.hook_ready(&mut cmd)?;
+            let applied = hold.policy.hook_ready(&mut cmd)?;
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
             cmd.process_group(0);
@@ -2829,10 +3021,20 @@ impl KernelPolicy {
 
             let mut cmd = cmd;
             scrub_child_command(&mut cmd);
+            let start = self.begin_unix(&mut cmd, None, UnixDockerIo::Forward)?;
+            let hold = match start {
+                UnixStart::Docker((applied, status, _, timed_out)) => {
+                    if timed_out {
+                        return Err(KernelError::Timeout);
+                    }
+                    return Ok((applied, status));
+                }
+                UnixStart::Seatbelt(hold) => hold,
+            };
             #[cfg(target_os = "linux")]
-            let (applied, _occupy) = self.occupy_and_hook(&mut cmd)?;
+            let (applied, _occupy) = hold.policy.occupy_and_hook(&mut cmd)?;
             #[cfg(not(target_os = "linux"))]
-            let applied = self.hook_ready(&mut cmd)?;
+            let applied = hold.policy.hook_ready(&mut cmd)?;
             cmd.stdin(std::process::Stdio::inherit());
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
@@ -2889,10 +3091,17 @@ impl KernelPolicy {
             }
             let mut cmd = cmd;
             scrub_child_command(&mut cmd);
+            let start = self.begin_unix(&mut cmd, Some(timeout), UnixDockerIo::Forward)?;
+            let hold = match start {
+                UnixStart::Docker((applied, status, _, timed_out)) => {
+                    return Ok((applied, status, timed_out));
+                }
+                UnixStart::Seatbelt(hold) => hold,
+            };
             #[cfg(target_os = "linux")]
-            let (applied, _occupy) = self.occupy_and_hook(&mut cmd)?;
+            let (applied, _occupy) = hold.policy.occupy_and_hook(&mut cmd)?;
             #[cfg(not(target_os = "linux"))]
-            let applied = self.hook_ready(&mut cmd)?;
+            let applied = hold.policy.hook_ready(&mut cmd)?;
             cmd.stdin(std::process::Stdio::inherit());
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
@@ -2953,13 +3162,20 @@ impl KernelPolicy {
             }
             let mut cmd = cmd;
             scrub_child_command(&mut cmd);
+            let start = self.begin_unix(&mut cmd, timeout, UnixDockerIo::Pty)?;
+            let hold = match start {
+                UnixStart::Docker((applied, status, _, timed_out)) => {
+                    return Ok((applied, status, timed_out));
+                }
+                UnixStart::Seatbelt(hold) => hold,
+            };
             let pty = pty::open_pty().map_err(|e| KernelError::Apply(e.to_string()))?;
             // unshare/Landlock before setsid/TIOCSCTTY. Linux userns
             // after a controlling TTY can stop the child on SIGTTIN.
             #[cfg(target_os = "linux")]
-            let (applied, _occupy) = self.occupy_and_hook(&mut cmd)?;
+            let (applied, _occupy) = hold.policy.occupy_and_hook(&mut cmd)?;
             #[cfg(not(target_os = "linux"))]
-            let applied = self.hook_ready(&mut cmd)?;
+            let applied = hold.policy.hook_ready(&mut cmd)?;
             pty::attach_pty(&mut cmd, pty.slave).map_err(|e| {
                 reaper::discard_report();
                 KernelError::Apply(e.to_string())
@@ -3064,10 +3280,20 @@ impl KernelPolicy {
             }
             let mut cmd = cmd;
             scrub_child_command(&mut cmd);
+            let start = self.begin_unix(&mut cmd, Some(timeout), UnixDockerIo::Inherit)?;
+            let hold = match start {
+                UnixStart::Docker((applied, status, _, timed_out)) => {
+                    if timed_out {
+                        return Err(KernelError::Timeout);
+                    }
+                    return Ok((applied, status));
+                }
+                UnixStart::Seatbelt(hold) => hold,
+            };
             #[cfg(target_os = "linux")]
-            let (applied, _occupy) = self.occupy_and_hook(&mut cmd)?;
+            let (applied, _occupy) = hold.policy.occupy_and_hook(&mut cmd)?;
             #[cfg(not(target_os = "linux"))]
-            let applied = self.hook_ready(&mut cmd)?;
+            let applied = hold.policy.hook_ready(&mut cmd)?;
             cmd.process_group(0);
             let mut child = spawn_jailed_deadline(&mut cmd, Some(timeout))?;
             let (status, timed_out) = reap_process_group(&mut child, Some(timeout))?;
@@ -3121,8 +3347,15 @@ impl KernelPolicy {
             for grant in &self.create_files {
                 add_macos_create_file_rules(&mut caps, grant)?;
             }
+            seatbelt_extra::add_container_denies(&mut caps)?;
+            seatbelt_extra::add_write_denies(&mut caps, &self.write_denies)?;
+            seatbelt_extra::add_search_allows(&mut caps, &self.search_only)?;
         }
-        let caps = if self.network_blocked {
+        let caps = if let Some(port) = self.network_proxy {
+            // Proxy-only is not the blocked-network seccomp filter.
+            // That filter would deny this port too.
+            caps.proxy_only(port).block_dns()
+        } else if self.network_blocked {
             // `block_dns` is the macOS resolver socket. On Linux it does not
             // change Landlock; the seccomp baseline below is what denies UDP.
             caps.block_network().block_dns()
@@ -4590,6 +4823,251 @@ fn macos_public_alias(_path: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn public_spelling(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("/private/") {
+        return PathBuf::from(format!("/{rest}"));
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "macos")]
+fn path_strictly_inside(path: &Path, root: &Path) -> bool {
+    let path = public_spelling(path);
+    let root = public_spelling(root);
+    path.starts_with(&root) && path != root
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_write_deny_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(parent) = parent.canonicalize()
+    {
+        return parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(unix)]
+enum UnixDockerIo {
+    Inherit,
+    Collect,
+    Forward,
+    Pty,
+}
+
+#[cfg(unix)]
+enum UnixStart {
+    Docker((KernelApply, ExitStatus, Option<std::process::Output>, bool)),
+    Seatbelt(UnixHold),
+}
+
+#[cfg(unix)]
+struct UnixHold {
+    policy: KernelPolicy,
+    _temp: PrivateTemp,
+}
+
+#[cfg(unix)]
+struct PrivateTemp {
+    path: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+impl Drop for PrivateTemp {
+    fn drop(&mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        let owned = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("workpen-child-temp-"));
+        if owned {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+static PRIVATE_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+fn child_sets_temp(cmd: &Command) -> bool {
+    const NAMES: &[&str] = &["TMPDIR", "TEMP", "TMP"];
+    cmd.get_envs().any(|(key, value)| {
+        value.is_some()
+            && NAMES
+                .iter()
+                .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
+    })
+}
+
+#[cfg(unix)]
+fn attach_private_temp(
+    policy: &mut KernelPolicy,
+    cmd: &mut Command,
+) -> Result<PrivateTemp, KernelError> {
+    if child_sets_temp(cmd) {
+        return Ok(PrivateTemp { path: None });
+    }
+    let seq = PRIVATE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("workpen-child-temp-{}-{seq}", std::process::id()));
+    std::fs::create_dir(&path).map_err(|err| KernelError::Apply(format!("private temp: {err}")))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|err| KernelError::Apply(format!("private temp: {err}")))?;
+    let text = path.to_string_lossy().to_string();
+    cmd.env("TMPDIR", &text);
+    cmd.env("TEMP", &text);
+    cmd.env("TMP", &text);
+    if let Err(err) = add_rw(&mut policy.grants, &path) {
+        let _ = std::fs::remove_dir_all(&path);
+        return Err(err);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        policy.search_only = search_ancestors(&path);
+    }
+    Ok(PrivateTemp { path: Some(path) })
+}
+
+#[cfg(target_os = "macos")]
+fn search_ancestors(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut cursor = path.parent();
+    while let Some(dir) = cursor {
+        if is_fs_root(dir) {
+            break;
+        }
+        for spelling in dest_deny_rule_paths(dir) {
+            if !out.iter().any(|got| got == &spelling) {
+                out.push(spelling);
+            }
+        }
+        cursor = dir.parent();
+    }
+    out
+}
+
+#[cfg(unix)]
+fn run_unix_docker(
+    policy: &KernelPolicy,
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+    io: UnixDockerIo,
+) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
+    if matches!(io, UnixDockerIo::Pty) {
+        return Err(KernelError::Apply(
+            "tty is not available with the docker backend; child was not started".into(),
+        ));
+    }
+    #[cfg(not(feature = "docker"))]
+    {
+        let _ = (policy, cmd, timeout, io);
+        Err(KernelError::WindowsBackend("feature docker is off".into()))
+    }
+    #[cfg(feature = "docker")]
+    {
+        let prepared = windows_docker::prepare_docker_run(policy, cmd, timeout)?;
+        let mut docker = Command::new(&prepared.cli);
+        docker.args(&prepared.args);
+        docker.env_clear();
+        for (key, value) in &prepared.cli_env {
+            docker.env(key, value);
+        }
+        docker.current_dir(&prepared.workspace);
+        if matches!(io, UnixDockerIo::Collect | UnixDockerIo::Forward) {
+            docker.stdout(std::process::Stdio::piped());
+            docker.stderr(std::process::Stdio::piped());
+        }
+        let mut child = match docker.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = windows_docker::cleanup_docker_run(&prepared, false);
+                return Err(KernelError::Apply(err.to_string()));
+            }
+        };
+        let ran = match io {
+            UnixDockerIo::Inherit => wait_docker_status(&mut child, timeout)
+                .map(|(status, timed_out)| (status, None, timed_out)),
+            UnixDockerIo::Collect => {
+                let stdout = child.stdout.take().map(drain_pipe);
+                let stderr = child.stderr.take().map(drain_pipe);
+                wait_docker_status(&mut child, timeout).map(|(status, timed_out)| {
+                    (
+                        status,
+                        Some(std::process::Output {
+                            status,
+                            stdout: join_drain(stdout),
+                            stderr: join_drain(stderr),
+                        }),
+                        timed_out,
+                    )
+                })
+            }
+            UnixDockerIo::Forward => {
+                let started = Instant::now();
+                let stop = forward_stop();
+                let stdout = child
+                    .stdout
+                    .take()
+                    .map(|pipe| copy_pipe(pipe, std::io::stdout(), Arc::clone(&stop)));
+                let stderr = child
+                    .stderr
+                    .take()
+                    .map(|pipe| copy_pipe(pipe, std::io::stderr(), Arc::clone(&stop)));
+                let waited = wait_docker_status(&mut child, timeout);
+                let copy_late = if let Some(limit) = timeout {
+                    finish_copies(&stop, stdout, stderr, started + limit)
+                } else {
+                    join_copy(stdout);
+                    join_copy(stderr);
+                    false
+                };
+                waited.map(|(status, timed_out)| (status, None, timed_out || copy_late))
+            }
+            UnixDockerIo::Pty => unreachable!("pty returns before docker spawn"),
+        };
+        let cleanup = windows_docker::cleanup_docker_run(&prepared, true);
+        let (status, output, timed_out) = windows_docker::finish_docker_attempt(ran, cleanup)?;
+        Ok((KernelApply::Applied, status, output, timed_out))
+    }
+}
+
+#[cfg(all(unix, feature = "docker"))]
+fn wait_docker_status(
+    child: &mut std::process::Child,
+    timeout: Option<Duration>,
+) -> Result<(ExitStatus, bool), KernelError> {
+    let Some(limit) = timeout else {
+        let status = child
+            .wait()
+            .map_err(|err| KernelError::Apply(err.to_string()))?;
+        return Ok((status, false));
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status, false)),
+            Ok(None) if started.elapsed() >= limit => {
+                let _ = child.kill();
+                let status = child
+                    .wait()
+                    .map_err(|err| KernelError::Apply(err.to_string()))?;
+                return Ok((status, true));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(err) => return Err(KernelError::Apply(err.to_string())),
+        }
+    }
+}
+
 fn add_read_if_dir(grants: &mut Vec<KernelGrant>, path: &Path) {
     let Ok(meta) = std::fs::metadata(path) else {
         return;
@@ -5752,6 +6230,185 @@ mod write_file_grant_tests {
         assert!(
             caps.dns_enabled(),
             "with_network(false) does not call block_dns"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_only_sets_the_port_and_blocks_dns() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let err = policy.clone().with_network_proxy(0).expect_err("port 0");
+        assert!(matches!(err, super::KernelError::Apply(_)), "{err}");
+        let proxy = policy.with_network_proxy(9).expect("proxy");
+        assert_eq!(proxy.network_proxy_port(), Some(9));
+        assert!(!proxy.network_blocked());
+        let caps = proxy
+            .to_capability_set(nono::SignalMode::Isolated)
+            .expect("caps");
+        match caps.network_mode() {
+            nono::NetworkMode::ProxyOnly { port, bind_ports } => {
+                assert_eq!(*port, 9);
+                assert!(bind_ports.is_empty());
+            }
+            other => panic!("expected proxy-only, got {other}"),
+        }
+        assert!(!caps.dns_enabled(), "proxy-only omits the resolver socket");
+        let cleared = proxy.with_network(true);
+        assert!(cleared.network_proxy_port().is_none());
+        assert!(cleared.network_blocked());
+        #[cfg(target_os = "macos")]
+        {
+            let rules = caps.platform_rules();
+            assert!(
+                rules
+                    .iter()
+                    .any(|rule| rule.contains("/var/run/docker.sock")),
+                "container socket deny missing: {rules:?}"
+            );
+            assert!(
+                rules
+                    .iter()
+                    .any(|rule| rule.contains("global-name-prefix \"com.docker.\"")),
+                "mach deny missing"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn container_denies_are_in_every_network_mode() {
+        let dir = tempfile::tempdir().expect("temp");
+        let base = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let modes = [
+            base.clone(),
+            base.clone().with_network(false),
+            base.with_network_proxy(9).expect("proxy"),
+        ];
+        let mut needles: Vec<String> = [
+            "(literal \"/var/run/docker.sock\")",
+            "(literal \"/var/run/docker.sock.raw\")",
+            "(literal \"/private/var/run/docker.sock\")",
+            "(literal \"/private/var/run/docker.sock.raw\")",
+            "(subpath \"/var/run/docker\")",
+            "(subpath \"/private/var/run/docker\")",
+            "(subpath \"/Users/Shared/.docker\")",
+            "(literal \"/usr/local/bin/docker\")",
+            "(literal \"/usr/local/bin/dockerd\")",
+            "(literal \"/usr/local/bin/docker-compose\")",
+            "(literal \"/usr/bin/docker\")",
+            "(literal \"/opt/homebrew/bin/docker\")",
+            "(literal \"/opt/homebrew/bin/dockerd\")",
+            "(literal \"/opt/homebrew/bin/docker-compose\")",
+            "(literal \"/opt/homebrew/bin/podman\")",
+            "(literal \"/usr/local/bin/podman\")",
+            "(literal \"/opt/homebrew/bin/colima\")",
+            "(literal \"/usr/local/bin/colima\")",
+            "(literal \"/opt/homebrew/bin/orb\")",
+            "(literal \"/Applications/Docker.app/Contents/Resources/bin/docker\")",
+            "(subpath \"/Applications/Docker.app/Contents/MacOS/\")",
+            "(subpath \"/Applications/OrbStack.app/Contents/MacOS/\")",
+            "(subpath \"/Applications/Rancher Desktop.app/Contents/MacOS/\")",
+            "(deny mach-lookup (xpc-service-name-prefix \"com.docker.\"))",
+            "(deny mach-lookup (global-name-prefix \"com.docker.\"))",
+            "(deny mach-lookup (global-name-prefix \"dev.kdrag0n.OrbStack\"))",
+            "(deny ipc-posix-shm* (ipc-posix-name-prefix \"docker\"))",
+            "(deny ipc-posix-shm* (ipc-posix-name-prefix \"com.docker.\"))",
+            "(deny network-outbound (literal \"/var/run/docker.sock\"))",
+            "(deny network-outbound (literal \"/private/var/run/docker.sock\"))",
+            "(deny file-read*",
+            "(deny file-write*",
+            "(deny process-exec (literal \"/opt/homebrew/bin/docker\"))",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = std::path::PathBuf::from(home);
+            for suffix in [
+                ".docker/run",
+                ".docker/desktop",
+                ".colima",
+                ".orbstack/run",
+                ".rd",
+            ] {
+                needles.push(format!(
+                    "(subpath \"{}\")",
+                    home.join(suffix).to_string_lossy()
+                ));
+            }
+        }
+        for policy in modes {
+            let caps = policy
+                .to_capability_set(nono::SignalMode::Isolated)
+                .expect("caps");
+            let flat = caps.platform_rules().join("\n");
+            for needle in &needles {
+                assert!(flat.contains(needle), "missing {needle}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_port_is_refused_on_windows() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let err = policy.with_network_proxy(9).expect_err("windows");
+        assert!(matches!(err, super::KernelError::Apply(_)), "{err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn write_deny_is_a_write_rule_after_the_workspace_allow() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir(&workspace).expect("ws");
+        let git = workspace.join(".git");
+        std::fs::create_dir(&git).expect("git");
+        std::fs::write(git.join("config"), b"x").expect("config");
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&git)
+            .expect("deny");
+        assert_eq!(policy.write_denies().len(), 1);
+        let caps = policy
+            .to_capability_set(nono::SignalMode::Isolated)
+            .expect("caps");
+        let rules = caps.platform_rules();
+        assert!(
+            rules
+                .iter()
+                .any(|rule| { rule.contains("(deny file-write-create") && rule.contains(".git") }),
+            "{rules:?}"
+        );
+        assert!(
+            rules
+                .iter()
+                .all(|rule| !(rule.contains("(deny file-read*") && rule.contains(".git"))),
+            "write deny must not hide .git: {rules:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn write_deny_is_unsupported_off_macos() {
+        let dir = tempfile::tempdir().expect("temp");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).expect("ws");
+        let err = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&workspace.join(".git"))
+            .expect_err("unsupported");
+        assert!(
+            matches!(
+                err,
+                super::KernelError::FileGrant {
+                    reason: super::FileGrantReason::Unsupported,
+                    ..
+                }
+            ),
+            "{err}"
         );
     }
 
