@@ -249,10 +249,10 @@
 //!   its flag. Network-open [`crate::KernelPolicy::run_child`] uses
 //!   that same container. On macOS,
 //!   [`crate::KernelPolicy::run_child_timeout`] starts that duration
-//!   again when the pre-exec handshake arrives, before Seatbelt.
-//!   Apply that is still running when the limit expires does not
-//!   start the command. After exec, the duration is a new wait for
-//!   the command. A stuck startup still ends at the limit. Unix
+//!   again when the pre-exec handshake arrives, before Seatbelt. A
+//!   startup that never reaches apply still ends at that limit.
+//!   Apply itself may run longer than the limit. After exec, the
+//!   duration is a new wait for the command. Unix
 //!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
 //!   [`crate::KernelError::Apply`] and does not start the child.
 //! * Renaming the dest-deny parent is in scope. Parent-rename of a

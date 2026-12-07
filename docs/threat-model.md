@@ -229,11 +229,11 @@ The parent is trusted. The child is not.
   child, keeps the stdout and stderr already written, and reports
   the deadline with its flag. Network-open `run_child` uses that
   same container. On macOS, `run_child_timeout` starts that duration
-  again when the pre-exec handshake arrives, before Seatbelt. Apply
-  that is still running when the limit expires does not start the
-  command. After exec, the duration is a new wait for the command.
-  A stuck startup still ends at the limit. Unix
-  `spawn_reexec_timeout` returns `Apply` and does not start the child.
+  again when the pre-exec handshake arrives, before Seatbelt. A
+  startup that never reaches apply still ends at that limit. Apply
+  itself may run longer than the limit. After exec, the duration is
+  a new wait for the command. Unix `spawn_reexec_timeout` returns
+  `Apply` and does not start the child.
 - Renaming the dest-deny parent is in scope. Parent-rename is out of
   scope. Leaf `mv .env leaked` is a macOS last-match contract.
 - Windows `Stdio::piped` on `run_child` does not capture stdout.
