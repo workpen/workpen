@@ -2887,6 +2887,65 @@ fn windows_jail_private_bash_does_not_warn_about_tmp() {
     });
 }
 
+/// Two token jails start Git bash before either echo has exited.
+#[test]
+fn windows_jail_two_git_bash_overlap() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let dll = bash.parent().expect("usr bin").join("msys-2.0.dll");
+        if !dll.is_file() {
+            eprintln!("skip: msys-2.0.dll is not installed");
+            return;
+        }
+        let left = TempDir::new().expect("left workspace");
+        let right = TempDir::new().expect("right workspace");
+        let bash = Arc::new(bash);
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let mut outcomes = [None, None];
+        std::thread::scope(|scope| {
+            let mut joins = Vec::new();
+            for ws in [left.path(), right.path()] {
+                let bash = Arc::clone(&bash);
+                let start = Arc::clone(&start);
+                let ws = ws.to_path_buf();
+                joins.push(scope.spawn(move || {
+                    let policy = process_jail(&ws, std::iter::empty::<&Path>())
+                        .expect("jail")
+                        .with_windows_backend(workpen::WindowsBackend::Token)
+                        .with_network(false);
+                    start.wait();
+                    policy.spawn_reexec_timeout_output(
+                        bash_cmd(&bash, "echo BASH_OK"),
+                        Duration::from_secs(20),
+                    )
+                }));
+            }
+            for (slot, join) in outcomes.iter_mut().zip(joins) {
+                *slot = Some(join.join().expect("overlap thread"));
+            }
+        });
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            let (_applied, output, timed_out) = outcome
+                .expect("outcome")
+                .unwrap_or_else(|err| panic!("bash {index}: {err}"));
+            let text = output_text(&output);
+            assert!(!timed_out, "bash {index} timed out: {text}");
+            assert!(
+                output.status.success() && !code_is_av(&output.status),
+                "bash {index} status {:?} {text}",
+                output.status.code()
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("BASH_OK"),
+                "bash {index} stdout: {text}"
+            );
+        }
+    });
+}
+
 #[test]
 fn windows_jail_msys_copy_failure_does_not_start() {
     with_jail_lock(|| {

@@ -145,8 +145,9 @@
 //!   `Local\workpen-msys-grant` for that update, so one write cannot
 //!   drop another jail's ACE. Every existing section and mutant in
 //!   that directory, including `shared.5` and `tty_list::mutex.0`,
-//!   gets the same allow. That mutex is held until the Git bash
-//!   process exits, so two jails do not create `shared.5` together.
+//!   gets the same allow. That mutex covers the DACL update only.
+//!   It is not held until the Git bash process exits, so a second
+//!   jail can open `shared.5` while the first bash is still running.
 //!   MSYS then creates its
 //!   signal pipe during `msys-2.0.dll` startup with a user security
 //!   descriptor that does not name `S-1-5-12`, then opens the write end.
@@ -212,7 +213,9 @@
 //!   in the job can open the clipboard and read the parent's text while
 //!   the jail runs, and still can after the jail returns. Nothing of ours
 //!   is left on `WinSta0`. A second jail starts while the first is still
-//!   running. It does not wait for that jail to leave the window station.
+//!   running. Two overlapping Git bash processes must both exit 0, and
+//!   `CreateFileMapping shared.5` must not return Win32 error 5.
+//!   It does not wait for that jail to leave the window station.
 //!   A program that issues the win32k syscall itself
 //!   skips a user32 stub. The job limit still covers that call when
 //!   Windows enforces it. The child still

@@ -3952,9 +3952,6 @@ fn wait_debugged_root(
     started: std::time::Instant,
 ) -> Result<bool, KernelError> {
     let mut children: Vec<DebugChild> = Vec::new();
-    // Held until this wait returns, so a `cmd.exe` child can create its
-    // MSYS objects without overlapping another jail's grant.
-    let mut msys_lock = None;
     let mut create_breaks: Vec<CreateBreak> = Vec::new();
     loop {
         let slice = match timeout {
@@ -4053,10 +4050,6 @@ fn wait_debugged_root(
                 && prepared.helper.is_none()
                 && private_msys_image(file, &prepared.jail_temp)
             {
-                if msys_lock.is_none() {
-                    msys_lock = Some(lock_msys_grant()?);
-                    let _ = msys_lock.is_some();
-                }
                 if let Err(err) = arm_private_msys_child(process, file, prepared) {
                     // The root image was hooked before this event. A jump
                     // is that hook, not a failed apply.
@@ -7562,10 +7555,9 @@ fn spawn_prepared_child(
     let mut debug_pipe = false;
     let mut msys_leaf = None;
     let mut msys_dll = None;
-    // Held until this function returns, which is after the child exits.
-    // Two Git bash processes must not create `shared.5` at the same time.
-    #[allow(unused_assignments)]
-    let mut msys_lock = None;
+    // `allow_msys_shared_dirs` holds `Local\workpen-msys-grant` only
+    // while it updates the directory DACL. The bash process itself must
+    // keep running so a second jail can open `shared.5`.
     if let Ok(program) = resolve_program(cmd.get_program()) {
         if is_windows_powershell(&program) {
             return Err(KernelError::Apply(
@@ -7581,8 +7573,6 @@ fn spawn_prepared_child(
             if !under {
                 return Err(msys_child_not_started());
             }
-            msys_lock = Some(lock_msys_grant()?);
-            let _ = msys_lock.is_some();
             msys_leaf = msys_leaf_name(&program)?;
             allow_msys_shared_dirs(
                 &program,
@@ -7896,8 +7886,8 @@ fn spawn_prepared_child(
             msys_child_not_started(),
         );
     }
-    // One process can wait on only one debug loop. The grant mutex stays
-    // until this child exits so a second jail does not take its events.
+    // The MSYS grant mutex is not held across this wait. A second
+    // Git bash can create or open `shared.5` while this child runs.
     // SAFETY: thread is the primary thread of the suspended process.
     let resumed = unsafe { ResumeThread(thread.0) };
     if resumed == Dword::MAX {
