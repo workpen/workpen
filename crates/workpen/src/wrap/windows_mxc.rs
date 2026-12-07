@@ -126,10 +126,10 @@ pub fn run_mxc(
     {
         let program = mxc_launch_program(cmd.get_program());
         // An image next to msys-2.0.dll cannot create
-        // `\BaseNamedObjects`, and this container relocates that DLL
-        // off the base its heap expects. The helper retargets the
-        // directory and the signal pipe into the package namespace,
-        // and maps the DLL at its preferred base.
+        // `\BaseNamedObjects`. The helper retargets the directory
+        // and the signal pipe into the package namespace and maps
+        // the DLL at its preferred base. A pipe starts another image,
+        // so the helper installs that retarget before the new image runs.
         // The default UI policy disables Win32k, so `USER32` fails in
         // `DllMain` and `bash.exe` or `git.exe` exits `0xC0000142`.
         // `printf.exe` does not load `USER32`. Container isolation
@@ -809,6 +809,60 @@ mod tests {
         assert!(
             output.status.success() && stdout.contains("git version"),
             "stdout={stdout} stderr={stderr} code={:?}",
+            output.status.code()
+        );
+    }
+
+    /// A pipeline stays one bash. `echo hi | cat` has to print and exit.
+    /// `ls | cat` has to list the workspace file. A host with no process
+    /// container, or without this Git install, does not run the container.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_git_bash_pipe_prints() {
+        if !super::probe_available() {
+            return;
+        }
+        let bash = std::path::Path::new(r"C:\Program Files\Git\usr\bin\bash.exe");
+        if !bash.is_file() || !super::msys_beside(bash) {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::write(dir.path().join("inside.txt"), "INSIDE\n").expect("file");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let run = |script: &str| {
+            let mut cmd = std::process::Command::new(bash);
+            cmd.args(["--noprofile", "--norc", "-c", script])
+                .current_dir(dir.path());
+            policy
+                .run_child_timeout_output(cmd, std::time::Duration::from_secs(45))
+                .unwrap_or_else(|err| panic!("{script}: {err}"))
+        };
+        let (applied, output, timed_out) = run("echo hi | cat");
+        assert_eq!(applied, super::super::KernelApply::Applied);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !timed_out && output.status.success() && stdout.contains("hi"),
+            "stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
+            output.status.code()
+        );
+        let (_applied, output, timed_out) = run("ls | cat");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !timed_out && output.status.success() && stdout.contains("inside.txt"),
+            "stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
+            output.status.code()
+        );
+        let (_applied, output, timed_out) = run("echo hi > out.txt && cat out.txt");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !timed_out && output.status.success() && stdout.contains("hi"),
+            "stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
             output.status.code()
         );
     }

@@ -168,7 +168,10 @@
 //!   maps the DLL at its preferred base. The process container
 //!   leaves Win32k enabled and does not isolate USER handles.
 //!   Clipboard access stays blocked. `usr\bin\printf.exe` and
-//!   `usr\bin\bash.exe` then exit 0. A Git `git.exe` that does not
+//!   `usr\bin\bash.exe` then exit 0. In the MXC container, `echo hi | cat`
+//!   prints `hi` and exits 0. `ls | cat` lists the jail directory and
+//!   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
+//!   exits 0. A Git `git.exe` that does not
 //!   sit beside `msys-2.0.dll` uses that same container without the
 //!   launcher. `git --version` exits 0.
 //!   `none` and `wslc` keep the path the caller named. The

@@ -4,9 +4,15 @@
 //! exits `0xC0000142` before it can print. This process opens the
 //! container's package directory and retargets that create. The signal
 //! pipe needs the same namespace plus a descriptor the package SID can
-//! open. Compiled by `build.rs` only. It does not link the MXC SDK.
+//! open. Fork needs the same addresses in the parent and the child, so
+//! an `\usr\bin\` create reserves `[8 GiB, 64 GiB)` and releases it
+//! before the image runs. `NtMapViewOfSection` then asks for the DLL's
+//! preferred base. A fork whose executable differs from the parent is
+//! remapped onto the parent's base from inside the suspended child.
+//! MSYS copies its own memory and performs its own `longjmp`.
+//! Compiled by `build.rs` only. It does not link the MXC SDK.
 
-#![cfg_attr(not(windows), allow(dead_code))]
+#![allow(dead_code)]
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -72,12 +78,58 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
         append_quoted(&mut cmdline, arg);
     }
     cmdline.push(0);
-    let mut startup: StartupInfo = unsafe { std::mem::zeroed() };
-    startup.cb = std::mem::size_of::<StartupInfo>() as u32;
-    startup.flags = 0x100;
-    startup.stdout = out_write;
-    startup.stderr = err_write;
+    // High-entropy ASLR is off. The create hook reserves the MSYS heap
+    // window for this launch and the parent releases it before resume.
+    // High-entropy ASLR and force-relocate both move `msys-2.0.dll`
+    // off `0x210040000`. Fork copies that DLL at one address.
+    let mut policy = HIGH_ENTROPY_ASLR_ALWAYS_OFF | FORCE_RELOCATE_IMAGES_ALWAYS_OFF;
+    let mut attrs = match proc_attr_list(&mut policy) {
+        Ok(attrs) => attrs,
+        Err(err) => {
+            unsafe {
+                NtClose(namespace);
+                CloseHandle(out_write);
+                CloseHandle(err_write);
+                CloseHandle(out_read);
+                CloseHandle(err_read);
+            }
+            return Err(err);
+        }
+    };
+    let mut startup: StartupInfoEx = unsafe { std::mem::zeroed() };
+    startup.startup.cb = std::mem::size_of::<StartupInfoEx>() as u32;
+    startup.startup.flags = 0x100;
+    startup.startup.stdout = out_write;
+    startup.startup.stderr = err_write;
+    startup.attribute_list = attrs.0.as_mut_ptr().cast();
     let mut info: ProcessInfo = unsafe { std::mem::zeroed() };
+    let self_page = match write_layout_page(unsafe { GetCurrentProcess() }) {
+        Ok(page) => page,
+        Err(err) => {
+            unsafe {
+                NtClose(namespace);
+                CloseHandle(out_write);
+                CloseHandle(err_write);
+                CloseHandle(out_read);
+                CloseHandle(err_read);
+            }
+            return Err(err);
+        }
+    };
+    let self_patch = match arm_create_hook(unsafe { GetCurrentProcess() }, self_page, 0, 0) {
+        Ok(patch) => patch,
+        Err(err) => {
+            free_layout_page(unsafe { GetCurrentProcess() }, self_page);
+            unsafe {
+                NtClose(namespace);
+                CloseHandle(out_write);
+                CloseHandle(err_write);
+                CloseHandle(out_read);
+                CloseHandle(err_read);
+            }
+            return Err(err);
+        }
+    };
     let created = unsafe {
         CreateProcessW(
             std::ptr::null(),
@@ -85,13 +137,15 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             1,
-            4,
+            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
             std::ptr::null_mut(),
             std::ptr::null(),
-            &mut startup,
+            (&mut startup) as *mut StartupInfoEx as *mut StartupInfo,
             &mut info,
         )
     };
+    restore_patch(&self_patch);
+    free_layout_page(unsafe { GetCurrentProcess() }, self_page);
     unsafe {
         CloseHandle(out_write);
         CloseHandle(err_write);
@@ -108,12 +162,15 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             std::io::Error::last_os_error()
         ));
     }
+    if let Err(err) = release_heap_window(info.process) {
+        eprintln!("workpen: mxc heap window {err}");
+    }
     let installed = install_hooks(info.process, namespace);
-    unsafe { NtClose(namespace) };
     if let Err(err) = installed {
         // The child is still suspended. Leaving it would sit until the
         // container deadline.
         unsafe {
+            NtClose(namespace);
             TerminateProcess(info.process, 1);
             CloseHandle(info.thread);
             CloseHandle(info.process);
@@ -122,21 +179,79 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
         }
         return Err(err);
     }
-    if let Some(dll) = std::path::Path::new(&cmd[0])
-        .parent()
-        .map(|dir| dir.join("msys-2.0.dll"))
-    {
-        if let Ok(bytes) = std::fs::read(&dll) {
-            if let Err(err) = msys_hook::map_preferred_image(info.process, &bytes) {
-                eprintln!("workpen: preferred image {err}");
+    let root_page = match write_layout_page(info.process) {
+        Ok(page) => page,
+        Err(err) => {
+            unsafe {
+                NtClose(namespace);
+                TerminateProcess(info.process, 1);
+                CloseHandle(info.thread);
+                CloseHandle(info.process);
+                CloseHandle(out_read);
+                CloseHandle(err_read);
             }
+            return Err(err);
         }
+    };
+    if let Err(err) = arm_map_hook(info.process, root_page) {
+        unsafe {
+            NtClose(namespace);
+            TerminateProcess(info.process, 1);
+            CloseHandle(info.thread);
+            CloseHandle(info.process);
+            CloseHandle(out_read);
+            CloseHandle(err_read);
+        }
+        return Err(err);
     }
+    let launcher_in_root = match duplicate_self(info.process) {
+        Ok(handle) => handle,
+        Err(err) => {
+            unsafe {
+                NtClose(namespace);
+                TerminateProcess(info.process, 1);
+                CloseHandle(info.thread);
+                CloseHandle(info.process);
+                CloseHandle(out_read);
+                CloseHandle(err_read);
+            }
+            return Err(err);
+        }
+    };
+    if let Err(err) = arm_create_hook(
+        info.process,
+        root_page,
+        root_page + DATA_BROKER,
+        launcher_in_root,
+    ) {
+        unsafe {
+            NtClose(namespace);
+            TerminateProcess(info.process, 1);
+            CloseHandle(info.thread);
+            CloseHandle(info.process);
+            CloseHandle(out_read);
+            CloseHandle(err_read);
+        }
+        return Err(err);
+    }
+    let watches = std::sync::Arc::new(std::sync::Mutex::new(vec![LayoutWatch {
+        process: info.process as usize,
+        broker: root_page + DATA_BROKER,
+    }]));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_watches = std::sync::Arc::clone(&watches);
+    let worker_stop = std::sync::Arc::clone(&stop);
+    let worker_root = info.process as usize;
+    let worker_namespace = namespace as usize;
+    let worker = std::thread::spawn(move || {
+        serve_layout(worker_root, worker_namespace, worker_watches, worker_stop);
+    });
     let resumed = unsafe { ResumeThread(info.thread) };
-    unsafe { CloseHandle(info.thread) };
     if resumed == u32::MAX {
         unsafe {
+            NtClose(namespace);
             TerminateProcess(info.process, 1);
+            CloseHandle(info.thread);
             CloseHandle(info.process);
             CloseHandle(out_read);
             CloseHandle(err_read);
@@ -151,19 +266,25 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
     let stdout_copy = std::thread::spawn(move || forward(out_bits as *mut core::ffi::c_void, true));
     let stderr_copy =
         std::thread::spawn(move || forward(err_bits as *mut core::ffi::c_void, false));
-    let wait = unsafe { WaitForSingleObject(info.process, u32::MAX) };
-    if wait != 0 {
+    let waited = unsafe { WaitForSingleObject(info.process, u32::MAX) };
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = worker.join();
+    unsafe { NtClose(namespace) };
+    let mut code = 1u32;
+    if waited != 0 || unsafe { GetExitCodeProcess(info.process, &mut code) } == 0 {
         unsafe {
             TerminateProcess(info.process, 1);
+            CloseHandle(info.thread);
             CloseHandle(info.process);
+            CloseHandle(out_read);
+            CloseHandle(err_read);
         }
         let _ = stdout_copy.join();
         let _ = stderr_copy.join();
-        return Err(format!("mxc msys wait {wait}"));
+        return Err(format!("mxc msys wait {waited}"));
     }
-    let mut code = 1u32;
     unsafe {
-        GetExitCodeProcess(info.process, &mut code);
+        CloseHandle(info.thread);
         CloseHandle(info.process);
     }
     let _ = stdout_copy.join();
@@ -173,6 +294,681 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
         CloseHandle(err_read);
     }
     Ok(code)
+}
+
+#[cfg(windows)]
+const DATA_RESERVE: u64 = 0;
+#[cfg(windows)]
+const DATA_NEEDLE: u64 = 0x20;
+#[cfg(windows)]
+const DATA_SCRATCH: u64 = 0x40;
+#[cfg(windows)]
+const DATA_LIST: u64 = 0x100;
+#[cfg(windows)]
+const DATA_BROKER: u64 = 0x400;
+#[cfg(windows)]
+const DATA_MAP: u64 = 0x480;
+
+#[cfg(windows)]
+struct LayoutWatch {
+    process: usize,
+    broker: u64,
+}
+
+#[cfg(windows)]
+struct StubPatch {
+    process: usize,
+    stub: u64,
+    original: [u8; 16],
+    cave: usize,
+}
+
+#[cfg(windows)]
+fn write_layout_page(process: *mut core::ffi::c_void) -> Result<u64, String> {
+    let remote = unsafe { VirtualAllocEx(process, std::ptr::null_mut(), 0x1000, 0x3000, 0x04) };
+    if remote.is_null() {
+        return Err(format!(
+            "mxc layout page {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut page = vec![0u8; 0x1000];
+    msys_hook::write_heap_window(&mut page[..16]);
+    msys_hook::write_child_mitigation(&mut page[16..24]);
+    let needle: Vec<u8> = "\\usr\\bin\\"
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    page[DATA_NEEDLE as usize..DATA_NEEDLE as usize + needle.len()].copy_from_slice(&needle);
+    write_remote(process, remote, &page)?;
+    Ok(remote as u64)
+}
+
+#[cfg(windows)]
+fn free_layout_page(process: *mut core::ffi::c_void, page: u64) {
+    unsafe { VirtualFreeEx(process, page as *mut core::ffi::c_void, 0, 0x8000) };
+}
+
+#[cfg(windows)]
+fn msys_base(process: *mut core::ffi::c_void) -> Option<u64> {
+    let peb = process_peb(process).ok()?;
+    let mut ldr = [0u8; 8];
+    read_exact(process, peb + 0x18, &mut ldr).ok()?;
+    let ldr = u64::from_le_bytes(ldr);
+    if ldr == 0 {
+        return None;
+    }
+    let mut head = [0u8; 8];
+    read_exact(process, ldr + 0x10, &mut head).ok()?;
+    let head = u64::from_le_bytes(head);
+    let mut entry = head;
+    let mut found = None;
+    for _ in 0..48 {
+        if entry == 0 || entry == ldr + 0x10 {
+            break;
+        }
+        let mut base = [0u8; 8];
+        read_exact(process, entry + 0x30, &mut base).ok()?;
+        let base = u64::from_le_bytes(base);
+        let mut unicode = [0u8; 16];
+        if read_exact(process, entry + 0x58, &mut unicode).is_ok() {
+            let len = u16::from_le_bytes(unicode[0..2].try_into().ok()?) as usize;
+            let buffer = u64::from_le_bytes(unicode[8..16].try_into().ok()?);
+            if (2..=64).contains(&len) && buffer != 0 {
+                let mut raw = vec![0u8; len];
+                if read_exact(process, buffer, &mut raw).is_ok() {
+                    let units: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                        .collect();
+                    if String::from_utf16_lossy(&units).eq_ignore_ascii_case("msys-2.0.dll") {
+                        found = Some(base);
+                    }
+                }
+            }
+        }
+        let mut next = [0u8; 8];
+        read_exact(process, entry, &mut next).ok()?;
+        let next = u64::from_le_bytes(next);
+        if next == head || next == entry {
+            break;
+        }
+        entry = next;
+    }
+    found
+}
+
+#[cfg(windows)]
+fn release_heap_window(process: *mut core::ffi::c_void) -> Result<(), String> {
+    let ok = unsafe {
+        VirtualFreeEx(
+            process,
+            msys_hook::HEAP_WINDOW_BASE as *mut core::ffi::c_void,
+            0,
+            0x8000,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn duplicate_self(target: *mut core::ffi::c_void) -> Result<u64, String> {
+    let mut remote = std::ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentProcess(),
+            target,
+            &mut remote,
+            0x40,
+            0,
+            0,
+        )
+    };
+    if ok == 0 || remote.is_null() {
+        Err(format!(
+            "mxc layout launcher {}",
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(remote as u64)
+    }
+}
+
+#[cfg(windows)]
+fn patch_export(
+    process: *mut core::ffi::c_void,
+    ntdll: *mut core::ffi::c_void,
+    export: &[u8],
+    code: &[u8],
+) -> Result<StubPatch, String> {
+    if code.len() > msys_hook::HOOK_CAVE_BYTES {
+        return Err(format!("msys hook is {} bytes", code.len()));
+    }
+    let stub = unsafe { GetProcAddress(ntdll, export.as_ptr()) }.ok_or("msys export missing")?;
+    let stub = stub as u64;
+    let mut original = [0u8; 16];
+    read_exact(process, stub, &mut original)?;
+    if original[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
+        return Err(format!("msys stub {:02x?}", &original[..8]));
+    }
+    let cave = alloc_cave(process, stub).ok_or("msys hook alloc failed")?;
+    write_remote(process, cave, code)?;
+    let rel = i32::try_from((cave as u64).wrapping_sub(stub + 5) as i64)
+        .map_err(|_| "msys hook cave is out of range".to_string())?;
+    let mut jump = [0xE9, 0, 0, 0, 0];
+    jump[1..].copy_from_slice(&rel.to_le_bytes());
+    write_remote(process, stub as *mut core::ffi::c_void, &jump)?;
+    unsafe { FlushInstructionCache(process, stub as *const core::ffi::c_void, jump.len()) };
+    Ok(StubPatch {
+        process: process as usize,
+        stub,
+        original,
+        cave: cave as usize,
+    })
+}
+
+#[cfg(windows)]
+fn restore_patch(patch: &StubPatch) {
+    let process = patch.process as *mut core::ffi::c_void;
+    let _ = write_remote(
+        process,
+        patch.stub as *mut core::ffi::c_void,
+        &patch.original,
+    );
+    unsafe {
+        FlushInstructionCache(
+            process,
+            patch.stub as *const core::ffi::c_void,
+            patch.original.len(),
+        );
+        VirtualFreeEx(process, patch.cave as *mut core::ffi::c_void, 0, 0x8000);
+    }
+}
+
+#[cfg(windows)]
+fn arm_create_hook(
+    process: *mut core::ffi::c_void,
+    data: u64,
+    broker: u64,
+    launcher: u64,
+) -> Result<StubPatch, String> {
+    let ntdll = module("ntdll.dll")?;
+    let code = msys_hook::layout_create_shellcode(&msys_hook::CreateHookAddrs {
+        create_syscall: syscall(process, ntdll, b"NtCreateUserProcess\0")?,
+        duplicate_syscall: syscall(process, ntdll, b"NtDuplicateObject\0")?,
+        resume_syscall: syscall(process, ntdll, b"NtResumeThread\0")?,
+        scratch: data + DATA_SCRATCH,
+        reserve: data + DATA_RESERVE,
+        list: data + DATA_LIST,
+        needle: data + DATA_NEEDLE,
+        broker,
+        launcher,
+    });
+    patch_export(process, ntdll, b"NtCreateUserProcess\0", &code)
+}
+
+#[cfg(windows)]
+fn arm_map_hook(process: *mut core::ffi::c_void, data: u64) -> Result<(), String> {
+    let ntdll = module("ntdll.dll")?;
+    let query = syscall(process, ntdll, b"NtQuerySection\0")?;
+    let scratch = data + DATA_MAP;
+    let code = msys_hook::layout_map_shellcode(&msys_hook::MapHookAddrs {
+        map_syscall: syscall(process, ntdll, b"NtMapViewOfSection\0")?,
+        query_syscall: query,
+        scratch,
+    });
+    patch_export(process, ntdll, b"NtMapViewOfSection\0", &code)?;
+    // The loader maps `msys-2.0.dll` through this entry on current
+    // Windows. The classic map leaves the forked child at another base.
+    if let Ok(number) = syscall(process, ntdll, b"NtMapViewOfSectionEx\0") {
+        let code = msys_hook::layout_map_shellcode(&msys_hook::MapHookAddrs {
+            map_syscall: number,
+            query_syscall: query,
+            scratch,
+        });
+        if let Err(err) = patch_export(process, ntdll, b"NtMapViewOfSectionEx\0", &code) {
+            eprintln!("workpen: mxc map ex {err}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn serve_layout(
+    root: usize,
+    namespace: usize,
+    watches: std::sync::Arc<std::sync::Mutex<Vec<LayoutWatch>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let posted = {
+            let list = watches.lock().unwrap_or_else(|err| err.into_inner());
+            list.iter().find_map(|watch| broker_is_posted(watch).then_some(watch.clone_watch()))
+        };
+        if let Some(watch) = posted {
+            let _ = write_remote(
+                watch.process as *mut core::ffi::c_void,
+                watch.broker as *mut core::ffi::c_void,
+                &msys_hook::BROKER_BUSY.to_le_bytes(),
+            );
+            if let Some(child) = prepare_posted_child(watch.process, watch.broker, namespace) {
+                let mut list = watches.lock().unwrap_or_else(|err| err.into_inner());
+                list.push(child);
+            }
+            let _ = write_remote(
+                watch.process as *mut core::ffi::c_void,
+                watch.broker as *mut core::ffi::c_void,
+                &msys_hook::BROKER_DONE.to_le_bytes(),
+            );
+            continue;
+        }
+        if unsafe { WaitForSingleObject(root as *mut core::ffi::c_void, 20) } == 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn broker_is_posted(watch: &LayoutWatch) -> bool {
+    let mut state = [0u8; 4];
+    read_exact(
+        watch.process as *mut core::ffi::c_void,
+        watch.broker,
+        &mut state,
+    )
+    .is_ok()
+        && u32::from_le_bytes(state) == msys_hook::BROKER_POSTED
+}
+
+#[cfg(windows)]
+impl LayoutWatch {
+    fn clone_watch(&self) -> Self {
+        Self {
+            process: self.process,
+            broker: self.broker,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<LayoutWatch> {
+    let parent = parent as *mut core::ffi::c_void;
+    let mut handles = [0u8; 16];
+    if read_exact(parent, broker + msys_hook::BROKER_PROCESS, &mut handles).is_err() {
+        return None;
+    }
+    let child = u64::from_le_bytes(handles[0..8].try_into().ok()?) as *mut core::ffi::c_void;
+    let thread = u64::from_le_bytes(handles[8..16].try_into().ok()?) as *mut core::ffi::c_void;
+    if child.is_null() || thread.is_null() {
+        return None;
+    }
+    let child_path = image_path_of(child).unwrap_or_default();
+    let _ = release_heap_window(child);
+    // Place the executable before this process allocates pages. A later
+    // allocation can occupy the parent's image base, and the remap then
+    // fails with STATUS_CONFLICTING_ADDRESSES.
+    align_fork_image(parent, child, thread);
+    if let Err(err) = install_hooks(child, namespace as isize) {
+        eprintln!("workpen: mxc child hooks {err}");
+        close_handle(thread);
+        return None;
+    }
+    let data = match write_layout_page(child) {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("workpen: mxc child page {err}");
+            close_handle(thread);
+            return None;
+        }
+    };
+    if child_path.to_ascii_lowercase().ends_with("bash.exe") {
+        if let Some(base) = msys_base(parent) {
+            let bytes = base.to_le_bytes();
+            let _ = write_remote(
+                child,
+                (data + DATA_MAP + 0xF0) as *mut core::ffi::c_void,
+                &bytes,
+            );
+        }
+    }
+    if let Err(err) = arm_map_hook(child, data) {
+        eprintln!("workpen: mxc child map {err}");
+    }
+    match duplicate_self(child) {
+        Ok(launcher) => {
+            if let Err(err) = arm_create_hook(child, data, data + DATA_BROKER, launcher) {
+                eprintln!("workpen: mxc child create {err}");
+            }
+        }
+        Err(err) => eprintln!("workpen: mxc child launcher {err}"),
+    }
+    close_handle(thread);
+    Some(LayoutWatch {
+        process: child as usize,
+        broker: data + DATA_BROKER,
+    })
+}
+
+#[cfg(windows)]
+fn align_fork_image(
+    parent: *mut core::ffi::c_void,
+    child: *mut core::ffi::c_void,
+    thread: *mut core::ffi::c_void,
+) {
+    let parent_path = match image_path_of(parent) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("workpen: mxc exe path {err}");
+            return;
+        }
+    };
+    let child_path = match image_path_of(child) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("workpen: mxc exe path {err}");
+            return;
+        }
+    };
+    if !same_image(&parent_path, &child_path) {
+        return;
+    }
+    let parent_base = match image_base_of(parent) {
+        Ok(base) => base,
+        Err(err) => {
+            eprintln!("workpen: mxc exe base {err}");
+            return;
+        }
+    };
+    let child_base = match image_base_of(child) {
+        Ok(base) => base,
+        Err(err) => {
+            eprintln!("workpen: mxc exe base {err}");
+            return;
+        }
+    };
+    if parent_base == 0 || child_base == 0 || parent_base == child_base {
+        return;
+    }
+    let Some((size, dynamic)) = image_span_of(child, child_base) else {
+        return;
+    };
+    if dynamic {
+        return;
+    }
+    // Drop the create-time reserve only when it is exactly this image.
+    // A larger private reserve is the stack, and releasing it kills the child.
+    let mut info = [0u8; 48];
+    let queried = unsafe {
+        VirtualQueryEx(
+            child,
+            parent_base as *const core::ffi::c_void,
+            info.as_mut_ptr().cast(),
+            info.len(),
+        )
+    };
+    if queried >= 44 {
+        let alloc = u64::from_le_bytes(info[0..8].try_into().unwrap());
+        let state = u32::from_le_bytes(info[32..36].try_into().unwrap());
+        if alloc == parent_base && state == 0x2000 {
+            let _ = unsafe {
+                VirtualFreeEx(child, parent_base as *mut core::ffi::c_void, 0, 0x8000)
+            };
+        }
+    }
+    match map_image_at(&child_path, child, parent_base) {
+        Ok(()) => {
+            match image_peb_slot(child) {
+                Ok(slot) => {
+                    if let Err(err) = write_remote(
+                        child,
+                        slot as *mut core::ffi::c_void,
+                        &parent_base.to_le_bytes(),
+                    ) {
+                        eprintln!("workpen: mxc exe peb {err}");
+                    }
+                }
+                Err(err) => eprintln!("workpen: mxc exe peb {err}"),
+            }
+            rebase_entry(thread, child_base, size, parent_base);
+        }
+        Err(err) => eprintln!("workpen: mxc exe map {err}"),
+    }
+}
+
+#[cfg(windows)]
+fn same_image(left: &str, right: &str) -> bool {
+    fn norm(path: &str) -> String {
+        path.trim_start_matches(r"\??\")
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    }
+    norm(left) == norm(right)
+}
+
+#[cfg(windows)]
+fn image_peb_slot(process: *mut core::ffi::c_void) -> Result<u64, String> {
+    Ok(process_peb(process)? + 0x10)
+}
+
+#[cfg(windows)]
+fn process_peb(process: *mut core::ffi::c_void) -> Result<u64, String> {
+    let mut info = [0u8; 48];
+    let mut len = 0u32;
+    let status = unsafe {
+        NtQueryInformationProcess(process, 0, info.as_mut_ptr(), info.len() as u32, &mut len)
+    };
+    if status < 0 {
+        return Err(format!("peb status=0x{status:08X}"));
+    }
+    Ok(u64::from_le_bytes(info[8..16].try_into().unwrap()))
+}
+
+#[cfg(windows)]
+fn image_base_of(process: *mut core::ffi::c_void) -> Result<u64, String> {
+    let mut base = [0u8; 8];
+    read_exact(process, image_peb_slot(process)?, &mut base)?;
+    Ok(u64::from_le_bytes(base))
+}
+
+#[cfg(windows)]
+fn image_path_of(process: *mut core::ffi::c_void) -> Result<String, String> {
+    let peb = process_peb(process)?;
+    let mut params = [0u8; 8];
+    read_exact(process, peb + 0x20, &mut params)?;
+    let params = u64::from_le_bytes(params);
+    let mut name = [0u8; 16];
+    read_exact(process, params + 0x60, &mut name)?;
+    let len = u16::from_le_bytes(name[0..2].try_into().unwrap()) as usize;
+    let buffer = u64::from_le_bytes(name[8..16].try_into().unwrap());
+    if len == 0 || len > 1024 || buffer == 0 {
+        return Err("image path is empty".into());
+    }
+    let mut raw = vec![0u8; len];
+    read_exact(process, buffer, &mut raw)?;
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Ok(String::from_utf16_lossy(&units))
+}
+
+#[cfg(windows)]
+fn image_span_of(process: *mut core::ffi::c_void, base: u64) -> Option<(u64, bool)> {
+    let mut dos = [0u8; 0x40];
+    read_exact(process, base, &mut dos).ok()?;
+    if dos[0..2] != *b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes(dos[0x3C..0x40].try_into().ok()?) as u64;
+    let mut opt = [0u8; 0x80];
+    read_exact(process, base + e_lfanew + 24, &mut opt).ok()?;
+    if u16::from_le_bytes(opt[0..2].try_into().ok()?) != 0x20B {
+        return None;
+    }
+    let size = u32::from_le_bytes(opt[56..60].try_into().ok()?) as u64;
+    let characteristics = u16::from_le_bytes(opt[70..72].try_into().ok()?);
+    Some((size, characteristics & 0x40 != 0))
+}
+
+#[cfg(windows)]
+fn map_image_at(path: &str, child: *mut core::ffi::c_void, base: u64) -> Result<(), String> {
+    let nt = if let Some(rest) = path.strip_prefix(r"\??\") {
+        format!(r"\??\{rest}")
+    } else if path.starts_with('\\') {
+        path.to_string()
+    } else {
+        format!(r"\??\{path}")
+    };
+    let mut units: Vec<u16> = nt.encode_utf16().collect();
+    let unicode = UnicodeName {
+        length: (units.len() * 2) as u16,
+        maximum: (units.len() * 2) as u16,
+        buffer: units.as_mut_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        _pad: 0,
+        root: 0,
+        object_name: &unicode,
+        attributes: 0x40,
+        security_descriptor: std::ptr::null_mut(),
+        security_quality: std::ptr::null_mut(),
+    };
+    let mut io = [0u8; 16];
+    let mut file = 0isize;
+    let opened = unsafe {
+        NtOpenFile(
+            &mut file,
+            0x0010_00A1,
+            &attributes,
+            io.as_mut_ptr(),
+            5,
+            0x60,
+        )
+    };
+    if opened < 0 || file == 0 {
+        return Err(format!("open {nt} status=0x{opened:08X}"));
+    }
+    let mut section = 0isize;
+    let created = unsafe {
+        NtCreateSection(
+            &mut section,
+            0xD,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0x02,
+            0x0100_0000,
+            file,
+        )
+    };
+    unsafe { NtClose(file) };
+    if created < 0 || section == 0 {
+        return Err(format!("section status=0x{created:08X}"));
+    }
+    let mut landed = base as *mut core::ffi::c_void;
+    let mut view = 0usize;
+    let mapped = unsafe {
+        NtMapViewOfSection(
+            section,
+            child,
+            &mut landed,
+            0,
+            0,
+            std::ptr::null_mut(),
+            &mut view,
+            1,
+            0,
+            0x02,
+        )
+    };
+    unsafe { NtClose(section) };
+    if landed as u64 != base {
+        if !landed.is_null() {
+            unsafe { NtUnmapViewOfSection(child, landed) };
+        }
+        return Err(format!(
+            "landed {:#x} status=0x{mapped:08X}",
+            landed as u64
+        ));
+    }
+    if mapped < 0 {
+        unsafe { NtUnmapViewOfSection(child, landed) };
+        let mut info = [0u8; 48];
+        let queried = unsafe {
+            VirtualQueryEx(
+                child,
+                base as *const core::ffi::c_void,
+                info.as_mut_ptr().cast(),
+                info.len(),
+            )
+        };
+        let (state, kind, region) = if queried >= 44 {
+            (
+                u32::from_le_bytes(info[32..36].try_into().unwrap()),
+                u32::from_le_bytes(info[40..44].try_into().unwrap()),
+                u64::from_le_bytes(info[24..32].try_into().unwrap()),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        return Err(format!(
+            "map status=0x{mapped:08X} state={state:#x} type={kind:#x} region={region:#x}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rebase_entry(thread: *mut core::ffi::c_void, old: u64, size: u64, new: u64) {
+    #[repr(C, align(16))]
+    struct ThreadCtx {
+        raw: [u8; 0x500],
+    }
+    let mut ctx = ThreadCtx { raw: [0; 0x500] };
+    ctx.raw[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    if unsafe { GetThreadContext(thread, ctx.raw.as_mut_ptr().cast()) } == 0 {
+        eprintln!(
+            "workpen: mxc exe context {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    for offset in [0x80usize, 0x88, 0xF8] {
+        let value = u64::from_le_bytes(ctx.raw[offset..offset + 8].try_into().unwrap());
+        if value >= old && value < old.saturating_add(size) {
+            let shifted = new + (value - old);
+            ctx.raw[offset..offset + 8].copy_from_slice(&shifted.to_le_bytes());
+        }
+    }
+    if unsafe { SetThreadContext(thread, ctx.raw.as_ptr().cast()) } == 0 {
+        eprintln!(
+            "workpen: mxc exe context {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 4;
+#[cfg(windows)]
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+#[cfg(windows)]
+const HIGH_ENTROPY_ASLR_ALWAYS_OFF: u64 = 2 << 20;
+const FORCE_RELOCATE_IMAGES_ALWAYS_OFF: u64 = 2 << 8;
+
+#[cfg(windows)]
+fn close_handle(handle: *mut core::ffi::c_void) {
+    if !handle.is_null() {
+        unsafe { CloseHandle(handle) };
+    }
 }
 
 #[cfg(windows)]
@@ -264,12 +1060,43 @@ fn install_hooks(process: *mut core::ffi::c_void, namespace: isize) -> Result<()
     let prefix = pipe_prefix()?;
     let pipe = b"NtCreateNamedPipeFile\0";
     let pipe_syscall = syscall(process, ntdll, pipe)?;
+    // The caller's descriptor cannot create the signal pipe inside the
+    // container (Win32 error 5). This descriptor grants the package.
     let pipe_code = msys_hook::pipe_local_shellcode(&prefix, sd, pipe_syscall);
     install_code(process, ntdll, pipe, &pipe_code)?;
     for export in [b"NtCreateFile\0".as_slice(), b"NtOpenFile\0".as_slice()] {
         let number = syscall(process, ntdll, export)?;
         let code = msys_hook::pipe_open_shellcode(&prefix, number);
         install_code(process, ntdll, export, &code)?;
+    }
+    // A null DACL does not grant the package SID. The forked image
+    // then fails `CreateFileMapping shared.5` with Win32 error 5.
+    let section = b"NtCreateSection\0";
+    let section_syscall = syscall(process, ntdll, section)?;
+    let section_code = msys_hook::section_sd_shellcode(sd, section_syscall);
+    install_code(process, ntdll, section, &section_code)?;
+    if let Ok(number) = syscall(process, ntdll, b"NtCreateSectionEx\0") {
+        let code = msys_hook::section_sd_shellcode(sd, number);
+        install_code(process, ntdll, b"NtCreateSectionEx\0", &code)?;
+    }
+    let mutant = b"NtCreateMutant\0";
+    let mutant_syscall = syscall(process, ntdll, mutant)?;
+    let mutant_code = msys_hook::sd_replace_shellcode(sd, mutant_syscall);
+    install_code(process, ntdll, mutant, &mutant_code)?;
+    // `winpid.<id>` is a symlink with an Everyone descriptor. The package
+    // cannot open that, `cygwin_pid` returns 0, and `fork` looks like the
+    // child. The same descriptor the mutant uses lets the parent open it.
+    let link = b"NtCreateSymbolicLinkObject\0";
+    if let Ok(number) = syscall(process, ntdll, link) {
+        let code = msys_hook::sd_replace_shellcode(sd, number);
+        install_code(process, ntdll, link, &code)?;
+    }
+    // `echo hi | cat` creates an unnamed event while writing. A null
+    // object attributes pointer is denied in the container.
+    let event = b"NtCreateEvent\0";
+    if let Ok(number) = syscall(process, ntdll, event) {
+        let code = msys_hook::event_sd_shellcode(sd, sd + 512, number);
+        install_code(process, ntdll, event, &code)?;
     }
     Ok(())
 }
@@ -283,26 +1110,33 @@ fn pipe_prefix() -> Result<String, String> {
     if session_ok == 0 || session == 0 {
         return Err("mxc msys session is missing".into());
     }
-    Ok(msys_hook::appcontainer_pipe_prefix(
-        &format!(r"AppContainerNamedObjects\{text}"),
-        session,
-    ))
+    // `LOCAL\` is the AppContainer pipe namespace. The package object
+    // directory is a different namespace and the pipe write is denied.
+    let _ = (text, session);
+    Ok("LOCAL\\".to_string())
 }
 
 #[cfg(windows)]
 fn write_sd(process: *mut core::ffi::c_void) -> Result<u64, String> {
     let user = token_sid(1)?;
     let package = token_sid(31)?;
-    let remote = unsafe { VirtualAllocEx(process, std::ptr::null_mut(), 512, 0x3000, 0x04) };
+    let remote = unsafe { VirtualAllocEx(process, std::ptr::null_mut(), 1024, 0x3000, 0x04) };
     if remote.is_null() {
         return Err("mxc msys security descriptor alloc failed".into());
     }
-    let mut buf = vec![0u8; 512];
+    let mut buf = vec![0u8; 1024];
+    // Stand-in object attributes for CreateEvent(NULL). Length is 48.
+    buf[512..516].copy_from_slice(&48u32.to_le_bytes());
     let sd = buf.as_mut_ptr();
+    // DACL at 64 (320 bytes). SACL at 384 (128 bytes). The container
+    // token is Low integrity, and a World ACE does not grant it. The
+    // label lets that token write the pipe it just created.
     let acl = unsafe { sd.add(64) };
+    let sacl = unsafe { sd.add(384) };
+    let low = low_integrity_sid();
     let ready = unsafe {
         InitializeSecurityDescriptor(sd.cast(), 1) != 0
-            && InitializeAcl(acl.cast(), 400, 2) != 0
+            && InitializeAcl(acl.cast(), 320, 2) != 0
             && AddAccessAllowedAce(
                 acl.cast(),
                 2,
@@ -315,7 +1149,34 @@ fn write_sd(process: *mut core::ffi::c_void) -> Result<u64, String> {
                 msys_hook::OBJECT_ACE_MASK,
                 package.as_ptr() as *mut core::ffi::c_void,
             ) != 0
+            && AddAccessAllowedAce(
+                acl.cast(),
+                2,
+                msys_hook::OBJECT_ACE_MASK,
+                everyone_sid().as_ptr() as *mut core::ffi::c_void,
+            ) != 0
+            && AddAccessAllowedAce(
+                acl.cast(),
+                2,
+                msys_hook::OBJECT_ACE_MASK,
+                all_app_packages_sid().as_ptr() as *mut core::ffi::c_void,
+            ) != 0
+            && AddAccessAllowedAce(
+                acl.cast(),
+                2,
+                msys_hook::OBJECT_ACE_MASK,
+                all_restricted_packages_sid().as_ptr() as *mut core::ffi::c_void,
+            ) != 0
             && SetSecurityDescriptorDacl(sd.cast(), 1, acl.cast(), 0) != 0
+            && InitializeAcl(sacl.cast(), 128, 2) != 0
+            && AddMandatoryAce(
+                sacl.cast(),
+                2,
+                0,
+                1,
+                low.as_ptr() as *mut core::ffi::c_void,
+            ) != 0
+            && SetSecurityDescriptorSacl(sd.cast(), 1, sacl.cast(), 0) != 0
     };
     if !ready {
         return Err(format!(
@@ -324,6 +1185,9 @@ fn write_sd(process: *mut core::ffi::c_void) -> Result<u64, String> {
         ));
     }
     unsafe {
+        sd.add(24)
+            .cast::<*mut core::ffi::c_void>()
+            .write(remote.add(384));
         sd.add(32)
             .cast::<*mut core::ffi::c_void>()
             .write(remote.add(64));
@@ -333,6 +1197,24 @@ fn write_sd(process: *mut core::ffi::c_void) -> Result<u64, String> {
 }
 
 #[cfg(windows)]
+fn everyone_sid() -> Vec<u8> {
+    vec![1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+}
+
+fn all_app_packages_sid() -> Vec<u8> {
+    vec![1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0]
+}
+
+#[cfg(windows)]
+fn all_restricted_packages_sid() -> Vec<u8> {
+    vec![1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 2, 0, 0, 0]
+}
+
+#[cfg(windows)]
+fn low_integrity_sid() -> Vec<u8> {
+    vec![1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0]
+}
+
 fn token_sid(class: i32) -> Result<Vec<u8>, String> {
     unsafe {
         let mut token = std::ptr::null_mut();
@@ -574,6 +1456,54 @@ struct InheritSa {
 }
 
 #[cfg(windows)]
+struct AttrList(Vec<u8>);
+
+#[cfg(windows)]
+impl Drop for AttrList {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
+    }
+}
+
+#[cfg(windows)]
+fn proc_attr_list(policy: *mut u64) -> Result<AttrList, String> {
+    let mut bytes = 0usize;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut bytes);
+    }
+    if bytes == 0 || bytes > 8192 {
+        return Err(format!("mxc msys attribute list {bytes}"));
+    }
+    let mut buf = vec![0u8; bytes];
+    if unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &mut bytes) } == 0
+    {
+        return Err(format!(
+            "mxc msys attribute list {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let ok = unsafe {
+        UpdateProcThreadAttribute(
+            buf.as_mut_ptr().cast(),
+            0,
+            0x0002_0007,
+            policy.cast(),
+            8,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        unsafe { DeleteProcThreadAttributeList(buf.as_mut_ptr().cast()) };
+        return Err(format!(
+            "mxc msys mitigation {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(AttrList(buf))
+}
+
+#[cfg(windows)]
 #[repr(C)]
 struct StartupInfo {
     cb: u32,
@@ -598,6 +1528,13 @@ struct StartupInfo {
 
 #[cfg(windows)]
 #[repr(C)]
+struct StartupInfoEx {
+    startup: StartupInfo,
+    attribute_list: *mut core::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
 struct ProcessInfo {
     process: *mut core::ffi::c_void,
     thread: *mut core::ffi::c_void,
@@ -609,6 +1546,7 @@ struct ProcessInfo {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    fn DeleteProcThreadAttributeList(list: *mut core::ffi::c_void);
     fn CreatePipe(
         read: *mut *mut core::ffi::c_void,
         write: *mut *mut core::ffi::c_void,
@@ -650,12 +1588,19 @@ unsafe extern "system" {
         size: usize,
     ) -> i32;
     fn GetCurrentProcess() -> *mut core::ffi::c_void;
-    fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
+    fn InitializeProcThreadAttributeList(
+        list: *mut core::ffi::c_void,
+        count: u32,
+        flags: u32,
+        bytes: *mut usize,
+    ) -> i32;
     fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
     fn GetProcAddress(
         module: *mut core::ffi::c_void,
         name: *const u8,
     ) -> Option<unsafe extern "system" fn()>;
+    fn GetThreadContext(thread: *mut core::ffi::c_void, context: *mut core::ffi::c_void) -> i32;
+    fn SetThreadContext(thread: *mut core::ffi::c_void, context: *const core::ffi::c_void) -> i32;
     fn LocalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn OpenProcessToken(
         process: *mut core::ffi::c_void,
@@ -670,8 +1615,31 @@ unsafe extern "system" {
         size: usize,
         read: *mut usize,
     ) -> i32;
+    fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
     fn ResumeThread(thread: *mut core::ffi::c_void) -> u32;
+    fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
+    fn UpdateProcThreadAttribute(
+        list: *mut core::ffi::c_void,
+        flags: u32,
+        attribute: usize,
+        value: *mut core::ffi::c_void,
+        size: usize,
+        previous: *mut core::ffi::c_void,
+        returned: *mut usize,
+    ) -> i32;
     fn TerminateProcess(process: *mut core::ffi::c_void, code: u32) -> i32;
+    fn VirtualFreeEx(
+        process: *mut core::ffi::c_void,
+        address: *mut core::ffi::c_void,
+        size: usize,
+        free_type: u32,
+    ) -> i32;
+    fn VirtualQueryEx(
+        process: *mut core::ffi::c_void,
+        address: *const core::ffi::c_void,
+        buffer: *mut core::ffi::c_void,
+        length: usize,
+    ) -> usize;
     fn VirtualAllocEx(
         process: *mut core::ffi::c_void,
         address: *mut core::ffi::c_void,
@@ -686,7 +1654,6 @@ unsafe extern "system" {
         protect: u32,
         old: *mut u32,
     ) -> i32;
-    fn WaitForSingleObject(handle: *mut core::ffi::c_void, ms: u32) -> u32;
     fn WriteProcessMemory(
         process: *mut core::ffi::c_void,
         base: *mut core::ffi::c_void,
@@ -705,6 +1672,13 @@ unsafe extern "system" {
         mask: u32,
         sid: *mut core::ffi::c_void,
     ) -> i32;
+    fn AddMandatoryAce(
+        acl: *mut core::ffi::c_void,
+        revision: u32,
+        flags: u32,
+        policy: u32,
+        sid: *mut core::ffi::c_void,
+    ) -> i32;
     fn ConvertSidToStringSidW(sid: *const u8, string: *mut *mut u16) -> i32;
     fn GetTokenInformation(
         token: *mut core::ffi::c_void,
@@ -721,12 +1695,55 @@ unsafe extern "system" {
         acl: *mut core::ffi::c_void,
         defaulted: i32,
     ) -> i32;
+    fn SetSecurityDescriptorSacl(
+        sd: *mut core::ffi::c_void,
+        present: i32,
+        acl: *mut core::ffi::c_void,
+        defaulted: i32,
+    ) -> i32;
 }
 
 #[cfg(windows)]
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtClose(handle: isize) -> i32;
+    fn NtCreateSection(
+        section: *mut isize,
+        access: u32,
+        attributes: *mut core::ffi::c_void,
+        size: *mut i64,
+        protect: u32,
+        allocation: u32,
+        file: isize,
+    ) -> i32;
+    fn NtMapViewOfSection(
+        section: isize,
+        process: *mut core::ffi::c_void,
+        base: *mut *mut core::ffi::c_void,
+        zero_bits: usize,
+        commit: usize,
+        offset: *mut i64,
+        view: *mut usize,
+        inherit: u32,
+        allocation: u32,
+        protect: u32,
+    ) -> i32;
+    fn NtOpenFile(
+        handle: *mut isize,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        io: *mut u8,
+        share: u32,
+        options: u32,
+    ) -> i32;
+    fn NtQueryInformationProcess(
+        process: *mut core::ffi::c_void,
+        class: u32,
+        info: *mut u8,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn NtUnmapViewOfSection(process: *mut core::ffi::c_void, base: *mut core::ffi::c_void) -> i32;
     fn NtOpenDirectoryObject(
         handle: *mut isize,
         access: u32,
