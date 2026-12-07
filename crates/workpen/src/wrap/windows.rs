@@ -6089,7 +6089,18 @@ fn secure_msys_directory(
 }
 
 fn lock_msys_grant() -> Result<MsysGrantLock, KernelError> {
-    let name = wide_os(OsStr::new(r"Local\workpen-msys-grant"));
+    lock_named_mutex(r"Local\workpen-msys-grant")
+}
+
+/// One private MSYS image is debugged at a time. `WaitForDebugEvent` is
+/// one queue per process, and six overlapping copies close each other's
+/// thread handles. Other programs still overlap.
+fn lock_msys_debug() -> Result<MsysGrantLock, KernelError> {
+    lock_named_mutex(r"Local\workpen-msys-debug")
+}
+
+fn lock_named_mutex(name: &str) -> Result<MsysGrantLock, KernelError> {
+    let name = wide_os(OsStr::new(name));
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
     if mutex.is_null() {
         return Err(last_error("CreateMutexW msys grant"));
@@ -8172,6 +8183,13 @@ fn spawn_prepared_child(
     // The MSYS image is the private copy. The network helper starts that
     // copy and signals `WORKPEN_MSYS_RESUMED` only after `ResumeThread`.
     // A system `msys-2.0.dll` is not resumed.
+    // Hold this across CreateProcess and the debug wait. The grant mutex
+    // stays free, so the next jail can still update its directory DACL.
+    let _debug_session = if debug_pipe {
+        Some(lock_msys_debug()?)
+    } else {
+        None
+    };
     let flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | DEBUG_PROCESS;
     let mut info = ProcessInformation {
         h_process: ptr::null_mut(),
