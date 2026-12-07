@@ -48,8 +48,10 @@ The parent is trusted. The child is not.
    grant.
 2. Userspace dest-deny refuses secret dests in argv and `check_dest`
    before spawn.
-3. Kernel dest-deny hides dests that exist at spawn: Linux remount,
-   macOS Seatbelt, Windows DENY ACE.
+3. Kernel dest-deny hides dests that exist at spawn: Linux remount
+   (then read-only, with the user-namespace capabilities cleared),
+   macOS Seatbelt (read, write, map, ioctl, exec, and network-outbound),
+   Windows DENY ACE.
 
 ## `KernelApply::Applied` does not mean
 
@@ -303,6 +305,18 @@ The parent is trusted. The child is not.
   `PreExecReport::finish`. `discard_pre_exec`, or `Drop` on that
   report, closes the pipe when spawn fails.
 
+## Process hardening
+
+- A blocked network is that Landlock or Seatbelt policy plus, on
+  Linux, a seccomp baseline. The filter denies UDP, raw sockets,
+  non-Unix families, and `io_uring_setup`. `AF_UNIX` stays allowed.
+  A 32-bit compat syscall returns `EPERM`. macOS omits the
+  `mDNSResponder` socket, so name lookup is blocked with the network.
+  `with_network(false)` installs no socket filter.
+- After a Linux dest-deny remount, the hide mounts are read-only and
+  the user namespace capabilities are cleared. A hidden file stays
+  unreadable when the namespace starts with `CAP_DAC_OVERRIDE`.
+
 ## Hosts
 
 Match `KernelError`, `DestDenyError`, `CheckDestError`, and
@@ -310,4 +324,4 @@ Match `KernelError`, `DestDenyError`, `CheckDestError`, and
 
 New variants are breaking for exhaustive matches even in 0.x.
 
-0.14.1 is on crates.io; later publishes still wait on a release PR. <!-- x-release-please-version -->
+0.14.2 is on crates.io; later publishes still wait on a release PR. <!-- x-release-please-version -->
