@@ -1286,6 +1286,88 @@ fn windows_jail_git_status_opens_dev_null() {
     });
 }
 
+/// Network-open re-exec used to present the user as `(none)`. Git then
+/// refused `checkout` as dubious ownership, including a repository this
+/// user just created. The branch has to change.
+#[test]
+fn windows_jail_reexec_git_checkout_switches_branch() {
+    with_jail_lock(|| {
+        let Some(git) = git_cmd() else {
+            eprintln!("skip: Git for Windows is not installed");
+            return;
+        };
+        let repo = DriveRootRepo::new();
+        let run = |args: &[&str]| {
+            let output = Command::new(&git)
+                .args(args)
+                .current_dir(repo.path())
+                .env("HOME", repo.path())
+                .env("USERPROFILE", repo.path())
+                .output()
+                .unwrap_or_else(|err| panic!("{args:?}: {err}"));
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                output_text(&output)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(repo.path().join("a.txt"), b"hello").expect("file");
+        run(&["add", "a.txt"]);
+        run(&[
+            "-c",
+            "user.email=workpen@example.com",
+            "-c",
+            "user.name=workpen",
+            "commit",
+            "-m",
+            "base",
+        ]);
+        run(&["checkout", "-b", "side"]);
+        fs::write(repo.path().join("b.txt"), b"side").expect("side file");
+        run(&["add", "b.txt"]);
+        run(&[
+            "-c",
+            "user.email=workpen@example.com",
+            "-c",
+            "user.name=workpen",
+            "commit",
+            "-m",
+            "side",
+        ]);
+        run(&["checkout", "main"]);
+        let mut command = Command::new(&git);
+        command
+            .args(["checkout", "side"])
+            .current_dir(repo.path())
+            .env("HOME", repo.path())
+            .env("USERPROFILE", repo.path());
+        let reexec = token_jail(repo.path(), std::iter::empty::<&Path>())
+            .expect("reexec")
+            .with_network(false);
+        let (applied, output) = reexec
+            .spawn_reexec_output(command)
+            .unwrap_or_else(|err| panic!("checkout: {err}"));
+        let text = output_text(&output);
+        assert!(
+            !text.contains("dubious ownership") && !text.contains("(none)"),
+            "reexec {applied:?} still hides the user: {text}"
+        );
+        assert!(
+            output.status.success(),
+            "reexec {applied:?} checkout {:?}\n{text}",
+            output.status.code()
+        );
+        let head = Command::new(&git)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(repo.path())
+            .output()
+            .expect("rev-parse");
+        let name = String::from_utf8_lossy(&head.stdout);
+        assert!(name.trim() == "side", "branch is {name}, detail {text}");
+    });
+}
+
 /// A directory the AppContainer can stat without walking `C:\Users`.
 struct DriveRootRepo {
     path: PathBuf,
