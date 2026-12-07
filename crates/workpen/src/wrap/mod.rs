@@ -1832,7 +1832,7 @@ impl KernelPolicy {
     /// [`KernelError::Apply`] and does not start a child.
     /// Workpen does not listen and does not set proxy variables.
     /// A later [`Self::with_network`] clears this mode.
-    pub fn with_network_proxy(mut self, port: u16) -> Result<Self, KernelError> {
+    pub fn with_network_proxy(self, port: u16) -> Result<Self, KernelError> {
         if port == 0 {
             return Err(KernelError::Apply(
                 "network proxy port must be 1 through 65535".into(),
@@ -1840,16 +1840,17 @@ impl KernelPolicy {
         }
         #[cfg(windows)]
         {
-            let _ = port;
-            return Err(KernelError::Apply(
+            let _ = self;
+            Err(KernelError::Apply(
                 "network proxy is not supported on Windows".into(),
-            ));
+            ))
         }
         #[cfg(not(windows))]
         {
-            self.network_blocked = false;
-            self.network_proxy = Some(port);
-            Ok(self)
+            let mut policy = self;
+            policy.network_blocked = false;
+            policy.network_proxy = Some(port);
+            Ok(policy)
         }
     }
 
@@ -1869,10 +1870,10 @@ impl KernelPolicy {
     pub fn with_write_deny(self, path: &Path) -> Result<Self, KernelError> {
         #[cfg(not(target_os = "macos"))]
         {
-            return Err(KernelError::FileGrant {
+            Err(KernelError::FileGrant {
                 path: path.to_path_buf(),
                 reason: FileGrantReason::Unsupported,
-            });
+            })
         }
         #[cfg(target_os = "macos")]
         {
