@@ -118,7 +118,7 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 | `none` | No OS jail. Argv dest-deny and child-env scrub, then the child starts. |
 | `mxc` | Feature `mxc`. A process container when the host probe succeeds. Otherwise the child does not start. |
 | `wslc` | Feature `mxc`. A WSL container through the same SDK. Not the automatic choice. This build does not download `wslcsdk.dll`, so the child does not start. |
-| `docker` | Feature `docker`. Not the default. The child starts only after the local CLI and daemon are confirmed and `ubuntu:24.04` is already present (`--pull never`). |
+| `docker` | Feature `docker`. Not the default. On macOS and Linux this is the only `--windows-backend` name that changes the jail: the child is the guest, not a host binary. The child starts only after the local CLI and daemon are confirmed and `ubuntu:24.04` is already present (`--pull never`). |
 | `token` | Write-restricted token, AppContainer, and WFP. |
 
 `token` mutates DACLs and restores them from a journal. Auto is `mxc` when the process-container probe succeeds, and `none` otherwise. `token` is used only when `--windows-backend token` is passed. Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child. On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`.

@@ -2390,6 +2390,511 @@ fn run_child_network_allowed_tcp_connects() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_child_proxy_allows_one_localhost_port() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let allowed = std::net::TcpListener::bind("127.0.0.1:0").expect("allowed");
+    let blocked = std::net::TcpListener::bind("127.0.0.1:0").expect("blocked");
+    let allowed_port = allowed.local_addr().expect("addr").port();
+    let blocked_port = blocked.local_addr().expect("addr").port();
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("policy")
+        .with_network_proxy(allowed_port)
+        .expect("proxy");
+    let script = format!("echo >/dev/tcp/127.0.0.1/{allowed_port}");
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", &script]).current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("allowed connect");
+    assert!(
+        status.success(),
+        "proxy port {allowed_port} must accept the child: {status:?}"
+    );
+    allowed.set_nonblocking(true).expect("allowed nonblocking");
+    assert!(allowed.accept().is_ok(), "proxy handshake");
+
+    let script = format!("echo >/dev/tcp/127.0.0.1/{blocked_port}");
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", &script]).current_dir(dir.path());
+    let (_applied, output, timed_out) = policy
+        .run_child_timeout_output(cmd, Duration::from_secs(3))
+        .expect("blocked connect");
+    assert!(
+        !timed_out,
+        "other localhost port must be a denial, not a timeout: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "other localhost port {blocked_port} must fail: {:?}",
+        output.status
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            err.contains("Operation not permitted"),
+            "other localhost port must be a Seatbelt denial: {err}"
+        );
+    }
+    blocked.set_nonblocking(true).expect("blocked nonblocking");
+    assert!(
+        blocked.accept().is_err(),
+        "other localhost port must not complete a handshake"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_child_proxy_refuses_a_public_address() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let allowed = std::net::TcpListener::bind("127.0.0.1:0").expect("allowed");
+    let port = allowed.local_addr().expect("addr").port();
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("policy")
+        .with_network_proxy(port)
+        .expect("proxy");
+    let script = "echo >/dev/tcp/1.1.1.1/443";
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, output, timed_out) = policy
+        .run_child_timeout_output(cmd, Duration::from_secs(3))
+        .expect("public");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!timed_out, "public address must fail closed: {err}");
+    assert!(!output.status.success(), "public address connected: {err}");
+    assert!(
+        err.to_ascii_lowercase().contains("operation not permitted")
+            || err.to_ascii_lowercase().contains("permission denied"),
+        "public address must be the kernel denial: {err}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_proxy_refuses_a_workspace_unix_socket() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let sock = std::env::temp_dir().join(format!("workpen-sock-{}-proxy", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let listener = std::os::unix::net::UnixListener::bind(&sock).expect("unix");
+    std::fs::write(
+        dir.path().join("sock.path"),
+        sock.to_string_lossy().as_bytes(),
+    )
+    .expect("path");
+    let allowed = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp");
+    let port = allowed.local_addr().expect("addr").port();
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("policy")
+        .with_network_proxy(port)
+        .expect("proxy");
+    let script = "perl -MSocket -e 'use Socket; my $path = do { local $/; open my $f, \"<\", \"sock.path\" or exit 2; <$f> }; socket(my $s, PF_UNIX, SOCK_STREAM, 0) or exit 2; connect($s, sockaddr_un($path)) or exit 1; exit 0'";
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("unix");
+    assert!(
+        !status.success(),
+        "proxy-only must refuse a unix socket: {status:?}"
+    );
+    listener.set_nonblocking(true).expect("unix nonblocking");
+    assert!(listener.accept().is_err(), "unix handshake must not finish");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_open_network_still_reaches_a_workspace_unix_socket() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let sock = std::env::temp_dir().join(format!("workpen-sock-{}-open", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let listener = std::os::unix::net::UnixListener::bind(&sock).expect("unix");
+    std::fs::write(
+        dir.path().join("sock.path"),
+        sock.to_string_lossy().as_bytes(),
+    )
+    .expect("path");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("policy")
+        .with_network(false);
+    let script = "perl -MSocket -e 'use Socket; my $path = do { local $/; open my $f, \"<\", \"sock.path\" or exit 2; <$f> }; socket(my $s, PF_UNIX, SOCK_STREAM, 0) or exit 2; connect($s, sockaddr_un($path)) or exit 1; exit 0'";
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("unix");
+    assert!(
+        status.success(),
+        "an open network must still connect a workspace unix socket: {status:?}"
+    );
+    listener.set_nonblocking(true).expect("unix nonblocking");
+    assert!(listener.accept().is_ok(), "unix handshake");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_open_network_echo_prints() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("policy")
+        .with_network(false);
+    let mut cmd = Command::new("/bin/echo");
+    cmd.arg("ECHO_OK").current_dir(dir.path());
+    let (_applied, output) = policy.run_child_output(cmd).expect("echo");
+    assert!(output.status.success(), "{:?}", output.status);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ECHO_OK");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_open_network_denies_a_container_cli() {
+    if !kernel_supported() {
+        return;
+    }
+    let bin = ["/opt/homebrew/bin/docker", "/usr/local/bin/docker"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file());
+    let Some(bin) = bin else {
+        return;
+    };
+    let dir = workspace();
+    std::fs::write(dir.path().join("bin.path"), bin.as_bytes()).expect("bin path");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("policy")
+        .with_network(false);
+    let script = r#"bin=$(cat bin.path); "$bin" version"#;
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, output, timed_out) = policy
+        .run_child_timeout_output(cmd, Duration::from_secs(3))
+        .expect("docker");
+    let err = String::from_utf8_lossy(&output.stderr);
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(!timed_out, "container cli hung: {err} {out}");
+    assert!(!output.status.success(), "container cli ran: {out} {err}");
+    assert!(
+        err.contains("Operation not permitted"),
+        "container cli must be a Seatbelt denial: {err} {out}"
+    );
+    assert!(
+        !out.contains("Client:") && !err.to_ascii_lowercase().contains("docker daemon"),
+        "container cli reached the client: {out} {err}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_open_network_denies_docker_socket() {
+    if !kernel_supported() {
+        return;
+    }
+    let sock = ["/var/run/docker.sock", "/private/var/run/docker.sock"]
+        .into_iter()
+        .find(|path| Path::new(path).exists());
+    let Some(sock) = sock else {
+        return;
+    };
+    let dir = workspace();
+    std::fs::write(dir.path().join("sock.path"), sock.as_bytes()).expect("sock path");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("policy")
+        .with_network(false);
+    let script = "perl -MSocket -e 'use Socket; my $path = do { local $/; open my $f, \"<\", \"sock.path\" or exit 2; <$f> }; chomp $path; socket(my $s, PF_UNIX, SOCK_STREAM, 0) or do { print STDERR $!; exit 2 }; connect($s, sockaddr_un($path)) or do { print STDERR $!; exit 1 }; exit 0'";
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, output, timed_out) = policy
+        .run_child_timeout_output(cmd, Duration::from_secs(3))
+        .expect("sock");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!timed_out, "docker socket connect hung: {err}");
+    assert!(
+        !output.status.success(),
+        "docker socket connect succeeded: {err}"
+    );
+    assert!(
+        err.contains("Operation not permitted"),
+        "docker socket must be a Seatbelt denial: {err}"
+    );
+
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let Some(home_sock) = home.map(|dir| dir.join(".docker/run/docker.sock")) else {
+        return;
+    };
+    if !home_sock.exists() {
+        return;
+    }
+    std::fs::write(
+        dir.path().join("sock.path"),
+        home_sock.to_string_lossy().as_bytes(),
+    )
+    .expect("home sock");
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, output, timed_out) = policy
+        .run_child_timeout_output(cmd, Duration::from_secs(3))
+        .expect("home sock");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!timed_out, "home docker socket connect hung: {err}");
+    assert!(
+        !output.status.success(),
+        "home docker socket connect succeeded: {err}"
+    );
+    assert!(
+        err.contains("Operation not permitted"),
+        "home docker socket must be a Seatbelt denial: {err}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_write_deny_keeps_git_readable() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let git = dir.path().join(".git");
+    std::fs::create_dir(&git).expect("git");
+    std::fs::create_dir(git.join("hooks")).expect("hooks");
+    std::fs::write(git.join("config"), b"MARKER\n").expect("config");
+    std::fs::write(dir.path().join("file.txt"), b"ok\n").expect("file");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("policy")
+        .with_write_deny(&git)
+        .expect("deny");
+    let script = "cat .git/config > read.out; echo extra 2>append.err >> .git/config; rm .git/config 2>unlink.err; echo planted 2>create.err > .git/hooks/pre-commit; echo planted > new.txt";
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("run");
+    assert!(
+        status.success(),
+        "read and workspace write must finish: {status:?}"
+    );
+    let body = std::fs::read_to_string(dir.path().join("read.out")).expect("read.out");
+    assert!(body.contains("MARKER"), "{body:?}");
+    assert_eq!(
+        std::fs::read(git.join("config")).expect("config remains"),
+        b"MARKER\n"
+    );
+    assert!(!git.join("hooks").join("pre-commit").exists());
+    for name in ["append.err", "unlink.err", "create.err"] {
+        let err = std::fs::read_to_string(dir.path().join(name)).expect(name);
+        assert!(
+            err.contains("Operation not permitted"),
+            "{name} must be a Seatbelt denial: {err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("new.txt")).expect("new"),
+        "planted\n"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_without_write_deny_can_append_git_config() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let git = dir.path().join(".git");
+    std::fs::create_dir(&git).expect("git");
+    std::fs::write(git.join("config"), b"MARKER\n").expect("config");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", "echo extra >> .git/config"])
+        .current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("run");
+    assert!(status.success(), "{status:?}");
+    let body = std::fs::read_to_string(git.join("config")).expect("config");
+    assert!(body.contains("extra"), "{body:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_write_deny_matches_the_other_tmp_spelling() {
+    if !kernel_supported() {
+        return;
+    }
+    let stamp = format!(
+        "workpen-wd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    );
+    let public = PathBuf::from("/tmp").join(&stamp);
+    let private = PathBuf::from("/private/tmp").join(&stamp);
+    let _ = std::fs::remove_dir_all(&private);
+    std::fs::create_dir_all(public.join(".git")).expect("git");
+    std::fs::write(public.join(".git/config"), b"MARKER\n").expect("config");
+    struct Clean(PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _clean = Clean(private.clone());
+
+    let policy = process_jail(&public, std::iter::empty::<&Path>())
+        .expect("public jail")
+        .with_write_deny(&private.join(".git"))
+        .expect("private spelling");
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args([
+        "-c",
+        "echo extra 2>append.err >> .git/config; echo ok > new.txt",
+    ])
+    .current_dir(&public);
+    let (_applied, status) = policy.run_child(cmd).expect("public root");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(
+        std::fs::read(public.join(".git/config")).expect("config"),
+        b"MARKER\n"
+    );
+    let err = std::fs::read_to_string(public.join("append.err")).expect("append.err");
+    assert!(err.contains("Operation not permitted"), "{err}");
+
+    let policy = process_jail(&private, std::iter::empty::<&Path>())
+        .expect("private jail")
+        .with_write_deny(&public.join(".git"))
+        .expect("public spelling");
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", "rm .git/config 2>unlink.err; echo ok > kept.txt"])
+        .current_dir(&private);
+    let (_applied, status) = policy.run_child(cmd).expect("private root");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(
+        std::fs::read(private.join(".git/config")).expect("config stays"),
+        b"MARKER\n"
+    );
+    let err = std::fs::read_to_string(private.join("unlink.err")).expect("unlink.err");
+    assert!(err.contains("Operation not permitted"), "{err}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_child_private_temp_is_writable_and_removed() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let stamp = dir
+        .path()
+        .file_name()
+        .expect("workspace name")
+        .to_string_lossy()
+        .into_owned();
+    let secret_name = format!("workpen-parent-secret-{stamp}");
+    let plant_name = format!("workpen-parent-plant-{stamp}");
+    let secret_path = std::env::temp_dir().join(&secret_name);
+    let plant_path = std::env::temp_dir().join(&plant_name);
+    std::fs::write(&secret_path, b"PARENTSECRET").expect("parent secret");
+    struct Rm(PathBuf);
+    impl Drop for Rm {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _secret = Rm(secret_path);
+    let _plant = Rm(plant_path.clone());
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let script = r#"printf %s "$TMPDIR" > temp.path; printf TEMPOK > "$TMPDIR/marker"; cat "$TMPDIR/marker" > temp.body; parent=$(dirname "$TMPDIR"); cat "$parent/$SECRET_NAME" > parent.body 2>parent.err; echo planted 2>parent-write.err > "$parent/$PLANT_NAME"; ls "$parent" > parent.list 2>parent-ls.err; echo planted 2>tmp.err > /tmp/planted-by-child; ls /tmp > tmp.list 2>tmp-ls.err"#;
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script])
+        .env("SECRET_NAME", &secret_name)
+        .env("PLANT_NAME", &plant_name)
+        .current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("temp");
+    assert!(
+        status.success() || dir.path().join("temp.body").is_file(),
+        "private temp write failed: {status:?}"
+    );
+    let body = std::fs::read_to_string(dir.path().join("temp.body")).expect("body");
+    assert_eq!(body, "TEMPOK", "{body:?}");
+    let temp = std::fs::read_to_string(dir.path().join("temp.path")).expect("path");
+    assert!(
+        !temp.contains(dir.path().to_string_lossy().as_ref()),
+        "private temp must stay outside the workspace: {temp}"
+    );
+    assert!(
+        !std::path::Path::new(temp.trim()).exists(),
+        "temp dir remains: {temp}"
+    );
+    let parent_body = std::fs::read_to_string(dir.path().join("parent.body")).unwrap_or_default();
+    assert!(
+        !parent_body.contains("PARENTSECRET"),
+        "child read the temp parent: {parent_body}"
+    );
+    assert!(!plant_path.exists(), "child wrote the temp parent");
+    assert!(!std::path::Path::new("/tmp/planted-by-child").exists());
+    for name in [
+        "parent.err",
+        "parent-write.err",
+        "parent-ls.err",
+        "tmp.err",
+        "tmp-ls.err",
+    ] {
+        let err = std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
+        let lower = err.to_ascii_lowercase();
+        assert!(
+            lower.contains("operation not permitted") || lower.contains("permission denied"),
+            "{name} must be a kernel denial: {err}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_child_timeout_removes_private_temp() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let script = r#"printf %s "$TMPDIR" > temp.path; sleep 30"#;
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let err = policy
+        .run_child_timeout(cmd, Duration::from_millis(800))
+        .expect_err("deadline");
+    assert!(matches!(err, KernelError::Timeout), "{err}");
+    let temp = std::fs::read_to_string(dir.path().join("temp.path")).expect("path");
+    assert!(
+        !std::path::Path::new(temp.trim()).exists(),
+        "timed out temp dir remains: {temp}"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn explicit_tmpdir_still_reaches_the_child() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", r#"printf %s "$TMPDIR" > seen.txt"#])
+        .env("TMPDIR", "host-opt-in")
+        .current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("opt-in");
+    assert!(status.success(), "{status:?}");
+    let seen = std::fs::read_to_string(dir.path().join("seen.txt")).expect("seen");
+    assert_eq!(seen, "host-opt-in", "{seen:?}");
+}
+
 #[cfg(windows)]
 #[test]
 fn run_child_network_blocked_tcp_fails() {
@@ -3442,10 +3947,21 @@ fn run_child_scrubs_tmpdir() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     #[cfg(unix)]
-    assert!(
-        stdout.is_empty(),
-        "child must not print inherited TMPDIR: {stdout:?}"
-    );
+    {
+        let inherited = std::env::var("TMPDIR").unwrap_or_default();
+        assert!(
+            stdout.contains("workpen-child-temp-"),
+            "unset TMPDIR must be a private directory: {stdout:?}"
+        );
+        assert_ne!(
+            stdout, inherited,
+            "child must not keep the inherited TMPDIR: {stdout:?}"
+        );
+        assert!(
+            !Path::new(stdout.trim()).exists(),
+            "private temp must be removed: {stdout:?}"
+        );
+    }
     #[cfg(windows)]
     assert!(
         stdout.contains("UNSET"),

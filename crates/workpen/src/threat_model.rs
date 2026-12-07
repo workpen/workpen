@@ -266,7 +266,13 @@
 //!   languages.
 //! * Wrapper skip is `timeout`, `nohup`, `nice`, `time`, and `stdbuf`.
 //! * The child environment removes `TMPDIR`, `TEMP`, and `TMP`, so a
-//!   host cannot point the child at an arbitrary directory. On Windows
+//!   host cannot point the child at an arbitrary directory by
+//!   inheritance. An explicit value still reaches the child and is
+//!   not granted a write root by that value. On macOS and Linux, when
+//!   those names are unset, the jail creates one private directory
+//!   outside the workspace, mode 0700, sets all three names to it, and
+//!   removes it when the call returns. The platform temp directory is
+//!   not granted. On Windows
 //!   the jail creates a private directory under the platform default
 //!   temp directory, sets `TEMP` and `TMP` to that directory, and also
 //!   allows the child to create a new file in the platform default

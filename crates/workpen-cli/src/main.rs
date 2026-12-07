@@ -28,13 +28,13 @@ fn main() -> ExitCode {
 const TOP_USAGE: &str = "\
 usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor> ...
   why [--root DIR] [--extra-root DIR] PATH
-  run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--policy] [--json] [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
-  policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]
+  run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--policy] [--json] [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
+  policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]
   gc  [--root DIR] --max-age DUR [--dry-run] [--leftover DIR]
   init [--root DIR]
   doctor [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME]
 
-The network is blocked unless --net is set. The child may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
+The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
 run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto uses a process container when the host reports one.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
@@ -110,14 +110,11 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
             }
         }
     }
-    #[cfg(windows)]
     let docker_effective = backend == Some(workpen::WindowsBackend::Docker);
-    #[cfg(not(windows))]
-    let docker_effective = false;
     if docker_image.is_some() && !docker_effective {
         return Err("docker image is only used with windows backend docker".into());
     }
-    if backend.is_some() && !cfg!(windows) {
+    if backend.is_some() && !docker_effective && !cfg!(windows) {
         eprintln!("windows backend is not used on this platform.");
     }
     let facts = workpen::collect_doctor_facts();
@@ -301,22 +298,22 @@ fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
 }
 
 const RUN_USAGE: &str = "\
-usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] \
+usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] \
 [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...";
 
 const RUN_HELP: &str = "\
-usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] \
+usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] \
 [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
-The network is blocked unless --net is set. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows the flag is ignored and one stderr line is printed.";
+The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux and Windows refuse that flag. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 const POLICY_USAGE: &str = "\
-usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]";
+usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]";
 
 const POLICY_HELP: &str = "\
-usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--net] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]
-Prints the jail and does not start the child. A command after -- is checked only. would-deny names an argv the jail would refuse. --json formats a refusal. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows the flag is ignored and one stderr line is printed.";
+usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]
+Prints the jail and does not start the child. A command after -- is checked only. would-deny names an argv the jail would refuse. --json formats a refusal. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let (valued, switches): (&[&str], &[&str]) = if force_report {
@@ -324,6 +321,8 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
             &[
                 "--read",
                 "--write",
+                "--write-deny",
+                "--net-proxy",
                 "--windows-backend",
                 "--docker-image",
                 "--docker-user",
@@ -337,6 +336,8 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
                 "--env",
                 "--read",
                 "--write",
+                "--write-deny",
+                "--net-proxy",
                 "--windows-backend",
                 "--docker-image",
                 "--docker-user",
@@ -365,6 +366,8 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let env_sets = flags.env;
     let report = force_report || flags.report;
     let allow_net = flags.allow_net;
+    let net_proxy = flags.net_proxy;
+    let write_deny = flags.write_deny;
     let json = flags.json;
     let read_roots = flags.read;
     let write_roots = flags.write;
@@ -436,12 +439,25 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
         Err(PathGuardError::Home(path)) => return refuse_home(json, path),
         Err(err) => return Err(err.to_string()),
     };
+    if allow_net && net_proxy.is_some() {
+        return Err(format!(
+            "--net and --net-proxy together are a usage error ({usage})"
+        ));
+    }
     let mut jail = match workpen::process_jail(guard.canon_root(), &presented) {
-        Ok(policy) => policy.with_require_dest_hide().with_network(!allow_net),
+        Ok(policy) => policy.with_require_dest_hide(),
         Err(err @ KernelError::Home(_))
         | Err(err @ KernelError::FsRoot(_))
         | Err(err @ KernelError::DestDeny(_)) => return refuse_kernel(json, err),
         Err(err) => return Err(err.to_string()),
+    };
+    jail = if let Some(port) = net_proxy {
+        match jail.with_network_proxy(port) {
+            Ok(jail) => jail,
+            Err(err) => return refuse(err),
+        }
+    } else {
+        jail.with_network(!allow_net)
     };
     for read in &read_canon {
         jail = match jail.with_read_root(read) {
@@ -452,10 +468,7 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
             Err(err) => return Err(err.to_string()),
         };
     }
-    #[cfg(windows)]
     let docker_effective = windows_backend == Some(workpen::WindowsBackend::Docker);
-    #[cfg(not(windows))]
-    let docker_effective = false;
     if docker_image.is_some() && !docker_effective {
         return Err("docker image is only used with windows backend docker".into());
     }
@@ -463,15 +476,22 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
         return Err("docker user is only used with windows backend docker".into());
     }
     if let Some(backend) = windows_backend {
-        #[cfg(windows)]
-        {
+        if backend == workpen::WindowsBackend::Docker || cfg!(windows) {
             jail = jail.with_windows_backend(backend);
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = backend;
+        } else {
             eprintln!("windows backend is not used on this platform.");
         }
+    }
+    for raw in &write_deny {
+        let path = if raw.is_absolute() {
+            raw.clone()
+        } else {
+            cwd.join(raw)
+        };
+        jail = match jail.with_write_deny(&path) {
+            Ok(jail) => jail,
+            Err(err) => return refuse(err),
+        };
     }
     if let Some(image) = docker_image {
         jail = jail.with_docker_image(image);
@@ -606,6 +626,8 @@ struct RunFlags<'a> {
     env: Vec<(String, String)>,
     report: bool,
     allow_net: bool,
+    net_proxy: Option<u16>,
+    write_deny: Vec<PathBuf>,
     json: bool,
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
@@ -622,6 +644,8 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
     let mut env_sets = Vec::new();
     let mut report = false;
     let mut allow_net = false;
+    let mut net_proxy = None;
+    let mut write_deny = Vec::new();
     let mut json = false;
     let mut read = Vec::new();
     let mut write = Vec::new();
@@ -660,6 +684,23 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
                 allow_net = true;
                 i += 1;
             }
+            "--net-proxy" => {
+                let raw = flag_value(rest, i, "--net-proxy")?;
+                let port: u16 = raw.parse().map_err(|_| {
+                    format!("--net-proxy needs a port from 1 through 65535 ({RUN_USAGE})")
+                })?;
+                if port == 0 {
+                    return Err(format!(
+                        "--net-proxy needs a port from 1 through 65535 ({RUN_USAGE})"
+                    ));
+                }
+                net_proxy = Some(port);
+                i += 2;
+            }
+            "--write-deny" => {
+                write_deny.push(PathBuf::from(flag_value(rest, i, "--write-deny")?));
+                i += 2;
+            }
             "--json" => {
                 json = true;
                 i += 1;
@@ -695,6 +736,8 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
         env: env_sets,
         report,
         allow_net,
+        net_proxy,
+        write_deny,
         json,
         read,
         write,
@@ -726,12 +769,17 @@ fn print_policy(jail: &workpen::KernelPolicy, policy: &DenyPolicy) {
         };
         println!("{access}: {}", grant.path.display());
     }
-    let network = if jail.network_blocked() {
-        "blocked"
+    let network = if let Some(port) = jail.network_proxy_port() {
+        format!("proxy-only localhost:{port}")
+    } else if jail.network_blocked() {
+        "blocked".to_string()
     } else {
-        "allowed"
+        "allowed".to_string()
     };
     println!("network: {network}");
+    for path in jail.write_denies() {
+        println!("write-deny: {}", path.display());
+    }
     for glob in policy.globs() {
         println!("deny: {glob}");
     }
