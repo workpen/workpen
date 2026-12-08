@@ -364,30 +364,75 @@ fn msys_beside(program: &std::path::Path) -> bool {
         .is_some_and(|dir| dir.join("msys-2.0.dll").is_file())
 }
 
+/// Directory for `.wpmsys-*.exe`. A read-write grant is the workspace,
+/// and `git status` lists a file written there. This directory is a
+/// sibling of that grant.
 #[cfg(windows)]
 fn msys_helper_dir(
     policy: &super::KernelPolicy,
     cmd: &std::process::Command,
 ) -> Result<std::path::PathBuf, super::KernelError> {
-    if let Some(cwd) = cmd.get_current_dir() {
-        let granted = policy.grants().iter().any(|grant| {
-            grant.access == super::KernelAccess::ReadWrite
-                && (cwd == grant.path || cwd.starts_with(&grant.path))
-        });
-        if granted {
-            return Ok(cwd.to_path_buf());
-        }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("workpen-msys-{}-{n}", std::process::id());
+    let mut parents = vec![std::env::temp_dir()];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        parents.push(parent.to_path_buf());
     }
-    policy
-        .grants()
-        .iter()
-        .find(|grant| grant.access == super::KernelAccess::ReadWrite)
-        .map(|grant| grant.path.clone())
-        .ok_or_else(|| {
-            super::KernelError::Apply(
-                "msys helper has no read-write directory; child was not started".into(),
-            )
-        })
+    for parent in parents {
+        let dir = parent.join(&name);
+        if launcher_dir_is_visible(&dir, policy, cmd) {
+            continue;
+        }
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            super::KernelError::Apply(format!(
+                "create msys launcher directory {}: {err}",
+                dir.display()
+            ))
+        })?;
+        return Ok(dir);
+    }
+    Err(super::KernelError::Apply(
+        "msys launcher directory is inside the workspace; child was not started".into(),
+    ))
+}
+
+#[cfg(windows)]
+fn launcher_dir_is_visible(
+    dir: &std::path::Path,
+    policy: &super::KernelPolicy,
+    cmd: &std::process::Command,
+) -> bool {
+    let inside = |root: &std::path::Path| windows_path_contains(root, dir);
+    if cmd.get_current_dir().is_some_and(inside) {
+        return true;
+    }
+    policy.grants().iter().any(|grant| inside(&grant.path))
+}
+
+/// `\\?\C:\proj` and `C:\proj` name the same directory. `starts_with`
+/// does not, and a canonical grant would miss a temp directory inside it.
+#[cfg(windows)]
+fn windows_path_contains(root: &std::path::Path, dir: &std::path::Path) -> bool {
+    let root = windows_path_key(root);
+    let dir = windows_path_key(dir);
+    dir == root || dir.starts_with(&format!("{root}\\"))
+}
+
+#[cfg(windows)]
+fn windows_path_key(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let text = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        text
+    };
+    text.trim_end_matches('\\').to_ascii_lowercase()
 }
 
 fn helper_command_line(
@@ -419,9 +464,14 @@ impl MsysLauncher {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(".wpmsys-{}-{n}.exe", std::process::id()));
-        std::fs::write(&path, MSYS_LAUNCHER).map_err(|err| {
-            super::KernelError::Apply(format!("write msys launcher {}: {err}", path.display()))
-        })?;
+        if let Err(err) = std::fs::write(&path, MSYS_LAUNCHER) {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(dir);
+            return Err(super::KernelError::Apply(format!(
+                "write msys launcher {}: {err}",
+                path.display()
+            )));
+        }
         Ok(Self { path })
     }
 
@@ -434,6 +484,9 @@ impl MsysLauncher {
 impl Drop for MsysLauncher {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 
@@ -865,6 +918,107 @@ mod tests {
             "stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
             output.status.code()
         );
+    }
+
+    /// A canonical `\\?\` grant still counts as containing the Win32 temp path.
+    #[cfg(windows)]
+    #[test]
+    fn launcher_dir_inside_a_verbatim_grant_is_visible() {
+        let root = tempfile::tempdir().expect("temp");
+        let child = root.path().join("workpen-msys-1-1");
+        let verbatim = std::path::PathBuf::from(format!(r"\\?\{}", root.path().display()));
+        let mut policy =
+            process_jail(root.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
+        policy.grants = vec![super::super::KernelGrant {
+            path: verbatim,
+            access: super::super::KernelAccess::ReadWrite,
+        }];
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.current_dir(r"C:\Windows");
+        assert!(
+            super::launcher_dir_is_visible(&child, &policy, &cmd),
+            "verbatim grant must hide a launcher placed inside it"
+        );
+    }
+
+    /// The launcher is not a file in the workspace. `git status` and
+    /// `ls -a` must not list `.wpmsys-`.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_git_status_does_not_list_the_launcher() {
+        if !super::probe_available() {
+            return;
+        }
+        let bash = std::path::Path::new(r"C:\Program Files\Git\usr\bin\bash.exe");
+        let git = std::path::Path::new(r"C:\Program Files\Git\cmd\git.exe");
+        if !bash.is_file() || !super::msys_beside(bash) || !git.is_file() {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::write(dir.path().join("inside.txt"), "INSIDE\n").expect("file");
+        let config = dir.path().join("empty.gitconfig");
+        std::fs::write(&config, b"").expect("gitconfig");
+        let git_run = |args: &[&str]| {
+            let status = std::process::Command::new(git)
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "Workpen")
+                .env("GIT_AUTHOR_EMAIL", "workpen@example.com")
+                .env("GIT_COMMITTER_NAME", "Workpen")
+                .env("GIT_COMMITTER_EMAIL", "workpen@example.com")
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git_run(&["init"]);
+        git_run(&["add", "inside.txt"]);
+        git_run(&["commit", "-m", "inside"]);
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_network(false)
+            .with_windows_backend(crate::WindowsBackend::Mxc)
+            .try_write_file(&config, false)
+            .strict()
+            .expect("gitconfig");
+        let mut cmd = std::process::Command::new(bash);
+        cmd.args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            "git -c safe.directory='*' status --short --untracked-files=all; ls -a",
+        ])
+        .current_dir(dir.path())
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .env("GIT_CONFIG_SYSTEM", &config);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut git_path = std::ffi::OsString::from(r"C:\Program Files\Git\cmd;");
+        git_path.push(r"C:\Program Files\Git\mingw64\bin;");
+        git_path.push(path);
+        cmd.env("PATH", git_path);
+        let (applied, output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(45))
+            .expect("mxc git status");
+        assert_eq!(applied, super::super::KernelApply::Applied);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !timed_out && output.status.success(),
+            "stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
+            output.status.code()
+        );
+        assert!(
+            !stdout.contains(".wpmsys-") && !stderr.contains(".wpmsys-"),
+            "launcher listed: stdout={stdout} stderr={stderr}"
+        );
+        for entry in std::fs::read_dir(dir.path()).expect("workspace") {
+            let name = entry.expect("entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.starts_with(".wpmsys-"),
+                "launcher left in the workspace: {name}"
+            );
+        }
     }
 
     /// `mingw64\bin\git.exe` has no sibling `msys-2.0.dll` and loads `USER32`.
