@@ -4573,7 +4573,7 @@ fn wait_debugged_root(
             Ok(None) => break,
             Err(err) => {
                 unsafe { TerminateProcess(root_process, 1) };
-                close_debug_children(&mut children, root_process);
+                close_debug_children(&mut children, root_process, root_pid, inbox);
                 return Err(err);
             }
         };
@@ -4711,7 +4711,7 @@ fn wait_debugged_root(
         }
         continue_debug(&event, status)?;
         if event.code == EXIT_PROCESS_DEBUG_EVENT && event.pid == root_pid {
-            close_debug_children(&mut children, root_process);
+            close_debug_children(&mut children, root_process, root_pid, inbox);
             return Ok(false);
         }
     }
@@ -4720,7 +4720,7 @@ fn wait_debugged_root(
         CloseOnDrop(ptr::null_mut()),
     ));
     let killed = finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
-    close_debug_children(&mut children, root_process);
+    close_debug_children(&mut children, root_process, root_pid, inbox);
     if !killed {
         return Err(KernelError::Timeout);
     }
@@ -4816,8 +4816,20 @@ fn reap_debugged_root(
     }
 }
 
-fn close_debug_children(children: &mut Vec<DebugChild>, _root_process: Handle) {
-    // The exit continue closes these handles. Drop the records only.
+fn close_debug_children(
+    children: &mut Vec<DebugChild>,
+    root_process: Handle,
+    root_pid: u32,
+    inbox: &mut DebugInbox,
+) {
+    if children.is_empty() {
+        return;
+    }
+    // Grandchildren are still debuggees. Terminate them and continue
+    // their exit so Windows closes the debug handles. Closing those
+    // handles here first reuses the value.
+    terminate_debugged(root_process, children);
+    let _ = reap_debugged_root(root_process, root_pid, children, inbox);
     children.clear();
 }
 

@@ -2849,10 +2849,17 @@ struct KillChild(Option<std::process::Child>);
 
 impl Drop for KillChild {
     fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        // `sleep` is a separate `sleep.exe`. Killing bash leaves it
+        // running, and nextest reports that as a leak.
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = child.wait();
     }
 }
 
