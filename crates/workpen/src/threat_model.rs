@@ -47,7 +47,13 @@
 //!   rule with that right also allows executing other files beneath the
 //!   directory. It does not grant listing or reading children. A deny
 //!   glob that names that file is not applied to it. Siblings stay
-//!   outside the one-file grant.
+//!   outside the one-file grant. A one-file pre-exec grant that
+//!   installs the ancestor ruleset does not start the child when the
+//!   kernel has no Landlock signal scope. `run_child` surfaces that
+//!   from the pre-exec hook as [`crate::KernelError::Apply`]. The
+//!   text is `signal scope needs Landlock ABI V6, which this kernel
+//!   does not provide`. A directory grant, and a one-file grant whose
+//!   ancestors are already covered, do not use this ruleset.
 //! * **Userspace dest-deny** refuses secret dests in argv and
 //!   [`crate::check_dest`] before spawn.
 //! * **Kernel dest-deny** hides existing dests after spawn: Linux

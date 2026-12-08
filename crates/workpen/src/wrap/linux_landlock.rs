@@ -108,22 +108,27 @@ fn landlock_scopes(
     caps: &nono::CapabilitySet,
     abi: landlock::ABI,
 ) -> Result<BitFlags<Scope>, KernelError> {
-    let available = Scope::from_all(abi);
+    scopes_for_signal(caps.signal_mode(), caps.ipc_mode(), Scope::from_all(abi))
+}
+
+fn scopes_for_signal(
+    signal: nono::SignalMode,
+    ipc: nono::IpcMode,
+    available: BitFlags<Scope>,
+) -> Result<BitFlags<Scope>, KernelError> {
     let mut scopes = BitFlags::empty();
-    match caps.signal_mode() {
+    match signal {
         nono::SignalMode::AllowAll => {}
-        nono::SignalMode::AllowSameSandbox if available.is_empty() => {
+        nono::SignalMode::AllowSameSandbox | nono::SignalMode::Isolated if available.is_empty() => {
             return Err(KernelError::Apply(
                 "signal scope needs Landlock ABI V6, which this kernel does not provide".into(),
             ));
         }
         nono::SignalMode::Isolated | nono::SignalMode::AllowSameSandbox => {
-            if !available.is_empty() {
-                scopes |= Scope::Signal;
-            }
+            scopes |= Scope::Signal;
         }
     }
-    if caps.ipc_mode() == nono::IpcMode::SharedMemoryOnly && !available.is_empty() {
+    if ipc == nono::IpcMode::SharedMemoryOnly && !available.is_empty() {
         scopes |= Scope::AbstractUnixSocket;
     }
     Ok(scopes)
@@ -201,5 +206,49 @@ mod tests {
     fn ancestor_walk_is_execute_only() {
         let execute: BitFlags<AccessFs> = AccessFs::Execute.into();
         assert_eq!(ancestor_walk_access(), execute);
+    }
+
+    #[test]
+    fn isolated_without_signal_scope_is_an_error() {
+        use landlock::Scope;
+
+        let empty = BitFlags::<Scope>::empty();
+        let err = super::scopes_for_signal(
+            nono::SignalMode::Isolated,
+            nono::IpcMode::SharedMemoryOnly,
+            empty,
+        )
+        .expect_err("isolated without a signal scope");
+        assert!(
+            err.to_string()
+                .contains("signal scope needs Landlock ABI V6"),
+            "{err}"
+        );
+        let err = super::scopes_for_signal(
+            nono::SignalMode::AllowSameSandbox,
+            nono::IpcMode::SharedMemoryOnly,
+            empty,
+        )
+        .expect_err("same-sandbox without a signal scope");
+        assert!(
+            err.to_string()
+                .contains("signal scope needs Landlock ABI V6"),
+            "{err}"
+        );
+        let available: BitFlags<Scope> = Scope::Signal.into();
+        let got = super::scopes_for_signal(
+            nono::SignalMode::Isolated,
+            nono::IpcMode::SharedMemoryOnly,
+            available,
+        )
+        .expect("isolated with a signal scope");
+        assert!(got.contains(Scope::Signal));
+        let got = super::scopes_for_signal(
+            nono::SignalMode::AllowAll,
+            nono::IpcMode::SharedMemoryOnly,
+            empty,
+        )
+        .expect("allow-all");
+        assert!(got.is_empty());
     }
 }

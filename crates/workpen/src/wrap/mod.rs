@@ -2391,6 +2391,11 @@ impl KernelPolicy {
     /// rules as [`Self::run_child`]. Builds the capability set in the
     /// parent (allocation is not safe after fork). Uses
     /// `SignalMode::Isolated` so the child cannot signal the parent.
+    /// A one-file grant that installs the ancestor ruleset uses that
+    /// same mode. When the kernel has no Landlock signal scope, the
+    /// pre-exec hook returns [`KernelError::Apply`] and does not start
+    /// the child. The error text is `signal scope needs Landlock ABI
+    /// V6, which this kernel does not provide`.
     /// Does not jail this process. Windows has no `pre_exec`; this stays
     /// [`KernelApply::UserspaceOnly`]. Use [`Self::run_child`] to jail a child.
     ///
