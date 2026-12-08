@@ -115,7 +115,7 @@ pub(super) fn add_write_denies(
                 )));
             };
             let escaped = super::escape_sbpl_literal(raw);
-            let filter = write_deny_filter(rule_path, &escaped);
+            let filter = write_deny_filter(&rule_path, &escaped);
             for action in WRITE_DENY_ACTIONS {
                 let rule = format!("(deny {action} ({filter}))");
                 caps.add_platform_rule(&rule)
