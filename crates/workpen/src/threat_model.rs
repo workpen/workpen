@@ -204,7 +204,9 @@
 //!   and any host that calls `repair_abandoned_acl_journals`, puts
 //!   those descriptors back when the writer pid is dead. The journal
 //!   is not a scan. Missing names are skipped. It does not walk the
-//!   profile.
+//!   profile. The platform temp allow is a pid hold, not one of those
+//!   descriptors. Repair drops a hold whose pid is dead, and a count
+//!   line that names no pid. It removes the allow when no hold remains.
 //! * A jailed Windows child must not take over the parent console.
 //!   The job blocks clipboard read and write, system parameters, and
 //!   ExitWindows. The jailed child cannot open the clipboard, including
@@ -289,7 +291,8 @@
 //!   the jail creates a private directory under the platform default
 //!   temp directory, sets `TEMP` and `TMP` to that directory, and also
 //!   allows the child to create a new file in the platform default
-//!   temp directory and read it back. That allow does not include
+//!   temp directory and read it back. The allow is removed when the
+//!   call returns. That allow does not include
 //!   `FILE_DELETE_CHILD`. It is not copied onto files that were already
 //!   there. An AppContainer child cannot read or change those files.
 //!   A desktop write-restricted token cannot change a file that does
