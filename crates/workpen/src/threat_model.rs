@@ -47,7 +47,13 @@
 //!   rule with that right also allows executing other files beneath the
 //!   directory. It does not grant listing or reading children. A deny
 //!   glob that names that file is not applied to it. Siblings stay
-//!   outside the one-file grant.
+//!   outside the one-file grant. A one-file pre-exec grant that
+//!   installs the ancestor ruleset does not start the child when the
+//!   kernel has no Landlock signal scope. `run_child` surfaces that
+//!   from the pre-exec hook as [`crate::KernelError::Apply`]. The
+//!   text is `signal scope needs Landlock ABI V6, which this kernel
+//!   does not provide`. A directory grant, and a one-file grant whose
+//!   ancestors are already covered, do not use this ruleset.
 //! * **Userspace dest-deny** refuses secret dests in argv and
 //!   [`crate::check_dest`] before spawn.
 //! * **Kernel dest-deny** hides existing dests after spawn: Linux
@@ -171,7 +177,9 @@
 //!   `Program Files\PowerShell\7\pwsh.exe` when that file exists, and
 //!   otherwise `System32\WindowsPowerShell\v1.0\powershell.exe`.
 //!   When the program sits beside `msys-2.0.dll`, MXC starts a
-//!   launcher in the container. That launcher retargets the MSYS
+//!   launcher in the container. The launcher file is not in the
+//!   workspace, so `git status` and `ls -a` do not list it. That
+//!   launcher retargets the MSYS
 //!   directory and the signal pipe into the package namespace and
 //!   maps the DLL at its preferred base. The process container
 //!   leaves Win32k enabled and does not isolate USER handles.
