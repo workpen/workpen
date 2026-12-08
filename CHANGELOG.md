@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.15.0](https://github.com/workpen/workpen/compare/v0.14.2...v0.15.0) (2026-12-08)
+
+
+### Features
+
+* add proxy-only network, write deny, private temp, and Unix Docker ([#498](https://github.com/workpen/workpen/issues/498)) ([a3161e7](https://github.com/workpen/workpen/commit/a3161e73771da9a54733e5609bfd61fc85b80263))
+
+
+### Bug Fixes
+
+* let macOS Seatbelt finish before the caller timeout ([#502](https://github.com/workpen/workpen/issues/502)) ([6f5d3ec](https://github.com/workpen/workpen/commit/6f5d3ece791e4f555785a25c862097337d3aed55))
+* **mxc:** let a Git bash pipe return in the process container ([#499](https://github.com/workpen/workpen/issues/499)) ([d756302](https://github.com/workpen/workpen/commit/d756302544c145a5a76e1d1faf80c90e3f1a7358))
+* stop treating guest paths as Docker host tools ([#507](https://github.com/workpen/workpen/issues/507)) ([2b700fc](https://github.com/workpen/workpen/commit/2b700fce44ba8c4e12fabe2ff1cbdafa21bc4341))
+* **windows:** drop a platform temp allow after the writer is killed ([#506](https://github.com/workpen/workpen/issues/506)) ([a218bf6](https://github.com/workpen/workpen/commit/a218bf669d6a216952b77f1decf6a13aee64e13d))
+* **windows:** reap leaked MSYS children and cover cygheap retry ([#505](https://github.com/workpen/workpen/issues/505)) ([8f5bc5a](https://github.com/workpen/workpen/commit/8f5bc5a0bd4ce641c8011493e6a081e7caf5d9b5))
+
 ## [0.14.2](https://github.com/workpen/workpen/compare/v0.14.1...v0.14.2) (2026-12-06)
 
 
