@@ -1583,7 +1583,10 @@ fn background_writer_dies_when_early_exit_beats_timeout() {
 #[cfg(unix)]
 #[test]
 fn background_stdout_holder_does_not_stretch_timeout() {
-    background_writer_is_gone(Some("1s"), "inherit", Some(3000));
+    // The cap is wall-clock time, including jail startup. The grandchild
+    // sleeps 5s, so a pipe that holds `run` open still fails. 3s was 168ms
+    // short on macos-latest (run 48172397730, elapsed 3168ms, stdout `saw`).
+    background_writer_is_gone(Some("1s"), "inherit", Some(4500));
 }
 
 #[cfg(unix)]
