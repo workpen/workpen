@@ -268,7 +268,13 @@ fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let root = match resolve_workspace_root(&cwd, &root.to_string_lossy()) {
         Ok(root) => root,
-        Err(PathGuardError::Home(path)) if json => return json_guard(1, &path),
+        Err(PathGuardError::Home(path)) => {
+            if json {
+                return json_guard(1, &path);
+            }
+            println!("{}", PathGuardError::Home(path));
+            return Ok(ExitCode::from(1));
+        }
         Err(err) => return Err(err.to_string()),
     };
     let (extras, _presented) = match resolve_extras(&cwd, &extras) {
