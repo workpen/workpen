@@ -3968,7 +3968,46 @@ fn cygheap_window_is_free(process: Handle) -> bool {
     state == 0x10000 && base <= START && base.saturating_add(size) >= END
 }
 
+/// Test hook. The first MSYS create reserves one page at the cygheap
+/// base so the free hole is shorter than 8 GiB. Later creates in this
+/// process stay clear and the retry can land.
+fn maybe_occupy_cygheap_window(process: Handle) {
+    if !test_msys_flag("WORKPEN_TEST_OCCUPY_CYGHEAP") {
+        return;
+    }
+    static OCCUPIED: AtomicBool = AtomicBool::new(false);
+    if OCCUPIED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // `MEM_RESERVE` is `0x2000`. `PAGE_NOACCESS` is `0x01`.
+    let addr = 0x8_0000_0000u64 as *mut core::ffi::c_void;
+    let got = unsafe { VirtualAllocEx(process, addr, 0x10000, 0x2000, 0x01) };
+    if got.is_null() {
+        eprintln!("workpen: test cygheap occupy failed");
+    }
+}
+
+fn note_cygheap_release() {
+    let Some(path) = std::env::var_os("WORKPEN_TEST_CYGHEAP_RELEASES") else {
+        return;
+    };
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("workpen: test cygheap release log: {err}");
+            return;
+        }
+    };
+    use std::io::Write;
+    let _ = file.write_all(b"released\n");
+}
+
 fn release_process_blocking_cygheap(info: &ProcessInformation) {
+    note_cygheap_release();
     let mut inbox = DebugInbox::claim(info.dw_process_id);
     let mut children = Vec::new();
     let _ = finish_debugged_timeout(
@@ -8257,6 +8296,9 @@ fn spawn_prepared_child(
         };
         if created == 0 {
             return Err(last_error("CreateProcessAsUserW"));
+        }
+        if debug_pipe {
+            maybe_occupy_cygheap_window(info.h_process);
         }
         if !debug_pipe || cygheap_window_is_free(info.h_process) {
             placed = true;

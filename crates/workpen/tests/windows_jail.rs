@@ -2900,6 +2900,54 @@ fn blocked_policy(ws: &Path) -> workpen::KernelPolicy {
 }
 
 #[test]
+fn windows_jail_retries_when_cygheap_window_is_blocked() {
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let dir = TempDir::new().expect("cygheap releases");
+        let log = dir.path().join("releases.txt");
+        unsafe {
+            std::env::set_var("WORKPEN_TEST_OCCUPY_CYGHEAP", "1");
+            std::env::set_var("WORKPEN_TEST_CYGHEAP_RELEASES", &log);
+        }
+        struct ClearOccupy;
+        impl Drop for ClearOccupy {
+            fn drop(&mut self) {
+                unsafe {
+                    std::env::remove_var("WORKPEN_TEST_OCCUPY_CYGHEAP");
+                    std::env::remove_var("WORKPEN_TEST_CYGHEAP_RELEASES");
+                }
+            }
+        }
+        let _clear = ClearOccupy;
+        let ws = TempDir::new().expect("workspace");
+        let policy = open_policy(ws.path());
+        let (_applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(bash_cmd(&bash, "echo ok"), Duration::from_secs(45))
+            .unwrap_or_else(|err| panic!("occupied cygheap: {err}"));
+        assert!(!timed_out, "occupied cygheap timed out");
+        assert!(
+            output.status.success() && !code_is_av(&output.status),
+            "occupied cygheap {:?} {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output_text(&output).contains("ok"),
+            "{}",
+            output_text(&output)
+        );
+        let releases = fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            releases.lines().any(|line| line == "released"),
+            "blocked process was resumed: {releases:?}"
+        );
+    });
+}
+
+#[test]
 fn windows_jail_private_msys_copy_while_bash_is_loaded() {
     with_jail_lock(|| {
         let Some(bash) = git_bash() else {
