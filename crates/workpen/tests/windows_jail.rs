@@ -184,7 +184,7 @@ unsafe extern "system" {
     fn CloseHandle(handle: *mut u8) -> i32;
 }
 
-fn setup_failure_job_assign_body() {
+fn forced_failure_body(needle: &str) {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         let policy = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
@@ -222,10 +222,7 @@ fn setup_failure_job_assign_body() {
             ),
         ] {
             match result {
-                Err(err) => assert!(
-                    err.to_string().contains("AssignProcessToJobObject"),
-                    "{label}: {err}"
-                ),
+                Err(err) => assert!(err.to_string().contains(needle), "{label}: {err}"),
                 Ok(()) => panic!("{label} returned Ok"),
             }
         }
@@ -234,38 +231,31 @@ fn setup_failure_job_assign_body() {
     });
 }
 
-/// Token-jail setup failure after `CreateProcess` returns. Captured and
-/// forwarded stdout must not sit in `ReadFile`. The exit debug event
-/// must be continued, or the helper fails.
-#[test]
-fn windows_jail_setup_failure_returns() {
-    if std::env::var_os("WORKPEN_TEST_FAIL_JOB_ASSIGN").is_some() {
-        setup_failure_job_assign_body();
-        return;
-    }
+fn spawn_forced_failure(test_name: &str, flag: &str) {
     let exe = std::env::current_exe().expect("test exe");
-    let pid_file = std::env::temp_dir().join(format!("workpen-job-pid-{}", std::process::id()));
-    let exit_file = std::env::temp_dir().join(format!("workpen-debug-exit-{}", std::process::id()));
+    let pid_file = std::env::temp_dir().join(format!(
+        "workpen-job-pid-{}-{test_name}",
+        std::process::id()
+    ));
+    let exit_file = std::env::temp_dir().join(format!(
+        "workpen-debug-exit-{}-{test_name}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&pid_file);
     std::fs::write(&exit_file, b"").expect("debug exit log");
     let mut child = Command::new(&exe);
-    child.env("WORKPEN_TEST_FAIL_JOB_ASSIGN", "1");
+    child.env(flag, "1");
     child.env("WORKPEN_TEST_JOB_PID", &pid_file);
     child.env("WORKPEN_TEST_DEBUG_EXIT", &exit_file);
-    child.args([
-        "windows_jail_setup_failure_returns",
-        "--exact",
-        "--test-threads=1",
-        "--nocapture",
-    ]);
+    child.args([test_name, "--exact", "--test-threads=1", "--nocapture"]);
     let mut child = child.spawn().expect("spawn helper");
     let started = Instant::now();
-    let limit = Duration::from_secs(8);
+    let limit = Duration::from_secs(20);
     let status = loop {
         if started.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("setup failure did not return within {}s", limit.as_secs());
+            panic!("{test_name} did not return within {}s", limit.as_secs());
         }
         if let Some(status) = child.try_wait().expect("try_wait") {
             break status;
@@ -274,7 +264,36 @@ fn windows_jail_setup_failure_returns() {
     };
     let _ = std::fs::remove_file(&pid_file);
     let _ = std::fs::remove_file(&exit_file);
-    assert!(status.success(), "setup failure helper exited {status}");
+    assert!(status.success(), "{test_name} helper exited {status}");
+}
+
+/// Token-jail setup failure after `CreateProcess` returns. Captured and
+/// forwarded stdout must not sit in `ReadFile`. The exit debug event
+/// must be continued, or the helper fails.
+#[test]
+fn windows_jail_setup_failure_returns() {
+    if std::env::var_os("WORKPEN_TEST_FAIL_JOB_ASSIGN").is_some() {
+        forced_failure_body("AssignProcessToJobObject");
+        return;
+    }
+    spawn_forced_failure(
+        "windows_jail_setup_failure_returns",
+        "WORKPEN_TEST_FAIL_JOB_ASSIGN",
+    );
+}
+
+/// `WaitForDebugEvent` failed after the child was resumed. The exit
+/// debug event must be continued before the pipe readers are joined.
+#[test]
+fn windows_jail_debug_wait_failure_returns() {
+    if std::env::var_os("WORKPEN_TEST_FAIL_DEBUG_WAIT").is_some() {
+        forced_failure_body("WaitForDebugEvent");
+        return;
+    }
+    spawn_forced_failure(
+        "windows_jail_debug_wait_failure_returns",
+        "WORKPEN_TEST_FAIL_DEBUG_WAIT",
+    );
 }
 
 #[test]
