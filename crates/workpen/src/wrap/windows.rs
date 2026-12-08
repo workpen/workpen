@@ -3968,7 +3968,46 @@ fn cygheap_window_is_free(process: Handle) -> bool {
     state == 0x10000 && base <= START && base.saturating_add(size) >= END
 }
 
+/// Test hook. The first MSYS create reserves one page at the cygheap
+/// base so the free hole is shorter than 8 GiB. Later creates in this
+/// process stay clear and the retry can land.
+fn maybe_occupy_cygheap_window(process: Handle) {
+    if !test_msys_flag("WORKPEN_TEST_OCCUPY_CYGHEAP") {
+        return;
+    }
+    static OCCUPIED: AtomicBool = AtomicBool::new(false);
+    if OCCUPIED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // `MEM_RESERVE` is `0x2000`. `PAGE_NOACCESS` is `0x01`.
+    let addr = 0x8_0000_0000u64 as *mut core::ffi::c_void;
+    let got = unsafe { VirtualAllocEx(process, addr, 0x10000, 0x2000, 0x01) };
+    if got.is_null() {
+        eprintln!("workpen: test cygheap occupy failed");
+    }
+}
+
+fn note_cygheap_release() {
+    let Some(path) = std::env::var_os("WORKPEN_TEST_CYGHEAP_RELEASES") else {
+        return;
+    };
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("workpen: test cygheap release log: {err}");
+            return;
+        }
+    };
+    use std::io::Write;
+    let _ = file.write_all(b"released\n");
+}
+
 fn release_process_blocking_cygheap(info: &ProcessInformation) {
+    note_cygheap_release();
     let mut inbox = DebugInbox::claim(info.dw_process_id);
     let mut children = Vec::new();
     let _ = finish_debugged_timeout(
@@ -4534,7 +4573,7 @@ fn wait_debugged_root(
             Ok(None) => break,
             Err(err) => {
                 unsafe { TerminateProcess(root_process, 1) };
-                close_debug_children(&mut children, root_process);
+                close_debug_children(&mut children, root_process, root_pid, inbox);
                 return Err(err);
             }
         };
@@ -4672,7 +4711,7 @@ fn wait_debugged_root(
         }
         continue_debug(&event, status)?;
         if event.code == EXIT_PROCESS_DEBUG_EVENT && event.pid == root_pid {
-            close_debug_children(&mut children, root_process);
+            close_debug_children(&mut children, root_process, root_pid, inbox);
             return Ok(false);
         }
     }
@@ -4681,7 +4720,7 @@ fn wait_debugged_root(
         CloseOnDrop(ptr::null_mut()),
     ));
     let killed = finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
-    close_debug_children(&mut children, root_process);
+    close_debug_children(&mut children, root_process, root_pid, inbox);
     if !killed {
         return Err(KernelError::Timeout);
     }
@@ -4777,8 +4816,20 @@ fn reap_debugged_root(
     }
 }
 
-fn close_debug_children(children: &mut Vec<DebugChild>, _root_process: Handle) {
-    // The exit continue closes these handles. Drop the records only.
+fn close_debug_children(
+    children: &mut Vec<DebugChild>,
+    root_process: Handle,
+    root_pid: u32,
+    inbox: &mut DebugInbox,
+) {
+    if children.is_empty() {
+        return;
+    }
+    // Grandchildren are still debuggees. Terminate them and continue
+    // their exit so Windows closes the debug handles. Closing those
+    // handles here first reuses the value.
+    terminate_debugged(root_process, children);
+    let _ = reap_debugged_root(root_process, root_pid, children, inbox);
     children.clear();
 }
 
@@ -8257,6 +8308,9 @@ fn spawn_prepared_child(
         };
         if created == 0 {
             return Err(last_error("CreateProcessAsUserW"));
+        }
+        if debug_pipe {
+            maybe_occupy_cygheap_window(info.h_process);
         }
         if !debug_pipe || cygheap_window_is_free(info.h_process) {
             placed = true;
