@@ -3953,10 +3953,32 @@ fn hook_debugged_process(process: Handle, prepared: &Prepared) {
     }
 }
 
+fn note_debug_exit(pid: u32) {
+    let Some(path) = std::env::var_os("WORKPEN_TEST_DEBUG_EXIT") else {
+        return;
+    };
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("workpen: test debug exit log: {err}");
+            return;
+        }
+    };
+    use std::io::Write;
+    let _ = file.write_all(format!("exit {pid}\n").as_bytes());
+}
+
 fn continue_debug(event: &DebugEvent, status: u32) -> Result<(), KernelError> {
     let continued = unsafe { ContinueDebugEvent(event.pid, event.tid, status) };
     if continued == 0 {
         return Err(last_error("ContinueDebugEvent"));
+    }
+    if event.code == EXIT_PROCESS_DEBUG_EVENT {
+        note_debug_exit(event.pid);
     }
     Ok(())
 }
