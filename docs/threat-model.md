@@ -133,8 +133,9 @@ The parent is trusted. The child is not.
   `Local\workpen-msys-grant` for that update, so one write cannot
   drop another jail's ACE. Every existing section and mutant in
   that directory, including `shared.5` and `tty_list::mutex.0`,
-  gets the same allow. That mutex is held until the Git bash
-  process exits, so two jails do not create `shared.5` together.
+  gets the same allow. That mutex covers the DACL update only.
+  It is not held until the Git bash process exits, so a second
+  jail can open `shared.5` while the first bash is still running.
   MSYS then creates its
   signal pipe during `msys-2.0.dll` startup with a user security
   descriptor that does not name `S-1-5-12`, then opens the write end.
@@ -156,7 +157,10 @@ The parent is trusted. The child is not.
   maps the DLL at its preferred base. The process container
   leaves Win32k enabled and does not isolate USER handles.
   Clipboard access stays blocked. `usr\bin\printf.exe` and
-  `usr\bin\bash.exe` then exit 0. A Git `git.exe` that does not
+  `usr\bin\bash.exe` then exit 0. In the MXC container, `echo hi | cat`
+  prints `hi` and exits 0. `ls | cat` lists the jail directory and
+  exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
+  exits 0. A Git `git.exe` that does not
   sit beside `msys-2.0.dll` uses that same container without the
   launcher. `git --version` exits 0.
   `none` and `wslc` keep the path the caller named. The token
@@ -193,7 +197,9 @@ The parent is trusted. The child is not.
   in the job can open the clipboard and read the parent's text while
   the jail runs, and still can after the jail returns. Nothing of ours
   is left on `WinSta0`. A second jail starts while the first is still
-  running. It does not wait for that jail to leave the window station.
+  running. Two overlapping Git bash processes must both exit 0, and
+  `CreateFileMapping shared.5` must not return Win32 error 5.
+  It does not wait for that jail to leave the window station.
   A program that issues the win32k syscall itself
   skips a user32 stub. The job limit still covers that call when
   Windows enforces it. The child still
@@ -210,10 +216,10 @@ The parent is trusted. The child is not.
   list, not a whole-disk read. The workspace jail uses that same
   allow list. Profile-secret denies are the extra restriction.
   A directory the host passes as a read
-  root is granted on that directory only. Files already there are
-  not rewritten. A file created in that directory during the call
-  inherits the read allow. That copy is removed when the call
-  returns. The workspace grant, including a read-only
+  root grants the files and subdirectories already in it. The walk
+  is finite and skips System32 and Program Files. A file created in
+  that directory during the call inherits the read allow. That copy
+  is removed when the call returns. The workspace grant, including a read-only
   workspace, still includes files that are already in it.
 - `spawn_reexec` follows the policy. When the network is blocked,
   the AppContainer has no internet client capability and no loopback

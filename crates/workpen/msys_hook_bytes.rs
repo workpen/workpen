@@ -49,6 +49,27 @@ pub(crate) fn section_sd_shellcode(sd: u64, syscall: u32) -> Vec<u8> {
     code
 }
 
+/// `NtCreateEvent` from `CreateEvent(NULL, ...)` passes a null object
+/// attributes pointer. An AppContainer cannot create that event, and the
+/// pipe write then fails with access denied. A null pointer uses
+/// `attributes`, which must be writable and already have its length set.
+#[allow(dead_code)]
+pub(crate) fn event_sd_shellcode(sd: u64, attributes: u64, syscall: u32) -> Vec<u8> {
+    let mut code = vec![
+        0x4D, 0x85, 0xC0, // test r8, r8
+        0x75, 0x0A, // jnz over the stand-in attributes
+        0x49, 0xB8,
+    ];
+    code.extend_from_slice(&attributes.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0xB8]);
+    code.extend_from_slice(&sd.to_le_bytes());
+    code.extend_from_slice(&[
+        0x49, 0x89, 0x40, 0x20, // mov [r8+20h], rax
+    ]);
+    code.extend_from_slice(&syscall_tail(syscall));
+    code
+}
+
 fn sd_replace_prefix(sd: u64) -> Vec<u8> {
     let mut code = vec![
         0x4D, 0x85, 0xC0, // test r8, r8
@@ -171,7 +192,9 @@ fn pipe_name_shellcode(prefix: &str, sd: u64, syscall: u32, create: bool) -> Vec
     asm.set_use_nt(0);
     asm.test_r8();
     asm.jz("done");
-    if create {
+    // The signal pipe's user SID cannot create a pipe here. The data
+    // pipe's null DACL cannot either. Both creates get this descriptor.
+    if create && sd != 0 {
         asm.mov_rax_imm(sd);
         asm.mov_r8_disp_rax(0x20);
     }
@@ -208,7 +231,11 @@ fn pipe_name_shellcode(prefix: &str, sd: u64, syscall: u32, create: bool) -> Vec
     asm.insert_local_unless_present();
 
     asm.label("relative");
+    // The leaf is relative to the NPFS root. That root cannot create
+    // the package directory, and MSYS retries access denied forever.
+    // Use the absolute name the signal pipe already creates.
     asm.xor_edx();
+    asm.set_use_nt(1);
     let prefix = asm.inserted_prefix().to_string();
     let prefix_bytes = byte_len(&prefix);
     asm.cmp_r12d_imm(prefix_bytes);
@@ -220,7 +247,11 @@ fn pipe_name_shellcode(prefix: &str, sd: u64, syscall: u32, create: bool) -> Vec
     // A longer source would write past the scratch buffer.
     let room = u32::try_from(SCRATCH_BYTES)
         .expect("scratch")
-        .saturating_sub(prefix_bytes.saturating_add(2));
+        .saturating_sub(
+            prefix_bytes
+                .saturating_add(2)
+                .saturating_add(byte_len(NT_PIPE)),
+        );
     asm.cmp_r12d_imm(room);
     asm.ja("done");
     asm.rewrite_with_local();
@@ -291,6 +322,8 @@ impl Emit {
     fn test_r8(&mut self) {
         self.buf.extend_from_slice(&[0x4D, 0x85, 0xC0]);
     }
+
+
 
     fn test_rax(&mut self) {
         self.buf.extend_from_slice(&[0x48, 0x85, 0xC0]);
@@ -713,12 +746,19 @@ impl Emit {
         self.add_eax_imm(byte_len(self.inserted_prefix()));
         // `\Device\NamedPipe\` is 18 bytes longer than `\??\PIPE\`.
         // edx is still the caller's prefix length, so the remainder
-        // skipped the DOS prefix. Count the bytes we actually wrote.
+        // skipped the DOS prefix. A relative leaf has no device
+        // prefix, so the whole NT prefix is new.
         // lea rcx, not rax: eax is the new length.
         self.lea(&[0x48, 0x8D, 0x0D], "use_nt");
         let same_len = format!("samelen{}", self.buf.len());
+        let dos_delta = format!("dosdelta{}", self.buf.len());
         self.buf.extend_from_slice(&[0x80, 0x39, 0x00]); // cmp byte [rcx], 0
         self.jz(&same_len);
+        self.buf.extend_from_slice(&[0x85, 0xD2]); // test edx, edx
+        self.jne(&dos_delta);
+        self.add_eax_imm(byte_len(NT_PIPE));
+        self.jmp(&same_len);
+        self.label(&dos_delta);
         self.add_eax_imm(byte_len(NT_PIPE) - byte_len(DOS_PIPE));
         self.label(&same_len);
         self.lea(&[0x4C, 0x8D, 0x0D], "scratch_us");
@@ -733,10 +773,16 @@ impl Emit {
             0x4D, 0x89, 0x48, 0x10, // mov [r8+10h], r9
         ]);
         // An absolute pipe name plus the caller's RootDirectory looks up
-        // a path that is not there. Relative names keep that root.
+        // a path that is not there. A relative leaf is published as an
+        // absolute name, so that root has to go too.
+        let clear = format!("clearroot{}", self.buf.len());
         let keep = format!("keeproot{}", self.buf.len());
         self.buf.extend_from_slice(&[0x85, 0xD2]); // test edx, edx
+        self.jne(&clear);
+        self.lea(&[0x48, 0x8D, 0x0D], "use_nt");
+        self.buf.extend_from_slice(&[0x80, 0x39, 0x00]); // cmp byte [rcx], 0
         self.jz(&keep);
+        self.label(&clear);
         self.buf.extend_from_slice(&[
             0x49, 0xC7, 0x40, 0x08, 0x00, 0x00, 0x00, 0x00, // mov qword [r8+8], 0
         ]);
@@ -1024,9 +1070,825 @@ pub(crate) fn map_preferred_image(
     Ok(())
 }
 
+/// Shift aligned pointers that name `[from_base, from_base + image_size)`
+/// by `delta`. A value outside that image stays, including an executable
+/// pointer and a packed pair of 32-bit relocations.
+pub(crate) fn retarget_image_pointers(
+    buf: &mut [u8],
+    address: u64,
+    from_base: u64,
+    image_size: u64,
+    delta: u64,
+) -> usize {
+    let Some(end) = from_base.checked_add(image_size) else {
+        return 0;
+    };
+    retarget_image_ranges(buf, address, &[(from_base, end, delta)])
+}
+
+/// Shift each aligned pointer by the first range that contains it.
+/// A pointer is shifted once, even when the result lands in another range.
+pub(crate) fn retarget_image_ranges(
+    buf: &mut [u8],
+    address: u64,
+    ranges: &[(u64, u64, u64)],
+) -> usize {
+    if ranges.is_empty() {
+        return 0;
+    }
+    let misalign = (address & 7) as usize;
+    let mut slot = if misalign == 0 { 0 } else { 8 - misalign };
+    let mut shifted = 0usize;
+    while slot + 8 <= buf.len() {
+        let old = u64::from_le_bytes(buf[slot..slot + 8].try_into().unwrap());
+        for &(start, end, delta) in ranges {
+            if delta != 0 && old >= start && old < end {
+                buf[slot..slot + 8].copy_from_slice(&old.wrapping_add(delta).to_le_bytes());
+                shifted += 1;
+                break;
+            }
+        }
+        slot += 8;
+    }
+    shifted
+}
+
+/// RVA of a named PE export. `None` when the file has no match.
+pub(crate) fn pe_export_rva(dll: &[u8], name: &[u8]) -> Option<u32> {
+    if dll.len() < 0x40 || dll.get(..2)? != b"MZ" || name.is_empty() {
+        return None;
+    }
+    let pe = u32::from_le_bytes(dll.get(0x3C..0x40)?.try_into().ok()?) as usize;
+    if dll.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let nsec = u16::from_le_bytes(dll.get(pe + 6..pe + 8)?.try_into().ok()?) as usize;
+    let optional = u16::from_le_bytes(dll.get(pe + 20..pe + 22)?.try_into().ok()?) as usize;
+    let opt = pe + 24;
+    if nsec > 96 || optional < 120 || dll.len() < opt + optional {
+        return None;
+    }
+    let exp_rva = u32::from_le_bytes(dll.get(opt + 112..opt + 116)?.try_into().ok()?);
+    let exp_size = u32::from_le_bytes(dll.get(opt + 116..opt + 120)?.try_into().ok()?);
+    if exp_rva == 0 || exp_size < 40 {
+        return None;
+    }
+    let table = opt + optional;
+    if dll.len() < table + nsec * 40 {
+        return None;
+    }
+    let rva_off = |rva: u32| -> Option<usize> {
+        for index in 0..nsec {
+            let at = table + index * 40;
+            let vsize = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+            let va = u32::from_le_bytes(dll.get(at + 12..at + 16)?.try_into().ok()?);
+            let raw_size = u32::from_le_bytes(dll.get(at + 16..at + 20)?.try_into().ok()?);
+            let raw = u32::from_le_bytes(dll.get(at + 20..at + 24)?.try_into().ok()?) as usize;
+            let span = vsize.max(raw_size);
+            if rva >= va && rva < va.saturating_add(span) {
+                let off = raw + (rva - va) as usize;
+                if off < dll.len() {
+                    return Some(off);
+                }
+            }
+        }
+        None
+    };
+    let dir = rva_off(exp_rva)?;
+    if dll.len() < dir + 40 {
+        return None;
+    }
+    let nnames = u32::from_le_bytes(dll.get(dir + 24..dir + 28)?.try_into().ok()?) as usize;
+    let funcs = u32::from_le_bytes(dll.get(dir + 28..dir + 32)?.try_into().ok()?);
+    let names = u32::from_le_bytes(dll.get(dir + 32..dir + 36)?.try_into().ok()?);
+    let ords = u32::from_le_bytes(dll.get(dir + 36..dir + 40)?.try_into().ok()?);
+    if nnames > 100_000 {
+        return None;
+    }
+    let names_at = rva_off(names)?;
+    let ords_at = rva_off(ords)?;
+    let funcs_at = rva_off(funcs)?;
+    for index in 0..nnames {
+        let name_pos = names_at + index * 4;
+        let ord_pos = ords_at + index * 2;
+        if name_pos + 4 > dll.len() || ord_pos + 2 > dll.len() {
+            return None;
+        }
+        let name_rva = u32::from_le_bytes(dll[name_pos..name_pos + 4].try_into().ok()?);
+        let ordinal = u16::from_le_bytes(dll[ord_pos..ord_pos + 2].try_into().ok()?) as usize;
+        let start = rva_off(name_rva)?;
+        let end = start + dll[start..].iter().position(|byte| *byte == 0)?;
+        if &dll[start..end] != name {
+            continue;
+        }
+        let func_pos = funcs_at + ordinal * 4;
+        if func_pos + 4 > dll.len() {
+            return None;
+        }
+        return Some(u32::from_le_bytes(dll[func_pos..func_pos + 4].try_into().ok()?));
+    }
+    None
+}
+
+/// `[8 GiB, 64 GiB)` stays free while Windows places the PEB and the
+/// first stack. The parent releases it before the image runs, and MSYS
+/// then allocates the cygheap inside that window.
+pub(crate) const HEAP_WINDOW_BASE: u64 = 0x2_0000_0000;
+pub(crate) const HEAP_WINDOW_SIZE: u64 = 0xE_0000_0000;
+pub(crate) const MEMORY_RESERVE_ATTRIBUTE: u64 = 0x2_0007;
+pub(crate) const IMAGE_NAME_ATTRIBUTE: u64 = 0x2_0005;
+/// `PsAttributeMitigationOptions`. High-entropy ASLR on a forked child
+/// maps `msys-2.0.dll` away from the parent, and `child_copy` then reads
+/// an address the parent does not have.
+pub(crate) const MITIGATION_OPTIONS_ATTRIBUTE: u64 = 0x2_0010;
+pub(crate) const CREATE_LIST_BYTES: usize = 8 + 18 * 32;
+pub(crate) const CREATE_SCRATCH_BYTES: usize = 0x90;
+pub(crate) const MAP_SCRATCH_BYTES: usize = 0x100;
+pub(crate) const BROKER_BYTES: usize = 32;
+pub(crate) const BROKER_PROCESS: u64 = 16;
+pub(crate) const BROKER_THREAD: u64 = 24;
+pub(crate) const BROKER_POSTED: u32 = 1;
+pub(crate) const BROKER_DONE: u32 = 2;
+pub(crate) const BROKER_BUSY: u32 = 3;
+
+pub(crate) fn write_heap_window(buf: &mut [u8]) {
+    buf[..8].copy_from_slice(&HEAP_WINDOW_BASE.to_le_bytes());
+    buf[8..16].copy_from_slice(&HEAP_WINDOW_SIZE.to_le_bytes());
+    let _ = (BROKER_BYTES, BROKER_BUSY);
+}
+
+/// First qword of `PS_MITIGATION_OPTIONS_MAP`. High entropy and forced
+/// relocation stay off so a forked image can occupy the parent's base.
+#[allow(dead_code)]
+pub(crate) fn write_child_mitigation(buf: &mut [u8]) {
+    let high_entropy_off = 2u64 << 20;
+    let force_relocate_off = 2u64 << 8;
+    buf[..8].copy_from_slice(&(high_entropy_off | force_relocate_off).to_le_bytes());
+}
+
+pub(crate) struct CreateHookAddrs {
+    pub create_syscall: u32,
+    pub duplicate_syscall: u32,
+    pub resume_syscall: u32,
+    pub scratch: u64,
+    pub reserve: u64,
+    pub list: u64,
+    pub needle: u64,
+    /// Zero skips the launcher handshake. The root create uses that.
+    pub broker: u64,
+    pub launcher: u64,
+}
+
+pub(crate) struct MapHookAddrs {
+    pub map_syscall: u32,
+    pub query_syscall: u32,
+    pub scratch: u64,
+}
+
+struct HookAsm {
+    buf: Vec<u8>,
+    labels: Vec<(String, usize)>,
+    rels: Vec<(usize, String)>,
+}
+
+impl HookAsm {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            labels: Vec::new(),
+            rels: Vec::new(),
+        }
+    }
+
+    fn bytes(&mut self, raw: &[u8]) {
+        self.buf.extend_from_slice(raw);
+    }
+
+    fn label(&mut self, name: &str) {
+        self.labels.push((name.to_string(), self.buf.len()));
+    }
+
+    fn jmp(&mut self, name: &str) {
+        self.buf.push(0xE9);
+        self.rels.push((self.buf.len(), name.to_string()));
+        self.buf.extend_from_slice(&[0, 0, 0, 0]);
+    }
+
+    fn jcc(&mut self, opcode: u8, name: &str) {
+        self.buf.push(0x0F);
+        self.buf.push(opcode);
+        self.rels.push((self.buf.len(), name.to_string()));
+        self.buf.extend_from_slice(&[0, 0, 0, 0]);
+    }
+
+    fn rax(&mut self, value: u64) {
+        self.buf.extend_from_slice(&[0x48, 0xB8]);
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (at, name) in &self.rels {
+            let target = self
+                .labels
+                .iter()
+                .find(|(have, _)| have == name)
+                .map(|(_, pos)| *pos)
+                .unwrap_or_else(|| panic!("missing label {name}"));
+            let next = at + 4;
+            let disp = i32::try_from(target as i64 - next as i64).expect("hook jump");
+            self.buf[*at..*at + 4].copy_from_slice(&disp.to_le_bytes());
+        }
+        self.buf
+    }
+}
+
+fn store_gpr(asm: &mut HookAsm, addr: u64, store: &[u8]) {
+    asm.rax(addr);
+    asm.bytes(store);
+}
+
+/// `NtCreateUserProcess` for an `\usr\bin\` image reserves the MSYS
+/// heap window and, when `broker` is set, waits until the launcher has
+/// installed the same hooks in the suspended child.
+pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
+    let scratch = addrs.scratch;
+    let mut asm = HookAsm::new();
+    // Save the arguments before any other register use. Stack slots are
+    // the seven qword arguments after the shadow space.
+    store_gpr(&mut asm, scratch, &[0x48, 0x89, 0x08]);
+    store_gpr(&mut asm, scratch + 8, &[0x48, 0x89, 0x10]);
+    store_gpr(&mut asm, scratch + 0x10, &[0x4C, 0x89, 0x00]);
+    store_gpr(&mut asm, scratch + 0x18, &[0x4C, 0x89, 0x08]);
+    for (index, disp) in (0..7u8).map(|index| (index, 0x28 + index * 8)) {
+        asm.bytes(&[0x48, 0x8B, 0x44, 0x24, disp]);
+        asm.bytes(&[0x49, 0x89, 0xC3]);
+        asm.rax(scratch + 0x20 + u64::from(index) * 8);
+        asm.bytes(&[0x4C, 0x89, 0x18]);
+    }
+    asm.rax(scratch + 0x58);
+    asm.bytes(&[0xC7, 0x00, 0, 0, 0, 0]);
+    asm.rax(scratch + 0x5C);
+    asm.bytes(&[0xC7, 0x00, 0, 0, 0, 0]);
+
+    asm.rax(scratch + 0x50);
+    asm.bytes(&[0x4C, 0x8B, 0x18]); // r11 = attribute list
+    asm.bytes(&[0x4D, 0x85, 0xDB]);
+    asm.jcc(0x84, "plain");
+    asm.bytes(&[0x49, 0x8B, 0x03]); // rax = total
+    asm.bytes(&[0x48, 0x83, 0xF8, 0x08]);
+    asm.jcc(0x82, "plain");
+    asm.bytes(&[0x48, 0x3D]);
+    asm.bytes(&(8u32 + 16 * 32).to_le_bytes());
+    asm.jcc(0x87, "plain");
+    asm.bytes(&[0x48, 0x83, 0xE8, 0x08]);
+    asm.bytes(&[0xA8, 0x1F]);
+    asm.jcc(0x85, "plain");
+    asm.bytes(&[0x4D, 0x8D, 0x53, 0x08]); // lea r10, [r11+8]
+    asm.rax(scratch + 0x70);
+    asm.bytes(&[0x4C, 0x89, 0x18]); // end = list
+    asm.rax(scratch + 0x70);
+    asm.bytes(&[0x48, 0x8B, 0x08]);
+    asm.bytes(&[0x49, 0x03, 0x0B]); // end += total, rcx is scratch
+    asm.rax(scratch + 0x70);
+    asm.bytes(&[0x48, 0x89, 0x08]);
+
+    asm.label("walk");
+    asm.rax(scratch + 0x70);
+    asm.bytes(&[0x48, 0x8B, 0x08]);
+    asm.bytes(&[0x4C, 0x39, 0xD1]); // cmp rcx, r10
+    asm.jcc(0x86, "plain"); // jbe end <= cursor
+    asm.rax(IMAGE_NAME_ATTRIBUTE);
+    asm.bytes(&[0x49, 0x39, 0x02]); // cmp [r10], rax
+    asm.jcc(0x84, "found");
+    asm.bytes(&[0x49, 0x83, 0xC2, 0x20]);
+    asm.jmp("walk");
+
+    asm.label("found");
+    asm.bytes(&[0x49, 0x8B, 0x52, 0x10]); // rdx = value
+    asm.bytes(&[0x48, 0x85, 0xD2]);
+    asm.jcc(0x84, "plain");
+    asm.bytes(&[0x48, 0x8B, 0x42, 0x08]);
+    asm.bytes(&[0x48, 0xC1, 0xE8, 0x30]);
+    asm.jcc(0x85, "as_pwstr");
+    asm.bytes(&[0x48, 0x8B, 0x42, 0x08]);
+    asm.bytes(&[0x48, 0x85, 0xC0]);
+    asm.jcc(0x84, "as_pwstr");
+    asm.bytes(&[0x0F, 0xB7, 0x0A]);
+    asm.bytes(&[0xF6, 0xC1, 0x01]);
+    asm.jcc(0x85, "as_pwstr");
+    asm.bytes(&[0x83, 0xF9, 0x02]);
+    asm.jcc(0x82, "as_pwstr");
+    asm.bytes(&[0x81, 0xF9, 0x00, 0x08, 0x00, 0x00]);
+    asm.jcc(0x87, "as_pwstr");
+    asm.bytes(&[0x44, 0x0F, 0xB7, 0x10]);
+    asm.bytes(&[0x41, 0x81, 0xFA, 0x5C, 0x00, 0x00, 0x00]);
+    asm.jcc(0x84, "have_uni");
+    asm.bytes(&[0x41, 0x83, 0xFA, 0x41]);
+    asm.jcc(0x82, "as_pwstr");
+    asm.bytes(&[0x41, 0x83, 0xFA, 0x7A]);
+    asm.jcc(0x87, "as_pwstr");
+    asm.label("have_uni");
+    asm.bytes(&[0x48, 0x8B, 0x42, 0x08]);
+    asm.bytes(&[0x48, 0x89, 0xC2]);
+    asm.label("as_pwstr");
+    asm.bytes(&[0x49, 0x89, 0xD3]); // r11 = text
+    asm.rax(scratch + 0x88);
+    asm.bytes(&[0x4C, 0x89, 0x18]);
+    asm.rax(scratch + 0x78);
+    asm.bytes(&[0xC7, 0x00, 0x90, 0x01, 0x00, 0x00]);
+
+    asm.label("char");
+    asm.bytes(&[0x41, 0x0F, 0xB7, 0x0B]);
+    asm.bytes(&[0x85, 0xC9]);
+    asm.jcc(0x84, "plain");
+    asm.rax(scratch + 0x80);
+    asm.bytes(&[0x4C, 0x89, 0x18]);
+    asm.rax(addrs.needle);
+    asm.bytes(&[0x49, 0x89, 0xC2]); // r10 = needle
+    asm.bytes(&[0xB8, 0x09, 0x00, 0x00, 0x00]);
+    asm.label("cmpw");
+    asm.bytes(&[0x66, 0x41, 0x8B, 0x12]);
+    asm.bytes(&[0x66, 0x41, 0x3B, 0x13]);
+    asm.jcc(0x85, "next_char");
+    asm.bytes(&[0x49, 0x83, 0xC2, 0x02]);
+    asm.bytes(&[0x49, 0x83, 0xC3, 0x02]);
+    asm.bytes(&[0xFF, 0xC8]);
+    asm.jcc(0x85, "cmpw");
+    asm.jmp("match");
+    asm.label("next_char");
+    asm.rax(scratch + 0x80);
+    asm.bytes(&[0x4C, 0x8B, 0x18]);
+    asm.bytes(&[0x49, 0x83, 0xC3, 0x02]);
+    asm.rax(scratch + 0x78);
+    asm.bytes(&[0xFF, 0x08]);
+    asm.jcc(0x85, "char");
+    asm.jmp("plain");
+
+    asm.label("match");
+    asm.rax(scratch + 0x5C);
+    asm.bytes(&[0xC7, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    asm.rax(scratch + 0x38);
+    asm.bytes(&[0xF7, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    asm.jcc(0x85, "flags_ready");
+    asm.rax(scratch + 0x38);
+    asm.bytes(&[0x83, 0x08, 0x01]);
+    asm.rax(scratch + 0x58);
+    asm.bytes(&[0xC7, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    asm.label("flags_ready");
+
+    // Copy the caller's attributes and append the reserve.
+    asm.rax(scratch + 0x50);
+    asm.bytes(&[0x4C, 0x8B, 0x10]); // r10 = old list
+    asm.rax(addrs.list);
+    asm.bytes(&[0x49, 0x89, 0xC3]); // r11 = new list
+    asm.bytes(&[0x49, 0x8B, 0x02]);
+    asm.bytes(&[0x48, 0x83, 0xC0, 0x20]);
+    asm.bytes(&[0x49, 0x89, 0x03]);
+    asm.bytes(&[0x48, 0x83, 0xE8, 0x28]);
+    asm.bytes(&[0x49, 0x83, 0xC2, 0x08]);
+    asm.bytes(&[0x49, 0x83, 0xC3, 0x08]);
+    asm.label("copy");
+    asm.bytes(&[0x48, 0x85, 0xC0]);
+    asm.jcc(0x84, "copied");
+    asm.bytes(&[0x41, 0x8A, 0x0A]);
+    asm.bytes(&[0x41, 0x88, 0x0B]);
+    asm.bytes(&[0x49, 0xFF, 0xC2]);
+    asm.bytes(&[0x49, 0xFF, 0xC3]);
+    asm.bytes(&[0x48, 0xFF, 0xC8]);
+    asm.jmp("copy");
+    asm.label("copied");
+    asm.rax(MEMORY_RESERVE_ATTRIBUTE);
+    asm.bytes(&[0x49, 0x89, 0x03]);
+    asm.rax(16);
+    asm.bytes(&[0x49, 0x89, 0x43, 0x08]);
+    asm.rax(addrs.reserve);
+    asm.bytes(&[0x49, 0x89, 0x43, 0x10]);
+    asm.bytes(&[0x49, 0xC7, 0x43, 0x18, 0x00, 0x00, 0x00, 0x00]);
+    // The root create already carries this attribute from
+    // UpdateProcThreadAttribute. A second copy makes the create fail.
+    // Forked children do not, and they are the creates with a broker.
+    if addrs.broker != 0 {
+        // Fork creates this same image. Reserving its base keeps the
+        // remap hole empty. An exec (cat) must keep the heap window;
+        // reserving bash's image there makes CreateProcess fail.
+        asm.rax(scratch + 0x70);
+        asm.bytes(&[0x4C, 0x89, 0x18]);
+        asm.rax(scratch + 0x88);
+        asm.bytes(&[0x4C, 0x8B, 0x10]); // r10 = create path
+        asm.bytes(&[0xB9, 0x00, 0x02, 0x00, 0x00]);
+        asm.label("find_bash");
+        asm.bytes(&[0xFF, 0xC9]);
+        asm.jcc(0x84, "mitigation");
+        asm.rax(0x0068_0073_0061_0062);
+        asm.bytes(&[0x49, 0x3B, 0x02]);
+        asm.jcc(0x85, "next_bash");
+        asm.rax(0x0065_0078_0065_002E);
+        asm.bytes(&[0x49, 0x3B, 0x42, 0x08]);
+        asm.jcc(0x84, "same_image");
+        asm.label("next_bash");
+        asm.bytes(&[0x49, 0x83, 0xC2, 0x02]);
+        asm.bytes(&[0x66, 0x41, 0x83, 0x3A, 0x00]);
+        asm.jcc(0x85, "find_bash");
+        asm.jmp("mitigation");
+        asm.label("same_image");
+        asm.bytes(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00]);
+        asm.bytes(&[0x48, 0x8B, 0x48, 0x10]);
+        asm.bytes(&[0x44, 0x8B, 0x51, 0x3C]);
+        asm.bytes(&[0x42, 0x8B, 0x44, 0x11, 0x50]);
+        asm.bytes(&[0x3D, 0x00, 0x10, 0x00, 0x00]);
+        asm.jcc(0x82, "mitigation");
+        asm.bytes(&[0x3D, 0x00, 0x00, 0x00, 0x01]);
+        asm.jcc(0x87, "mitigation");
+        asm.bytes(&[0x49, 0xBA]);
+        asm.bytes(&addrs.reserve.to_le_bytes());
+        asm.bytes(&[0x49, 0x89, 0x0A]);
+        asm.bytes(&[0x49, 0x89, 0x42, 0x08]);
+        asm.label("mitigation");
+        asm.rax(scratch + 0x70);
+        asm.bytes(&[0x4C, 0x8B, 0x18]);
+        asm.rax(addrs.list);
+        asm.bytes(&[0x48, 0x83, 0x00, 0x20]);
+        asm.bytes(&[0x49, 0x83, 0xC3, 0x20]);
+        asm.rax(MITIGATION_OPTIONS_ATTRIBUTE);
+        asm.bytes(&[0x49, 0x89, 0x03]);
+        asm.rax(8);
+        asm.bytes(&[0x49, 0x89, 0x43, 0x08]);
+        asm.rax(addrs.reserve + 16);
+        asm.bytes(&[0x49, 0x89, 0x43, 0x10]);
+        asm.bytes(&[0x49, 0xC7, 0x43, 0x18, 0x00, 0x00, 0x00, 0x00]);
+    }
+    asm.rax(addrs.list);
+    asm.bytes(&[0x49, 0x89, 0xC3]);
+    asm.rax(scratch + 0x50);
+    asm.bytes(&[0x4C, 0x89, 0x18]);
+
+    asm.label("invoke");
+    restore_create_args(&mut asm, scratch);
+    asm.bytes(&[0x4C, 0x8B, 0xD1, 0xB8]);
+    asm.bytes(&addrs.create_syscall.to_le_bytes());
+    asm.bytes(&[0x0F, 0x05]);
+    // `syscall` returns the NTSTATUS in eax. Loading the scratch
+    // address into rax first would replace that status, and CreateProcess
+    // would fail or succeed based on the page address.
+    asm.bytes(&[0x41, 0x89, 0xC3]);
+    // Reserving the parent's image fails when that address is the only
+    // free slot for this image. Put the heap window back and create once
+    // more. The remap then runs without that hole held.
+    asm.bytes(&[0x45, 0x85, 0xDB]);
+    asm.jcc(0x89, "keep_status");
+    asm.rax(addrs.reserve);
+    asm.bytes(&[0x48, 0xB9]);
+    asm.bytes(&HEAP_WINDOW_BASE.to_le_bytes());
+    asm.bytes(&[0x48, 0x39, 0x08]);
+    asm.jcc(0x84, "keep_status");
+    asm.bytes(&[0x48, 0x89, 0x08]);
+    asm.bytes(&[0x48, 0xB9]);
+    asm.bytes(&HEAP_WINDOW_SIZE.to_le_bytes());
+    asm.bytes(&[0x48, 0x89, 0x48, 0x08]);
+    restore_create_args(&mut asm, scratch);
+    asm.bytes(&[0x4C, 0x8B, 0xD1, 0xB8]);
+    asm.bytes(&addrs.create_syscall.to_le_bytes());
+    asm.bytes(&[0x0F, 0x05]);
+    asm.bytes(&[0x41, 0x89, 0xC3]);
+    asm.label("keep_status");
+    asm.rax(scratch + 0x60);
+    asm.bytes(&[0x44, 0x89, 0x18]);
+    asm.bytes(&[0x44, 0x89, 0xD8]);
+    asm.bytes(&[0x85, 0xC0]);
+    asm.jcc(0x88, "finish");
+    asm.rax(scratch + 0x5C);
+    asm.bytes(&[0x83, 0x38, 0x00]);
+    asm.jcc(0x84, "finish");
+    asm.rax(addrs.broker);
+    asm.bytes(&[0x48, 0x85, 0xC0]);
+    asm.jcc(0x84, "finish");
+
+    // Duplicate the new process and thread into the launcher.
+    duplicate_handle(&mut asm, scratch, 0, addrs, BROKER_PROCESS);
+    asm.bytes(&[0x85, 0xC0]);
+    asm.jcc(0x88, "resume_only");
+    duplicate_handle(&mut asm, scratch, 8, addrs, BROKER_THREAD);
+    asm.bytes(&[0x85, 0xC0]);
+    asm.jcc(0x88, "resume_only");
+    asm.rax(addrs.broker);
+    asm.bytes(&[0xC7, 0x00]);
+    asm.bytes(&BROKER_POSTED.to_le_bytes());
+    asm.label("spin");
+    asm.bytes(&[0xF3, 0x90]);
+    asm.rax(addrs.broker);
+    asm.bytes(&[0x81, 0x38]);
+    asm.bytes(&BROKER_DONE.to_le_bytes());
+    asm.jcc(0x85, "spin");
+    asm.label("resume_only");
+    asm.rax(scratch + 0x58);
+    asm.bytes(&[0x83, 0x38, 0x00]);
+    asm.jcc(0x84, "finish");
+    asm.rax(scratch + 8);
+    asm.bytes(&[0x48, 0x8B, 0x08]);
+    asm.bytes(&[0x48, 0x8B, 0x09]);
+    asm.bytes(&[0x31, 0xD2]);
+    asm.bytes(&[0x4C, 0x8B, 0xD1, 0xB8]);
+    asm.bytes(&addrs.resume_syscall.to_le_bytes());
+    asm.bytes(&[0x0F, 0x05]);
+    asm.jmp("finish");
+
+    asm.label("plain");
+    asm.jmp("invoke");
+    asm.label("finish");
+    asm.rax(scratch + 0x60);
+    asm.bytes(&[0x8B, 0x00, 0xC3]);
+    let code = asm.finish();
+    assert!(code.len() <= HOOK_CAVE_BYTES, "create hook {}", code.len());
+    code
+}
+
+fn restore_create_args(asm: &mut HookAsm, scratch: u64) {
+    asm.rax(scratch);
+    asm.bytes(&[0x48, 0x8B, 0x08]);
+    asm.rax(scratch + 8);
+    asm.bytes(&[0x48, 0x8B, 0x10]);
+    asm.rax(scratch + 0x10);
+    asm.bytes(&[0x4C, 0x8B, 0x00]);
+    asm.rax(scratch + 0x18);
+    asm.bytes(&[0x4C, 0x8B, 0x08]);
+    for index in 0..7u8 {
+        let disp = 0x28 + index * 8;
+        asm.rax(scratch + 0x20 + u64::from(index) * 8);
+        asm.bytes(&[0x48, 0x8B, 0x00]);
+        asm.bytes(&[0x48, 0x89, 0x44, 0x24, disp]);
+    }
+}
+
+fn duplicate_handle(
+    asm: &mut HookAsm,
+    scratch: u64,
+    saved_ptr: u64,
+    addrs: &CreateHookAddrs,
+    broker_slot: u64,
+) {
+    asm.rax(scratch + saved_ptr);
+    asm.bytes(&[0x48, 0x8B, 0x00]); // pointer
+    asm.bytes(&[0x48, 0x8B, 0x00]); // handle
+    asm.bytes(&[0x48, 0x89, 0xC2]); // rdx = handle
+    asm.bytes(&[0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF]);
+    asm.rax(addrs.launcher);
+    asm.bytes(&[0x49, 0x89, 0xC0]); // r8 = launcher
+    asm.rax(addrs.broker + broker_slot);
+    asm.bytes(&[0x49, 0x89, 0xC1]); // r9 = out
+    asm.bytes(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+    asm.bytes(&[0x48, 0xC7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+    asm.bytes(&[0x48, 0xC7, 0x44, 0x24, 0x38, 0x02, 0, 0, 0]);
+    asm.bytes(&[0x4C, 0x8B, 0xD1, 0xB8]);
+    asm.bytes(&addrs.duplicate_syscall.to_le_bytes());
+    asm.bytes(&[0x0F, 0x05]);
+}
+
+/// Preferred-base attempt for an AMD64 `SEC_IMAGE` DLL that has no
+/// dynamic base. A failed attempt restores a null base and retries.
+pub(crate) fn layout_map_shellcode(addrs: &MapHookAddrs) -> Vec<u8> {
+    let scratch = addrs.scratch;
+    let mut asm = HookAsm::new();
+    store_gpr(&mut asm, scratch, &[0x48, 0x89, 0x08]);
+    store_gpr(&mut asm, scratch + 8, &[0x48, 0x89, 0x10]);
+    store_gpr(&mut asm, scratch + 0x10, &[0x4C, 0x89, 0x00]);
+    store_gpr(&mut asm, scratch + 0x18, &[0x4C, 0x89, 0x08]);
+    for index in 0..6u8 {
+        let disp = 0x28 + index * 8;
+        asm.bytes(&[0x48, 0x8B, 0x44, 0x24, disp]);
+        asm.bytes(&[0x49, 0x89, 0xC3]);
+        asm.rax(scratch + 0x20 + u64::from(index) * 8);
+        asm.bytes(&[0x4C, 0x89, 0x18]);
+    }
+    asm.rax(scratch + 0x10);
+    asm.bytes(&[0x48, 0x8B, 0x00]);
+    asm.bytes(&[0x48, 0x85, 0xC0]);
+    asm.jcc(0x84, "plain");
+    // Keep the loader's requested base. A forked child asks for a
+    // relocated address when high-entropy ASLR is still on. The
+    // preferred-base attempt below restores this value if it fails.
+    asm.bytes(&[0x48, 0x8B, 0x00]);
+    asm.bytes(&[0x49, 0x89, 0xC3]);
+    asm.rax(scratch + 0xE0);
+    asm.bytes(&[0x4C, 0x89, 0x18]);
+
+    query_section(&mut asm, scratch, addrs.query_syscall, 0, scratch + 0x80, 24);
+    asm.bytes(&[0x85, 0xC0]);
+    asm.jcc(0x85, "plain");
+    asm.rax(scratch + 0x88);
+    asm.bytes(&[0x8B, 0x00]);
+    asm.bytes(&[0xA9, 0x00, 0x00, 0x00, 0x01]);
+    asm.jcc(0x84, "plain");
+
+    query_section(&mut asm, scratch, addrs.query_syscall, 3, scratch + 0x60, 8);
+    asm.bytes(&[0x85, 0xC0]);
+    asm.jcc(0x85, "plain");
+    asm.rax(scratch + 0x60);
+    asm.bytes(&[0x48, 0x8B, 0x00]);
+    asm.bytes(&[0x48, 0x85, 0xC0]);
+    asm.jcc(0x84, "plain");
+    asm.bytes(&[0xA9, 0xFF, 0xFF, 0x00, 0x00]);
+    asm.jcc(0x85, "plain");
+
+    query_section(&mut asm, scratch, addrs.query_syscall, 1, scratch + 0xA0, 64);
+    asm.bytes(&[0x85, 0xC0]);
+    asm.jcc(0x85, "plain");
+    asm.rax(scratch + 0xA0 + 44);
+    asm.bytes(&[0x0F, 0xB7, 0x00]);
+    asm.bytes(&[0xF7, 0xC0, 0x00, 0x20, 0x00, 0x00]);
+    asm.jcc(0x84, "plain");
+    asm.rax(scratch + 0xA0 + 46);
+    asm.bytes(&[0x0F, 0xB7, 0x00]);
+    asm.bytes(&[0xF7, 0xC0, 0x40, 0x00, 0x00, 0x00]);
+    asm.jcc(0x85, "plain");
+    asm.rax(scratch + 0xA0 + 48);
+    asm.bytes(&[0x0F, 0xB7, 0x00]);
+    asm.bytes(&[0x3D, 0x64, 0x86, 0x00, 0x00]);
+    asm.jcc(0x85, "plain");
+
+    // scratch+0xF0 is the parent's real DLL base. Force-relocate
+    // rejects the preferred image base, so the child must use this one.
+    asm.rax(scratch + 0xF0);
+    asm.bytes(&[0x48, 0x8B, 0x00]);
+    asm.bytes(&[0x48, 0x85, 0xC0]);
+    asm.jcc(0x84, "use_pe");
+    asm.bytes(&[0x49, 0x89, 0xC3]);
+    asm.rax(scratch + 0x60);
+    asm.bytes(&[0x4C, 0x89, 0x18]);
+    asm.label("use_pe");
+    asm.rax(scratch + 0x60);
+    asm.bytes(&[0x48, 0x8B, 0x00]);
+    asm.bytes(&[0x49, 0x89, 0xC3]);
+    asm.rax(scratch + 0x70);
+    asm.bytes(&[0x4C, 0x89, 0x18]);
+    asm.rax(scratch + 0x60);
+    asm.bytes(&[0x48, 0x8B, 0x10]);
+    asm.rax(scratch + 0x10);
+    asm.bytes(&[0x48, 0x8B, 0x00]);
+    asm.bytes(&[0x48, 0x89, 0x10]);
+    map_syscall(&mut asm, scratch, addrs.map_syscall);
+    asm.bytes(&[0x41, 0x89, 0xC3]);
+    asm.rax(scratch + 0x78);
+    asm.bytes(&[0x44, 0x89, 0x18]);
+    asm.bytes(&[0x85, 0xC0]);
+    asm.jcc(0x89, "done");
+    asm.rax(scratch + 0xE0);
+    asm.bytes(&[0x48, 0x8B, 0x00]);
+    asm.bytes(&[0x49, 0x89, 0xC3]);
+    asm.rax(scratch + 0x10);
+    asm.bytes(&[0x48, 0x8B, 0x00]);
+    asm.bytes(&[0x4C, 0x89, 0x18]);
+
+    asm.label("plain");
+    map_syscall(&mut asm, scratch, addrs.map_syscall);
+    asm.label("done");
+    asm.bytes(&[0xC3]);
+    let code = asm.finish();
+    assert!(code.len() <= HOOK_CAVE_BYTES, "map hook {}", code.len());
+    code
+}
+
+fn query_section(asm: &mut HookAsm, scratch: u64, syscall: u32, class: u32, out: u64, len: u32) {
+    asm.rax(scratch);
+    asm.bytes(&[0x48, 0x8B, 0x08]);
+    asm.bytes(&[0xBA]);
+    asm.bytes(&class.to_le_bytes());
+    asm.rax(out);
+    asm.bytes(&[0x49, 0x89, 0xC0]);
+    asm.bytes(&[0x41, 0xB9]);
+    asm.bytes(&len.to_le_bytes());
+    asm.bytes(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00]);
+    asm.bytes(&[0x4C, 0x8B, 0xD1, 0xB8]);
+    asm.bytes(&syscall.to_le_bytes());
+    asm.bytes(&[0x0F, 0x05]);
+}
+
+fn map_syscall(asm: &mut HookAsm, scratch: u64, syscall: u32) {
+    asm.rax(scratch);
+    asm.bytes(&[0x48, 0x8B, 0x08]);
+    asm.rax(scratch + 8);
+    asm.bytes(&[0x48, 0x8B, 0x10]);
+    asm.rax(scratch + 0x10);
+    asm.bytes(&[0x4C, 0x8B, 0x00]);
+    asm.rax(scratch + 0x18);
+    asm.bytes(&[0x4C, 0x8B, 0x08]);
+    for index in 0..6u8 {
+        let disp = 0x28 + index * 8;
+        asm.rax(scratch + 0x20 + u64::from(index) * 8);
+        asm.bytes(&[0x48, 0x8B, 0x00]);
+        asm.bytes(&[0x48, 0x89, 0x44, 0x24, disp]);
+    }
+    asm.bytes(&[0x4C, 0x8B, 0xD1, 0xB8]);
+    asm.bytes(&syscall.to_le_bytes());
+    asm.bytes(&[0x0F, 0x05]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retarget_shifts_only_pointers_inside_the_source_image() {
+        let from = 0x10e_0000u64;
+        let size = 0x36_1000u64;
+        let delta = 0x1_0000_0000 - from;
+        let inside = from + 0x1200;
+        let outside = 0x640_000u64;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&inside.to_le_bytes());
+        buf.extend_from_slice(&outside.to_le_bytes());
+        buf.extend_from_slice(&7u64.to_le_bytes());
+        buf.extend_from_slice(&(from + size).to_le_bytes());
+        let packed = u64::from(0x0010_u32) | (u64::from(0x0020_u32) << 32);
+        buf.extend_from_slice(&packed.to_le_bytes());
+        let count = retarget_image_pointers(&mut buf, from + 0x207000, from, size, delta);
+        assert_eq!(count, 1);
+        assert_eq!(
+            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            inside + delta
+        );
+        assert_eq!(u64::from_le_bytes(buf[8..16].try_into().unwrap()), outside);
+        assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), 7);
+        assert_eq!(
+            u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+            from + size
+        );
+        assert_eq!(u64::from_le_bytes(buf[32..40].try_into().unwrap()), packed);
+
+        let mut odd = vec![0u8; 16];
+        odd[2..10].copy_from_slice(&inside.to_le_bytes());
+        let count = retarget_image_pointers(&mut odd, 0, from, size, delta);
+        assert_eq!(count, 0);
+        assert_eq!(
+            u64::from_le_bytes(odd[2..10].try_into().unwrap()),
+            inside
+        );
+        let mut aligned = vec![0xABu8; 7];
+        aligned.extend_from_slice(&inside.to_le_bytes());
+        let count = retarget_image_pointers(&mut aligned, 0x1001, from, size, delta);
+        assert_eq!(count, 1);
+        assert_eq!(aligned[0], 0xAB);
+        assert_eq!(
+            u64::from_le_bytes(aligned[7..15].try_into().unwrap()),
+            inside + delta
+        );
+    }
+
+    #[test]
+    fn pe_export_rva_finds_the_named_symbol() {
+        let mut dll = vec![0u8; 0x400];
+        dll[0] = b'M';
+        dll[1] = b'Z';
+        dll[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        let pe = 0x80usize;
+        dll[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        dll[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+        dll[pe + 20..pe + 22].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = pe + 24;
+        dll[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        dll[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes());
+        dll[opt + 116..opt + 120].copy_from_slice(&0x100u32.to_le_bytes());
+        let table = opt + 0xF0;
+        dll[table..table + 8].copy_from_slice(b".rdata\0\0");
+        dll[table + 8..table + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        dll[table + 12..table + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        dll[table + 16..table + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        dll[table + 20..table + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        dll[0x218..0x21C].copy_from_slice(&1u32.to_le_bytes());
+        dll[0x21C..0x220].copy_from_slice(&0x1040u32.to_le_bytes());
+        dll[0x220..0x224].copy_from_slice(&0x1048u32.to_le_bytes());
+        dll[0x224..0x228].copy_from_slice(&0x1050u32.to_le_bytes());
+        dll[0x240..0x244].copy_from_slice(&0x2078_A0u32.to_le_bytes());
+        dll[0x248..0x24C].copy_from_slice(&0x1060u32.to_le_bytes());
+        let symbol = b"__cygwin_user_data";
+        dll[0x260..0x260 + symbol.len()].copy_from_slice(symbol);
+        assert_eq!(
+            pe_export_rva(&dll, b"__cygwin_user_data"),
+            Some(0x2078_A0)
+        );
+        assert_eq!(pe_export_rva(&dll, b"missing"), None);
+    }
+
+    #[test]
+    fn retarget_applies_one_range_per_slot() {
+        let exe = 0x260_000u64;
+        let dll = 0xc90_000u64;
+        let ptr = 0x48d_1d0u64;
+        let exe_delta = 0x79_0000u64;
+        let mut buf = ptr.to_le_bytes().to_vec();
+        let count = retarget_image_ranges(
+            &mut buf,
+            0,
+            &[
+                (exe, exe + 0x258_000, exe_delta),
+                (dll, dll + 0x36_1000, 0x1_0000_0000 - dll),
+            ],
+        );
+        assert_eq!(count, 1);
+        assert_eq!(
+            u64::from_le_bytes(buf.try_into().unwrap()),
+            ptr + exe_delta
+        );
+    }
 
     #[test]
     fn section_hook_leaves_image_maps_on_the_real_syscall() {
@@ -1495,10 +2357,31 @@ mod tests {
         assert_eq!(ran.root, 0);
         assert_eq!(ran.sd, SD);
 
+        let (_units, mut unicode) = name_of(r"\??\PIPE\msys-key-2-");
+        let mut attrs = attrs_for(&mut unicode, 0);
+        let mut granted = [0u8; 48];
+        granted[0] = 1;
+        granted[32..40].copy_from_slice(&0x1000u64.to_le_bytes());
+        attrs.security_descriptor = granted.as_mut_ptr().cast();
+        let ran = run(&code, &mut attrs);
+        assert_eq!(ran.sd, SD);
+
+        let (_units, mut unicode) = name_of(r"\??\PIPE\msys-key-3-");
+        let mut attrs = attrs_for(&mut unicode, 0);
+        let mut empty = [0u8; 48];
+        empty[0] = 1;
+        attrs.security_descriptor = empty.as_mut_ptr().cast();
+        let ran = run(&code, &mut attrs);
+        assert_eq!(ran.sd, SD);
+
         let (_units, mut unicode) = name_of("deadbeef-99-");
         let mut attrs = attrs_for(&mut unicode, 0x99);
         let ran = run(&code, &mut attrs);
-        assert_eq!(ran.name.as_deref(), Some(r"LOCAL\deadbeef-99-"));
+        assert_eq!(
+            ran.name.as_deref(),
+            Some(r"\Device\NamedPipe\LOCAL\deadbeef-99-")
+        );
+        assert_eq!(ran.root, 0);
 
         let (_units, mut unicode) = name_of(r"\??\PIPE\LOCAL\msys-key");
         let mut attrs = attrs_for(&mut unicode, 0x99);
@@ -1527,5 +2410,299 @@ mod tests {
         assert_eq!(ran.name.as_deref(), Some(expect.as_str()));
         assert_eq!(ran.root, 0);
         assert_eq!(ran.sd, SD);
+    }
+
+    fn nop_every_syscall(code: &mut [u8]) {
+        let mut start = 0;
+        while let Some(pos) = code[start..]
+            .windows(2)
+            .position(|window| window == [0x0F, 0x05])
+        {
+            let at = start + pos;
+            code[at] = 0x90;
+            code[at + 1] = 0x90;
+            start = at + 2;
+        }
+    }
+
+    fn page(len: usize) -> *mut u8 {
+        let got = unsafe { VirtualAlloc(std::ptr::null_mut(), len, 0x3000, 0x04) };
+        assert!(!got.is_null());
+        got
+    }
+
+    #[test]
+    fn layout_create_reserves_an_msys_image() {
+        let scratch = page(CREATE_SCRATCH_BYTES);
+        let list = page(CREATE_LIST_BYTES);
+        let reserve = page(16);
+        let mut reserve_bytes = [0u8; 16];
+        write_heap_window(&mut reserve_bytes);
+        unsafe { std::ptr::copy_nonoverlapping(reserve_bytes.as_ptr(), reserve, 16) };
+        let needle_text: Vec<u16> = "\\usr\\bin\\".encode_utf16().chain(std::iter::once(0)).collect();
+        let needle = page(needle_text.len() * 2);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                needle_text.as_ptr().cast(),
+                needle,
+                needle_text.len() * 2,
+            );
+        }
+        let image: Vec<u16> = r"\??\C:\Program Files\Git\usr\bin\bash.exe"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let image_buf = page(image.len() * 2);
+        unsafe {
+            std::ptr::copy_nonoverlapping(image.as_ptr().cast(), image_buf, image.len() * 2);
+        }
+        #[repr(C)]
+        struct NameList {
+            total: u64,
+            attribute: u64,
+            size: u64,
+            value: u64,
+            retlen: u64,
+        }
+        let mut input = NameList {
+            total: 40,
+            attribute: IMAGE_NAME_ATTRIBUTE,
+            size: 8,
+            value: image_buf as u64,
+            retlen: 0,
+        };
+        let addrs = CreateHookAddrs {
+            create_syscall: 0x11,
+            duplicate_syscall: 0x22,
+            resume_syscall: 0x33,
+            scratch: scratch as u64,
+            reserve: reserve as u64,
+            list: list as u64,
+            needle: needle as u64,
+            broker: 0,
+            launcher: 0,
+        };
+        let mut code = layout_create_shellcode(&addrs);
+        nop_every_syscall(&mut code);
+        let exec = unsafe { VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40) };
+        assert!(!exec.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), exec, code.len()) };
+        let func: unsafe extern "system" fn(
+            *mut usize,
+            *mut usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            *mut NameList,
+        ) = unsafe { std::mem::transmute(exec) };
+        let mut process = 0usize;
+        let mut thread = 0usize;
+        unsafe {
+            func(
+                &mut process,
+                &mut thread,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut input,
+            );
+        }
+        let total = unsafe { std::ptr::read_unaligned(list.cast::<u64>()) };
+        assert_eq!(total, 72, "reserve attribute was not appended");
+        let attr = unsafe { std::ptr::read_unaligned(list.add(40).cast::<u64>()) };
+        let size = unsafe { std::ptr::read_unaligned(list.add(48).cast::<u64>()) };
+        let value = unsafe { std::ptr::read_unaligned(list.add(56).cast::<u64>()) };
+        assert_eq!(attr, MEMORY_RESERVE_ATTRIBUTE);
+        assert_eq!(size, 16);
+        assert_eq!(value, reserve as u64);
+        let flags = unsafe { std::ptr::read_unaligned(scratch.add(0x38).cast::<u32>()) };
+        assert_eq!(flags, 1, "child thread was not created suspended");
+        unsafe {
+            VirtualFree(scratch, 0, 0x8000);
+            VirtualFree(list, 0, 0x8000);
+            VirtualFree(reserve, 0, 0x8000);
+            VirtualFree(needle, 0, 0x8000);
+            VirtualFree(image_buf, 0, 0x8000);
+            VirtualFree(exec, 0, 0x8000);
+        }
+    }
+
+    #[test]
+    fn layout_create_sets_mitigation_on_a_forked_child() {
+        let reserve = 0x10_0000u64;
+        let with_broker = layout_create_shellcode(&CreateHookAddrs {
+            create_syscall: 0x11,
+            duplicate_syscall: 0x22,
+            resume_syscall: 0x33,
+            scratch: 0x2000,
+            reserve,
+            list: 0x3000,
+            needle: 0x4000,
+            broker: 0x5000,
+            launcher: 0,
+        });
+        let root = layout_create_shellcode(&CreateHookAddrs {
+            create_syscall: 0x11,
+            duplicate_syscall: 0x22,
+            resume_syscall: 0x33,
+            scratch: 0x2000,
+            reserve,
+            list: 0x3000,
+            needle: 0x4000,
+            broker: 0,
+            launcher: 0,
+        });
+        let marker = MITIGATION_OPTIONS_ATTRIBUTE.to_le_bytes();
+        let policy = (reserve + 16).to_le_bytes();
+        assert!(
+            with_broker.windows(8).any(|window| window == marker),
+            "fork create does not append mitigation options"
+        );
+        assert!(
+            with_broker.windows(8).any(|window| window == policy),
+            "fork create does not point at the mitigation qword"
+        );
+        assert!(
+            !root.windows(8).any(|window| window == marker),
+            "root create must not append a second mitigation attribute"
+        );
+    }
+
+    #[test]
+    fn layout_create_leaves_a_windows_image() {
+        let scratch = page(CREATE_SCRATCH_BYTES);
+        let list = page(CREATE_LIST_BYTES);
+        let image: Vec<u16> = r"\??\C:\Windows\System32\cmd.exe"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let image_buf = page(image.len() * 2);
+        unsafe {
+            std::ptr::copy_nonoverlapping(image.as_ptr().cast(), image_buf, image.len() * 2);
+        }
+        let needle_text: Vec<u16> = "\\usr\\bin\\".encode_utf16().collect();
+        let needle = page(32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                needle_text.as_ptr().cast(),
+                needle,
+                needle_text.len() * 2,
+            );
+        }
+        #[repr(C)]
+        struct NameList {
+            total: u64,
+            attribute: u64,
+            size: u64,
+            value: u64,
+            retlen: u64,
+        }
+        let mut input = NameList {
+            total: 40,
+            attribute: IMAGE_NAME_ATTRIBUTE,
+            size: 8,
+            value: image_buf as u64,
+            retlen: 0,
+        };
+        let addrs = CreateHookAddrs {
+            create_syscall: 0x11,
+            duplicate_syscall: 0x22,
+            resume_syscall: 0x33,
+            scratch: scratch as u64,
+            reserve: 0x1000,
+            list: list as u64,
+            needle: needle as u64,
+            broker: 0,
+            launcher: 0,
+        };
+        let mut code = layout_create_shellcode(&addrs);
+        nop_every_syscall(&mut code);
+        let exec = unsafe { VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40) };
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), exec, code.len()) };
+        let func: unsafe extern "system" fn(
+            *mut usize,
+            *mut usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            *mut NameList,
+        ) = unsafe { std::mem::transmute(exec) };
+        let mut process = 0usize;
+        let mut thread = 0usize;
+        unsafe {
+            func(
+                &mut process,
+                &mut thread,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut input,
+            );
+        }
+        let total = unsafe { std::ptr::read_unaligned(list.cast::<u64>()) };
+        assert_eq!(total, 0, "a Windows image must not gain the heap reserve");
+        unsafe {
+            VirtualFree(scratch, 0, 0x8000);
+            VirtualFree(list, 0, 0x8000);
+            VirtualFree(needle, 0, 0x8000);
+            VirtualFree(image_buf, 0, 0x8000);
+            VirtualFree(exec, 0, 0x8000);
+        }
+    }
+
+    #[test]
+    fn layout_map_keeps_a_requested_base() {
+        let scratch = page(MAP_SCRATCH_BYTES);
+        let addrs = MapHookAddrs {
+            map_syscall: 0x44,
+            query_syscall: 0x55,
+            scratch: scratch as u64,
+        };
+        let mut code = layout_map_shellcode(&addrs);
+        nop_every_syscall(&mut code);
+        let exec = unsafe { VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40) };
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), exec, code.len()) };
+        let func: unsafe extern "system" fn(
+            usize,
+            usize,
+            *mut u64,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) = unsafe { std::mem::transmute(exec) };
+        let mut base = 0x1234u64;
+        unsafe { func(0, 0, &mut base, 0, 0, 0, 0, 0, 0, 0) };
+        assert_eq!(base, 0x1234);
+        base = 0;
+        unsafe { func(0, 0, &mut base, 0, 0, 0, 0, 0, 0, 0) };
+        assert_eq!(base, 0, "a failed section query must not invent a base");
+        unsafe {
+            VirtualFree(scratch, 0, 0x8000);
+            VirtualFree(exec, 0, 0x8000);
+        }
     }
 }

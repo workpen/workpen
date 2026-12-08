@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -16,6 +17,9 @@ use super::{KernelAccess, KernelApply, KernelError, KernelPolicy, combine_spawn_
 mod acl_journal;
 #[path = "windows_net.rs"]
 mod windows_net;
+// The launcher is a separate binary. This library build does not call
+// the layout shellcode, and `-D warnings` would reject it.
+#[cfg_attr(not(test), allow(dead_code))]
 mod msys_hook {
     include!("../../msys_hook_bytes.rs");
 }
@@ -113,6 +117,10 @@ const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
 /// `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`. An AppContainer check does
 /// not treat `GENERIC_READ` as list or execute.
 const FILE_READ_EXECUTE: Dword = 0x0012_00A9;
+/// Files and directories already inside one read root. Not a full disk.
+const READ_GRANT_WALK_LIMIT: usize = 65_536;
+const READ_GRANT_DEPTH_LIMIT: usize = 64;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_SHARE_DELETE: Dword = 0x4;
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore reopens `\Device\NamedPipe`.
@@ -125,6 +133,9 @@ const FILE_NO_PROPAGATE: u32 = 0x4E50_4631;
 const JAIL_TEMP_REMOVE: u32 = 0x4E50_4654;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore drops one shared temp-directory grant.
 const TEMP_GRANT: u32 = 0x4E50_4655;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore removes this SID from files
+/// already under the directory. One record, not one journal per file.
+const READ_TREE_REVOKE: u32 = 0x4E50_4656;
 const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_OPENIF: u32 = 0x80;
@@ -771,6 +782,11 @@ impl AclRestore {
             self.mark_restored();
             return Ok(());
         }
+        if self.object_type == READ_TREE_REVOKE {
+            revoke_registered_tree(&self.path)?;
+            self.mark_restored();
+            return Ok(());
+        }
         if self.object_type == JAIL_TEMP_REMOVE {
             let units: Vec<u16> = self
                 .path
@@ -814,6 +830,11 @@ impl AclRestore {
 }
 impl Drop for AclRestore {
     fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        // Another jail may be restoring the same shared directory.
+        let _hold = lock_msys_grant();
         if let Err(err) = self.restore() {
             eprintln!("workpen: {err}");
         }
@@ -1020,6 +1041,9 @@ fn dacl_from_bytes(sd: &[u8]) -> Result<Handle, KernelError> {
 }
 
 fn apply_journal_record(record: &acl_journal::Record) -> Result<(), KernelError> {
+    if record.object_type == READ_TREE_REVOKE {
+        return revoke_journal_tree(&record.path, &record.sd);
+    }
     let dacl = dacl_from_bytes(&record.sd)?;
     apply_saved_dacl(&record.path, record.object_type, dacl)
 }
@@ -1136,8 +1160,11 @@ unsafe extern "system" fn acl_ctrl_handler(kind: u32) -> i32 {
 
 // Unwind in reverse. Two ACEs on one path each saved the DACL from
 // before that ACE. Restoring the later save first would put the earlier
-// ACE back. Drop only eprintln-swallows leftovers.
+// ACE back. The grant mutex is not held while the child runs, so two
+// jails can exit together. Their restores must not edit one DACL at once.
+// Drop only eprintln-swallows leftovers.
 fn restore_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
+    let _hold = lock_msys_grant()?;
     for guard in guards.iter_mut().rev() {
         guard.restore()?;
     }
@@ -1393,15 +1420,116 @@ fn set_create_dir_aces(
     })
 }
 
-/// Read allow on `dir`, and on objects created in it later.
+/// Read allow on `dir`, on files and subdirectories already in it, and
+/// on objects created in it later.
 ///
-/// `SetNamedSecurityInfo` copies an inheritable ACE onto files that
-/// already exist. That walk blocks the caller on a toolchain tree.
-/// `SetKernelObjectSecurity` changes this directory only. A file created
-/// afterwards still inherits the ACE. Restore drops that copy. The
-/// profile SID is stable, so a leftover allow would outlive the grant.
-fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
-    let wide = wide_path(dir);
+/// `SetNamedSecurityInfo` copies an inheritable ACE onto every child.
+/// That walk blocks the caller on a toolchain tree, so this does not
+/// call it. `SetKernelObjectSecurity` changes one object. The finite
+/// walk stamps objects that already exist and skips System32 and
+/// Program Files. A file created afterwards still inherits the ACE.
+/// Restore drops the ACEs this call added. The profile SID is stable,
+/// so a leftover allow would outlive the grant.
+fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
+    if is_system_path(dir) || is_system_root_grant(dir) || inherited_allow_covers(dir) {
+        return Ok(Vec::new());
+    }
+    let mut guards = Vec::new();
+    // The directory DACL is journaled. Files already inside share one
+    // revoke record so a killed process does not leave those allows.
+    guards.push(set_kernel_read_entries(dir, sid, true, true)?.expect("journaled read"));
+    guards.push(tree_revoke_guard(dir, sid)?);
+    let mut budget = READ_GRANT_WALK_LIMIT;
+    grant_existing_read_children(dir, sid, &mut guards, &mut budget, 0, true)?;
+    Ok(guards)
+}
+
+fn grant_existing_read_children(
+    dir: &Path,
+    sid: Handle,
+    guards: &mut Vec<AclRestore>,
+    budget: &mut usize,
+    depth: usize,
+    fail_closed: bool,
+) -> Result<(), KernelError> {
+    if depth >= READ_GRANT_DEPTH_LIMIT || *budget == 0 {
+        return Ok(());
+    }
+    if is_system_path(dir) || is_system_root_grant(dir) {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        if *budget == 0 {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        *budget -= 1;
+        if is_reparse_point(&path) || is_system_path(&path) || is_system_root_grant(&path) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let inherit_new = kind.is_dir();
+        if !inherit_new && !kind.is_file() {
+            continue;
+        }
+        match set_kernel_read_entries(&path, sid, inherit_new, false) {
+            Ok(Some(guard)) => guards.push(guard),
+            Ok(None) => {}
+            Err(err) if !fail_closed || acl_is_access_denied(&err) => {}
+            Err(err) => return Err(err),
+        }
+        if inherit_new {
+            grant_existing_read_children(&path, sid, guards, budget, depth + 1, fail_closed)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn inherited_allow_covers(dir: &Path) -> bool {
+    let want = normalize_win_path(dir);
+    inherited_allows()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .any(|item| {
+            let units: Vec<u16> = item
+                .dir
+                .iter()
+                .copied()
+                .take_while(|unit| *unit != 0)
+                .collect();
+            normalize_win_path(&PathBuf::from(OsString::from_wide(&units))) == want
+        })
+}
+
+/// One object. `inherit_new` is for a directory: a file created later
+/// still inherits, and restore strips that copy. A file gets no
+/// inherit ACE. This does not call `SetNamedSecurityInfo`.
+fn set_kernel_read_entries(
+    path: &Path,
+    sid: Handle,
+    inherit_new: bool,
+    remember: bool,
+) -> Result<Option<AclRestore>, KernelError> {
+    let wide = wide_path(path);
     let file = open_create_files_dir(&wide)?;
     let mut owner = ptr::null_mut();
     let mut group = ptr::null_mut();
@@ -1445,37 +1573,192 @@ fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<AclRestore, Kernel
             trustee,
         },
     ];
+    let count = if inherit_new { 2 } else { 1 };
     let mut new_acl = ptr::null_mut();
-    let set = unsafe { SetEntriesInAclW(2, entries.as_mut_ptr(), dacl, &mut new_acl) };
+    let set = unsafe { SetEntriesInAclW(count, entries.as_mut_ptr(), dacl, &mut new_acl) };
     if set != 0 {
         return Err(win32_error("SetEntriesInAclW directory read", set));
     }
     let new_acl = LocalMem(new_acl);
-    let journal = journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0)?;
+    // Child allows stay in this process without a journal file each.
+    // One tree record covers a kill. `remember` is the directory itself.
+    let journal = if remember {
+        journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0)?
+    } else {
+        None
+    };
     if let Err(err) = set_kernel_dacl(file.0, new_acl.0) {
         if let Some(path) = &journal {
             acl_journal::forget(path);
         }
         return Err(err);
     }
-    let since = std::time::SystemTime::now();
-    let sid_copy = copy_sid_words(sid)?;
-    inherited_allows()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .push(InheritedAllow {
-            dir: wide.clone(),
-            sid: sid_copy,
-            since,
-        });
-    Ok(AclRestore {
+    if remember && inherit_new {
+        let since = std::time::SystemTime::now();
+        let sid_copy = copy_sid_words(sid)?;
+        inherited_allows()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(InheritedAllow {
+                dir: wide.clone(),
+                sid: sid_copy,
+                since,
+            });
+    }
+    Ok(Some(AclRestore {
         path: wide,
         object_type: FILE_NO_PROPAGATE,
         _sd: sd,
         dacl,
         restored: false,
         journal,
+    }))
+}
+
+struct TreeRevoke {
+    dir: Vec<u16>,
+    sid: Vec<u32>,
+    /// Files created after this still inherit. Live restore only revokes
+    /// those. A journal replay has no clock and revokes the whole tree.
+    since: Option<std::time::SystemTime>,
+}
+
+fn tree_revokes() -> &'static Mutex<Vec<TreeRevoke>> {
+    static REVOKES: OnceLock<Mutex<Vec<TreeRevoke>>> = OnceLock::new();
+    REVOKES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn tree_revoke_guard(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
+    let words = copy_sid_words(sid)?;
+    let bytes = sid_byte_vec(&words)?;
+    let wide = wide_path(dir);
+    let record = acl_journal::write(
+        std::process::id(),
+        acl_journal::next_order(),
+        &wide,
+        READ_TREE_REVOKE,
+        &bytes,
+    )?;
+    tree_revokes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(TreeRevoke {
+            dir: wide.clone(),
+            sid: words,
+            since: Some(std::time::SystemTime::now()),
+        });
+    Ok(AclRestore {
+        path: wide,
+        object_type: READ_TREE_REVOKE,
+        _sd: LocalMem(ptr::null_mut()),
+        dacl: ptr::null_mut(),
+        restored: false,
+        journal: Some(record),
     })
+}
+
+fn revoke_registered_tree(dir_wide: &[u16]) -> Result<(), KernelError> {
+    let item = {
+        let mut rows = tree_revokes().lock().unwrap_or_else(|err| err.into_inner());
+        let Some(index) = rows.iter().position(|item| item.dir.as_slice() == dir_wide) else {
+            return Ok(());
+        };
+        rows.remove(index)
+    };
+    let units: Vec<u16> = item
+        .dir
+        .iter()
+        .copied()
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let dir = PathBuf::from(OsString::from_wide(&units));
+    let sid = item.sid.as_ptr().cast_mut().cast();
+    let result = revoke_sid_children(&dir, sid, item.since);
+    if result.is_err() {
+        tree_revokes()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(item);
+    }
+    result
+}
+
+fn revoke_journal_tree(path: &[u16], sid_bytes: &[u8]) -> Result<(), KernelError> {
+    let words = aligned_sid_words(sid_bytes)?;
+    let units: Vec<u16> = path.iter().copied().take_while(|unit| *unit != 0).collect();
+    let dir = PathBuf::from(OsString::from_wide(&units));
+    let sid = words.as_ptr().cast_mut().cast();
+    revoke_sid_children(&dir, sid, None)
+}
+
+fn aligned_sid_words(bytes: &[u8]) -> Result<Vec<u32>, KernelError> {
+    if bytes.len() < 8 || bytes.len() > 256 {
+        return Err(KernelError::Apply("SID length is not usable".into()));
+    }
+    let mut words = vec![0u32; bytes.len().div_ceil(4)];
+    // SAFETY: `words` is aligned and at least `bytes.len()` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len());
+    }
+    Ok(words)
+}
+
+fn revoke_sid_children(
+    dir: &Path,
+    sid: Handle,
+    since: Option<std::time::SystemTime>,
+) -> Result<(), KernelError> {
+    let mut budget = READ_GRANT_WALK_LIMIT;
+    revoke_sid_under(dir, sid, since, &mut budget, 0)
+}
+
+fn revoke_sid_under(
+    dir: &Path,
+    sid: Handle,
+    since: Option<std::time::SystemTime>,
+    budget: &mut usize,
+    depth: usize,
+) -> Result<(), KernelError> {
+    if depth >= READ_GRANT_DEPTH_LIMIT || *budget == 0 {
+        return Ok(());
+    }
+    if is_system_path(dir) || is_system_root_grant(dir) {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        if *budget == 0 {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        *budget -= 1;
+        if is_reparse_point(&path) || is_system_path(&path) || is_system_root_grant(&path) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let born = since.is_none_or(|since| born_since(&path, since));
+        if born {
+            match revoke_sid_ace(&path, sid) {
+                Ok(()) => {}
+                Err(err) if acl_is_access_denied(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if kind.is_dir() {
+            revoke_sid_under(&path, sid, since, budget, depth + 1)?;
+        }
+    }
+    Ok(())
 }
 
 struct InheritedAllow {
@@ -2195,9 +2478,9 @@ fn spawn_hooked_clipboard_probe() -> i32 {
             let base = event.words[1] as usize;
             maybe_deny_open_clipboard(process.0, file, base);
             close_debug_handle(file);
-        } else if event.code == CREATE_PROCESS_DEBUG_EVENT
-            || event.code == CREATE_THREAD_DEBUG_EVENT
-        {
+        } else if event.code == CREATE_PROCESS_DEBUG_EVENT {
+            // Image file only. The system closes the process and the
+            // initial thread when this exit is continued.
             close_debug_handle(event.words[0] as usize as Handle);
         }
         let status = if event.code == EXCEPTION_DEBUG_EVENT {
@@ -2564,14 +2847,14 @@ fn spawn_write_restricted_io(
     } else {
         prepare_write_restricted(policy)?
     };
-    // A directory read grant does not stamp files that already exist.
-    // The program and the DLLs beside it still need this package's allow,
-    // or the network helper cannot start them (win32 5).
+    // The program and the DLLs beside it still need this package's allow
+    // when that directory was not already a read root, or the network
+    // helper cannot start them (win32 5).
     if policy.network_blocked()
         && !prepared.package.is_null()
         && let Ok(program) = resolve_program(cmd.get_program())
     {
-        grant_program_execute(&program, prepared.package, &mut prepared.acl_guards)
+        grant_program_execute(policy, &program, prepared.package, &mut prepared.acl_guards)
             .map_err(|err| annotate_path(&program, err))?;
         // After `grant_default_temp`, so the copy inherits execute.
         // `grant_program_execute` stays on the original path.
@@ -3489,7 +3772,7 @@ fn arm_private_msys_child(
     lock_suspended_token(opened.0, prepared._sid.0, prepared.package)?;
     deny_process_write_dac(opened.0, prepared.package)?;
     let namespace = open_appcontainer_namespace(prepared.token.0, prepared.package);
-    let remote_ns = duplicate_into(process, namespace.0);
+    let remote_ns = duplicate_into(process, namespace.0)?;
     install_msys_creator_hooks(process, prepared._sid.0, prepared.package, remote_ns)?;
     if let Some(leaf) = msys_leaf_name(&path)? {
         grant_isolated_msys(
@@ -3592,7 +3875,6 @@ fn continue_debug(event: &DebugEvent, status: u32) -> Result<(), KernelError> {
 struct DebugChild {
     pid: u32,
     process: Handle,
-    thread: Handle,
     /// `conhost` is the console host, not a jailed program.
     block_clipboard: bool,
 }
@@ -3656,6 +3938,48 @@ fn create_process_rva() -> Option<usize> {
         return None;
     }
     Some(proc as usize - module as usize)
+}
+
+/// `msys-2.0.dll` reserves `[0x800000000, 0xA00000000)` for the cygheap
+/// and does not check `VirtualAlloc`. A stack or image inside that
+/// window makes the reserve fail, and the next instruction writes
+/// through the null pointer (`0xC0000005`). ASLR moves that occupant,
+/// so a later create can land clear.
+fn cygheap_window_is_free(process: Handle) -> bool {
+    const START: u64 = 0x8_0000_0000;
+    const END: u64 = 0xA_0000_0000;
+    unsafe extern "system" {
+        fn VirtualQueryEx(
+            process: Handle,
+            address: *const core::ffi::c_void,
+            buffer: *mut u8,
+            length: usize,
+        ) -> usize;
+    }
+    let mut info = [0u8; 48];
+    let n = unsafe { VirtualQueryEx(process, START as *const _, info.as_mut_ptr(), info.len()) };
+    if n < 32 {
+        return false;
+    }
+    let base = u64::from_ne_bytes(info[0..8].try_into().unwrap_or([0; 8]));
+    let size = u64::from_ne_bytes(info[24..32].try_into().unwrap_or([0; 8]));
+    let state = u32::from_ne_bytes(info[32..36].try_into().unwrap_or([0; 4]));
+    // `MEM_FREE` is `0x10000`.
+    state == 0x10000 && base <= START && base.saturating_add(size) >= END
+}
+
+fn release_process_blocking_cygheap(info: &ProcessInformation) {
+    let mut inbox = DebugInbox::claim(info.dw_process_id);
+    let mut children = Vec::new();
+    let _ = finish_debugged_timeout(
+        info.h_process,
+        info.dw_process_id,
+        &mut children,
+        &mut inbox,
+    );
+    drop(inbox);
+    close_debug_handle(info.h_process);
+    close_debug_handle(info.h_thread);
 }
 
 fn process_for_pid(
@@ -3941,17 +4265,258 @@ fn rearm_create_break(
     true
 }
 
+/// One process has one debug queue. The thread that dequeues an event
+/// for another jail must hand that event over. Closing its process
+/// handle makes `GetExitCodeProcess` return Win32 error 6.
+struct DebugMail {
+    boxes: std::sync::Mutex<std::collections::HashMap<u32, std::sync::mpsc::Sender<DebugEvent>>>,
+    parked: std::sync::Mutex<Vec<DebugEvent>>,
+}
+
+fn debug_mail() -> &'static DebugMail {
+    static MAIL: std::sync::OnceLock<DebugMail> = std::sync::OnceLock::new();
+    MAIL.get_or_init(|| DebugMail {
+        boxes: std::sync::Mutex::new(std::collections::HashMap::new()),
+        parked: std::sync::Mutex::new(Vec::new()),
+    })
+}
+
+struct DebugInbox {
+    rx: std::sync::mpsc::Receiver<DebugEvent>,
+    tx: std::sync::mpsc::Sender<DebugEvent>,
+    pids: Vec<u32>,
+}
+
+impl DebugInbox {
+    fn claim(pid: u32) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut inbox = Self {
+            rx,
+            tx,
+            pids: vec![pid],
+        };
+        inbox.publish();
+        inbox.pull_related();
+        inbox
+    }
+
+    fn claim_more(&mut self, pid: u32) {
+        if self.pids.contains(&pid) {
+            return;
+        }
+        self.pids.push(pid);
+        self.publish();
+        self.pull_related();
+    }
+
+    fn owns(&self, pid: u32) -> bool {
+        self.pids.contains(&pid)
+    }
+
+    fn publish(&self) {
+        let mut boxes = debug_mail().boxes.lock().expect("debug mail");
+        for pid in &self.pids {
+            boxes.insert(*pid, self.tx.clone());
+        }
+    }
+
+    fn pull_related(&mut self) {
+        let mut parked = debug_mail().parked.lock().expect("debug parked");
+        let taken: Vec<DebugEvent> = parked.drain(..).collect();
+        drop(parked);
+        let mut keep = Vec::new();
+        let mut mine = Vec::new();
+        for event in taken {
+            let related = self.pids.contains(&event.pid)
+                || parent_pid(event.pid).is_some_and(|parent| self.pids.contains(&parent));
+            if related {
+                if !self.pids.contains(&event.pid) {
+                    self.pids.push(event.pid);
+                }
+                mine.push(event);
+            } else {
+                keep.push(event);
+            }
+        }
+        if !keep.is_empty() {
+            debug_mail()
+                .parked
+                .lock()
+                .expect("debug parked")
+                .extend(keep);
+        }
+        self.publish();
+        for event in mine {
+            let _ = self.tx.send(event);
+        }
+    }
+
+    fn try_take(&self) -> Option<DebugEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for DebugInbox {
+    fn drop(&mut self) {
+        let mut boxes = debug_mail().boxes.lock().expect("debug mail");
+        for pid in &self.pids {
+            boxes.remove(pid);
+        }
+        drop(boxes);
+        while let Ok(event) = self.rx.try_recv() {
+            release_foreign_debug_event(&event);
+            let _ = continue_debug(&event, DBG_CONTINUE);
+        }
+    }
+}
+
+fn handoff_foreign_debug_event(event: DebugEvent) {
+    let mail = debug_mail();
+    let owner = mail
+        .boxes
+        .lock()
+        .expect("debug mail")
+        .get(&event.pid)
+        .cloned();
+    if let Some(tx) = owner {
+        if let Err(err) = tx.send(event) {
+            release_foreign_debug_event(&err.0);
+            let _ = continue_debug(&err.0, DBG_CONTINUE);
+        }
+        return;
+    }
+    let parent = parent_pid(event.pid);
+    let inherited =
+        parent.and_then(|parent| mail.boxes.lock().expect("debug mail").get(&parent).cloned());
+    if let Some(tx) = inherited {
+        mail.boxes
+            .lock()
+            .expect("debug mail")
+            .insert(event.pid, tx.clone());
+        if let Err(err) = tx.send(event) {
+            release_foreign_debug_event(&err.0);
+            let _ = continue_debug(&err.0, DBG_CONTINUE);
+        }
+        return;
+    }
+    mail.parked.lock().expect("debug parked").push(event);
+}
+
+fn release_foreign_debug_event(event: &DebugEvent) {
+    // `words[0]` is the image file for a new process or a loaded DLL.
+    // A new thread's `words[0]` stays open: `ContinueDebugEvent` closes
+    // it on `EXIT_THREAD_DEBUG_EVENT`, and on `EXIT_PROCESS_DEBUG_EVENT`
+    // it closes every thread of that process. Closing it here frees the
+    // value. The later continue then closes whatever reused it, including
+    // the AppContainer namespace handle.
+    if event.code == CREATE_PROCESS_DEBUG_EVENT || event.code == LOAD_DLL_DEBUG_EVENT {
+        close_debug_handle(event.words[0] as usize as Handle);
+    }
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+        fn Process32FirstW(snap: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snap: Handle, entry: *mut ProcessEntry32W) -> i32;
+    }
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        default_heap: usize,
+        module_id: u32,
+        threads: u32,
+        parent_pid: u32,
+        pri: i32,
+        flags: u32,
+        exe: [u16; 260],
+    }
+    const SNAP_PROCESS: u32 = 2;
+    let snap = unsafe { CreateToolhelp32Snapshot(SNAP_PROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    let mut found = None;
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            if entry.pid == pid {
+                found = Some(entry.parent_pid);
+                break;
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+    found
+}
+
+fn debug_event_is_ours(pid: u32, root_pid: u32, children: &[DebugChild]) -> bool {
+    if pid == root_pid || children.iter().any(|child| child.pid == pid) {
+        return true;
+    }
+    match parent_pid(pid) {
+        Some(parent) => parent == root_pid || children.iter().any(|child| child.pid == parent),
+        None => false,
+    }
+}
+
+fn next_owned_debug_event(
+    inbox: &mut DebugInbox,
+    root_pid: u32,
+    children: &[DebugChild],
+    slice: Dword,
+) -> Result<Option<DebugEvent>, KernelError> {
+    let deadline = if slice == INFINITE {
+        None
+    } else {
+        Some(std::time::Instant::now() + Duration::from_millis(u64::from(slice)))
+    };
+    loop {
+        inbox.pull_related();
+        if let Some(event) = inbox.try_take() {
+            return Ok(Some(event));
+        }
+        let poll = match deadline {
+            None => 50,
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Ok(None);
+                }
+                left.as_millis().min(50).max(1) as Dword
+            }
+        };
+        let mut event: DebugEvent = unsafe { std::mem::zeroed() };
+        let ok = unsafe { WaitForDebugEvent(&mut event, poll) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_SEM_TIMEOUT {
+                continue;
+            }
+            return Err(last_error("WaitForDebugEvent"));
+        }
+        if inbox.owns(event.pid) || debug_event_is_ours(event.pid, root_pid, children) {
+            return Ok(Some(event));
+        }
+        handoff_foreign_debug_event(event);
+    }
+}
+
 fn wait_debugged_root(
     root_process: Handle,
     root_pid: u32,
     prepared: &mut Prepared,
     timeout: Option<Duration>,
     started: std::time::Instant,
+    inbox: &mut DebugInbox,
 ) -> Result<bool, KernelError> {
     let mut children: Vec<DebugChild> = Vec::new();
-    // Held until this wait returns, so a `cmd.exe` child can create its
-    // MSYS objects without overlapping another jail's grant.
-    let mut msys_lock = None;
     let mut create_breaks: Vec<CreateBreak> = Vec::new();
     loop {
         let slice = match timeout {
@@ -3964,17 +4529,16 @@ fn wait_debugged_root(
                 (limit - elapsed).as_millis().min(u32::MAX as u128 - 1) as Dword
             }
         };
-        let mut event: DebugEvent = unsafe { std::mem::zeroed() };
-        let ok = unsafe { WaitForDebugEvent(&mut event, slice) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_SEM_TIMEOUT {
-                break;
+        let event = match next_owned_debug_event(inbox, root_pid, &children, slice) {
+            Ok(Some(event)) => event,
+            Ok(None) => break,
+            Err(err) => {
+                unsafe { TerminateProcess(root_process, 1) };
+                close_debug_children(&mut children, root_process);
+                return Err(err);
             }
-            unsafe { TerminateProcess(root_process, 1) };
-            close_debug_children(&mut children, root_process);
-            return Err(last_error("WaitForDebugEvent"));
-        }
+        };
+        inbox.claim_more(event.pid);
         if event.code == EXCEPTION_DEBUG_EVENT {
             let code = event.words[0] as u32;
             let address = event.words[2] as usize;
@@ -3995,7 +4559,8 @@ fn wait_debugged_root(
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                        let _ =
+                            finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
                         return Err(err);
                     }
                 }
@@ -4022,7 +4587,9 @@ fn wait_debugged_root(
         } else if event.code == CREATE_PROCESS_DEBUG_EVENT {
             let file = event.words[0] as usize as Handle;
             let process = event.words[1] as usize as Handle;
-            let thread = event.words[2] as usize as Handle;
+            // `words[2]` is the initial thread. `ContinueDebugEvent` closes
+            // it on `EXIT_THREAD_DEBUG_EVENT` or `EXIT_PROCESS_DEBUG_EVENT`.
+            let _thread = event.words[2] as usize as Handle;
             // A child whose directory contains `msys-2.0.dll` is started
             // from a private copy in the jail temp, the same way the root
             // program is. That includes a `cmd.exe` root. The system image
@@ -4033,12 +4600,8 @@ fn wait_debugged_root(
             {
                 unsafe { TerminateProcess(process, 1) };
                 close_debug_handle(file);
-                close_debug_handle(thread);
-                if !process.is_null() && process != root_process {
-                    close_debug_handle(process);
-                }
                 let _ = continue_debug(&event, DBG_CONTINUE);
-                let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                let _ = finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
                 return Err(msys_descendant_not_started());
             }
             if event.pid != root_pid && !debug_image_is_conhost(file) {
@@ -4050,22 +4613,15 @@ fn wait_debugged_root(
                 && prepared.helper.is_none()
                 && private_msys_image(file, &prepared.jail_temp)
             {
-                if msys_lock.is_none() {
-                    msys_lock = Some(lock_msys_grant()?);
-                    let _ = msys_lock.is_some();
-                }
                 if let Err(err) = arm_private_msys_child(process, file, prepared) {
                     // The root image was hooked before this event. A jump
                     // is that hook, not a failed apply.
                     if !err.to_string().contains("stub [e9") {
                         unsafe { TerminateProcess(process, 1) };
                         close_debug_handle(file);
-                        close_debug_handle(thread);
-                        if !process.is_null() && process != root_process {
-                            close_debug_handle(process);
-                        }
                         let _ = continue_debug(&event, DBG_CONTINUE);
-                        let _ = finish_debugged_timeout(root_process, root_pid, &mut children);
+                        let _ =
+                            finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
                         return Err(err);
                     }
                 }
@@ -4075,7 +4631,6 @@ fn wait_debugged_root(
             children.push(DebugChild {
                 pid: event.pid,
                 process,
-                thread,
                 block_clipboard,
             });
         } else if event.code == LOAD_DLL_DEBUG_EVENT {
@@ -4106,15 +4661,14 @@ fn wait_debugged_root(
             }
             close_debug_handle(file);
         } else if event.code == CREATE_THREAD_DEBUG_EVENT {
-            close_debug_handle(event.words[0] as usize as Handle);
+            // Do not close `words[0]`. See `release_foreign_debug_event`.
         } else if event.code == EXIT_PROCESS_DEBUG_EVENT
             && let Some(index) = children.iter().position(|child| child.pid == event.pid)
         {
-            let child = children.swap_remove(index);
-            if child.process != root_process {
-                close_debug_handle(child.process);
-            }
-            close_debug_handle(child.thread);
+            // `ContinueDebugEvent` for this exit closes the process and
+            // thread handles from `CREATE_PROCESS_DEBUG_EVENT`. Closing
+            // them here first reuses the value for a later thread.
+            children.swap_remove(index);
         }
         continue_debug(&event, status)?;
         if event.code == EXIT_PROCESS_DEBUG_EVENT && event.pid == root_pid {
@@ -4126,7 +4680,7 @@ fn wait_debugged_root(
         &mut prepared.job,
         CloseOnDrop(ptr::null_mut()),
     ));
-    let killed = finish_debugged_timeout(root_process, root_pid, &mut children);
+    let killed = finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
     close_debug_children(&mut children, root_process);
     if !killed {
         return Err(KernelError::Timeout);
@@ -4152,12 +4706,13 @@ fn finish_debugged_timeout(
     root_process: Handle,
     root_pid: u32,
     children: &mut Vec<DebugChild>,
+    inbox: &mut DebugInbox,
 ) -> bool {
     terminate_debugged(root_process, children);
-    let mut saw_exit = reap_debugged_root(root_process, root_pid, children);
+    let mut saw_exit = reap_debugged_root(root_process, root_pid, children, inbox);
     if !saw_exit {
         terminate_debugged(root_process, children);
-        saw_exit = reap_debugged_root(root_process, root_pid, children);
+        saw_exit = reap_debugged_root(root_process, root_pid, children, inbox);
     }
     // The exit event was continued. The process handle can still look
     // unsignaled for a moment. Returning false here becomes `Err` and
@@ -4165,7 +4720,12 @@ fn finish_debugged_timeout(
     saw_exit
 }
 
-fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<DebugChild>) -> bool {
+fn reap_debugged_root(
+    _root_process: Handle,
+    root_pid: u32,
+    children: &mut Vec<DebugChild>,
+    inbox: &mut DebugInbox,
+) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut root_done = false;
     loop {
@@ -4177,17 +4737,18 @@ fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<De
             return false;
         }
         let slice = left.as_millis().min(u32::MAX as u128 - 1) as Dword;
-        let mut event: DebugEvent = unsafe { std::mem::zeroed() };
-        let ok = unsafe { WaitForDebugEvent(&mut event, slice.max(1)) };
-        if ok == 0 {
-            return false;
-        }
+        let event = match next_owned_debug_event(inbox, root_pid, children, slice.max(1)) {
+            Ok(Some(event)) => event,
+            _ => return false,
+        };
+        inbox.claim_more(event.pid);
         // Continue every event. `DBG_EXCEPTION_NOT_HANDLED` retries a
         // fault and the terminate never becomes an exit event.
         if event.code == CREATE_PROCESS_DEBUG_EVENT {
             let file = event.words[0] as usize as Handle;
             let process = event.words[1] as usize as Handle;
-            let thread = event.words[2] as usize as Handle;
+            // Leave the initial thread open. See `CREATE_PROCESS` above.
+            let _thread = event.words[2] as usize as Handle;
             close_debug_handle(file);
             if !process.is_null() {
                 unsafe { TerminateProcess(process, 1) };
@@ -4195,7 +4756,6 @@ fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<De
             children.push(DebugChild {
                 pid: event.pid,
                 process,
-                thread,
                 block_clipboard: false,
             });
         } else if event.code == LOAD_DLL_DEBUG_EVENT {
@@ -4204,11 +4764,9 @@ fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<De
         if event.code == EXIT_PROCESS_DEBUG_EVENT
             && let Some(index) = children.iter().position(|child| child.pid == event.pid)
         {
-            let child = children.swap_remove(index);
-            if child.process != root_process {
-                close_debug_handle(child.process);
-            }
-            close_debug_handle(child.thread);
+            // `ContinueDebugEvent` closes the process and thread handles
+            // from `CREATE_PROCESS_DEBUG_EVENT`.
+            children.swap_remove(index);
         }
         if continue_debug(&event, DBG_CONTINUE).is_err() {
             return false;
@@ -4219,13 +4777,9 @@ fn reap_debugged_root(root_process: Handle, root_pid: u32, children: &mut Vec<De
     }
 }
 
-fn close_debug_children(children: &mut Vec<DebugChild>, root_process: Handle) {
-    for child in children.drain(..) {
-        if child.process != root_process {
-            close_debug_handle(child.process);
-        }
-        close_debug_handle(child.thread);
-    }
+fn close_debug_children(children: &mut Vec<DebugChild>, _root_process: Handle) {
+    // The exit continue closes these handles. Drop the records only.
+    children.clear();
 }
 
 /// `GetLongPathNameW` prologue shared by kernel32 and kernelbase:
@@ -4854,22 +5408,20 @@ fn appcontainer_namespace_path(token: Handle, package: Handle) -> Option<String>
     ))
 }
 
-fn duplicate_into(process: Handle, source: Handle) -> Handle {
+fn duplicate_into(process: Handle, source: Handle) -> Result<Handle, KernelError> {
     if source.is_null() || process.is_null() {
-        return ptr::null_mut();
+        return Ok(ptr::null_mut());
     }
     let mut remote = ptr::null_mut();
     // DUPLICATE_SAME_ACCESS is 2. The child uses the handle in its own
     // syscall, so it must not depend on the parent's handle value.
     let ok = unsafe { DuplicateHandle(GetCurrentProcess(), source, process, &mut remote, 0, 0, 2) };
-    if ok == 0 {
-        eprintln!(
-            "workpen: msys namespace duplicate skipped: {}",
-            last_error("DuplicateHandle")
-        );
-        return ptr::null_mut();
+    if ok == 0 || remote.is_null() {
+        // A null namespace makes MSYS create `\BaseNamedObjects\msys-*`,
+        // which an AppContainer cannot do (`0xC0000022`).
+        return Err(last_error("DuplicateHandle"));
     }
-    remote
+    Ok(remote)
 }
 
 /// Stock MSYS creates its shared directory in `\BaseNamedObjects`. An
@@ -5565,7 +6117,18 @@ fn secure_msys_directory(
 }
 
 fn lock_msys_grant() -> Result<MsysGrantLock, KernelError> {
-    let name = wide_os(OsStr::new(r"Local\workpen-msys-grant"));
+    lock_named_mutex(r"Local\workpen-msys-grant")
+}
+
+/// One private MSYS image is debugged at a time. `WaitForDebugEvent` is
+/// one queue per process, and six overlapping copies close each other's
+/// thread handles. Other programs still overlap.
+fn lock_msys_debug() -> Result<MsysGrantLock, KernelError> {
+    lock_named_mutex(r"Local\workpen-msys-debug")
+}
+
+fn lock_named_mutex(name: &str) -> Result<MsysGrantLock, KernelError> {
+    let name = wide_os(OsStr::new(name));
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
     if mutex.is_null() {
         return Err(last_error("CreateMutexW msys grant"));
@@ -6259,7 +6822,7 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
             Err(err) => return Err(annotate_path(&path, err)),
         }
     }
-    grant_program_execute(program, package_sid, &mut prepared.acl_guards)
+    grant_program_execute(policy, program, package_sid, &mut prepared.acl_guards)
         .map_err(|err| annotate_path(program, err))?;
     let jail_temp = prepared.jail_temp.clone();
     grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
@@ -6306,8 +6869,9 @@ fn grant_package_read(
         return Ok(());
     }
     // The workspace is the first grant. read-only turns it into a read
-    // grant, and files already in it must stay readable. A directory the
-    // host passes later is not walked.
+    // grant, and files already in it must stay readable. A later
+    // directory is walked, except System32 and Program Files.
+    // `SetNamedSecurityInfo` is not used for that walk.
     let anchor = policy
         .grants()
         .first()
@@ -6323,11 +6887,12 @@ fn grant_package_read(
                 (FILE_READ_EXECUTE, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
             ],
         )
+        .map(|guard| vec![guard])
     } else {
-        set_grant_aces(path, sid, &[(FILE_READ_EXECUTE, NO_INHERITANCE)])
+        set_grant_aces(path, sid, &[(FILE_READ_EXECUTE, NO_INHERITANCE)]).map(|guard| vec![guard])
     };
     match result {
-        Ok(guard) => guards.push(guard),
+        Ok(extra) => guards.extend(extra),
         // System directories are already readable by ALL APPLICATION
         // PACKAGES. Editing System32's DACL is not required.
         Err(err) if acl_is_access_denied(&err) && is_system_path(path) => {}
@@ -6337,10 +6902,16 @@ fn grant_package_read(
 }
 
 fn grant_program_execute(
+    policy: &super::KernelPolicy,
     program: &Path,
     sid: Handle,
     guards: &mut Vec<AclRestore>,
 ) -> Result<(), KernelError> {
+    // System32 and Program Files are already readable. Do not call
+    // `SetNamedSecurityInfo` on those trees.
+    if is_system_path(program) || is_system_root_grant(program) {
+        return Ok(());
+    }
     match set_acl_entry(
         program,
         sid,
@@ -6349,45 +6920,42 @@ fn grant_program_execute(
         NO_INHERITANCE,
     ) {
         Ok(guard) => guards.push(guard),
-        Err(err) if acl_is_access_denied(&err) && is_system_path(program) => {}
+        Err(err) if acl_is_access_denied(&err) => {}
         Err(err) => return Err(err),
     }
-    // The executable's directory is not walked recursively. A DLL next
-    // to the program still gets a direct allow when the stamp works.
+    // Files and subdirectories that already exist get a direct allow.
     // One sibling that cannot take the ACE, or a listing that fails,
-    // must not abort the spawn before CreateProcess. System32 and
-    // Program Files are already readable, and listing them would
-    // rewrite that tree.
-    if is_system_path(program) {
+    // must not abort the spawn before CreateProcess.
+    if read_tree_covers(policy, program) {
         return Ok(());
     }
     let Some(dir) = program.parent() else {
         return Ok(());
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    if is_system_path(dir) || is_system_root_grant(dir) || inherited_allow_covers(dir) {
         return Ok(());
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let path = entry.path();
-        if path == program {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if !kind.is_file() {
-            continue;
-        }
-        if let Ok(guard) =
-            set_acl_entry(&path, sid, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE)
-        {
-            guards.push(guard);
-        }
     }
+    if let Ok(Some(guard)) = set_kernel_read_entries(dir, sid, true, true) {
+        guards.push(guard);
+    }
+    if let Ok(guard) = tree_revoke_guard(dir, sid) {
+        guards.push(guard);
+    }
+    let mut budget = READ_GRANT_WALK_LIMIT;
+    let _ = grant_existing_read_children(dir, sid, guards, &mut budget, 0, false);
     Ok(())
+}
+
+fn read_tree_covers(policy: &super::KernelPolicy, program: &Path) -> bool {
+    let Some(dir) = program.parent() else {
+        return false;
+    };
+    rw_grant_paths(policy)
+        .iter()
+        .chain(read_grant_paths(policy).iter())
+        .any(|root| {
+            !is_system_path(root) && !is_system_root_grant(root) && path_is_under(dir, root)
+        })
 }
 
 fn annotate_path(path: &Path, err: KernelError) -> KernelError {
@@ -7559,10 +8127,9 @@ fn spawn_prepared_child(
     let mut debug_pipe = false;
     let mut msys_leaf = None;
     let mut msys_dll = None;
-    // Held until this function returns, which is after the child exits.
-    // Two Git bash processes must not create `shared.5` at the same time.
-    #[allow(unused_assignments)]
-    let mut msys_lock = None;
+    // `allow_msys_shared_dirs` holds `Local\workpen-msys-grant` only
+    // while it updates the directory DACL. The bash process itself must
+    // keep running so a second jail can open `shared.5`.
     if let Ok(program) = resolve_program(cmd.get_program()) {
         if is_windows_powershell(&program) {
             return Err(KernelError::Apply(
@@ -7578,8 +8145,6 @@ fn spawn_prepared_child(
             if !under {
                 return Err(msys_child_not_started());
             }
-            msys_lock = Some(lock_msys_grant()?);
-            let _ = msys_lock.is_some();
             msys_leaf = msys_leaf_name(&program)?;
             allow_msys_shared_dirs(
                 &program,
@@ -7646,6 +8211,13 @@ fn spawn_prepared_child(
     // The MSYS image is the private copy. The network helper starts that
     // copy and signals `WORKPEN_MSYS_RESUMED` only after `ResumeThread`.
     // A system `msys-2.0.dll` is not resumed.
+    // Hold this across CreateProcess and the debug wait. The grant mutex
+    // stays free, so the next jail can still update its directory DACL.
+    let _debug_session = if debug_pipe {
+        Some(lock_msys_debug()?)
+    } else {
+        None
+    };
     let flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | DEBUG_PROCESS;
     let mut info = ProcessInformation {
         h_process: ptr::null_mut(),
@@ -7656,28 +8228,47 @@ fn spawn_prepared_child(
     let cwd_ptr = cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr());
     // SAFETY: token is a primary write-restricted token; buffers are NUL-terminated
     // and live for the call. cmdline is writable as CreateProcessAsUserW requires.
-    let created = unsafe {
-        CreateProcessAsUserW(
-            prepared.token.0,
-            app.as_ptr(),
-            cmdline.as_mut_ptr(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            1,
-            // DEBUG_PROCESS stops a process this child starts before
-            // its entry point, so the NUL hook can be installed there.
-            // `Git\cmd\git.exe` is a launcher. `git-core\git.exe` opens
-            // `/dev/null`.
-            flags,
-            env_block.as_mut_ptr().cast(),
-            cwd_ptr,
-            &mut stdio.startup,
-            &mut info,
-        )
-    };
-    if created == 0 {
-        return Err(last_error("CreateProcessAsUserW"));
+    let mut placed = false;
+    for _attempt in 0..8 {
+        info = ProcessInformation {
+            h_process: ptr::null_mut(),
+            h_thread: ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+        let created = unsafe {
+            CreateProcessAsUserW(
+                prepared.token.0,
+                app.as_ptr(),
+                cmdline.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                1,
+                // DEBUG_PROCESS stops a process this child starts before
+                // its entry point, so the NUL hook can be installed there.
+                // `Git\cmd\git.exe` is a launcher. `git-core\git.exe` opens
+                // `/dev/null`.
+                flags,
+                env_block.as_mut_ptr().cast(),
+                cwd_ptr,
+                &mut stdio.startup,
+                &mut info,
+            )
+        };
+        if created == 0 {
+            return Err(last_error("CreateProcessAsUserW"));
+        }
+        if !debug_pipe || cygheap_window_is_free(info.h_process) {
+            placed = true;
+            break;
+        }
+        release_process_blocking_cygheap(&info);
     }
+    if !placed {
+        return Err(msys_child_not_started());
+    }
+    // Claim the pid before any other jail can dequeue its debug events.
+    let mut debug_inbox = DebugInbox::claim(info.dw_process_id);
     // The child already inherited the device handle. Later parent
     // spawns must not inherit it too.
     unsafe {
@@ -7779,7 +8370,19 @@ fn spawn_prepared_child(
     if debug_pipe && prepared.helper.is_none() {
         // The shellcode stores a handle value from the child. Duplicate
         // after create so that value is not the parent's.
-        let remote_ns = duplicate_into(process.0, namespace.0);
+        let remote_ns = match duplicate_into(process.0, namespace.0) {
+            Ok(remote) => remote,
+            Err(err) => {
+                return abandon_suspended(
+                    process.0,
+                    stdout_drain,
+                    stderr_drain,
+                    stdout_fwd,
+                    stderr_fwd,
+                    err,
+                );
+            }
+        };
         if let Err(err) =
             install_msys_creator_hooks(process.0, prepared._sid.0, prepared.package, remote_ns)
         {
@@ -7893,8 +8496,8 @@ fn spawn_prepared_child(
             msys_child_not_started(),
         );
     }
-    // One process can wait on only one debug loop. The grant mutex stays
-    // until this child exits so a second jail does not take its events.
+    // The MSYS grant mutex is not held across this wait. A second
+    // Git bash can create or open `shared.5` while this child runs.
     // SAFETY: thread is the primary thread of the suspended process.
     let resumed = unsafe { ResumeThread(thread.0) };
     if resumed == Dword::MAX {
@@ -7908,17 +8511,23 @@ fn spawn_prepared_child(
         return Err(last_error("ResumeThread"));
     }
     let started = std::time::Instant::now();
-    let mut timed_out =
-        match wait_debugged_root(process.0, info.dw_process_id, prepared, timeout, started) {
-            Ok(fired) => fired,
-            Err(err) => {
-                let _ = join_drain(stdout_drain);
-                let _ = join_drain(stderr_drain);
-                join_copy(stdout_fwd);
-                join_copy(stderr_fwd);
-                return Err(err);
-            }
-        };
+    let mut timed_out = match wait_debugged_root(
+        process.0,
+        info.dw_process_id,
+        prepared,
+        timeout,
+        started,
+        &mut debug_inbox,
+    ) {
+        Ok(fired) => fired,
+        Err(err) => {
+            let _ = join_drain(stdout_drain);
+            let _ = join_drain(stderr_drain);
+            join_copy(stdout_fwd);
+            join_copy(stderr_fwd);
+            return Err(err);
+        }
+    };
     let mut code: Dword = 1;
     // SAFETY: process has exited; exit code pointer is valid.
     let got = unsafe { GetExitCodeProcess(process.0, &mut code) };
@@ -8461,26 +9070,43 @@ fn set_security_aces(
     entries: &[(Dword, u32, Dword)],
     propagate: bool,
 ) -> Result<AclRestore, KernelError> {
+    // Another jail may be editing this DACL. The get then returns 122
+    // (`ERROR_INSUFFICIENT_BUFFER`) and the same arguments succeed.
+    const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
     let mut wide = wide.to_vec();
     let mut owner = ptr::null_mut();
     let mut group = ptr::null_mut();
     let mut dacl = ptr::null_mut();
     let mut sacl = ptr::null_mut();
     let mut sd = ptr::null_mut();
-    // SAFETY: `wide` is a NUL-terminated path; out pointers are written by the API.
-    let got = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
-            object_type,
-            DACL_SECURITY_INFORMATION,
-            &mut owner,
-            &mut group,
-            &mut dacl,
-            &mut sacl,
-            &mut sd,
-        )
-    };
+    let mut got = 0;
+    for _ in 0..5 {
+        // SAFETY: `wide` is a NUL-terminated path; out pointers are written by the API.
+        got = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                object_type,
+                DACL_SECURITY_INFORMATION,
+                &mut owner,
+                &mut group,
+                &mut dacl,
+                &mut sacl,
+                &mut sd,
+            )
+        };
+        if got != ERROR_INSUFFICIENT_BUFFER {
+            break;
+        }
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+            sd = ptr::null_mut();
+        }
+        std::thread::yield_now();
+    }
     if got != 0 {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
         return Err(win32_error("GetNamedSecurityInfoW", got));
     }
     let sd = LocalMem(sd);
