@@ -149,6 +149,34 @@ fn recorded_pids_have_exited() {
     assert!(saw, "no child pid was recorded");
 }
 
+/// `TerminateProcess` plus a pipe join already reaps the pid. The exit
+/// line is written only after `ContinueDebugEvent` on that exit event.
+fn recorded_pids_were_continued() {
+    let Some(pid_path) = std::env::var_os("WORKPEN_TEST_JOB_PID") else {
+        panic!("WORKPEN_TEST_JOB_PID was not set");
+    };
+    let Some(exit_path) = std::env::var_os("WORKPEN_TEST_DEBUG_EXIT") else {
+        panic!("WORKPEN_TEST_DEBUG_EXIT was not set");
+    };
+    let pids = std::fs::read_to_string(&pid_path).unwrap_or_else(|err| panic!("{err}"));
+    let exits = std::fs::read_to_string(&exit_path).unwrap_or_else(|err| panic!("{err}"));
+    let mut saw = 0u32;
+    for line in pids.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pid: u32 = trimmed.parse().unwrap_or_else(|_| panic!("pid {line}"));
+        let expected = format!("exit {pid}");
+        assert!(
+            exits.lines().any(|row| row.trim() == expected),
+            "exit debug event for pid {pid} was not continued\n{exits}"
+        );
+        saw += 1;
+    }
+    assert_eq!(saw, 3, "three spawns must record three pids:\n{pids}");
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut u8;
@@ -156,7 +184,7 @@ unsafe extern "system" {
     fn CloseHandle(handle: *mut u8) -> i32;
 }
 
-fn setup_failure_job_assign_body() {
+fn forced_failure_body(needle: &str) {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         let policy = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
@@ -194,45 +222,40 @@ fn setup_failure_job_assign_body() {
             ),
         ] {
             match result {
-                Err(err) => assert!(
-                    err.to_string().contains("AssignProcessToJobObject"),
-                    "{label}: {err}"
-                ),
+                Err(err) => assert!(err.to_string().contains(needle), "{label}: {err}"),
                 Ok(()) => panic!("{label} returned Ok"),
             }
         }
         recorded_pids_have_exited();
+        recorded_pids_were_continued();
     });
 }
 
-/// Token-jail setup failure after `CreateProcess` returns. Captured and
-/// forwarded stdout must not sit in `ReadFile`.
-#[test]
-fn windows_jail_setup_failure_returns() {
-    if std::env::var_os("WORKPEN_TEST_FAIL_JOB_ASSIGN").is_some() {
-        setup_failure_job_assign_body();
-        return;
-    }
+fn spawn_forced_failure(test_name: &str, flag: &str) {
     let exe = std::env::current_exe().expect("test exe");
-    let pid_file = std::env::temp_dir().join(format!("workpen-job-pid-{}", std::process::id()));
+    let pid_file = std::env::temp_dir().join(format!(
+        "workpen-job-pid-{}-{test_name}",
+        std::process::id()
+    ));
+    let exit_file = std::env::temp_dir().join(format!(
+        "workpen-debug-exit-{}-{test_name}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&pid_file);
+    std::fs::write(&exit_file, b"").expect("debug exit log");
     let mut child = Command::new(&exe);
-    child.env("WORKPEN_TEST_FAIL_JOB_ASSIGN", "1");
+    child.env(flag, "1");
     child.env("WORKPEN_TEST_JOB_PID", &pid_file);
-    child.args([
-        "windows_jail_setup_failure_returns",
-        "--exact",
-        "--test-threads=1",
-        "--nocapture",
-    ]);
+    child.env("WORKPEN_TEST_DEBUG_EXIT", &exit_file);
+    child.args([test_name, "--exact", "--test-threads=1", "--nocapture"]);
     let mut child = child.spawn().expect("spawn helper");
     let started = Instant::now();
-    let limit = Duration::from_secs(8);
+    let limit = Duration::from_secs(20);
     let status = loop {
         if started.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("setup failure did not return within {}s", limit.as_secs());
+            panic!("{test_name} did not return within {}s", limit.as_secs());
         }
         if let Some(status) = child.try_wait().expect("try_wait") {
             break status;
@@ -240,7 +263,37 @@ fn windows_jail_setup_failure_returns() {
         std::thread::sleep(Duration::from_millis(50));
     };
     let _ = std::fs::remove_file(&pid_file);
-    assert!(status.success(), "setup failure helper exited {status}");
+    let _ = std::fs::remove_file(&exit_file);
+    assert!(status.success(), "{test_name} helper exited {status}");
+}
+
+/// Token-jail setup failure after `CreateProcess` returns. Captured and
+/// forwarded stdout must not sit in `ReadFile`. The exit debug event
+/// must be continued, or the helper fails.
+#[test]
+fn windows_jail_setup_failure_returns() {
+    if std::env::var_os("WORKPEN_TEST_FAIL_JOB_ASSIGN").is_some() {
+        forced_failure_body("AssignProcessToJobObject");
+        return;
+    }
+    spawn_forced_failure(
+        "windows_jail_setup_failure_returns",
+        "WORKPEN_TEST_FAIL_JOB_ASSIGN",
+    );
+}
+
+/// `WaitForDebugEvent` failed after the child was resumed. The exit
+/// debug event must be continued before the pipe readers are joined.
+#[test]
+fn windows_jail_debug_wait_failure_returns() {
+    if std::env::var_os("WORKPEN_TEST_FAIL_DEBUG_WAIT").is_some() {
+        forced_failure_body("WaitForDebugEvent");
+        return;
+    }
+    spawn_forced_failure(
+        "windows_jail_debug_wait_failure_returns",
+        "WORKPEN_TEST_FAIL_DEBUG_WAIT",
+    );
 }
 
 #[test]

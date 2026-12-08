@@ -3953,10 +3953,32 @@ fn hook_debugged_process(process: Handle, prepared: &Prepared) {
     }
 }
 
+fn note_debug_exit(pid: u32) {
+    let Some(path) = std::env::var_os("WORKPEN_TEST_DEBUG_EXIT") else {
+        return;
+    };
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("workpen: test debug exit log: {err}");
+            return;
+        }
+    };
+    use std::io::Write;
+    let _ = file.write_all(format!("exit {pid}\n").as_bytes());
+}
+
 fn continue_debug(event: &DebugEvent, status: u32) -> Result<(), KernelError> {
     let continued = unsafe { ContinueDebugEvent(event.pid, event.tid, status) };
     if continued == 0 {
         return Err(last_error("ContinueDebugEvent"));
+    }
+    if event.code == EXIT_PROCESS_DEBUG_EVENT {
+        note_debug_exit(event.pid);
     }
     Ok(())
 }
@@ -4646,6 +4668,7 @@ fn wait_debugged_root(
 ) -> Result<bool, KernelError> {
     let mut children: Vec<DebugChild> = Vec::new();
     let mut create_breaks: Vec<CreateBreak> = Vec::new();
+    let fail_debug_wait = test_msys_flag("WORKPEN_TEST_FAIL_DEBUG_WAIT");
     loop {
         let slice = match timeout {
             None => INFINITE,
@@ -4657,11 +4680,22 @@ fn wait_debugged_root(
                 (limit - elapsed).as_millis().min(u32::MAX as u128 - 1) as Dword
             }
         };
-        let event = match next_owned_debug_event(inbox, root_pid, &children, slice) {
+        let polled = if fail_debug_wait {
+            note_test_child_pid(root_pid);
+            // Win32 6 is ERROR_INVALID_HANDLE. No debug event is held.
+            unsafe { SetLastError(6) };
+            Err(last_error("WaitForDebugEvent"))
+        } else {
+            next_owned_debug_event(inbox, root_pid, &children, slice)
+        };
+        let event = match polled {
             Ok(Some(event)) => event,
             Ok(None) => break,
             Err(err) => {
-                unsafe { TerminateProcess(root_process, 1) };
+                // `TerminateProcess` on a debuggee finishes when the
+                // exit event is continued. The caller joins the pipe
+                // readers after this returns.
+                let _ = finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
                 close_debug_children(&mut children, root_process, root_pid, inbox);
                 return Err(err);
             }
@@ -7863,6 +7897,22 @@ fn msys_descendant_not_started() -> KernelError {
 
 fn test_msys_flag(name: &str) -> bool {
     std::env::var_os(name).is_some()
+}
+
+fn note_test_child_pid(pid: u32) {
+    let Some(path) = std::env::var_os("WORKPEN_TEST_JOB_PID") else {
+        return;
+    };
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    use std::io::Write;
+    let _ = writeln!(file, "{pid}");
 }
 
 fn note_mapped_msys(path: &Path) {
