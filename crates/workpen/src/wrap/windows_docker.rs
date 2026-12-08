@@ -979,12 +979,11 @@ fn container_command(program: &str, args: &[&str]) -> Result<Vec<String>, Kernel
 }
 
 fn host_tool_path(program: &str) -> bool {
+    // These prefixes exist on the Mac host and not in the Linux guest.
+    // `/usr/local` and `/usr/bin/git` are normal programs inside the image.
     let unified = program.replace('\\', "/");
     let lower = unified.to_ascii_lowercase();
-    lower.starts_with("/opt/homebrew/")
-        || lower.starts_with("/usr/local/")
-        || lower.starts_with("/applications/")
-        || lower == "/usr/bin/git"
+    lower.starts_with("/opt/homebrew/") || lower.starts_with("/applications/")
 }
 
 fn windows_program(program: &str) -> bool {
@@ -1688,7 +1687,7 @@ mod tests {
         DockerExclusionKind, DockerRunArgs, ProbeVerdict, confirmed_docker_argv, docker_child_argv,
         docker_doctor_fails, docker_doctor_lines, docker_host_override_from_pairs,
         docker_mount_plan, docker_preflight_error, docker_run_args, docker_run_args_limited,
-        interpret_docker_probe, set_docker_daemon_hook,
+        host_tool_path, interpret_docker_probe, set_docker_daemon_hook,
     };
     use crate::process_jail;
     use crate::wrap::KernelError;
@@ -2193,6 +2192,17 @@ mod tests {
         cmd.arg("status");
         let err = docker_child_argv(&policy, &cmd).expect_err("host path");
         assert!(err.to_string().contains("host path"), "{err}");
+    }
+
+    #[test]
+    fn guest_usr_local_and_usr_bin_git_are_not_host_paths() {
+        assert!(host_tool_path("/opt/homebrew/bin/git"));
+        assert!(host_tool_path(
+            "/Applications/Docker.app/Contents/Resources/bin/docker"
+        ));
+        assert!(!host_tool_path("/usr/local/bin/node"));
+        assert!(!host_tool_path("/usr/bin/git"));
+        assert!(!host_tool_path("git"));
     }
 
     #[cfg(not(windows))]

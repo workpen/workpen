@@ -1863,9 +1863,10 @@ impl KernelPolicy {
     /// Refuse writes under `path` while leaving reads in place.
     ///
     /// `path` must sit strictly inside a read-write grant. The grant
-    /// root itself is refused. A missing path is not created. macOS
-    /// emits write denies, including `file-write-create`, after the
-    /// workspace allow. Linux and Windows return
+    /// root itself is refused. A missing path is not created. A
+    /// directory is a subpath deny. Any other path is a literal deny.
+    /// macOS emits write denies, including `file-write-create`, after
+    /// the workspace allow. Linux and Windows return
     /// [`FileGrantReason::Unsupported`] and do not start the child.
     pub fn with_write_deny(self, path: &Path) -> Result<Self, KernelError> {
         #[cfg(not(target_os = "macos"))]
