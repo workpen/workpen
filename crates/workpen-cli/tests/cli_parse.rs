@@ -1623,6 +1623,32 @@ fn why_and_run_json_do_not_leak_or_wrap_success() {
 }
 
 #[test]
+fn why_home_root_text_is_a_denial() {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        eprintln!("skip: no home directory");
+        return;
+    };
+    let out = workpen()
+        .args(["why", "--root"])
+        .arg(&home)
+        .arg("notes.md")
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("home directory"),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
 fn init_writes_comments_and_does_not_replace_an_existing_file() {
     let dir = TempDir::new().expect("workspace");
     std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect("env");
