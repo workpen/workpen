@@ -2952,8 +2952,9 @@ fn windows_jail_private_msys_copy_while_bash_is_loaded() {
                     assert!(!timed_out, "echo {index} timed out");
                     assert!(
                         output.status.success() && !code_is_av(&output.status),
-                        "echo {index} {:?}",
-                        output.status.code()
+                        "echo {index} {:?} {}",
+                        output.status.code(),
+                        String::from_utf8_lossy(&output.stderr)
                     );
                     assert!(
                         output_text(&output).contains("ok"),

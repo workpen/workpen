@@ -2478,9 +2478,9 @@ fn spawn_hooked_clipboard_probe() -> i32 {
             let base = event.words[1] as usize;
             maybe_deny_open_clipboard(process.0, file, base);
             close_debug_handle(file);
-        } else if event.code == CREATE_PROCESS_DEBUG_EVENT
-            || event.code == CREATE_THREAD_DEBUG_EVENT
-        {
+        } else if event.code == CREATE_PROCESS_DEBUG_EVENT {
+            // Image file only. The system closes the process and the
+            // initial thread when this exit is continued.
             close_debug_handle(event.words[0] as usize as Handle);
         }
         let status = if event.code == EXCEPTION_DEBUG_EVENT {
@@ -3772,7 +3772,7 @@ fn arm_private_msys_child(
     lock_suspended_token(opened.0, prepared._sid.0, prepared.package)?;
     deny_process_write_dac(opened.0, prepared.package)?;
     let namespace = open_appcontainer_namespace(prepared.token.0, prepared.package);
-    let remote_ns = duplicate_into(process, namespace.0);
+    let remote_ns = duplicate_into(process, namespace.0)?;
     install_msys_creator_hooks(process, prepared._sid.0, prepared.package, remote_ns)?;
     if let Some(leaf) = msys_leaf_name(&path)? {
         grant_isolated_msys(
@@ -3875,7 +3875,6 @@ fn continue_debug(event: &DebugEvent, status: u32) -> Result<(), KernelError> {
 struct DebugChild {
     pid: u32,
     process: Handle,
-    thread: Handle,
     /// `conhost` is the console host, not a jailed program.
     block_clipboard: bool,
 }
@@ -3939,6 +3938,48 @@ fn create_process_rva() -> Option<usize> {
         return None;
     }
     Some(proc as usize - module as usize)
+}
+
+/// `msys-2.0.dll` reserves `[0x800000000, 0xA00000000)` for the cygheap
+/// and does not check `VirtualAlloc`. A stack or image inside that
+/// window makes the reserve fail, and the next instruction writes
+/// through the null pointer (`0xC0000005`). ASLR moves that occupant,
+/// so a later create can land clear.
+fn cygheap_window_is_free(process: Handle) -> bool {
+    const START: u64 = 0x8_0000_0000;
+    const END: u64 = 0xA_0000_0000;
+    unsafe extern "system" {
+        fn VirtualQueryEx(
+            process: Handle,
+            address: *const core::ffi::c_void,
+            buffer: *mut u8,
+            length: usize,
+        ) -> usize;
+    }
+    let mut info = [0u8; 48];
+    let n = unsafe { VirtualQueryEx(process, START as *const _, info.as_mut_ptr(), info.len()) };
+    if n < 32 {
+        return false;
+    }
+    let base = u64::from_ne_bytes(info[0..8].try_into().unwrap_or([0; 8]));
+    let size = u64::from_ne_bytes(info[24..32].try_into().unwrap_or([0; 8]));
+    let state = u32::from_ne_bytes(info[32..36].try_into().unwrap_or([0; 4]));
+    // `MEM_FREE` is `0x10000`.
+    state == 0x10000 && base <= START && base.saturating_add(size) >= END
+}
+
+fn release_process_blocking_cygheap(info: &ProcessInformation) {
+    let mut inbox = DebugInbox::claim(info.dw_process_id);
+    let mut children = Vec::new();
+    let _ = finish_debugged_timeout(
+        info.h_process,
+        info.dw_process_id,
+        &mut children,
+        &mut inbox,
+    );
+    drop(inbox);
+    close_debug_handle(info.h_process);
+    close_debug_handle(info.h_thread);
 }
 
 fn process_for_pid(
@@ -4362,10 +4403,13 @@ fn handoff_foreign_debug_event(event: DebugEvent) {
 }
 
 fn release_foreign_debug_event(event: &DebugEvent) {
-    if event.code == CREATE_PROCESS_DEBUG_EVENT
-        || event.code == LOAD_DLL_DEBUG_EVENT
-        || event.code == CREATE_THREAD_DEBUG_EVENT
-    {
+    // `words[0]` is the image file for a new process or a loaded DLL.
+    // A new thread's `words[0]` stays open: `ContinueDebugEvent` closes
+    // it on `EXIT_THREAD_DEBUG_EVENT`, and on `EXIT_PROCESS_DEBUG_EVENT`
+    // it closes every thread of that process. Closing it here frees the
+    // value. The later continue then closes whatever reused it, including
+    // the AppContainer namespace handle.
+    if event.code == CREATE_PROCESS_DEBUG_EVENT || event.code == LOAD_DLL_DEBUG_EVENT {
         close_debug_handle(event.words[0] as usize as Handle);
     }
 }
@@ -4543,7 +4587,9 @@ fn wait_debugged_root(
         } else if event.code == CREATE_PROCESS_DEBUG_EVENT {
             let file = event.words[0] as usize as Handle;
             let process = event.words[1] as usize as Handle;
-            let thread = event.words[2] as usize as Handle;
+            // `words[2]` is the initial thread. `ContinueDebugEvent` closes
+            // it on `EXIT_THREAD_DEBUG_EVENT` or `EXIT_PROCESS_DEBUG_EVENT`.
+            let _thread = event.words[2] as usize as Handle;
             // A child whose directory contains `msys-2.0.dll` is started
             // from a private copy in the jail temp, the same way the root
             // program is. That includes a `cmd.exe` root. The system image
@@ -4554,10 +4600,6 @@ fn wait_debugged_root(
             {
                 unsafe { TerminateProcess(process, 1) };
                 close_debug_handle(file);
-                close_debug_handle(thread);
-                if !process.is_null() && process != root_process {
-                    close_debug_handle(process);
-                }
                 let _ = continue_debug(&event, DBG_CONTINUE);
                 let _ = finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
                 return Err(msys_descendant_not_started());
@@ -4577,10 +4619,6 @@ fn wait_debugged_root(
                     if !err.to_string().contains("stub [e9") {
                         unsafe { TerminateProcess(process, 1) };
                         close_debug_handle(file);
-                        close_debug_handle(thread);
-                        if !process.is_null() && process != root_process {
-                            close_debug_handle(process);
-                        }
                         let _ = continue_debug(&event, DBG_CONTINUE);
                         let _ =
                             finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
@@ -4593,7 +4631,6 @@ fn wait_debugged_root(
             children.push(DebugChild {
                 pid: event.pid,
                 process,
-                thread,
                 block_clipboard,
             });
         } else if event.code == LOAD_DLL_DEBUG_EVENT {
@@ -4624,15 +4661,14 @@ fn wait_debugged_root(
             }
             close_debug_handle(file);
         } else if event.code == CREATE_THREAD_DEBUG_EVENT {
-            close_debug_handle(event.words[0] as usize as Handle);
+            // Do not close `words[0]`. See `release_foreign_debug_event`.
         } else if event.code == EXIT_PROCESS_DEBUG_EVENT
             && let Some(index) = children.iter().position(|child| child.pid == event.pid)
         {
-            let child = children.swap_remove(index);
-            if child.process != root_process {
-                close_debug_handle(child.process);
-            }
-            close_debug_handle(child.thread);
+            // `ContinueDebugEvent` for this exit closes the process and
+            // thread handles from `CREATE_PROCESS_DEBUG_EVENT`. Closing
+            // them here first reuses the value for a later thread.
+            children.swap_remove(index);
         }
         continue_debug(&event, status)?;
         if event.code == EXIT_PROCESS_DEBUG_EVENT && event.pid == root_pid {
@@ -4685,7 +4721,7 @@ fn finish_debugged_timeout(
 }
 
 fn reap_debugged_root(
-    root_process: Handle,
+    _root_process: Handle,
     root_pid: u32,
     children: &mut Vec<DebugChild>,
     inbox: &mut DebugInbox,
@@ -4711,7 +4747,8 @@ fn reap_debugged_root(
         if event.code == CREATE_PROCESS_DEBUG_EVENT {
             let file = event.words[0] as usize as Handle;
             let process = event.words[1] as usize as Handle;
-            let thread = event.words[2] as usize as Handle;
+            // Leave the initial thread open. See `CREATE_PROCESS` above.
+            let _thread = event.words[2] as usize as Handle;
             close_debug_handle(file);
             if !process.is_null() {
                 unsafe { TerminateProcess(process, 1) };
@@ -4719,7 +4756,6 @@ fn reap_debugged_root(
             children.push(DebugChild {
                 pid: event.pid,
                 process,
-                thread,
                 block_clipboard: false,
             });
         } else if event.code == LOAD_DLL_DEBUG_EVENT {
@@ -4728,11 +4764,9 @@ fn reap_debugged_root(
         if event.code == EXIT_PROCESS_DEBUG_EVENT
             && let Some(index) = children.iter().position(|child| child.pid == event.pid)
         {
-            let child = children.swap_remove(index);
-            if child.process != root_process {
-                close_debug_handle(child.process);
-            }
-            close_debug_handle(child.thread);
+            // `ContinueDebugEvent` closes the process and thread handles
+            // from `CREATE_PROCESS_DEBUG_EVENT`.
+            children.swap_remove(index);
         }
         if continue_debug(&event, DBG_CONTINUE).is_err() {
             return false;
@@ -4743,13 +4777,9 @@ fn reap_debugged_root(
     }
 }
 
-fn close_debug_children(children: &mut Vec<DebugChild>, root_process: Handle) {
-    for child in children.drain(..) {
-        if child.process != root_process {
-            close_debug_handle(child.process);
-        }
-        close_debug_handle(child.thread);
-    }
+fn close_debug_children(children: &mut Vec<DebugChild>, _root_process: Handle) {
+    // The exit continue closes these handles. Drop the records only.
+    children.clear();
 }
 
 /// `GetLongPathNameW` prologue shared by kernel32 and kernelbase:
@@ -5378,22 +5408,20 @@ fn appcontainer_namespace_path(token: Handle, package: Handle) -> Option<String>
     ))
 }
 
-fn duplicate_into(process: Handle, source: Handle) -> Handle {
+fn duplicate_into(process: Handle, source: Handle) -> Result<Handle, KernelError> {
     if source.is_null() || process.is_null() {
-        return ptr::null_mut();
+        return Ok(ptr::null_mut());
     }
     let mut remote = ptr::null_mut();
     // DUPLICATE_SAME_ACCESS is 2. The child uses the handle in its own
     // syscall, so it must not depend on the parent's handle value.
     let ok = unsafe { DuplicateHandle(GetCurrentProcess(), source, process, &mut remote, 0, 0, 2) };
-    if ok == 0 {
-        eprintln!(
-            "workpen: msys namespace duplicate skipped: {}",
-            last_error("DuplicateHandle")
-        );
-        return ptr::null_mut();
+    if ok == 0 || remote.is_null() {
+        // A null namespace makes MSYS create `\BaseNamedObjects\msys-*`,
+        // which an AppContainer cannot do (`0xC0000022`).
+        return Err(last_error("DuplicateHandle"));
     }
-    remote
+    Ok(remote)
 }
 
 /// Stock MSYS creates its shared directory in `\BaseNamedObjects`. An
@@ -8200,27 +8228,44 @@ fn spawn_prepared_child(
     let cwd_ptr = cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr());
     // SAFETY: token is a primary write-restricted token; buffers are NUL-terminated
     // and live for the call. cmdline is writable as CreateProcessAsUserW requires.
-    let created = unsafe {
-        CreateProcessAsUserW(
-            prepared.token.0,
-            app.as_ptr(),
-            cmdline.as_mut_ptr(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            1,
-            // DEBUG_PROCESS stops a process this child starts before
-            // its entry point, so the NUL hook can be installed there.
-            // `Git\cmd\git.exe` is a launcher. `git-core\git.exe` opens
-            // `/dev/null`.
-            flags,
-            env_block.as_mut_ptr().cast(),
-            cwd_ptr,
-            &mut stdio.startup,
-            &mut info,
-        )
-    };
-    if created == 0 {
-        return Err(last_error("CreateProcessAsUserW"));
+    let mut placed = false;
+    for _attempt in 0..8 {
+        info = ProcessInformation {
+            h_process: ptr::null_mut(),
+            h_thread: ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+        let created = unsafe {
+            CreateProcessAsUserW(
+                prepared.token.0,
+                app.as_ptr(),
+                cmdline.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                1,
+                // DEBUG_PROCESS stops a process this child starts before
+                // its entry point, so the NUL hook can be installed there.
+                // `Git\cmd\git.exe` is a launcher. `git-core\git.exe` opens
+                // `/dev/null`.
+                flags,
+                env_block.as_mut_ptr().cast(),
+                cwd_ptr,
+                &mut stdio.startup,
+                &mut info,
+            )
+        };
+        if created == 0 {
+            return Err(last_error("CreateProcessAsUserW"));
+        }
+        if !debug_pipe || cygheap_window_is_free(info.h_process) {
+            placed = true;
+            break;
+        }
+        release_process_blocking_cygheap(&info);
+    }
+    if !placed {
+        return Err(msys_child_not_started());
     }
     // Claim the pid before any other jail can dequeue its debug events.
     let mut debug_inbox = DebugInbox::claim(info.dw_process_id);
@@ -8325,7 +8370,19 @@ fn spawn_prepared_child(
     if debug_pipe && prepared.helper.is_none() {
         // The shellcode stores a handle value from the child. Duplicate
         // after create so that value is not the parent's.
-        let remote_ns = duplicate_into(process.0, namespace.0);
+        let remote_ns = match duplicate_into(process.0, namespace.0) {
+            Ok(remote) => remote,
+            Err(err) => {
+                return abandon_suspended(
+                    process.0,
+                    stdout_drain,
+                    stderr_drain,
+                    stdout_fwd,
+                    stderr_fwd,
+                    err,
+                );
+            }
+        };
         if let Err(err) =
             install_msys_creator_hooks(process.0, prepared._sid.0, prepared.package, remote_ns)
         {
@@ -9013,26 +9070,43 @@ fn set_security_aces(
     entries: &[(Dword, u32, Dword)],
     propagate: bool,
 ) -> Result<AclRestore, KernelError> {
+    // Another jail may be editing this DACL. The get then returns 122
+    // (`ERROR_INSUFFICIENT_BUFFER`) and the same arguments succeed.
+    const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
     let mut wide = wide.to_vec();
     let mut owner = ptr::null_mut();
     let mut group = ptr::null_mut();
     let mut dacl = ptr::null_mut();
     let mut sacl = ptr::null_mut();
     let mut sd = ptr::null_mut();
-    // SAFETY: `wide` is a NUL-terminated path; out pointers are written by the API.
-    let got = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
-            object_type,
-            DACL_SECURITY_INFORMATION,
-            &mut owner,
-            &mut group,
-            &mut dacl,
-            &mut sacl,
-            &mut sd,
-        )
-    };
+    let mut got = 0;
+    for _ in 0..5 {
+        // SAFETY: `wide` is a NUL-terminated path; out pointers are written by the API.
+        got = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                object_type,
+                DACL_SECURITY_INFORMATION,
+                &mut owner,
+                &mut group,
+                &mut dacl,
+                &mut sacl,
+                &mut sd,
+            )
+        };
+        if got != ERROR_INSUFFICIENT_BUFFER {
+            break;
+        }
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+            sd = ptr::null_mut();
+        }
+        std::thread::yield_now();
+    }
     if got != 0 {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
         return Err(win32_error("GetNamedSecurityInfoW", got));
     }
     let sd = LocalMem(sd);
