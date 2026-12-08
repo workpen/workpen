@@ -689,6 +689,21 @@ impl RestrictedSid {
         }
         Ok(Self(sid))
     }
+
+    /// A SID no other test grants, so a parallel jail cannot keep this allow.
+    #[cfg(test)]
+    fn isolated(rid: u32) -> Result<Self, KernelError> {
+        let authority = SidIdentifierAuthority {
+            value: SECURITY_NT_AUTHORITY,
+        };
+        let mut sid = ptr::null_mut();
+        let ok =
+            unsafe { AllocateAndInitializeSid(&authority, 1, rid, 0, 0, 0, 0, 0, 0, 0, &mut sid) };
+        if ok == 0 || sid.is_null() {
+            return Err(last_error("AllocateAndInitializeSid"));
+        }
+        Ok(Self(sid))
+    }
 }
 impl Drop for RestrictedSid {
     fn drop(&mut self) {
@@ -2658,7 +2673,8 @@ fn acl_journal_repairs_after_terminate() {
 #[test]
 #[ignore = "spawned by platform_temp_grant_repairs_after_terminate"]
 fn platform_temp_grant_hold_until_killed() {
-    let sid = RestrictedSid::new().expect("restricted");
+    // Not `S-1-5-12`. Other tests grant that SID on the same directory.
+    let sid = RestrictedSid::isolated(0x57E1).expect("isolated sid");
     let mut guards = Vec::new();
     grant_platform_temp(sid.0, &mut guards).expect("grant");
     std::mem::forget(guards);
@@ -2668,11 +2684,24 @@ fn platform_temp_grant_hold_until_killed() {
 }
 
 #[cfg(test)]
+fn dacl_contains_sid(path: &Path, sid: &[u8]) -> bool {
+    file_dacl_bytes(path)
+        .expect("dacl")
+        .windows(sid.len())
+        .any(|window| window == sid)
+}
+
+#[cfg(test)]
 #[test]
 fn platform_temp_grant_repairs_after_terminate() {
-    repair_abandoned_acl_journals().expect("baseline");
+    let sid = RestrictedSid::isolated(0x57E1).expect("isolated sid");
+    let raw = sid_from_key(&sid_key(sid.0).expect("key")).expect("bytes");
     let dir = platform_temp_dir();
-    let before = file_dacl_bytes(&dir).expect("before");
+    repair_abandoned_acl_journals().expect("baseline");
+    assert!(
+        !dacl_contains_sid(&dir, &raw),
+        "isolated sid was already on the temp directory"
+    );
     let exe = std::env::current_exe().expect("test exe");
     let mut child = Command::new(exe)
         .args([
@@ -2696,9 +2725,8 @@ fn platform_temp_grant_repairs_after_terminate() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(ready, "helper did not record a temp hold");
-    assert_ne!(
-        file_dacl_bytes(&dir).expect("during"),
-        before,
+    assert!(
+        dacl_contains_sid(&dir, &raw),
         "the allow must be on the directory"
     );
     child.kill().expect("terminate helper");
@@ -2706,7 +2734,10 @@ fn platform_temp_grant_repairs_after_terminate() {
     repair_abandoned_acl_journals().expect("repair killed");
     let text = std::fs::read_to_string(temp_counts_path().expect("counts")).unwrap_or_default();
     assert!(!text.contains(&needle), "dead pid hold remains: {text}");
-    assert_eq!(file_dacl_bytes(&dir).expect("after"), before);
+    assert!(
+        !dacl_contains_sid(&dir, &raw),
+        "dead writer left the isolated sid on the temp directory"
+    );
 }
 
 fn set_kernel_dacl(handle: Handle, dacl: Handle) -> Result<(), KernelError> {
