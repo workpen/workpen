@@ -112,7 +112,7 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
     }
     let docker_effective = backend == Some(workpen::WindowsBackend::Docker);
     if docker_image.is_some() && !docker_effective {
-        return Err("docker image is only used with windows backend docker".into());
+        return Err("docker image is only used with the docker backend".into());
     }
     if backend.is_some() && !docker_effective && !cfg!(windows) {
         eprintln!("windows backend is not used on this platform.");
@@ -470,10 +470,10 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     }
     let docker_effective = windows_backend == Some(workpen::WindowsBackend::Docker);
     if docker_image.is_some() && !docker_effective {
-        return Err("docker image is only used with windows backend docker".into());
+        return Err("docker image is only used with the docker backend".into());
     }
     if docker_user.is_some() && !docker_effective {
-        return Err("docker user is only used with windows backend docker".into());
+        return Err("docker user is only used with the docker backend".into());
     }
     if let Some(backend) = windows_backend {
         if backend == workpen::WindowsBackend::Docker || cfg!(windows) {

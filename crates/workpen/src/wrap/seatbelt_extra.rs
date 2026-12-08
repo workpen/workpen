@@ -115,11 +115,7 @@ pub(super) fn add_write_denies(
                 )));
             };
             let escaped = super::escape_sbpl_literal(raw);
-            let filter = if rule_path.is_dir() || !rule_path.exists() {
-                format!("subpath \"{escaped}\"")
-            } else {
-                format!("literal \"{escaped}\"")
-            };
+            let filter = write_deny_filter(&rule_path, &escaped);
             for action in WRITE_DENY_ACTIONS {
                 let rule = format!("(deny {action} ({filter}))");
                 caps.add_platform_rule(&rule)
@@ -199,6 +195,16 @@ pub(super) fn container_deny_rules() -> Vec<String> {
     rules
 }
 
+/// A directory deny covers files created inside it. A missing path
+/// is one file, not that tree.
+fn write_deny_filter(rule_path: &std::path::Path, escaped: &str) -> String {
+    if rule_path.is_dir() {
+        format!("subpath \"{escaped}\"")
+    } else {
+        format!("literal \"{escaped}\"")
+    }
+}
+
 fn lit(path: &str) -> String {
     format!("literal \"{}\"", super::escape_sbpl_literal(path))
 }
@@ -221,7 +227,7 @@ fn deny_each(out: &mut Vec<String>, actions: &[&str], filters: &[String]) {
 
 #[cfg(test)]
 mod tests {
-    use super::container_deny_rules;
+    use super::{container_deny_rules, write_deny_filter};
 
     #[test]
     fn container_rules_name_the_socket_cli_and_mach_denies() {
@@ -243,5 +249,20 @@ mod tests {
                 "missing {needle}\n{rules:?}"
             );
         }
+    }
+
+    #[test]
+    fn missing_write_deny_is_a_literal() {
+        let dir = tempfile::tempdir().expect("temp");
+        let missing = dir.path().join("note.txt");
+        let filter = write_deny_filter(&missing, "note.txt");
+        assert!(filter.starts_with("literal "), "{filter}");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("dir");
+        let filter = write_deny_filter(&sub, "sub");
+        assert!(filter.starts_with("subpath "), "{filter}");
+        std::fs::write(dir.path().join("file.txt"), b"x").expect("file");
+        let filter = write_deny_filter(&dir.path().join("file.txt"), "file.txt");
+        assert!(filter.starts_with("literal "), "{filter}");
     }
 }

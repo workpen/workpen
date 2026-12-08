@@ -334,9 +334,11 @@ The parent is trusted. The child is not.
   rule and does not install the blocked-network seccomp filter.
   Windows returns `KernelError::Apply`. Workpen does not listen.
 - `--write-deny` keeps a path inside a read-write root readable and
-  refuses writes on macOS, including `file-write-create`. Linux and
-  Windows return `FileGrantReason::Unsupported`. It is not a secret
-  deny. `.git` stays out of the default secret list.
+  refuses writes on macOS, including `file-write-create`. A directory
+  is a subpath deny. Any other path, including one that does not exist
+  yet, is a literal deny. Linux and Windows return
+  `FileGrantReason::Unsupported`. It is not a secret deny. `.git`
+  stays out of the default secret list.
 - A macOS jail denies container sockets, those CLIs, Docker Mach
   services, and Docker shared-memory names in every network mode.
   The rules are platform rules. There is no `.sb` file.

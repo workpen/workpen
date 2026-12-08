@@ -54,6 +54,11 @@
 //!   remount bind-over (then read-only, with the user-namespace
 //!   capabilities cleared), macOS Seatbelt last-match (read, write,
 //!   map, ioctl, exec, and `network-outbound`), Windows DENY ACE.
+//!   [`crate::KernelPolicy::with_write_deny`] keeps the path readable
+//!   and refuses writes on macOS, including `file-write-create`. A
+//!   directory is a subpath deny. Any other path, including one that
+//!   does not exist yet, is a literal deny. Linux and Windows return
+//!   [`crate::FileGrantReason::Unsupported`].
 //!
 //! # What `KernelApply::Applied` does not mean
 //!

@@ -2505,7 +2505,7 @@ fn docker_image_requires_docker_backend() {
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("docker image is only used with windows backend docker"),
+        stderr.contains("docker image is only used with the docker backend"),
         "{stderr}"
     );
 }
