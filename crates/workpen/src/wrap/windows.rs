@@ -1055,7 +1055,8 @@ pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
     // later descriptor is what remains.
     #[cfg(test)]
     let _lock = hold_acl_journal_test_lock()?;
-    acl_journal::replay(false, apply_journal_record)
+    acl_journal::replay(false, apply_journal_record)?;
+    repair_platform_temp_grants()
 }
 
 #[cfg(test)]
@@ -1153,6 +1154,7 @@ unsafe extern "system" fn acl_ctrl_handler(kind: u32) -> i32 {
     const CTRL_LOGOFF_EVENT: u32 = 5;
     const CTRL_SHUTDOWN_EVENT: u32 = 6;
     if kind == CTRL_CLOSE_EVENT || kind == CTRL_LOGOFF_EVENT || kind == CTRL_SHUTDOWN_EVENT {
+        let _ = release_temp_holds_for_pid_key(std::process::id(), None);
         let _ = acl_journal::replay(true, apply_journal_record);
     }
     0
@@ -2650,6 +2652,61 @@ fn acl_journal_repairs_after_terminate() {
         .filter_map(|entry| entry.ok())
         .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix));
     assert!(!left, "killed helper records are deleted");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "spawned by platform_temp_grant_repairs_after_terminate"]
+fn platform_temp_grant_hold_until_killed() {
+    let sid = RestrictedSid::new().expect("restricted");
+    let mut guards = Vec::new();
+    grant_platform_temp(sid.0, &mut guards).expect("grant");
+    std::mem::forget(guards);
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn platform_temp_grant_repairs_after_terminate() {
+    repair_abandoned_acl_journals().expect("baseline");
+    let dir = platform_temp_dir();
+    let before = file_dacl_bytes(&dir).expect("before");
+    let exe = std::env::current_exe().expect("test exe");
+    let mut child = Command::new(exe)
+        .args([
+            "platform_temp_grant_hold_until_killed",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .spawn()
+        .expect("helper");
+    let pid = child.id();
+    let needle = format!("{pid} hold");
+    let started = std::time::Instant::now();
+    let mut ready = false;
+    while started.elapsed() < Duration::from_secs(20) {
+        ready = std::fs::read_to_string(temp_counts_path().expect("counts"))
+            .unwrap_or_default()
+            .contains(&needle);
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "helper did not record a temp hold");
+    assert_ne!(
+        file_dacl_bytes(&dir).expect("during"),
+        before,
+        "the allow must be on the directory"
+    );
+    child.kill().expect("terminate helper");
+    let _ = child.wait();
+    repair_abandoned_acl_journals().expect("repair killed");
+    let text = std::fs::read_to_string(temp_counts_path().expect("counts")).unwrap_or_default();
+    assert!(!text.contains(&needle), "dead pid hold remains: {text}");
+    assert_eq!(file_dacl_bytes(&dir).expect("after"), before);
 }
 
 fn set_kernel_dacl(handle: Handle, dacl: Handle) -> Result<(), KernelError> {
@@ -7251,19 +7308,29 @@ fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
 fn grant_platform_temp(sid: Handle, guards: &mut Vec<AclRestore>) -> Result<(), KernelError> {
     let hold = lock_temp_grant()?;
     let key = sid_key(sid)?;
-    let mut counts = read_temp_counts()?;
-    let count = counts.get(&key).copied().unwrap_or(0);
-    if count == 0 {
+    let mut grants = read_temp_grants()?;
+    let first = grants.live(&key) == 0 && grants.legacy_count(&key) == 0;
+    // Record the pid before the DACL edit. A kill between the two
+    // still names this process, and repair removes the allow.
+    grants.holds.push((key.clone(), std::process::id()));
+    write_temp_grants(&grants)?;
+    if first {
         let dir = platform_temp_dir();
         // The saved DACL must not be written back while another jail
         // still has this allow. That write removed the other jail's ACE.
-        let mut guard = set_create_dir_aces(&dir, sid, TEMP_DIR_RIGHTS).map_err(|err| {
+        let added = set_create_dir_aces(&dir, sid, TEMP_DIR_RIGHTS).map_err(|err| {
             KernelError::Apply(format!("default temp directory {}: {err}", dir.display()))
-        })?;
+        });
+        let mut guard = match added {
+            Ok(guard) => guard,
+            Err(err) => {
+                grants.holds.pop();
+                let _ = write_temp_grants(&grants);
+                return Err(err);
+            }
+        };
         guard.mark_restored();
     }
-    counts.insert(key.clone(), count.saturating_add(1));
-    write_temp_counts(&counts)?;
     drop(hold);
     guards.push(temp_grant_guard(&key));
     Ok(())
@@ -7281,19 +7348,93 @@ fn temp_grant_guard(key: &str) -> AclRestore {
 }
 
 fn release_platform_temp(key: &str) -> Result<(), KernelError> {
+    release_temp_holds_for_pid_key(std::process::id(), Some(key))
+}
+
+/// `only_key` removes one hold for that sid. `None` removes every hold
+/// for `pid`. A count line with no pid stays until repair.
+fn release_temp_holds_for_pid_key(pid: u32, only_key: Option<&str>) -> Result<(), KernelError> {
     let _hold = lock_temp_grant()?;
-    let mut counts = read_temp_counts()?;
-    let count = counts.get(key).copied().unwrap_or(0);
-    if count <= 1 {
-        if let Ok(bytes) = sid_from_key(key) {
-            let dir = platform_temp_dir();
-            revoke_sid_on_dir(&dir, bytes.as_ptr().cast_mut().cast())?;
+    let mut grants = read_temp_grants()?;
+    let keys = temp_grant_keys(&grants);
+    let mut pending = only_key.is_some();
+    grants.holds.retain(|(key, hold_pid)| {
+        if *hold_pid != pid {
+            return true;
         }
-        counts.remove(key);
-    } else {
-        counts.insert(key.to_string(), count - 1);
+        let Some(only) = only_key else {
+            return false;
+        };
+        if key != only || !pending {
+            return true;
+        }
+        pending = false;
+        false
+    });
+    revoke_empty_temp_keys(&grants, &keys)
+}
+
+fn temp_grant_keys(grants: &TempGrantFile) -> Vec<String> {
+    let mut keys: Vec<String> = grants.holds.iter().map(|(key, _)| key.clone()).collect();
+    keys.extend(grants.legacy.keys().cloned());
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn revoke_empty_temp_keys(grants: &TempGrantFile, keys: &[String]) -> Result<(), KernelError> {
+    for key in keys {
+        if grants.live(key) == 0 && grants.legacy_count(key) == 0 {
+            if let Ok(bytes) = sid_from_key(key) {
+                let dir = platform_temp_dir();
+                revoke_sid_on_dir(&dir, bytes.as_ptr().cast_mut().cast())?;
+            }
+        }
     }
-    write_temp_counts(&counts)
+    write_temp_grants(grants)
+}
+
+fn repair_platform_temp_grants() -> Result<(), KernelError> {
+    let _hold = lock_temp_grant()?;
+    let mut grants = read_temp_grants()?;
+    let keys = temp_grant_keys(&grants);
+    grants.holds.retain(|(_, pid)| temp_writer_is_alive(*pid));
+    grants.legacy.clear();
+    revoke_empty_temp_keys(&grants, &keys)
+}
+
+fn temp_writer_is_alive(pid: u32) -> bool {
+    unsafe extern "system" {
+        fn OpenProcess(access: Dword, inherit: Bool, pid: Dword) -> Handle;
+    }
+    if pid == 0 {
+        return false;
+    }
+    // `PROCESS_QUERY_LIMITED_INFORMATION`. An exited process still opens.
+    let handle = unsafe { OpenProcess(0x1000, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe { CloseHandle(handle) };
+    // `STILL_ACTIVE`.
+    ok != 0 && code == 259
+}
+
+struct TempGrantFile {
+    holds: Vec<(String, u32)>,
+    legacy: std::collections::BTreeMap<String, u32>,
+}
+
+impl TempGrantFile {
+    fn live(&self, key: &str) -> usize {
+        self.holds.iter().filter(|(hold, _)| hold == key).count()
+    }
+
+    fn legacy_count(&self, key: &str) -> u32 {
+        self.legacy.get(key).copied().unwrap_or(0)
+    }
 }
 
 fn lock_temp_grant() -> Result<TempGrantLock, KernelError> {
@@ -7337,12 +7478,15 @@ fn temp_counts_path() -> Result<PathBuf, KernelError> {
     Ok(ensure_acl_journal_dir()?.join("platform-temp-counts.txt"))
 }
 
-fn read_temp_counts() -> Result<std::collections::BTreeMap<String, u32>, KernelError> {
+fn read_temp_grants() -> Result<TempGrantFile, KernelError> {
     let path = temp_counts_path()?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(std::collections::BTreeMap::new());
+            return Ok(TempGrantFile {
+                holds: Vec::new(),
+                legacy: std::collections::BTreeMap::new(),
+            });
         }
         Err(err) => {
             return Err(KernelError::Apply(format!(
@@ -7351,24 +7495,34 @@ fn read_temp_counts() -> Result<std::collections::BTreeMap<String, u32>, KernelE
             )));
         }
     };
-    let mut counts = std::collections::BTreeMap::new();
+    let mut grants = TempGrantFile {
+        holds: Vec::new(),
+        legacy: std::collections::BTreeMap::new(),
+    };
     for line in text.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(key), Some(count)) = (parts.next(), parts.next()) else {
+        let Some(key) = parts.next() else {
             continue;
         };
-        let Ok(count) = count.parse::<u32>() else {
+        let Some(second) = parts.next() else {
             continue;
         };
-        counts.insert(key.to_string(), count);
+        let Ok(number) = second.parse::<u32>() else {
+            continue;
+        };
+        if parts.next() == Some("hold") {
+            grants.holds.push((key.to_string(), number));
+        } else if number > 0 {
+            grants.legacy.insert(key.to_string(), number);
+        }
     }
-    Ok(counts)
+    Ok(grants)
 }
 
-fn write_temp_counts(counts: &std::collections::BTreeMap<String, u32>) -> Result<(), KernelError> {
+fn write_temp_grants(grants: &TempGrantFile) -> Result<(), KernelError> {
     let path = temp_counts_path()?;
     let mut text = String::new();
-    for (key, count) in counts {
+    for (key, count) in &grants.legacy {
         if *count == 0 {
             continue;
         }
@@ -7376,6 +7530,12 @@ fn write_temp_counts(counts: &std::collections::BTreeMap<String, u32>) -> Result
         text.push(' ');
         text.push_str(&count.to_string());
         text.push('\n');
+    }
+    for (key, pid) in &grants.holds {
+        text.push_str(key);
+        text.push(' ');
+        text.push_str(&pid.to_string());
+        text.push_str(" hold\n");
     }
     std::fs::write(&path, text)
         .map_err(|err| KernelError::Apply(format!("temp grant counts {}: {err}", path.display())))
