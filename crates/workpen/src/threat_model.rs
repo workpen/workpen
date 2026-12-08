@@ -286,6 +286,11 @@
 //! * Windows `Stdio::piped` on `run_child` does not capture stdout.
 //!   The child inherits the parent handle or gets `NUL`. Hosts that
 //!   need captured stdout call [`crate::KernelPolicy::run_child_output`].
+//!   A setup failure in the Windows token jail or in `spawn_reexec`
+//!   continues the process-exit debug event before waiting for
+//!   captured or forwarded stdout and stderr. The call returns an
+//!   error. `run_child` returns that error too, and the child is not
+//!   left running.
 //!
 //! # Promises
 //!

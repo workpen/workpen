@@ -125,6 +125,124 @@ fn windows_jail_captured_stdout_still_returns_text() {
     });
 }
 
+fn recorded_pids_have_exited() {
+    let Some(path) = std::env::var_os("WORKPEN_TEST_JOB_PID") else {
+        panic!("WORKPEN_TEST_JOB_PID was not set");
+    };
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{err}"));
+    let mut saw = false;
+    for line in text.lines() {
+        let pid: u32 = line.trim().parse().unwrap_or_else(|_| panic!("pid {line}"));
+        saw = true;
+        unsafe {
+            let handle = OpenProcess(0x1000, 0, pid);
+            if handle.is_null() {
+                continue;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            assert_ne!(ok, 0, "GetExitCodeProcess {pid}");
+            assert_ne!(code, 259, "pid {pid} is still active");
+        }
+    }
+    assert!(saw, "no child pid was recorded");
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut u8;
+    fn GetExitCodeProcess(process: *mut u8, code: *mut u32) -> i32;
+    fn CloseHandle(handle: *mut u8) -> i32;
+}
+
+fn setup_failure_job_assign_body() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
+        let short = Duration::from_secs(2);
+        for (label, result) in [
+            (
+                "collect",
+                policy
+                    .run_child_timeout_output(
+                        com(|command| {
+                            command.args(["/C", "echo hi"]);
+                        }),
+                        short,
+                    )
+                    .map(|_| ()),
+            ),
+            (
+                "forward",
+                policy
+                    .run_child_timeout_forward(
+                        com(|command| {
+                            command.args(["/C", "echo hi"]);
+                        }),
+                        short,
+                    )
+                    .map(|_| ()),
+            ),
+            (
+                "inherit",
+                policy
+                    .run_child(com(|command| {
+                        command.args(["/C", "echo hi"]);
+                    }))
+                    .map(|_| ()),
+            ),
+        ] {
+            match result {
+                Err(err) => assert!(
+                    err.to_string().contains("AssignProcessToJobObject"),
+                    "{label}: {err}"
+                ),
+                Ok(()) => panic!("{label} returned Ok"),
+            }
+        }
+        recorded_pids_have_exited();
+    });
+}
+
+/// Token-jail setup failure after `CreateProcess` returns. Captured and
+/// forwarded stdout must not sit in `ReadFile`.
+#[test]
+fn windows_jail_setup_failure_returns() {
+    if std::env::var_os("WORKPEN_TEST_FAIL_JOB_ASSIGN").is_some() {
+        setup_failure_job_assign_body();
+        return;
+    }
+    let exe = std::env::current_exe().expect("test exe");
+    let pid_file = std::env::temp_dir().join(format!("workpen-job-pid-{}", std::process::id()));
+    let _ = std::fs::remove_file(&pid_file);
+    let mut child = Command::new(&exe);
+    child.env("WORKPEN_TEST_FAIL_JOB_ASSIGN", "1");
+    child.env("WORKPEN_TEST_JOB_PID", &pid_file);
+    child.args([
+        "windows_jail_setup_failure_returns",
+        "--exact",
+        "--test-threads=1",
+        "--nocapture",
+    ]);
+    let mut child = child.spawn().expect("spawn helper");
+    let started = Instant::now();
+    let limit = Duration::from_secs(8);
+    let status = loop {
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("setup failure did not return within {}s", limit.as_secs());
+        }
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = std::fs::remove_file(&pid_file);
+    assert!(status.success(), "setup failure helper exited {status}");
+}
+
 #[test]
 fn windows_jail_runs_git_usr_bin_cat() {
     with_jail_lock(|| {

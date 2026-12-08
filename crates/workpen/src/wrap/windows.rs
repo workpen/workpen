@@ -321,6 +321,7 @@ unsafe extern "system" {
     fn CancelSynchronousIo(h_thread: Handle) -> Bool;
     fn CloseHandle(h_object: Handle) -> Bool;
     fn GetLastError() -> Dword;
+    fn SetLastError(err: Dword);
     fn CreateJobObjectW(lp_job_attributes: *mut core::ffi::c_void, lp_name: *const u16) -> Handle;
     fn SetInformationJobObject(
         h_job: Handle,
@@ -8305,13 +8306,20 @@ fn mitigation_blocks_system_dll(process: Handle) -> bool {
 
 fn abandon_suspended(
     process: Handle,
+    pid: u32,
+    inbox: &mut DebugInbox,
     stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
     stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
     stdout_fwd: Option<std::thread::JoinHandle<()>>,
     stderr_fwd: Option<std::thread::JoinHandle<()>>,
     err: KernelError,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
-    unsafe { TerminateProcess(process, 1) };
+    // `TerminateProcess` on a debuggee finishes when the exit event is
+    // continued. Joining the pipe readers first waits on a write end
+    // that this event still holds.
+    let mut children = Vec::new();
+    let _ = finish_debugged_timeout(process, pid, &mut children, inbox);
+    close_debug_children(&mut children, process, pid, inbox);
     let _ = join_drain(stdout_drain);
     let _ = join_drain(stderr_drain);
     join_copy(stdout_fwd);
@@ -8568,17 +8576,34 @@ fn spawn_prepared_child(
         (StdioCapture::Forward, None) | (StdioCapture::Inherit, _) => (None, None, None, None),
     };
     // SAFETY: `job` is our job object; `process` is the new suspended process.
-    let assigned = unsafe { AssignProcessToJobObject(prepared.job.0, process.0) };
-    if assigned == 0 {
-        // SAFETY: process is still suspended; terminate so it never runs unsandboxed.
-        unsafe {
-            TerminateProcess(process.0, 1);
+    let assigned = if test_msys_flag("WORKPEN_TEST_FAIL_JOB_ASSIGN") {
+        if let Some(path) = std::env::var_os("WORKPEN_TEST_JOB_PID") {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", info.dw_process_id);
+            }
         }
-        let _ = join_drain(stdout_drain);
-        let _ = join_drain(stderr_drain);
-        join_copy(stdout_fwd);
-        join_copy(stderr_fwd);
-        return Err(last_error("AssignProcessToJobObject"));
+        // Win32 6 is ERROR_INVALID_HANDLE. The real assign is skipped.
+        unsafe { SetLastError(6) };
+        0
+    } else {
+        unsafe { AssignProcessToJobObject(prepared.job.0, process.0) }
+    };
+    if assigned == 0 {
+        return abandon_suspended(
+            process.0,
+            info.dw_process_id,
+            &mut debug_inbox,
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+            last_error("AssignProcessToJobObject"),
+        );
     }
     relax_child_bno(process.0, prepared._sid.0, prepared._world.0);
     // CreateProcessAsUser duplicates the token. Lock that copy, not the
@@ -8588,24 +8613,28 @@ fn spawn_prepared_child(
     // AppContainer token. MSYS still needs it.
     if debug_pipe {
         if let Err(err) = lock_suspended_token(process.0, prepared._sid.0, prepared.package) {
-            unsafe {
-                TerminateProcess(process.0, 1);
-            }
-            let _ = join_drain(stdout_drain);
-            let _ = join_drain(stderr_drain);
-            join_copy(stdout_fwd);
-            join_copy(stderr_fwd);
-            return Err(err);
+            return abandon_suspended(
+                process.0,
+                info.dw_process_id,
+                &mut debug_inbox,
+                stdout_drain,
+                stderr_drain,
+                stdout_fwd,
+                stderr_fwd,
+                err,
+            );
         }
         if let Err(err) = deny_process_write_dac(process.0, prepared.package) {
-            unsafe {
-                TerminateProcess(process.0, 1);
-            }
-            let _ = join_drain(stdout_drain);
-            let _ = join_drain(stderr_drain);
-            join_copy(stdout_fwd);
-            join_copy(stderr_fwd);
-            return Err(err);
+            return abandon_suspended(
+                process.0,
+                info.dw_process_id,
+                &mut debug_inbox,
+                stdout_drain,
+                stderr_drain,
+                stdout_fwd,
+                stderr_fwd,
+                err,
+            );
         }
     }
     // `sigproc_init` runs from the MSYS `DllMain`, before the entry point.
@@ -8620,6 +8649,8 @@ fn spawn_prepared_child(
             Err(err) => {
                 return abandon_suspended(
                     process.0,
+                    info.dw_process_id,
+                    &mut debug_inbox,
                     stdout_drain,
                     stderr_drain,
                     stdout_fwd,
@@ -8633,6 +8664,8 @@ fn spawn_prepared_child(
         {
             return abandon_suspended(
                 process.0,
+                info.dw_process_id,
+                &mut debug_inbox,
                 stdout_drain,
                 stderr_drain,
                 stdout_fwd,
@@ -8648,14 +8681,16 @@ fn spawn_prepared_child(
                 prepared._world.0,
                 prepared.package,
             ) {
-                unsafe {
-                    TerminateProcess(process.0, 1);
-                }
-                let _ = join_drain(stdout_drain);
-                let _ = join_drain(stderr_drain);
-                join_copy(stdout_fwd);
-                join_copy(stderr_fwd);
-                return Err(msys_grant_failed(err));
+                return abandon_suspended(
+                    process.0,
+                    info.dw_process_id,
+                    &mut debug_inbox,
+                    stdout_drain,
+                    stderr_drain,
+                    stdout_fwd,
+                    stderr_fwd,
+                    msys_grant_failed(err),
+                );
             }
         }
     }
@@ -8669,14 +8704,16 @@ fn spawn_prepared_child(
             prepared.ksec.0,
         )
     {
-        unsafe {
-            TerminateProcess(process.0, 1);
-        }
-        let _ = join_drain(stdout_drain);
-        let _ = join_drain(stderr_drain);
-        join_copy(stdout_fwd);
-        join_copy(stderr_fwd);
-        return Err(err);
+        return abandon_suspended(
+            process.0,
+            info.dw_process_id,
+            &mut debug_inbox,
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+            err,
+        );
     }
     // NUL is installed on a clean stub above. The AppContainer pipe
     // open has to use the same namespace as the create, so replace the
@@ -8695,6 +8732,8 @@ fn spawn_prepared_child(
                         Err(err) => {
                             return abandon_suspended(
                                 process.0,
+                                info.dw_process_id,
+                                &mut debug_inbox,
                                 stdout_drain,
                                 stderr_drain,
                                 stdout_fwd,
@@ -8707,6 +8746,8 @@ fn spawn_prepared_child(
                     if let Err(err) = retarget_ntdll_hook(process.0, export, &code) {
                         return abandon_suspended(
                             process.0,
+                            info.dw_process_id,
+                            &mut debug_inbox,
                             stdout_drain,
                             stderr_drain,
                             stdout_fwd,
@@ -8719,6 +8760,8 @@ fn spawn_prepared_child(
             Err(err) => {
                 return abandon_suspended(
                     process.0,
+                    info.dw_process_id,
+                    &mut debug_inbox,
                     stdout_drain,
                     stderr_drain,
                     stdout_fwd,
@@ -8734,6 +8777,8 @@ fn spawn_prepared_child(
     {
         return abandon_suspended(
             process.0,
+            info.dw_process_id,
+            &mut debug_inbox,
             stdout_drain,
             stderr_drain,
             stdout_fwd,
@@ -8746,14 +8791,16 @@ fn spawn_prepared_child(
     // SAFETY: thread is the primary thread of the suspended process.
     let resumed = unsafe { ResumeThread(thread.0) };
     if resumed == Dword::MAX {
-        unsafe {
-            TerminateProcess(process.0, 1);
-        }
-        let _ = join_drain(stdout_drain);
-        let _ = join_drain(stderr_drain);
-        join_copy(stdout_fwd);
-        join_copy(stderr_fwd);
-        return Err(last_error("ResumeThread"));
+        return abandon_suspended(
+            process.0,
+            info.dw_process_id,
+            &mut debug_inbox,
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+            last_error("ResumeThread"),
+        );
     }
     let started = std::time::Instant::now();
     let mut timed_out = match wait_debugged_root(
@@ -8798,6 +8845,8 @@ fn spawn_prepared_child(
         if !signaled {
             return abandon_suspended(
                 process.0,
+                info.dw_process_id,
+                &mut debug_inbox,
                 stdout_drain,
                 stderr_drain,
                 stdout_fwd,

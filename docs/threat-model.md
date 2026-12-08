@@ -254,7 +254,11 @@ The parent is trusted. The child is not.
   scope. Leaf `mv .env leaked` is a macOS last-match contract.
 - Windows `Stdio::piped` on `run_child` does not capture stdout.
   The child inherits the parent handle or gets `NUL`. Hosts that
-  need captured stdout call `run_child_output`.
+  need captured stdout call `run_child_output`. A setup failure in
+  the Windows token jail or in `spawn_reexec` continues the
+  process-exit debug event before waiting for captured or forwarded
+  stdout and stderr. The call returns an error. `run_child` returns
+  that error too, and the child is not left running.
 - Linux stdout forwarding writes one byte when a larger write returns
   `EAGAIN`. A pipe with a few free bytes does not spin. A reader that
   stops still fills the pipe, and `--timeout` ends that forward.
