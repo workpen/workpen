@@ -270,7 +270,7 @@ fn sdk_container_request(
     request.timeout_ms = timeout.and_then(|limit| u32::try_from(limit.as_millis()).ok());
     request.working_directory = cmd.get_current_dir().map(|dir| dir.display().to_string());
     request.filesystem = Some(filesystem_policy(policy, leader));
-    request.network = sdk_network(policy);
+    request.network = sdk_network(policy, allow_user32);
     request
 }
 
@@ -287,15 +287,36 @@ fn command_environment(cmd: &std::process::Command) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `process_container` is the MXC process container. An open network
+/// there must set ingress `host_loopback` to allow, or the container
+/// has no `networkLoopback` capability and cannot connect to
+/// `127.0.0.1`. WSLC keeps an empty policy when the network is open.
+/// A blocked network never sets that loopback allow.
 #[cfg(windows)]
-fn sdk_network(policy: &super::KernelPolicy) -> Option<mxc_sdk::v1::NetworkPolicy> {
-    if !policy.network_blocked() {
+fn sdk_network(
+    policy: &super::KernelPolicy,
+    process_container: bool,
+) -> Option<mxc_sdk::v1::NetworkPolicy> {
+    if policy.network_blocked() {
+        return Some(mxc_sdk::v1::NetworkPolicy {
+            egress: Some(mxc_sdk::v1::NetworkEgressPolicy {
+                default: Some(mxc_sdk::v1::NetworkAction::Deny),
+                ..mxc_sdk::v1::NetworkEgressPolicy::default()
+            }),
+            ..mxc_sdk::v1::NetworkPolicy::default()
+        });
+    }
+    if !process_container {
         return None;
     }
     Some(mxc_sdk::v1::NetworkPolicy {
         egress: Some(mxc_sdk::v1::NetworkEgressPolicy {
-            default: Some(mxc_sdk::v1::NetworkAction::Deny),
+            default: Some(mxc_sdk::v1::NetworkAction::Allow),
             ..mxc_sdk::v1::NetworkEgressPolicy::default()
+        }),
+        ingress: Some(mxc_sdk::v1::NetworkIngressPolicy {
+            default: Some(mxc_sdk::v1::NetworkAction::Allow),
+            host_loopback: Some(mxc_sdk::v1::NetworkAction::Allow),
         }),
         ..mxc_sdk::v1::NetworkPolicy::default()
     })
@@ -1205,6 +1226,34 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let (request, _, _, _) = super::wslc_request_parts(dir.path(), false);
         assert!(request.network.is_none());
+    }
+
+    /// An open process container allows egress and host loopback.
+    /// A blocked container does not set `host_loopback` to allow.
+    #[cfg(windows)]
+    #[test]
+    fn open_process_container_allows_host_loopback() {
+        let dir = tempfile::tempdir().expect("temp");
+        let open = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_network(false);
+        let policy = super::sdk_network(&open, true).expect("open network");
+        assert_eq!(
+            policy.egress.and_then(|egress| egress.default),
+            Some(mxc_sdk::v1::NetworkAction::Allow)
+        );
+        let ingress = policy.ingress.expect("ingress");
+        assert_eq!(
+            ingress.host_loopback,
+            Some(mxc_sdk::v1::NetworkAction::Allow)
+        );
+        assert!(super::sdk_network(&open, false).is_none());
+        let blocked = open.with_network(true);
+        let policy = super::sdk_network(&blocked, true).expect("blocked network");
+        assert_ne!(
+            policy.ingress.and_then(|ingress| ingress.host_loopback),
+            Some(mxc_sdk::v1::NetworkAction::Allow)
+        );
     }
 
     #[cfg(windows)]

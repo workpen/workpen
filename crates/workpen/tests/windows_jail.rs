@@ -538,6 +538,64 @@ fn windows_network_jail_outbound_connect_fails() {
 }
 
 #[test]
+fn windows_mxc_open_network_reaches_loopback() {
+    if workpen::default_windows_backend() != workpen::WindowsBackend::Mxc {
+        return;
+    }
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let port = listener.local_addr().expect("addr").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_thread = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                accepted_thread.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 8];
+                let _ = stream.read(&mut buf);
+            }
+        });
+        let connector = compile_blocked_connector(ws.path(), port);
+        let blocked = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(workpen::WindowsBackend::Mxc);
+        let (applied, output, timed_out) = blocked
+            .run_child_timeout_output(Command::new(&connector), Duration::from_secs(30))
+            .expect("blocked mxc");
+        assert!(!timed_out, "blocked container hit the deadline");
+        assert!(
+            !output.status.success(),
+            "blocked container must not reach 127.0.0.1 ({applied:?}): {}",
+            output_text(&output)
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "a blocked connect must not reach the listener"
+        );
+        let open = blocked.with_network(false);
+        let (applied, output, timed_out) = open
+            .run_child_timeout_output(Command::new(&connector), Duration::from_secs(30))
+            .expect("open mxc");
+        assert!(!timed_out, "open container hit the deadline");
+        assert!(
+            output.status.success(),
+            "open container must reach 127.0.0.1 ({applied:?}): {}",
+            output_text(&output)
+        );
+        let start = Instant::now();
+        while accepted.load(Ordering::SeqCst) < 1 && start.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the listener must accept the open connect once"
+        );
+    });
+}
+
+#[test]
 fn windows_reexec_blocked_network_refuses_a_public_connect() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");

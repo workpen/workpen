@@ -260,8 +260,9 @@
 //!   and reuses one AppContainer.
 //!   [`crate::KernelApply::Applied`] there means the container is up.
 //!   That package is on the per-user loopback exemption list until the
-//!   profile drops, so a TCP connect to `127.0.0.1` works. A connect
-//!   to a public address is not that proof. `ping.exe` returns
+//!   profile drops, so a TCP connect to `127.0.0.1` works. When the
+//!   network is open, the process container allows that same connect
+//!   to `127.0.0.1`. A connect to a public address is not that proof. `ping.exe` returns
 //!   [`crate::KernelError::Apply`].
 //!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
 //!   [`crate::KernelError::Timeout`].

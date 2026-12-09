@@ -237,8 +237,9 @@ The parent is trusted. The child is not.
   keeps outbound network open and reuses one AppContainer in the
   process. `Applied` there means the container is up. That package is
   on the per-user loopback exemption list until this process drops
-  the profile, so a TCP connect to `127.0.0.1` works. A connect to a
-  public address is not that proof. `ping.exe` returns
+  the profile, so a TCP connect to `127.0.0.1` works. When the network
+  is open, the process container allows that same connect to
+  `127.0.0.1`. A connect to a public address is not that proof. `ping.exe` returns
   `KernelError::Apply` because ICMP is not available.
   `spawn_reexec_timeout` stops the child and returns
   `KernelError::Timeout`. `spawn_reexec_timeout_output` stops the
