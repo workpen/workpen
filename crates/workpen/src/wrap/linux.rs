@@ -886,7 +886,8 @@ impl Drop for RemountEnterGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        TEST_BIND_FAIL, TEST_ENTER, TEST_HIDE_FAIL, apply_dest_deny_remounts, remount_status,
+        TEST_BIND_FAIL, TEST_ENTER, TEST_HIDE_FAIL, TEST_WSL_DIR, apply_dest_deny_remounts,
+        remount_status,
     };
     use std::path::{Path, PathBuf};
 

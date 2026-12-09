@@ -848,6 +848,7 @@ fn spawn(
 ) -> Result<(crate::KernelApply, Output, bool), String> {
     if matches!(column, Column::TokenReexec | Column::TokenRunChild) {
         crate::shutdown_process_jail();
+        #[cfg(windows)]
         crate::reset_windows_appcontainer_creates();
         let _ = crate::repair_abandoned_acl_journals();
     }
