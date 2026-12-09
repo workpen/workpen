@@ -185,7 +185,8 @@
 //!   leaves Win32k enabled and does not isolate USER handles.
 //!   Clipboard access stays blocked. `usr\bin\printf.exe` and
 //!   `usr\bin\bash.exe` then exit 0. In the MXC container, `echo hi | cat`
-//!   prints `hi` and exits 0. `ls | cat` lists the jail directory and
+//!   prints `hi` and exits 0. stderr does not contain a `dofork` line.
+//!   `ls | cat` lists the jail directory and
 //!   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
 //!   exits 0. A Git `git.exe` that does not
 //!   sit beside `msys-2.0.dll` uses that same container without the
@@ -260,8 +261,9 @@
 //!   and reuses one AppContainer.
 //!   [`crate::KernelApply::Applied`] there means the container is up.
 //!   That package is on the per-user loopback exemption list until the
-//!   profile drops, so a TCP connect to `127.0.0.1` works. A connect
-//!   to a public address is not that proof. `ping.exe` returns
+//!   profile drops, so a TCP connect to `127.0.0.1` works. When the
+//!   network is open, the process container allows that same connect
+//!   to `127.0.0.1`. A connect to a public address is not that proof. `ping.exe` returns
 //!   [`crate::KernelError::Apply`].
 //!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
 //!   [`crate::KernelError::Timeout`].

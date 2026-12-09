@@ -703,43 +703,134 @@ fn align_fork_image(
     if dynamic {
         return;
     }
-    // Drop the create-time reserve only when it is exactly this image.
-    // A larger private reserve is the stack, and releasing it kills the child.
+    // Free the image-sized placeholder at the parent base. A smaller
+    // reserve there is not that placeholder, and releasing it can be
+    // the stack.
+    release_image_hole(child, parent_base, size);
+    match map_image_at(&child_path, child, parent_base) {
+        Ok(()) => {
+        match image_peb_slot(child) {
+            Ok(slot) => {
+                if let Err(err) = write_remote(
+                    child,
+                    slot as *mut core::ffi::c_void,
+                    &parent_base.to_le_bytes(),
+                ) {
+                    eprintln!("workpen: mxc exe peb {err}");
+                }
+            }
+            Err(err) => eprintln!("workpen: mxc exe peb {err}"),
+        }
+            rebase_entry(thread, child_base, size, parent_base);
+        }
+        Err(err) => eprintln!("workpen: mxc exe map {err}"),
+    }
+}
+
+#[cfg(windows)]
+struct MemRegion {
+    base: u64,
+    alloc: u64,
+    size: u64,
+    state: u32,
+    kind: u32,
+}
+
+#[cfg(windows)]
+fn mem_region(process: *mut core::ffi::c_void, addr: u64) -> Option<MemRegion> {
     let mut info = [0u8; 48];
     let queried = unsafe {
         VirtualQueryEx(
-            child,
-            parent_base as *const core::ffi::c_void,
+            process,
+            addr as *const core::ffi::c_void,
             info.as_mut_ptr().cast(),
             info.len(),
         )
     };
-    if queried >= 44 {
-        let alloc = u64::from_le_bytes(info[0..8].try_into().unwrap());
-        let state = u32::from_le_bytes(info[32..36].try_into().unwrap());
-        if alloc == parent_base && state == 0x2000 {
-            let _ = unsafe {
-                VirtualFreeEx(child, parent_base as *mut core::ffi::c_void, 0, 0x8000)
-            };
-        }
+    if queried < 44 {
+        return None;
     }
-    match map_image_at(&child_path, child, parent_base) {
-        Ok(()) => {
-            match image_peb_slot(child) {
-                Ok(slot) => {
-                    if let Err(err) = write_remote(
-                        child,
-                        slot as *mut core::ffi::c_void,
-                        &parent_base.to_le_bytes(),
-                    ) {
-                        eprintln!("workpen: mxc exe peb {err}");
+    Some(MemRegion {
+        base: u64::from_le_bytes(info[0..8].try_into().ok()?),
+        alloc: u64::from_le_bytes(info[8..16].try_into().ok()?),
+        size: u64::from_le_bytes(info[24..32].try_into().ok()?),
+        state: u32::from_le_bytes(info[32..36].try_into().ok()?),
+        kind: u32::from_le_bytes(info[40..44].try_into().ok()?),
+    })
+}
+
+/// Bytes that share `alloc` as their allocation base, starting at `alloc`.
+#[cfg(windows)]
+fn allocation_bytes(process: *mut core::ffi::c_void, alloc: u64) -> Option<u64> {
+    let mut addr = alloc;
+    let mut total = 0u64;
+    for _ in 0..64 {
+        let region = mem_region(process, addr)?;
+        if region.alloc != alloc || region.size == 0 {
+            break;
+        }
+        total = total.saturating_add(region.size);
+        let next = region.base.saturating_add(region.size);
+        if next <= addr {
+            break;
+        }
+        addr = next;
+    }
+    if total == 0 { None } else { Some(total) }
+}
+
+/// Release a private `MEM_RESERVE` that starts at `base` and is about
+/// `size` bytes. That is the create-time image placeholder. A smaller
+/// or larger reserve is left alone. The stack is one of those.
+#[cfg(windows)]
+fn release_image_hole(process: *mut core::ffi::c_void, base: u64, size: u64) {
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_FREE: u32 = 0x10000;
+    const MEM_PRIVATE: u32 = 0x20000;
+    const MEM_RELEASE: u32 = 0x8000;
+    let end = base.saturating_add(size);
+    let mut addr = base;
+    for _ in 0..64 {
+        if addr >= end {
+            break;
+        }
+        let Some(region) = mem_region(process, addr) else {
+            break;
+        };
+        if region.size == 0 {
+            break;
+        }
+        let next = region.base.saturating_add(region.size);
+        if region.state == MEM_FREE {
+            if next <= addr {
+                break;
+            }
+            addr = next;
+            continue;
+        }
+        if region.state == MEM_RESERVE && region.kind == MEM_PRIVATE && region.alloc == base {
+            if let Some(alloc_size) = allocation_bytes(process, region.alloc) {
+                let slack = 0x10000u64;
+                let image_sized = alloc_size.saturating_add(slack) >= size && alloc_size <= size.saturating_add(slack);
+                if image_sized {
+                    let freed = unsafe {
+                        VirtualFreeEx(
+                            process,
+                            region.alloc as *mut core::ffi::c_void,
+                            0,
+                            MEM_RELEASE,
+                        )
+                    };
+                    if freed != 0 {
+                        continue;
                     }
                 }
-                Err(err) => eprintln!("workpen: mxc exe peb {err}"),
             }
-            rebase_entry(thread, child_base, size, parent_base);
         }
-        Err(err) => eprintln!("workpen: mxc exe map {err}"),
+        if next <= addr {
+            break;
+        }
+        addr = next;
     }
 }
 
