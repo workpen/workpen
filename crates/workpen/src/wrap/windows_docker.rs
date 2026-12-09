@@ -118,6 +118,32 @@ pub(super) struct DockerRunArgs<'a> {
     pub args: &'a [&'a str],
 }
 
+/// Open-network `docker run` argv. True when that argv selects `--network host`.
+#[cfg(feature = "jail-corpus")]
+pub(crate) fn open_docker_argv_uses_host_network() -> Result<bool, super::KernelError> {
+    let env = [("PATH", "/usr/bin")];
+    let args = docker_run_args(&DockerRunArgs {
+        workspace: std::path::Path::new("/tmp/ws"),
+        workspace_readonly: false,
+        write_roots: &[],
+        read_roots: &[],
+        file_mounts: &[],
+        exclusions: &[],
+        network_blocked: false,
+        image: None,
+        user: None,
+        name: "workpen-corpus",
+        workdir: "/work",
+        hide_dir: std::path::Path::new("/tmp/hide"),
+        env: &env,
+        program: "bash",
+        args: &["-lc", "true"],
+    })?;
+    Ok(args
+        .windows(2)
+        .any(|pair| pair[0] == "--network" && pair[1] == "host"))
+}
+
 /// Directory and file binds `policy` would hand to `docker run`.
 ///
 /// Does not create the hide directory and does not probe.

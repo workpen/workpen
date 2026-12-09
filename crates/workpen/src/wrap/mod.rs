@@ -59,6 +59,9 @@ mod windows;
 // compile it off Windows so one process can see both probe answers.
 #[cfg(feature = "docker")]
 mod windows_docker;
+
+#[cfg(all(feature = "docker", feature = "jail-corpus"))]
+pub(crate) use windows_docker::open_docker_argv_uses_host_network;
 #[cfg(feature = "docker")]
 pub use windows_docker::{
     DockerDoctorReport, collect_docker_doctor, docker_doctor_fails, docker_doctor_lines,
@@ -66,6 +69,8 @@ pub use windows_docker::{
 };
 #[cfg(all(feature = "mxc", any(windows, test)))]
 mod windows_mxc;
+#[cfg(all(windows, feature = "mxc", feature = "jail-corpus"))]
+pub(crate) use windows_mxc::{MxcOneLock, lock_mxc_one};
 // The decision is tested without feature `mxc`. The MXC launch calls it
 // only when that feature is on, so a Windows lib build without `mxc`
 // does not compile an unused helper.

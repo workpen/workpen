@@ -21,6 +21,8 @@ gc = []
 # `wslc backend is not compiled`, not a prompt to enable the feature.
 mxc = ["nono", "dep:mxc-sdk"]
 nono = ["dep:nono"]
+# Shared jail scenario table. Not a default feature and not on docs.rs.
+jail-corpus = ["nono"]
 # Windows `docker run` argv. No extra crate. Not the default backend.
 docker = []
 
@@ -60,6 +62,10 @@ required-features = ["nono"]
 [[test]]
 name = "windows_docker"
 required-features = ["nono", "docker"]
+
+[[test]]
+name = "jail_corpus"
+required-features = ["jail-corpus"]
 
 [package.metadata.docs.rs]
 features = ["gc", "nono", "docker"]

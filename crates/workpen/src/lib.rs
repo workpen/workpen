@@ -22,6 +22,9 @@ mod deny;
 #[cfg(feature = "gc")]
 mod gc;
 mod guard;
+#[cfg(feature = "jail-corpus")]
+#[doc(hidden)]
+pub mod jail_corpus;
 pub mod threat_model;
 mod why;
 mod windows_backend;
