@@ -981,6 +981,65 @@ mod tests {
         }
     }
 
+    /// Two process containers run Git bash at the same time. A host with
+    /// no process container, or without this Git install, does not run them.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_two_git_bash_overlap() {
+        if !super::probe_available() {
+            return;
+        }
+        let bash = std::path::Path::new(r"C:\Program Files\Git\usr\bin\bash.exe");
+        if !bash.is_file() || !super::msys_beside(bash) {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let left = tempfile::tempdir().expect("left");
+        let right = tempfile::tempdir().expect("right");
+        let bash = std::sync::Arc::new(bash.to_path_buf());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut outcomes = [None, None];
+        std::thread::scope(|scope| {
+            let mut joins = Vec::new();
+            for dir in [left.path(), right.path()] {
+                let bash = std::sync::Arc::clone(&bash);
+                let start = std::sync::Arc::clone(&start);
+                let dir = dir.to_path_buf();
+                joins.push(scope.spawn(move || {
+                    let policy = process_jail(&dir, std::iter::empty::<&std::path::Path>())
+                        .expect("jail")
+                        .with_network(false)
+                        .with_windows_backend(crate::WindowsBackend::Mxc);
+                    start.wait();
+                    let mut cmd = std::process::Command::new(bash.as_path());
+                    cmd.args(["--noprofile", "--norc", "-c", "echo SIDE"])
+                        .current_dir(&dir);
+                    policy.run_child_timeout_output(cmd, std::time::Duration::from_secs(45))
+                }));
+            }
+            for (slot, join) in outcomes.iter_mut().zip(joins) {
+                *slot = Some(join.join().expect("overlap thread"));
+            }
+        });
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            let (applied, output, timed_out) = outcome
+                .expect("outcome")
+                .unwrap_or_else(|err| panic!("bash {index}: {err}"));
+            assert_eq!(applied, super::super::KernelApply::Applied);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !timed_out && output.status.success() && stdout.contains("SIDE"),
+                "bash {index} stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
+                output.status.code()
+            );
+            assert!(
+                !stderr.contains("dofork") && !stderr.contains("0xC0000142"),
+                "bash {index} stderr={stderr}"
+            );
+        }
+    }
+
     /// A canonical `\\?\` grant still counts as containing the Win32 temp path.
     #[cfg(windows)]
     #[test]

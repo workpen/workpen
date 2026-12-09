@@ -186,6 +186,8 @@
 //!   Clipboard access stays blocked. `usr\bin\printf.exe` and
 //!   `usr\bin\bash.exe` then exit 0. In the MXC container, `echo hi | cat`
 //!   prints `hi` and exits 0. stderr does not contain a `dofork` line.
+//!   Two overlapping `Mxc` process containers can run Git bash at the
+//!   same time. Both exit 0, and neither stderr contains `dofork`.
 //!   `ls | cat` lists the jail directory and
 //!   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
 //!   exits 0. A Git `git.exe` that does not
