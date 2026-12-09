@@ -1165,10 +1165,12 @@ fn pid_alive(pid: u32) -> bool {
         unsafe extern "system" {
             fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
             fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+            fn GetLastError() -> u32;
         }
         let handle = unsafe { OpenProcess(0x1000, 0, pid) };
         if handle.is_null() {
-            return false;
+            // Access denied means the pid exists. A dead pid is error 87.
+            return unsafe { GetLastError() } == 5;
         }
         unsafe { CloseHandle(handle) };
         return true;

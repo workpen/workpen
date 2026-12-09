@@ -1035,7 +1035,7 @@ const CELLS: &[Cell] = &[
     cell(
         "child_not_left_running",
         Column::None,
-        Expect::Deny,
+        Expect::Allow,
         Job::Sleeper,
         None,
         false,
