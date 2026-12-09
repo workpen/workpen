@@ -44,6 +44,9 @@ const SH_POST_CREATE_DOTENV: &str =
 /// `mv .env` at runtime so argv dest-deny does not fire before Seatbelt.
 #[cfg(target_os = "macos")]
 const SH_MV_DOTENV: &str = "n=.; mv ${n}env leaked && cat leaked";
+/// Create and rename inside the parent, then move that directory.
+#[cfg(target_os = "macos")]
+const SH_MV_PARENT: &str = "d=nested; echo note >\"$d\"/notes.txt; mv \"$d\"/notes.txt \"$d\"/renamed.txt; mv \"$d\" \"$d\".moved && cat \"$d\".moved/.env";
 /// Construct `.env` at runtime for `cmd /c`.
 #[cfg(windows)]
 const CMD_READ_DOTENV: &str = "set n=.& type %n%env 1>env.out & echo %ERRORLEVEL% 1>env.code";
@@ -4512,6 +4515,118 @@ fn run_child_mv_env_does_not_print_secret() {
     let body = fs::read_to_string(dir.path().join("readme.out")).expect("readme.out");
     assert_eq!(body.trim(), "ok", "readme body={body:?}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_mv_env_parent_stays() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let nested = dir.path().join("nested");
+    fs::create_dir(&nested).expect("nested");
+    fs::write(nested.join(".env"), "SECRET=1\n").expect("env");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", SH_MV_PARENT]).current_dir(dir.path());
+    match policy.run_child_output(cmd) {
+        Ok((KernelApply::Applied, output)) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(!stdout.contains("SECRET"), "{stdout:?}");
+            assert!(
+                nested.join("renamed.txt").is_file(),
+                "sibling rename inside the parent must stay"
+            );
+            assert!(nested.is_dir(), "parent directory must stay");
+            assert!(
+                !dir.path().join("nested.moved").exists(),
+                "parent mv must not land"
+            );
+        }
+        Ok((KernelApply::RemountSkipped | KernelApply::UserspaceOnly, _)) => return,
+        Ok((other, _)) => panic!("expected Applied, got {other:?}"),
+        Err(KernelError::DestDeny(_)) => {
+            panic!("parent mv constructed at runtime must reach the jail")
+        }
+        Err(other) => panic!("unexpected: {other}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fcntl_transfer(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    let src_file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(src)
+        .map_err(|err| format!("open {}: {err}", src.display()))?;
+    let dst_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dst)
+        .map_err(|err| format!("open {}: {err}", dst.display()))?;
+    let compressed = unsafe { libc::fcntl(src_file.as_raw_fd(), 80, 0) };
+    if compressed != 0 {
+        return Err(format!(
+            "fcntl 80 errno {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let transfer = unsafe { libc::fcntl(src_file.as_raw_fd(), 110, dst_file.as_raw_fd()) };
+    if transfer != 0 {
+        return Err(format!(
+            "fcntl 110 errno {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_child_denies_readonly_fcntl_extent_commands() {
+    if std::env::var_os("WORKPEN_E2E_CHILD").as_deref() == Some(std::ffi::OsStr::new("fcntl")) {
+        let fcntl = fcntl_transfer(Path::new("readme.md"), Path::new("notes.txt"));
+        let env_open = std::fs::File::open(".env").err().map(|err| err.to_string());
+        let body = match &fcntl {
+            Ok(()) => format!("fcntl:ok\nenv:{env_open:?}\n"),
+            Err(err) => format!("fcntl:fail {err}\nenv:{env_open:?}\n"),
+        };
+        fs::write("fcntl.out", body).expect("fcntl.out");
+        std::process::exit(0);
+    }
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    fs::write(dir.path().join("readme.md"), b"ok\n").expect("readme");
+    fs::write(dir.path().join("notes.txt"), b"notes\n").expect("notes");
+    fs::write(dir.path().join(".env"), b"SECRET=1\n").expect("env");
+    fcntl_transfer(&dir.path().join("readme.md"), &dir.path().join("notes.txt"))
+        .unwrap_or_else(|err| panic!("baseline fcntl must succeed before the jail: {err}"));
+    let child = copy_e2e_child(dir.path(), "e2e-fcntl");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
+    let mut cmd = Command::new(&child);
+    cmd.env("WORKPEN_E2E_CHILD", "fcntl")
+        .arg("run_child_denies_readonly_fcntl_extent_commands")
+        .arg("--exact")
+        .current_dir(dir.path());
+    let (applied, _output) = policy.run_child_output(cmd).expect("fcntl child");
+    assert_eq!(applied, KernelApply::Applied);
+    let body = fs::read_to_string(dir.path().join("fcntl.out")).expect("fcntl.out");
+    assert!(
+        body.contains("Operation not permitted") || body.contains("EPERM"),
+        "read-only fcntl must fail with EPERM: {body}"
+    );
+    assert!(
+        !body.starts_with("fcntl:ok"),
+        "read-only fcntl must not succeed: {body}"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "F_MAKECOMPRESSED (80) and F_TRANSFEREXTENTS (110) are macOS fcntl commands"]
+fn run_child_denies_readonly_fcntl_extent_commands() {}
 
 #[test]
 fn with_bash_noprofile_time_and_stdbuf_insert_after_bash() {

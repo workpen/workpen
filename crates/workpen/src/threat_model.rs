@@ -280,9 +280,12 @@
 //!   duration is a new wait for the command. Unix
 //!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
 //!   [`crate::KernelError::Apply`] and does not start the child.
-//! * Renaming the dest-deny parent is in scope. Parent-rename of a
-//!   dest-deny ancestor (`mv workspace out`) is out of scope. Leaf
-//!   `mv .env leaked` is a Seatbelt last-match contract on macOS.
+//! * Renaming the dest-deny parent is in scope. The macOS rule is
+//!   literal `file-write-unlink` on that parent, not `file-write-create`.
+//!   Parent-rename of a dest-deny ancestor (`mv workspace out`) is out
+//!   of scope. Leaf `mv .env leaked` is a Seatbelt last-match contract
+//!   on macOS. `system-fcntl` commands 80 and 110 are denied for the
+//!   child.
 //! * Linux stdout forwarding writes one byte when a larger write
 //!   returns `EAGAIN`. A pipe with a few free bytes does not spin.
 //!   A reader that stops still fills the pipe, and `--timeout` ends

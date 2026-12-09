@@ -215,17 +215,16 @@ fn ancestor_deny_glob(path: &Path, policy: &DenyPolicy, root: Option<&Path>) -> 
 }
 
 fn ancestor_inside_workspace(dir: &Path, root: &Path) -> bool {
-    let dir_s = path_as_glob(dir);
+    let dir_s = normalize_glob_text(&path_as_glob(dir));
     for spelling in firmlink_spellings(root) {
-        let root_s = path_as_glob(&spelling).trim_end_matches('/').to_string();
+        let root_s = normalize_glob_text(&path_as_glob(&spelling))
+            .trim_end_matches('/')
+            .to_string();
         if root_s.is_empty() {
             continue;
         }
         let prefix = format!("{root_s}/");
-        if dir_s.len() > prefix.len()
-            && dir_s.is_char_boundary(prefix.len())
-            && dir_s[..prefix.len()].eq_ignore_ascii_case(&prefix)
-        {
+        if dir_s.starts_with(&prefix) {
             return true;
         }
     }
@@ -1985,7 +1984,40 @@ fn path_as_glob(path: &Path) -> String {
 }
 
 fn normalize_glob_text(s: &str) -> String {
-    s.replace('\\', "/").to_ascii_lowercase()
+    let slashed = s.replace('\\', "/");
+    #[cfg(target_os = "macos")]
+    {
+        macos_apfs_deny_text(&slashed)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        slashed.to_ascii_lowercase()
+    }
+}
+
+/// One path component in APFS comparison form: NFC, then Unicode lowercase.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn macos_apfs_deny_component(seg: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    seg.nfc().collect::<String>().to_lowercase()
+}
+
+/// Slash form used by the macOS deny compare.
+///
+/// Empty segments stay, so `foo//bar` is still an empty-segment glob.
+/// Only non-empty components are folded.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn macos_apfs_deny_text(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            if seg.is_empty() {
+                String::new()
+            } else {
+                macos_apfs_deny_component(seg)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn match_glob_segments(pat: &[&str], path: &[&str]) -> bool {

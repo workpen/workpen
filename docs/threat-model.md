@@ -254,8 +254,11 @@ The parent is trusted. The child is not.
   itself may run longer than the limit. After exec, the duration is
   a new wait for the command. Unix `spawn_reexec_timeout` returns
   `Apply` and does not start the child.
-- Renaming the dest-deny parent is in scope. Parent-rename is out of
-  scope. Leaf `mv .env leaked` is a macOS last-match contract.
+- Renaming the dest-deny parent is in scope. The macOS rule is
+  literal `file-write-unlink` on that parent, not `file-write-create`.
+  Parent-rename of a dest-deny ancestor (`mv` of the workspace) is
+  out of scope. Leaf `mv .env leaked` is a macOS last-match contract.
+  `system-fcntl` commands 80 and 110 are denied for the child.
 - Windows `Stdio::piped` on `run_child` does not capture stdout.
   The child inherits the parent handle or gets `NUL`. Hosts that
   need captured stdout call `run_child_output`. A setup failure in
