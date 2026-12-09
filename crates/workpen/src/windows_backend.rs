@@ -3,9 +3,11 @@
 
 /// Windows jail for `KernelPolicy::run_child` (feature `nono`).
 ///
-/// Auto is [`Self::None`] in this release. Unix `run_child` stores the
-/// value and still uses Landlock or Seatbelt, except [`Self::Docker`],
-/// which starts the guest when feature `docker` is on.
+/// Auto follows `default_windows_backend`: [`Self::Mxc`] when the
+/// process-container probe succeeds, and [`Self::None`] otherwise.
+/// Unix `run_child` stores the value and still uses Landlock or
+/// Seatbelt, except [`Self::Docker`], which starts the guest when
+/// feature `docker` is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowsBackend {
     /// No OS jail after argv dest-deny and child-env scrub.

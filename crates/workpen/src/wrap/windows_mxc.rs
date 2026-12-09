@@ -124,6 +124,9 @@ pub fn run_mxc(
 ) -> ChildRun {
     #[cfg(windows)]
     {
+        // A missing host value must not create the launcher directory.
+        host_env_string("SystemDrive")?;
+        host_env_string("LOCALAPPDATA")?;
         let program = mxc_launch_program(cmd.get_program());
         // An image next to msys-2.0.dll cannot create
         // `\BaseNamedObjects`. The helper retargets the directory
@@ -184,7 +187,7 @@ pub fn run_wslc(
             mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
             &program,
             None,
-        );
+        )?;
         finish_sdk_run(
             mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default()).map_err(|err| {
                 if err.code == mxc_sdk::v1::ErrorCode::UnsupportedContainment
@@ -227,7 +230,7 @@ fn run_sdk(
     program: &std::ffi::OsStr,
     leader: Option<&std::path::Path>,
 ) -> ChildRun {
-    let request = sdk_container_request(policy, cmd, timeout, containment, program, leader);
+    let request = sdk_container_request(policy, cmd, timeout, containment, program, leader)?;
     finish_sdk_run(
         mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default())
             .map_err(|err| super::KernelError::WindowsBackend(err.to_string())),
@@ -242,7 +245,7 @@ fn sdk_container_request(
     containment: mxc_sdk::v1::Containment,
     program: &std::ffi::OsStr,
     leader: Option<&std::path::Path>,
-) -> mxc_sdk::v1::ContainerRequest {
+) -> Result<mxc_sdk::v1::ContainerRequest, super::KernelError> {
     let line = match leader {
         Some(helper) => helper_command_line(helper, program, cmd),
         None => command_line(program, cmd),
@@ -260,22 +263,22 @@ fn sdk_container_request(
         // Explicit `Command` entries are the CreateProcess environment.
         // A cleared environment includes `SYSTEMROOT`. Layer anything
         // smaller on the user environment so the container can start.
-        let env = command_environment(cmd);
-        let replaces = env
-            .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case("SYSTEMROOT"));
+        let copied = copied_command_env(cmd);
+        // Inherit follows the command block only. Overlay keys do not.
+        let replaces = !inherit_default_environment(&copied);
+        let env = command_environment(&copied)?;
         request.environment = Some(env);
         request.inherit_default_environment = Some(!replaces);
     }
     request.timeout_ms = timeout.and_then(|limit| u32::try_from(limit.as_millis()).ok());
     request.working_directory = cmd.get_current_dir().map(|dir| dir.display().to_string());
-    request.filesystem = Some(filesystem_policy(policy, leader));
+    request.filesystem = Some(filesystem_policy(policy, leader)?);
     request.network = sdk_network(policy, allow_user32);
-    request
+    Ok(request)
 }
 
 #[cfg(windows)]
-fn command_environment(cmd: &std::process::Command) -> Vec<(String, String)> {
+fn copied_command_env(cmd: &std::process::Command) -> Vec<(String, String)> {
     cmd.get_envs()
         .filter_map(|(key, value)| {
             let value = value?;
@@ -285,6 +288,64 @@ fn command_environment(cmd: &std::process::Command) -> Vec<(String, String)> {
             ))
         })
         .collect()
+}
+
+#[cfg(windows)]
+fn command_environment(
+    copied: &[(String, String)],
+) -> Result<Vec<(String, String)>, super::KernelError> {
+    let drive = host_env_string("SystemDrive")?;
+    let local = host_env_string("LOCALAPPDATA")?;
+    overlay_host_container_env(copied, &drive, &local)
+}
+
+/// `true` when the process container should inherit the user environment.
+///
+/// Only a copied `SYSTEMROOT` clears it. `SystemDrive` and `LOCALAPPDATA`
+/// are overlaid later and do not count.
+fn inherit_default_environment(copied: &[(String, String)]) -> bool {
+    !copied
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("SYSTEMROOT"))
+}
+
+/// Drop caller `SystemDrive` and `LOCALAPPDATA`, then append the host values.
+fn overlay_host_container_env(
+    copied: &[(String, String)],
+    host_system_drive: &str,
+    host_local_app_data: &str,
+) -> Result<Vec<(String, String)>, super::KernelError> {
+    if host_system_drive.is_empty() {
+        return Err(super::KernelError::Apply(
+            "SystemDrive is empty; child was not started".to_string(),
+        ));
+    }
+    if host_local_app_data.is_empty() {
+        return Err(super::KernelError::Apply(
+            "LOCALAPPDATA is empty; child was not started".to_string(),
+        ));
+    }
+    let mut env = copied
+        .iter()
+        .filter(|(key, _)| {
+            !key.eq_ignore_ascii_case("SystemDrive") && !key.eq_ignore_ascii_case("LOCALAPPDATA")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    env.push(("SystemDrive".to_string(), host_system_drive.to_string()));
+    env.push(("LOCALAPPDATA".to_string(), host_local_app_data.to_string()));
+    Ok(env)
+}
+
+#[cfg(windows)]
+fn host_env_string(key: &str) -> Result<String, super::KernelError> {
+    let raw = std::env::var_os(key).unwrap_or_default();
+    match raw.to_str() {
+        Some(text) if !text.is_empty() => Ok(text.to_string()),
+        _ => Err(super::KernelError::Apply(format!(
+            "{key} is empty; child was not started"
+        ))),
+    }
 }
 
 /// `process_container` is the MXC process container. An open network
@@ -445,15 +506,7 @@ fn windows_path_contains(root: &std::path::Path, dir: &std::path::Path) -> bool 
 
 #[cfg(windows)]
 fn windows_path_key(path: &std::path::Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\");
-    let text = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
-        format!("\\\\{rest}")
-    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
-        rest.to_string()
-    } else {
-        text
-    };
-    text.trim_end_matches('\\').to_ascii_lowercase()
+    windows_path_key_text(&path.to_string_lossy())
 }
 
 fn helper_command_line(
@@ -532,7 +585,7 @@ fn quote_arg(arg: &str) -> String {
 fn filesystem_policy(
     policy: &super::KernelPolicy,
     leader: Option<&std::path::Path>,
-) -> mxc_sdk::v1::FilesystemPolicy {
+) -> Result<mxc_sdk::v1::FilesystemPolicy, super::KernelError> {
     let mut readwrite_paths = Vec::new();
     let mut readonly_paths = Vec::new();
     for grant in policy.grants() {
@@ -550,16 +603,618 @@ fn filesystem_policy(
             readonly_paths.push(shown);
         }
     }
-    mxc_sdk::v1::FilesystemPolicy {
+    let denied_paths: Vec<String> = policy
+        .dest_denies()
+        .iter()
+        .map(|deny| deny.path.display().to_string())
+        .collect();
+    let (readwrite_paths, readonly_paths, denied_paths) = prepare_mxc_filesystem(
+        &readwrite_paths,
+        &readonly_paths,
+        &denied_paths,
+        |path| is_volume_root_path(std::path::Path::new(path)),
+        |path| list_volume_children(std::path::Path::new(path)),
+        |path| lookup_mxc_path(std::path::Path::new(path)),
+    )?;
+    Ok(mxc_sdk::v1::FilesystemPolicy {
         readwrite_paths,
         readonly_paths,
-        denied_paths: policy
-            .dest_denies()
-            .iter()
-            .map(|deny| deny.path.display().to_string())
-            .collect(),
+        denied_paths,
         clear_policy_on_exit: Some(true),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MxcIntent {
+    ReadWrite,
+    ReadOnly,
+    Denied,
+}
+
+impl MxcIntent {
+    fn rank(self) -> u8 {
+        match self {
+            Self::ReadWrite => 0,
+            Self::ReadOnly => 1,
+            Self::Denied => 2,
+        }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MxcKnown {
+    object_id: Option<(u64, u128)>,
+    nt_final: Option<String>,
+    nlink: u32,
+    is_file: bool,
+    reparse: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MxcLookup {
+    Absent,
+    Unresolved { reparse: bool },
+    Known(MxcKnown),
+}
+
+impl MxcLookup {
+    fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    fn reparse(&self) -> bool {
+        match self {
+            Self::Unresolved { reparse } | Self::Known(MxcKnown { reparse, .. }) => *reparse,
+            Self::Absent => false,
+        }
+    }
+
+    fn nt_final(&self) -> Option<&str> {
+        match self {
+            Self::Known(info) => info.nt_final.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn is_file(&self) -> bool {
+        matches!(self, Self::Known(info) if info.is_file)
+    }
+}
+
+struct MxcNode {
+    path: String,
+    key: String,
+    intent: MxcIntent,
+    generated: bool,
+    omit: bool,
+    lookup: MxcLookup,
+}
+
+/// Slash fold, strip a `\\?\` prefix, trim one trailing separator, ASCII lowercase.
+fn windows_path_key_text(text: &str) -> String {
+    let text = text.replace('/', "\\");
+    let text = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        text
+    };
+    text.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// NT device path key. Does not strip a DOS `\\?\` prefix.
+fn nt_final_key(path: &str) -> String {
+    path.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+fn nt_is_under(child: &str, dir: &str) -> bool {
+    let Some(rest) = child.strip_prefix(dir) else {
+        return false;
+    };
+    rest.starts_with('\\') && rest.len() > 1
+}
+
+fn expand_readwrite(
+    readwrite: &[String],
+    mut volume_root: impl FnMut(&str) -> bool,
+    mut list_children: impl FnMut(&str) -> Result<Vec<String>, super::KernelError>,
+) -> Result<Vec<(String, bool)>, super::KernelError> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in readwrite {
+        expand_volume_path(
+            path,
+            false,
+            &mut seen,
+            &mut out,
+            &mut volume_root,
+            &mut list_children,
+        )?;
+    }
+    Ok(out)
+}
+
+fn expand_volume_path(
+    path: &str,
+    generated: bool,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<(String, bool)>,
+    volume_root: &mut impl FnMut(&str) -> bool,
+    list_children: &mut impl FnMut(&str) -> Result<Vec<String>, super::KernelError>,
+) -> Result<(), super::KernelError> {
+    if !volume_root(path) {
+        out.push((path.to_string(), generated));
+        return Ok(());
+    }
+    if !seen.insert(windows_path_key_text(path)) {
+        return Ok(());
+    }
+    let mut children = list_children(path)?;
+    children.sort_by_key(|path| windows_path_key_text(path));
+    for child in children {
+        expand_volume_path(&child, true, seen, out, volume_root, list_children)?;
+    }
+    Ok(())
+}
+
+fn same_mxc_lookup(left: &MxcLookup, right: &MxcLookup) -> Result<bool, ()> {
+    let (MxcLookup::Known(left), MxcLookup::Known(right)) = (left, right) else {
+        return Err(());
+    };
+    if let (Some(left_id), Some(right_id)) = (&left.object_id, &right.object_id) {
+        return Ok(left_id == right_id);
+    }
+    if let (Some(left_nt), Some(right_nt)) = (&left.nt_final, &right.nt_final) {
+        return Ok(left_nt == right_nt);
+    }
+    Err(())
+}
+
+fn hardlink_group_is_exempt(nodes: &[MxcNode], group: &[usize]) -> bool {
+    let mut keys = std::collections::HashSet::new();
+    let mut shared: Option<(u64, u128)> = None;
+    for &index in group {
+        let MxcLookup::Known(info) = &nodes[index].lookup else {
+            return false;
+        };
+        let Some(object_id) = info.object_id else {
+            return false;
+        };
+        if let Some(previous) = shared {
+            if previous != object_id {
+                return false;
+            }
+        } else {
+            shared = Some(object_id);
+        }
+        if !info.is_file || info.reparse || info.nlink <= 1 {
+            return false;
+        }
+        keys.insert(nodes[index].key.clone());
+    }
+    keys.len() >= 2
+}
+
+fn find_mxc(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
+}
+
+type PreparedPaths = (Vec<String>, Vec<String>, Vec<String>);
+
+/// Volume-root write grants become the child names that exist now.
+///
+/// A generated name that is a reparse or the same object as a read-only
+/// or denied path is omitted. A caller path takes the stricter intent.
+/// Hard-link file names that share an object id stay on the intents the
+/// caller set. That is not a kernel fix.
+fn prepare_mxc_filesystem(
+    readwrite: &[String],
+    readonly: &[String],
+    denied: &[String],
+    volume_root: impl FnMut(&str) -> bool,
+    list_children: impl FnMut(&str) -> Result<Vec<String>, super::KernelError>,
+    mut lookup: impl FnMut(&str) -> MxcLookup,
+) -> Result<PreparedPaths, super::KernelError> {
+    let expanded = expand_readwrite(readwrite, volume_root, list_children)?;
+    let mut nodes = Vec::new();
+    for (path, generated) in expanded {
+        let key = windows_path_key_text(&path);
+        let found = lookup(&path);
+        nodes.push(MxcNode {
+            path,
+            key,
+            intent: MxcIntent::ReadWrite,
+            generated,
+            omit: false,
+            lookup: found,
+        });
+    }
+    let rw_len = nodes.len();
+    for (path, intent) in readonly
+        .iter()
+        .map(|path| (path, MxcIntent::ReadOnly))
+        .chain(denied.iter().map(|path| (path, MxcIntent::Denied)))
+    {
+        let key = windows_path_key_text(path);
+        let found = lookup(path);
+        nodes.push(MxcNode {
+            path: path.clone(),
+            key,
+            intent,
+            generated: false,
+            omit: false,
+            lookup: found,
+        });
+    }
+    let mut parent: Vec<usize> = (0..nodes.len()).collect();
+    for left in 0..nodes.len() {
+        if nodes[left].lookup.is_absent() {
+            continue;
+        }
+        for right in (left + 1)..nodes.len() {
+            if nodes[right].lookup.is_absent() {
+                continue;
+            }
+            match same_mxc_lookup(&nodes[left].lookup, &nodes[right].lookup) {
+                Ok(true) => {
+                    let left_root = find_mxc(&mut parent, left);
+                    let right_root = find_mxc(&mut parent, right);
+                    if left_root != right_root {
+                        parent[right_root] = left_root;
+                    }
+                }
+                Ok(false) => {}
+                Err(()) => {
+                    return Err(super::KernelError::Apply(format!(
+                        "cannot tell these paths apart: {} and {}; child was not started",
+                        nodes[left].path, nodes[right].path
+                    )));
+                }
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
+        if node.lookup.is_absent() {
+            continue;
+        }
+        let root = find_mxc(&mut parent, index);
+        groups[root].push(index);
+    }
+    for group in &groups {
+        if group.len() < 2 || hardlink_group_is_exempt(&nodes, group) {
+            continue;
+        }
+        let strict = group
+            .iter()
+            .map(|&index| nodes[index].intent.rank())
+            .max()
+            .unwrap_or(0);
+        for &index in group {
+            if nodes[index].intent.rank() >= strict {
+                continue;
+            }
+            if nodes[index].generated {
+                nodes[index].omit = true;
+            } else if strict == MxcIntent::Denied.rank() {
+                nodes[index].intent = MxcIntent::Denied;
+            } else {
+                nodes[index].intent = MxcIntent::ReadOnly;
+            }
+        }
+    }
+    for index in 0..nodes.len() {
+        if nodes[index].omit || !nodes[index].generated || !nodes[index].lookup.reparse() {
+            continue;
+        }
+        let Some(child_nt) = nodes[index].lookup.nt_final() else {
+            continue;
+        };
+        let under_restricted = nodes.iter().enumerate().any(|(other, node)| {
+            other != index
+                && matches!(node.intent, MxcIntent::ReadOnly | MxcIntent::Denied)
+                && !node.lookup.is_file()
+                && node
+                    .lookup
+                    .nt_final()
+                    .is_some_and(|dir| nt_is_under(child_nt, dir))
+        });
+        if under_restricted {
+            nodes[index].omit = true;
+        }
+    }
+    let restricted_present = nodes[rw_len..].iter().any(|node| !node.lookup.is_absent());
+    if !restricted_present {
+        for node in &mut nodes[..rw_len] {
+            if node.generated && matches!(node.lookup, MxcLookup::Unresolved { reparse: true }) {
+                node.omit = true;
+            }
+        }
+    }
+    let mut readwrite_out = Vec::new();
+    let mut readonly_out = Vec::new();
+    let mut denied_out = Vec::new();
+    let mut seen_rw = std::collections::HashSet::new();
+    let mut seen_ro = std::collections::HashSet::new();
+    let mut seen_deny = std::collections::HashSet::new();
+    for node in &nodes {
+        if node.omit {
+            continue;
+        }
+        match node.intent {
+            MxcIntent::ReadWrite => {
+                if seen_rw.insert(node.key.clone()) {
+                    readwrite_out.push(node.path.clone());
+                }
+            }
+            MxcIntent::ReadOnly => {
+                if seen_ro.insert(node.key.clone()) {
+                    readonly_out.push(node.path.clone());
+                }
+            }
+            MxcIntent::Denied => {
+                if seen_deny.insert(node.key.clone()) {
+                    denied_out.push(node.path.clone());
+                }
+            }
+        }
+    }
+    Ok((readwrite_out, readonly_out, denied_out))
+}
+
+#[cfg(windows)]
+fn is_volume_root_path(path: &std::path::Path) -> bool {
+    if super::is_drive_root(path) {
+        return true;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut got = vec![0u16; 4096];
+    unsafe extern "system" {
+        fn GetVolumePathNameW(name: *const u16, out: *mut u16, size: u32) -> i32;
+    }
+    let rc = unsafe { GetVolumePathNameW(wide.as_ptr(), got.as_mut_ptr(), got.len() as u32) };
+    if rc == 0 {
+        return false;
+    }
+    let n = got.iter().position(|unit| *unit == 0).unwrap_or(got.len());
+    let volume = String::from_utf16_lossy(&got[..n]);
+    windows_path_key(std::path::Path::new(&volume)) == windows_path_key(path)
+}
+
+#[cfg(windows)]
+fn list_volume_children(root: &std::path::Path) -> Result<Vec<String>, super::KernelError> {
+    let mut children = Vec::new();
+    let entries = std::fs::read_dir(root).map_err(|_| {
+        super::KernelError::Apply(format!(
+            "cannot list volume root {}; child was not started",
+            root.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|_| {
+            super::KernelError::Apply(format!(
+                "cannot list volume root {}; child was not started",
+                root.display()
+            ))
+        })?;
+        children.push(entry.path().display().to_string());
+    }
+    Ok(children)
+}
+
+#[cfg(windows)]
+fn lookup_mxc_path(path: &std::path::Path) -> MxcLookup {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_ALL: u32 = 0x7;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ID_INFO: i32 = 18;
+    const FILE_STANDARD_INFO: i32 = 1;
+    const VOLUME_NAME_NT: u32 = 2;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+
+    let meta = std::fs::symlink_metadata(path);
+    let reparse = meta
+        .as_ref()
+        .ok()
+        .is_some_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0);
+    let meta_missing = matches!(
+        meta.as_ref().map_err(std::io::Error::kind),
+        Err(std::io::ErrorKind::NotFound)
+    );
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+        fn GetFileInformationByHandleEx(
+            file: *mut core::ffi::c_void,
+            class: i32,
+            out: *mut core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            file: *mut core::ffi::c_void,
+            buf: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            core::ptr::null_mut(),
+        )
+    };
+    let invalid = handle.is_null() || (handle as isize) == -1;
+    if invalid {
+        let code = unsafe { GetLastError() };
+        if meta_missing && (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+            return MxcLookup::Absent;
+        }
+        return MxcLookup::Unresolved { reparse };
+    }
+    struct CloseFile(*mut core::ffi::c_void);
+    impl Drop for CloseFile {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _close = CloseFile(handle);
+    #[repr(C)]
+    struct FileIdInfo {
+        volume: u64,
+        file_id: [u8; 16],
+    }
+    #[repr(C)]
+    struct FileStandardInfo {
+        allocation: i64,
+        end_of_file: i64,
+        links: u32,
+        delete_pending: u8,
+        directory: u8,
+    }
+    let mut object_id = None;
+    let mut id_buf = std::mem::MaybeUninit::<FileIdInfo>::uninit();
+    let id_ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FILE_ID_INFO,
+            id_buf.as_mut_ptr().cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    if id_ok != 0 {
+        let id = unsafe { id_buf.assume_init() };
+        object_id = Some((id.volume, u128::from_le_bytes(id.file_id)));
+    }
+    let mut nlink = 0;
+    let mut is_file = false;
+    let mut standard = std::mem::MaybeUninit::<FileStandardInfo>::uninit();
+    let standard_ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FILE_STANDARD_INFO,
+            standard.as_mut_ptr().cast(),
+            std::mem::size_of::<FileStandardInfo>() as u32,
+        )
+    };
+    if standard_ok != 0 {
+        let info = unsafe { standard.assume_init() };
+        nlink = info.links;
+        is_file = info.directory == 0;
+    }
+    let mut nt_final = None;
+    let mut buf = vec![0u16; 1024];
+    let mut written = unsafe {
+        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_NT)
+    };
+    if written as usize >= buf.len() {
+        buf.resize(written as usize + 1, 0);
+        written = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_NT)
+        };
+    }
+    if written > 0 && (written as usize) < buf.len() {
+        let text = String::from_utf16_lossy(&buf[..written as usize]);
+        nt_final = Some(nt_final_key(&text));
+    }
+    if object_id.is_none() && nt_final.is_none() {
+        return MxcLookup::Unresolved { reparse };
+    }
+    MxcLookup::Known(MxcKnown {
+        object_id,
+        nt_final,
+        nlink,
+        is_file,
+        reparse,
+    })
+}
+
+/// Cross-process MXC lock. A Windows mutex re-enters on the owning thread,
+/// so same-thread overlap uses a separate `std` mutex in the corpus.
+#[cfg(all(windows, any(test, feature = "jail-corpus")))]
+pub(crate) struct MxcOneLock {
+    handle: *mut core::ffi::c_void,
+}
+
+#[cfg(all(windows, any(test, feature = "jail-corpus")))]
+impl Drop for MxcOneLock {
+    fn drop(&mut self) {
+        unsafe extern "system" {
+            fn ReleaseMutex(mutex: *mut core::ffi::c_void) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        unsafe {
+            ReleaseMutex(self.handle);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(all(windows, any(test, feature = "jail-corpus")))]
+pub(crate) fn lock_mxc_one() -> Result<MxcOneLock, super::KernelError> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new("Local\\workpen-mxc-one")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe extern "system" {
+        fn CreateMutexW(
+            attrs: *mut core::ffi::c_void,
+            initial: i32,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut core::ffi::c_void, millis: u32) -> u32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    let handle = unsafe { CreateMutexW(core::ptr::null_mut(), 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return Err(super::KernelError::Apply(
+            "cannot create Local\\workpen-mxc-one; child was not started".into(),
+        ));
+    }
+    let wait = unsafe { WaitForSingleObject(handle, u32::MAX) };
+    if wait != 0 && wait != 0x80 {
+        unsafe { CloseHandle(handle) };
+        return Err(super::KernelError::Apply(
+            "cannot lock Local\\workpen-mxc-one; child was not started".into(),
+        ));
+    }
+    Ok(MxcOneLock { handle })
 }
 
 /// Grants the test built itself, so the filesystem lists are exact.
@@ -607,7 +1262,8 @@ fn wslc_request_parts(
         mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
         program,
         None,
-    );
+    )
+    .expect("mxc request");
     (request, rw, ro, denied)
 }
 
@@ -621,11 +1277,23 @@ mod tests {
     use super::{run_mxc, run_wslc};
 
     /// One process container at a time. Overlapping `mxc` runs make
-    /// `printf.exe` exit `0xC0000142` on this host.
+    /// `printf.exe` exit `0xC0000142` on this host. The named mutex keeps
+    /// `cargo test --test jail_corpus` from overlapping this process.
     #[cfg(windows)]
-    fn lock_mxc_container() -> std::sync::MutexGuard<'static, ()> {
+    fn lock_mxc_container() -> MxcContainerLock {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+        let local = LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let named = super::lock_mxc_one().expect("mxc named mutex");
+        MxcContainerLock {
+            _local: local,
+            _named: named,
+        }
+    }
+
+    #[cfg(windows)]
+    struct MxcContainerLock {
+        _local: std::sync::MutexGuard<'static, ()>,
+        _named: super::MxcOneLock,
     }
 
     #[test]
@@ -1212,7 +1880,8 @@ mod tests {
             super::process_containment(),
             cmd.get_program(),
             None,
-        );
+        )
+        .expect("mxc request");
         let ui = request.ui.expect("process container sets a UI policy");
         assert!(!ui.disable);
         assert_eq!(ui.clipboard, mxc_sdk::v1::ClipboardPolicy::None);
@@ -1233,7 +1902,8 @@ mod tests {
             mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
             cmd.get_program(),
             None,
-        );
+        )
+        .expect("mxc request");
         assert!(wslc.ui.is_none(), "wslc must not enable Win32k");
         assert!(
             wslc.environment.is_none(),
@@ -1243,6 +1913,10 @@ mod tests {
         cleared.env_clear();
         cleared.env("PATH", "MXC_PATH_SENTINEL");
         cleared.env_remove("NOT_SET");
+        cleared.env("SystemDrive", "Z:");
+        cleared.env("systemdrive", "Y:");
+        cleared.env("LOCALAPPDATA", r"C:\caller");
+        cleared.env("LocalAppData", r"C:\other");
         let passed = super::sdk_container_request(
             &policy,
             &cleared,
@@ -1250,7 +1924,8 @@ mod tests {
             super::process_containment(),
             cleared.get_program(),
             None,
-        );
+        )
+        .expect("mxc request");
         let env = passed
             .environment
             .expect("process container keeps the command env");
@@ -1261,6 +1936,22 @@ mod tests {
         );
         assert!(env.iter().all(|(key, _)| key != "NOT_SET"));
         assert_eq!(passed.inherit_default_environment, Some(true));
+        let host_drive = std::env::var("SystemDrive").expect("host SystemDrive");
+        let host_local = std::env::var("LOCALAPPDATA").expect("host LOCALAPPDATA");
+        let drives: Vec<_> = env
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("SystemDrive"))
+            .collect();
+        assert_eq!(drives.len(), 1);
+        assert_eq!(drives[0].0, "SystemDrive");
+        assert_eq!(drives[0].1, host_drive);
+        let locals: Vec<_> = env
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("LOCALAPPDATA"))
+            .collect();
+        assert_eq!(locals.len(), 1);
+        assert_eq!(locals[0].0, "LOCALAPPDATA");
+        assert_eq!(locals[0].1, host_local);
         cleared.env("SYSTEMROOT", r"C:\Windows");
         let replaced = super::sdk_container_request(
             &policy,
@@ -1269,7 +1960,8 @@ mod tests {
             super::process_containment(),
             cleared.get_program(),
             None,
-        );
+        )
+        .expect("mxc request");
         assert_eq!(replaced.inherit_default_environment, Some(false));
     }
 
@@ -1434,5 +2126,315 @@ mod tests {
         assert!(shown.contains("tty is not available on Windows"), "{shown}");
         assert!(!shown.contains("wslc backend is not compiled"), "{shown}");
         assert!(!marker.exists(), "pty started the child");
+    }
+
+    fn known_file(id: (u64, u128), nt: &str, nlink: u32, reparse: bool) -> super::MxcLookup {
+        super::MxcLookup::Known(super::MxcKnown {
+            object_id: Some(id),
+            nt_final: Some(super::nt_final_key(nt)),
+            nlink,
+            is_file: true,
+            reparse,
+        })
+    }
+
+    fn known_dir(id: (u64, u128), nt: &str) -> super::MxcLookup {
+        super::MxcLookup::Known(super::MxcKnown {
+            object_id: Some(id),
+            nt_final: Some(super::nt_final_key(nt)),
+            nlink: 1,
+            is_file: false,
+            reparse: false,
+        })
+    }
+
+    #[test]
+    fn volume_root_children_replace_the_root() {
+        let listed = std::cell::RefCell::new(Vec::new());
+        let (readwrite, readonly, denied) = super::prepare_mxc_filesystem(
+            &[r"C:\ws".to_string(), r"V:\".to_string()],
+            &[],
+            &[],
+            |path| path == r"V:\" || path == r"V:\nested" || path == r"V:\empty",
+            |path| {
+                listed.borrow_mut().push(path.to_string());
+                match path {
+                    r"V:\" => Ok(vec![
+                        r"V:\b".to_string(),
+                        r"V:\a".to_string(),
+                        r"V:\nested".to_string(),
+                        r"V:\empty".to_string(),
+                    ]),
+                    r"V:\nested" => {
+                        Ok(vec![r"V:\nested\z".to_string(), r"V:\nested\m".to_string()])
+                    }
+                    r"V:\empty" => Ok(vec![]),
+                    other => panic!("list_children ran for {other}"),
+                }
+            },
+            |path| known_file((1, path.len() as u128), path, 1, false),
+        )
+        .expect("prepare");
+        assert!(
+            !listed.borrow().iter().any(|path| path == r"C:\ws"),
+            "list_children ran for a normal workspace"
+        );
+        assert_eq!(
+            readwrite,
+            vec![
+                r"C:\ws".to_string(),
+                r"V:\a".to_string(),
+                r"V:\b".to_string(),
+                r"V:\nested\m".to_string(),
+                r"V:\nested\z".to_string(),
+            ]
+        );
+        assert!(readonly.is_empty());
+        assert!(denied.is_empty());
+        assert!(
+            !readwrite
+                .iter()
+                .any(|path| path == r"V:\" || path == r"V:\nested")
+        );
+    }
+
+    #[test]
+    fn generated_reparse_alias_is_not_a_write_grant() {
+        let secret = (1u64, 1u128);
+        let ro = (1u64, 2u128);
+        let (readwrite, readonly, denied) = super::prepare_mxc_filesystem(
+            &[r"C:\".to_string(), r"D:\alias".to_string()],
+            &[r"D:\ro".to_string()],
+            &[r"D:\secret".to_string()],
+            |path| path == r"C:\",
+            |path| {
+                assert_eq!(path, r"C:\");
+                Ok(vec![
+                    r"C:\link".to_string(),
+                    r"C:\nested".to_string(),
+                    r"C:\rolink".to_string(),
+                    r"C:\same".to_string(),
+                    r"C:\work".to_string(),
+                ])
+            },
+            |path| match path {
+                r"C:\link" => known_file(secret, r"\Device\HarddiskVolume2\secret", 1, true),
+                r"C:\nested" => {
+                    known_file((1, 9), r"\Device\HarddiskVolume2\secret\nested", 1, true)
+                }
+                r"C:\rolink" => known_file(ro, r"\Device\HarddiskVolume3\ro", 1, true),
+                r"C:\same" => known_dir(secret, r"\Device\HarddiskVolume2\secret"),
+                r"C:\work" => known_file((1, 3), r"\Device\HarddiskVolume4\work", 1, false),
+                r"D:\alias" => known_file(secret, r"\Device\HarddiskVolume2\secret", 1, false),
+                r"D:\ro" => known_dir(ro, r"\Device\HarddiskVolume3\ro"),
+                r"D:\secret" => known_dir(secret, r"\Device\HarddiskVolume2\secret"),
+                other => panic!("unexpected lookup {other}"),
+            },
+        )
+        .expect("prepare");
+        assert_eq!(readwrite, vec![r"C:\work".to_string()]);
+        assert_eq!(readonly, vec![r"D:\ro".to_string()]);
+        assert_eq!(
+            denied,
+            vec![r"D:\alias".to_string(), r"D:\secret".to_string()]
+        );
+    }
+
+    #[test]
+    fn unresolved_pair_stops_launch() {
+        let err = super::prepare_mxc_filesystem(
+            &[r"C:\work".to_string()],
+            &[],
+            &[r"C:\secret.env".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("work") {
+                    super::MxcLookup::Unresolved { reparse: false }
+                } else {
+                    known_file((1, 4), r"\Device\HarddiskVolume2\secret.env", 1, false)
+                }
+            },
+        )
+        .expect_err("unresolved pair");
+        let shown = err.to_string();
+        assert!(
+            shown.contains("cannot tell these paths apart: C:\\work and C:\\secret.env"),
+            "{shown}"
+        );
+        assert!(shown.contains("child was not started"), "{shown}");
+    }
+
+    #[test]
+    fn absent_deny_does_not_stop() {
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+            &[r"C:\work".to_string()],
+            &[],
+            &[r"C:\missing.env".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("missing.env") {
+                    super::MxcLookup::Absent
+                } else {
+                    known_file((1, 5), r"\Device\HarddiskVolume4\work", 1, false)
+                }
+            },
+        )
+        .expect("absent deny");
+        assert_eq!(readwrite, vec![r"C:\work".to_string()]);
+        assert_eq!(denied, vec![r"C:\missing.env".to_string()]);
+    }
+
+    #[test]
+    fn final_path_distinguishes_without_file_id() {
+        let nt = |text: &str| {
+            super::MxcLookup::Known(super::MxcKnown {
+                object_id: None,
+                nt_final: Some(super::nt_final_key(text)),
+                nlink: 1,
+                is_file: true,
+                reparse: false,
+            })
+        };
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+            &[r"C:\work".to_string()],
+            &[],
+            &[r"C:\secret.env".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("work") {
+                    nt(r"\Device\Mup\share\work")
+                } else {
+                    nt(r"\Device\Mup\share\secret.env")
+                }
+            },
+        )
+        .expect("smb paths");
+        assert_eq!(readwrite, vec![r"C:\work".to_string()]);
+        assert_eq!(denied, vec![r"C:\secret.env".to_string()]);
+    }
+
+    #[test]
+    fn hard_link_names_stay_independent() {
+        let hole = "an allowed name can write the bytes a denied name points at; this test does not claim a kernel fix";
+        let id = (7u64, 7u128);
+        let lookup = |path: &str| known_file(id, path, 2, false);
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+            &[r"C:\allowed".to_string()],
+            &[],
+            &[r"C:\denied".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            lookup,
+        )
+        .expect("hard link");
+        assert_eq!(readwrite, vec![r"C:\allowed".to_string()], "{hole}");
+        assert_eq!(denied, vec![r"C:\denied".to_string()], "{hole}");
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+            &[r"V:\".to_string()],
+            &[],
+            &[r"C:\denied".to_string()],
+            |path| path == r"V:\",
+            |path| {
+                assert_eq!(path, r"V:\");
+                Ok(vec![r"V:\allowed".to_string()])
+            },
+            lookup,
+        )
+        .expect("generated hard link");
+        assert_eq!(readwrite, vec![r"V:\allowed".to_string()], "{hole}");
+        assert_eq!(denied, vec![r"C:\denied".to_string()], "{hole}");
+    }
+
+    #[test]
+    fn overlay_replaces_system_drive_and_localappdata() {
+        let copied = vec![
+            ("PATH".to_string(), "keep".to_string()),
+            ("SystemDrive".to_string(), "Z:".to_string()),
+            ("systemdrive".to_string(), "Y:".to_string()),
+            ("LOCALAPPDATA".to_string(), r"C:\caller".to_string()),
+            ("LocalAppData".to_string(), r"C:\other".to_string()),
+            ("SYSTEMROOT".to_string(), r"C:\Windows".to_string()),
+        ];
+        let env = super::overlay_host_container_env(&copied, "C:", r"C:\Users\me\AppData\Local")
+            .expect("overlay");
+        let drives: Vec<_> = env
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("SystemDrive"))
+            .collect();
+        assert_eq!(drives.len(), 1);
+        assert_eq!(drives[0].0, "SystemDrive");
+        assert_eq!(drives[0].1, "C:");
+        let locals: Vec<_> = env
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("LOCALAPPDATA"))
+            .collect();
+        assert_eq!(locals.len(), 1);
+        assert_eq!(locals[0].0, "LOCALAPPDATA");
+        assert_eq!(locals[0].1, r"C:\Users\me\AppData\Local");
+        assert_eq!(env[0].0, "PATH");
+        assert_eq!(env[1].0, "SYSTEMROOT");
+        assert!(
+            !env.iter()
+                .any(|(_, value)| value == "Z:" || value == r"C:\caller")
+        );
+        let empty =
+            super::overlay_host_container_env(&copied, "", r"C:\keep").expect_err("empty drive");
+        let shown = empty.to_string();
+        assert!(
+            shown.contains("SystemDrive is empty; child was not started"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Z:"), "{shown}");
+        let empty = super::overlay_host_container_env(&copied, "C:", "").expect_err("empty local");
+        let shown = empty.to_string();
+        assert!(
+            shown.contains("LOCALAPPDATA is empty; child was not started"),
+            "{shown}"
+        );
+        assert!(!shown.contains(r"C:\caller"), "{shown}");
+    }
+
+    #[test]
+    fn inherit_ignores_the_overlay_keys() {
+        let copied = vec![
+            ("PATH".to_string(), "ok".to_string()),
+            ("SystemDrive".to_string(), "Z:".to_string()),
+        ];
+        assert!(super::inherit_default_environment(&copied));
+        let over = super::overlay_host_container_env(&copied, "C:", r"C:\Users\me\AppData\Local")
+            .expect("overlay");
+        assert!(super::inherit_default_environment(&copied));
+        assert!(
+            over.iter()
+                .any(|(key, value)| key == "SystemDrive" && value == "C:")
+        );
+        let with_root = vec![("SYSTEMROOT".to_string(), r"C:\Windows".to_string())];
+        assert!(!super::inherit_default_environment(&with_root));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lookup_missing_path_is_absent_and_a_file_has_identity() {
+        let dir = tempfile::tempdir().expect("temp");
+        let missing = dir.path().join("no-such.env");
+        assert!(matches!(
+            super::lookup_mxc_path(&missing),
+            super::MxcLookup::Absent
+        ));
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, b"x").expect("write");
+        match super::lookup_mxc_path(&file) {
+            super::MxcLookup::Known(info) => {
+                assert!(info.object_id.is_some() || info.nt_final.is_some());
+                assert!(info.is_file);
+                assert!(!info.reparse);
+            }
+            other => panic!("expected a known file, got {other:?}"),
+        }
+        assert!(!super::is_volume_root_path(dir.path()));
+        assert!(super::is_volume_root_path(std::path::Path::new(r"C:\")));
     }
 }

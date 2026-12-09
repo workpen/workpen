@@ -59,6 +59,9 @@ mod windows;
 // compile it off Windows so one process can see both probe answers.
 #[cfg(feature = "docker")]
 mod windows_docker;
+
+#[cfg(all(feature = "docker", feature = "jail-corpus"))]
+pub(crate) use windows_docker::open_docker_argv_uses_host_network;
 #[cfg(feature = "docker")]
 pub use windows_docker::{
     DockerDoctorReport, collect_docker_doctor, docker_doctor_fails, docker_doctor_lines,
@@ -66,6 +69,8 @@ pub use windows_docker::{
 };
 #[cfg(all(feature = "mxc", any(windows, test)))]
 mod windows_mxc;
+#[cfg(all(windows, feature = "mxc", feature = "jail-corpus"))]
+pub(crate) use windows_mxc::{MxcOneLock, lock_mxc_one};
 // The decision is tested without feature `mxc`. The MXC launch calls it
 // only when that feature is on, so a Windows lib build without `mxc`
 // does not compile an unused helper.
@@ -204,9 +209,10 @@ fn push_occupy_name(out: &mut Vec<(String, bool)>, name: &str, is_dir: bool) {
 /// a file operation.
 /// Linux `run_child` bind-overs dest-deny paths in a private mount ns
 /// when unprivileged user namespaces are available, remounts those binds
-/// read-only, and clears the user namespace capabilities. If `unshare` is
-/// denied, remount is skipped and Landlock still applies (in-tree
-/// dest-deny stays a hole). Windows `run_child` adds a DENY ACE on
+/// read-only, and clears the user namespace capabilities. A real enter
+/// also covers `/run/WSL` when that path is already a directory. If
+/// `unshare` is denied, remount is skipped and Landlock still applies
+/// (in-tree dest-deny stays a hole). Windows `run_child` adds a DENY ACE on
 /// dest-deny paths for the Restricted SID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelPolicy {
@@ -3358,6 +3364,8 @@ impl KernelPolicy {
             seatbelt_extra::add_container_denies(&mut caps)?;
             seatbelt_extra::add_write_denies(&mut caps, &self.write_denies)?;
             seatbelt_extra::add_search_allows(&mut caps, &self.search_only)?;
+            let grant_roots: Vec<PathBuf> = self.grants.iter().map(|g| g.path.clone()).collect();
+            add_macos_ancestor_node_denies(&mut caps, &self.dest_denies, &grant_roots)?;
         }
         let caps = if let Some(port) = self.network_proxy {
             // Proxy-only is not the blocked-network seccomp filter.
@@ -4495,6 +4503,73 @@ fn add_macos_dest_deny_rules(
     for root in rw_roots {
         add_macos_post_create_rules(caps, root, globs)?;
     }
+    for command in macos_dest_deny_fcntl_commands() {
+        caps.add_platform_rule(format!("(deny system-fcntl (fcntl-command {command}))"))
+            .map_err(|e| KernelError::Apply(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Literal `file-write-unlink` on a nested dest-deny parent.
+///
+/// Not `file-write-create`: that is the create-files allow on the directory.
+/// Grant roots, including read-only extra roots, are skipped.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_ancestor_unlink_rules(
+    denies: &[crate::deny::DestDeny],
+    grant_roots: &[PathBuf],
+) -> Vec<String> {
+    let mut rules = Vec::new();
+    let mut seen = Vec::new();
+    let push = |path: &Path, rules: &mut Vec<String>, seen: &mut Vec<String>| {
+        if is_fs_root(path) || grant_root_matches(path, grant_roots) {
+            return;
+        }
+        let Some(raw) = path.to_str() else {
+            return;
+        };
+        let escaped = escape_sbpl_literal(raw);
+        let rule = format!("(deny file-write-unlink (literal \"{escaped}\"))");
+        if seen.iter().any(|got| got == &rule) {
+            return;
+        }
+        seen.push(rule.clone());
+        rules.push(rule);
+    };
+    for deny in denies {
+        for path in dest_deny_rule_paths(&deny.path) {
+            if path.is_dir() {
+                push(&path, &mut rules, &mut seen);
+            }
+            if let Some(parent) = path.parent() {
+                push(parent, &mut rules, &mut seen);
+            }
+        }
+    }
+    rules
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn grant_root_matches(path: &Path, grant_roots: &[PathBuf]) -> bool {
+    let forms = dest_deny_rule_paths(path);
+    grant_roots.iter().any(|root| {
+        let roots = dest_deny_rule_paths(root);
+        forms
+            .iter()
+            .any(|form| roots.iter().any(|root| form == root))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn add_macos_ancestor_node_denies(
+    caps: &mut nono::CapabilitySet,
+    denies: &[crate::deny::DestDeny],
+    grant_roots: &[PathBuf],
+) -> Result<(), KernelError> {
+    for rule in macos_ancestor_unlink_rules(denies, grant_roots) {
+        caps.add_platform_rule(rule)
+            .map_err(|e| KernelError::Apply(e.to_string()))?;
+    }
     Ok(())
 }
 
@@ -4664,11 +4739,20 @@ fn macos_dest_deny_actions() -> &'static [&'static str] {
         "file-write-unlink",
         "file-write-mode",
         "file-write-owner",
+        "file-write-flags",
+        "file-write-times",
+        "file-write-setugid",
         "file-map-executable",
         "file-ioctl",
         "process-exec*",
         "network-outbound",
     ]
+}
+
+/// `F_MAKECOMPRESSED` and `F_TRANSFEREXTENTS`. Deny-default does not stop them.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_dest_deny_fcntl_commands() -> &'static [i32] {
+    &[80, 110]
 }
 
 /// Child-only hardening after remount, before Landlock and exec.
@@ -4704,7 +4788,7 @@ fn apply_child_hardening() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 fn escape_sbpl_literal(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -5161,7 +5245,7 @@ fn is_fs_root(path: &Path) -> bool {
 }
 
 /// `C:\` and `\\?\C:\`. Those are not file parents we can jail.
-fn is_drive_root(path: &Path) -> bool {
+pub(super) fn is_drive_root(path: &Path) -> bool {
     let text = path.to_string_lossy().replace('/', "\\");
     let text = text
         .strip_prefix("\\\\?\\")
@@ -6262,6 +6346,101 @@ mod write_file_grant_tests {
                 "existing-name deny omits {action}, so the create allow stays last"
             );
         }
+    }
+
+    #[test]
+    fn dest_deny_names_flags_times_and_setugid() {
+        for action in ["file-write-flags", "file-write-times", "file-write-setugid"] {
+            assert!(
+                super::macos_dest_deny_actions().contains(&action),
+                "dest-deny omits {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn dest_deny_fcntl_commands_are_80_and_110() {
+        assert_eq!(super::macos_dest_deny_fcntl_commands(), &[80, 110]);
+    }
+
+    #[test]
+    fn macos_apfs_fold_keeps_empty_segments() {
+        let nfc = "caf\u{00e9}";
+        let nfd = "cafe\u{0301}";
+        assert_eq!(
+            crate::deny::macos_apfs_deny_text(nfc),
+            crate::deny::macos_apfs_deny_text(nfd)
+        );
+        assert_eq!(
+            crate::deny::macos_apfs_deny_component("\u{00C9}"),
+            crate::deny::macos_apfs_deny_component("E\u{0301}")
+        );
+        assert_eq!(
+            crate::deny::macos_apfs_deny_component("\u{00C9}"),
+            crate::deny::macos_apfs_deny_component("\u{00e9}")
+        );
+        assert_eq!(crate::deny::macos_apfs_deny_text("foo//bar"), "foo//bar");
+        assert_eq!(crate::deny::macos_apfs_deny_text("/foo//bar"), "/foo//bar");
+        assert!(crate::deny::validate_deny_glob("foo//bar").is_err());
+    }
+
+    #[test]
+    fn ancestor_unlink_skips_grant_roots_and_does_not_deny_create() {
+        let nested = std::path::PathBuf::from("/ws/nested/.env");
+        let denies = vec![crate::deny::DestDeny {
+            kind: crate::deny::DestDenyKind::DenyGlob,
+            path: nested,
+            display: "/ws/nested/.env".into(),
+            matched: Some("**/.env".into()),
+        }];
+        let roots = vec![
+            std::path::PathBuf::from("/ws"),
+            std::path::PathBuf::from("/tmp/ro"),
+        ];
+        let rules = super::macos_ancestor_unlink_rules(&denies, &roots);
+        assert!(
+            rules.iter().any(|rule| rule.contains("/ws/nested")
+                && rule.contains("file-write-unlink")
+                && !rule.contains("file-write-create")),
+            "{rules:?}"
+        );
+        assert!(
+            rules.iter().all(|rule| !rule.contains("file-write-create")),
+            "{rules:?}"
+        );
+        assert!(
+            !rules.iter().any(|rule| rule.contains("literal \"/ws\"")),
+            "{rules:?}"
+        );
+        let root_env = vec![crate::deny::DestDeny {
+            kind: crate::deny::DestDenyKind::DenyGlob,
+            path: std::path::PathBuf::from("/ws/.env"),
+            display: "/ws/.env".into(),
+            matched: Some("**/.env".into()),
+        }];
+        let root_rules = super::macos_ancestor_unlink_rules(&root_env, &roots);
+        assert!(
+            root_rules.is_empty(),
+            "workspace-root .env must not unlink the grant root: {root_rules:?}"
+        );
+        let ro_child = vec![crate::deny::DestDeny {
+            kind: crate::deny::DestDenyKind::DenyGlob,
+            path: std::path::PathBuf::from("/tmp/ro/sub/.env"),
+            display: "/tmp/ro/sub/.env".into(),
+            matched: Some("**/.env".into()),
+        }];
+        let ro_rules = super::macos_ancestor_unlink_rules(&ro_child, &roots);
+        assert!(
+            ro_rules.iter().any(|rule| rule.contains("/tmp/ro/sub")),
+            "{ro_rules:?}"
+        );
+        assert!(
+            !ro_rules
+                .iter()
+                .any(|rule| rule.contains("literal \"/tmp/ro\"")
+                    || rule.contains("literal \"/private/tmp/ro\"")),
+            "{ro_rules:?}"
+        );
     }
 
     #[test]

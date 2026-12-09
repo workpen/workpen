@@ -169,6 +169,8 @@ The parent is trusted. The child is not.
   prints `hi` and exits 0. stderr does not contain a `dofork` line.
   Two overlapping `Mxc` process containers can run Git bash at the
   same time. Both exit 0, and neither stderr contains `dofork`.
+  Each MXC process container leaks one `SEP_LOWBOX_NUMBER_ENTRY`
+  until the host reboots, and workpen does not keep a container pool.
   `ls | cat` lists the jail directory and
   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
   exits 0. A Git `git.exe` that does not
@@ -254,8 +256,11 @@ The parent is trusted. The child is not.
   itself may run longer than the limit. After exec, the duration is
   a new wait for the command. Unix `spawn_reexec_timeout` returns
   `Apply` and does not start the child.
-- Renaming the dest-deny parent is in scope. Parent-rename is out of
-  scope. Leaf `mv .env leaked` is a macOS last-match contract.
+- Renaming the dest-deny parent is in scope. The macOS rule is
+  literal `file-write-unlink` on that parent, not `file-write-create`.
+  Parent-rename of a dest-deny ancestor (`mv` of the workspace) is
+  out of scope. Leaf `mv .env leaked` is a macOS last-match contract.
+  `system-fcntl` commands 80 and 110 are denied for the child.
 - Windows `Stdio::piped` on `run_child` does not capture stdout.
   The child inherits the parent handle or gets `NUL`. Hosts that
   need captured stdout call `run_child_output`. A setup failure in
@@ -365,6 +370,9 @@ The parent is trusted. The child is not.
 - After a Linux dest-deny remount, the hide mounts are read-only and
   the user namespace capabilities are cleared. A hidden file stays
   unreadable when the namespace starts with `CAP_DAC_OVERRIDE`.
+  When that namespace was entered and `/run/WSL` is already a real
+  directory, the same mode `000` bind covers it. `RemountSkipped`
+  and an empty dest list do not. Open network still allows `AF_VSOCK`.
 
 ## Hosts
 

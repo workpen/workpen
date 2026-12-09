@@ -188,6 +188,8 @@
 //!   prints `hi` and exits 0. stderr does not contain a `dofork` line.
 //!   Two overlapping `Mxc` process containers can run Git bash at the
 //!   same time. Both exit 0, and neither stderr contains `dofork`.
+//!   Each MXC process container leaks one `SEP_LOWBOX_NUMBER_ENTRY`
+//!   until the host reboots, and workpen does not keep a container pool.
 //!   `ls | cat` lists the jail directory and
 //!   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
 //!   exits 0. A Git `git.exe` that does not
@@ -280,9 +282,12 @@
 //!   duration is a new wait for the command. Unix
 //!   [`crate::KernelPolicy::spawn_reexec_timeout`] returns
 //!   [`crate::KernelError::Apply`] and does not start the child.
-//! * Renaming the dest-deny parent is in scope. Parent-rename of a
-//!   dest-deny ancestor (`mv workspace out`) is out of scope. Leaf
-//!   `mv .env leaked` is a Seatbelt last-match contract on macOS.
+//! * Renaming the dest-deny parent is in scope. The macOS rule is
+//!   literal `file-write-unlink` on that parent, not `file-write-create`.
+//!   Parent-rename of a dest-deny ancestor (`mv workspace out`) is out
+//!   of scope. Leaf `mv .env leaked` is a Seatbelt last-match contract
+//!   on macOS. `system-fcntl` commands 80 and 110 are denied for the
+//!   child.
 //! * Linux stdout forwarding writes one byte when a larger write
 //!   returns `EAGAIN`. A pipe with a few free bytes does not spin.
 //!   A reader that stops still fills the pipe, and `--timeout` ends
@@ -393,6 +398,9 @@
 //! After a Linux dest-deny remount, the hide mounts are read-only and
 //! the user namespace capabilities are cleared. A hidden file stays
 //! unreadable when the namespace starts with `CAP_DAC_OVERRIDE`.
+//! When that namespace was entered and `/run/WSL` is already a real
+//! directory, the same mode `000` bind covers it. `RemountSkipped`
+//! and an empty dest list do not. Open network still allows `AF_VSOCK`.
 //!
 //! # 1.0
 //!

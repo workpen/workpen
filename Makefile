@@ -14,8 +14,10 @@ check: ## fmt, clippy, test, deny, trigger lock
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --features gc,nono
 	RUSTFLAGS="-D warnings" cargo test --locked --workspace --features gc,nono
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker --lib windows_docker::
-	RUSTFLAGS="-D warnings" cargo clippy -p workpen --locked --all-targets --features nono,docker -- -D warnings
+	RUSTFLAGS="-D warnings" cargo clippy -p workpen --locked --all-targets --features nono,docker,jail-corpus -- -D warnings
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker --test windows_docker
+	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,jail-corpus --test jail_corpus
+	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker,jail-corpus --test jail_corpus
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker --test unix_docker
 	cargo deny check
 	python3 scripts/test_workflow_triggers.py
