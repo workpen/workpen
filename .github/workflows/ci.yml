@@ -255,6 +255,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2
         with:
@@ -262,4 +265,23 @@ jobs:
       - name: All OS tests passed
         env:
           TEST_RESULT: ${{ needs.test.result }}
-        run: test "$TEST_RESULT" = "success"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          report() {
+            printf '%s\n' "$1"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          report "matrix result: ${TEST_RESULT}"
+          if jobs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | startswith("Test (")) | "\(.name) conclusion=\(.conclusion // .status) runner=\(.runner_name // "") steps=\((.steps // []) | length)"')
+          then
+            if [ -n "$jobs" ]; then
+              report "$jobs"
+            fi
+          else
+            report "could not list Test jobs"
+          fi
+          test "$TEST_RESULT" = "success"
