@@ -5240,7 +5240,7 @@ fn is_fs_root(path: &Path) -> bool {
 }
 
 /// `C:\` and `\\?\C:\`. Those are not file parents we can jail.
-fn is_drive_root(path: &Path) -> bool {
+pub(super) fn is_drive_root(path: &Path) -> bool {
     let text = path.to_string_lossy().replace('/', "\\");
     let text = text
         .strip_prefix("\\\\?\\")

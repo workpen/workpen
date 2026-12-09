@@ -169,6 +169,8 @@ The parent is trusted. The child is not.
   prints `hi` and exits 0. stderr does not contain a `dofork` line.
   Two overlapping `Mxc` process containers can run Git bash at the
   same time. Both exit 0, and neither stderr contains `dofork`.
+  Each MXC process container leaks one `SEP_LOWBOX_NUMBER_ENTRY`
+  until the host reboots, and workpen does not keep a container pool.
   `ls | cat` lists the jail directory and
   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
   exits 0. A Git `git.exe` that does not
