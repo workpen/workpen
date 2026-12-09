@@ -941,6 +941,46 @@ mod tests {
         );
     }
 
+    /// `echo hi | cat` must not report a dead fork. One retry used to
+    /// exit 0 while stderr still contained `dofork`.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_git_bash_pipe_stderr_has_no_fork_crash() {
+        if !super::probe_available() {
+            return;
+        }
+        let bash = std::path::Path::new(r"C:\Program Files\Git\usr\bin\bash.exe");
+        if !bash.is_file() || !super::msys_beside(bash) {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_network(false)
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        for run in 1..=12 {
+            let mut cmd = std::process::Command::new(bash);
+            cmd.args(["--noprofile", "--norc", "-c", "echo hi | cat"])
+                .current_dir(dir.path());
+            let (applied, output, timed_out) = policy
+                .run_child_timeout_output(cmd, std::time::Duration::from_secs(30))
+                .unwrap_or_else(|err| panic!("run {run}: {err}"));
+            assert_eq!(applied, super::super::KernelApply::Applied);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !timed_out && output.status.success() && stdout.contains("hi"),
+                "run {run} stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
+                output.status.code()
+            );
+            assert!(
+                !stderr.contains("dofork") && !stderr.contains("mxc exe map"),
+                "run {run} stderr={stderr}"
+            );
+        }
+    }
+
     /// A canonical `\\?\` grant still counts as containing the Win32 temp path.
     #[cfg(windows)]
     #[test]

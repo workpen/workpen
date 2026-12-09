@@ -1325,6 +1325,8 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
         asm.rax(scratch + 0x20 + u64::from(index) * 8);
         asm.bytes(&[0x4C, 0x89, 0x18]);
     }
+    asm.rax(scratch + 0x64);
+    asm.bytes(&[0xC7, 0x00, 0, 0, 0, 0]);
     asm.rax(scratch + 0x58);
     asm.bytes(&[0xC7, 0x00, 0, 0, 0, 0]);
     asm.rax(scratch + 0x5C);
@@ -1531,8 +1533,9 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     // address into rax first would replace that status, and CreateProcess
     // would fail or succeed based on the page address.
     asm.bytes(&[0x41, 0x89, 0xC3]);
-    // Reserving the parent's image fails when that address is the only
-    // free slot for this image. Put the heap window back and create once
+    // Reserving the parent's image fails when that address is taken.
+    // Try the same reserve a few more times. Each create gets a new
+    // layout. After that, put the heap window back and create once
     // more. The remap then runs without that hole held.
     asm.bytes(&[0x45, 0x85, 0xDB]);
     asm.jcc(0x89, "keep_status");
@@ -1541,6 +1544,11 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.bytes(&HEAP_WINDOW_BASE.to_le_bytes());
     asm.bytes(&[0x48, 0x39, 0x08]);
     asm.jcc(0x84, "keep_status");
+    asm.rax(scratch + 0x64);
+    asm.bytes(&[0xFF, 0x00]);
+    asm.bytes(&[0x83, 0x38, 0x08]);
+    asm.jcc(0x82, "invoke");
+    asm.rax(addrs.reserve);
     asm.bytes(&[0x48, 0x89, 0x08]);
     asm.bytes(&[0x48, 0xB9]);
     asm.bytes(&HEAP_WINDOW_SIZE.to_le_bytes());
@@ -2575,6 +2583,40 @@ mod tests {
         assert!(
             !root.windows(8).any(|window| window == marker),
             "root create must not append a second mitigation attribute"
+        );
+    }
+
+    /// After the image-reserve retries, the heap-window stores must use
+    /// the reserve pointer. The counter lives in scratch, and `rax` still
+    /// points there when the compare falls through.
+    #[test]
+    fn layout_create_reloads_reserve_before_heap_window_fallback() {
+        let reserve = 0x10_0000u64;
+        let code = layout_create_shellcode(&CreateHookAddrs {
+            create_syscall: 0x11,
+            duplicate_syscall: 0x22,
+            resume_syscall: 0x33,
+            scratch: 0x2000,
+            reserve,
+            list: 0x3000,
+            needle: 0x4000,
+            broker: 0x5000,
+            launcher: 0,
+        });
+        let cap = code
+            .windows(3)
+            .position(|window| window == [0x83, 0x38, 0x08])
+            .expect("retry cap");
+        let reload = {
+            let mut bytes = [0u8; 10];
+            bytes[0] = 0x48;
+            bytes[1] = 0xB8;
+            bytes[2..].copy_from_slice(&reserve.to_le_bytes());
+            bytes
+        };
+        assert!(
+            code[cap..].windows(10).any(|window| window == reload),
+            "heap-window fallback must reload the reserve pointer"
         );
     }
 
