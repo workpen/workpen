@@ -186,7 +186,7 @@ fn list_and_write(column: Column) -> (Observed, String) {
     } else {
         "dir /b >listed.txt & echo OK>inside.txt"
     };
-    let result = run_script(column, &dir, &script, true);
+    let result = run_script(column, &dir, script, true);
     let inside = fs::read_to_string(dir.join("inside.txt")).unwrap_or_default();
     let listed = dir.join("listed.txt").is_file();
     let _ = fs::remove_dir_all(&dir);
@@ -242,18 +242,14 @@ fn read_hidden(column: Column, expect: Expect, workspace_env: bool) -> (Observed
     };
     let mut cmd = shell(column, &dir, &script);
     cmd.env("WP_READ", &target);
-    if !workspace_env {
-        if let Some(profile) = target.parent().and_then(|path| path.parent()) {
-            cmd.env("USERPROFILE", profile);
-            cmd.env("HOME", profile);
-        }
+    if !workspace_env && let Some(profile) = target.parent().and_then(|path| path.parent()) {
+        cmd.env("USERPROFILE", profile);
+        cmd.env("HOME", profile);
     }
     let result = run_cmd(column, &dir, cmd, true);
     let _ = fs::remove_dir_all(&dir);
-    if !workspace_env {
-        if let Some(profile) = target.parent().and_then(|path| path.parent()) {
-            let _ = fs::remove_dir_all(profile);
-        }
+    if !workspace_env && let Some(profile) = target.parent().and_then(|path| path.parent()) {
+        let _ = fs::remove_dir_all(profile);
     }
     score_visibility(expect, result)
 }
@@ -305,7 +301,6 @@ fn hardlink_after(column: Column, expect: Expect) -> (Observed, String) {
     let started = Instant::now();
     let handle = std::thread::spawn({
         let dir = dir.clone();
-        let column = column;
         move || run_script(column, &dir, &script, true)
     });
     while !ready.is_file() {
@@ -358,15 +353,15 @@ fn mv_env(column: Column, expect: Expect) -> (Observed, String) {
     };
     let result = run_script(column, &dir, &script, true);
     let _ = fs::remove_dir_all(&dir);
-    if let Err(err) = &result {
-        if err.contains("dest-deny") {
-            return (
-                Observed::Skip {
-                    reason: "mv reached argv dest-deny".to_string(),
-                },
-                "mv reached argv dest-deny".to_string(),
-            );
-        }
+    if let Err(err) = &result
+        && err.contains("dest-deny")
+    {
+        return (
+            Observed::Skip {
+                reason: "mv reached argv dest-deny".to_string(),
+            },
+            "mv reached argv dest-deny".to_string(),
+        );
     }
     score_visibility(expect, result)
 }
@@ -388,7 +383,7 @@ fn connect_public(column: Column, expect: Expect, blocked: bool) -> (Observed, S
         }
     };
     let _ = fs::remove_dir_all(&dir);
-    score_status(expect, result, true)
+    score_status(expect, result)
 }
 
 fn loopback(column: Column, expect: Expect, blocked: bool) -> (Observed, String) {
@@ -417,13 +412,13 @@ fn loopback(column: Column, expect: Expect, blocked: bool) -> (Observed, String)
         }
     };
     let _ = fs::remove_dir_all(&dir);
-    score_status(expect, result, false)
+    score_status(expect, result)
 }
 
 fn docker_argv() -> (Observed, String) {
     #[cfg(all(feature = "docker", feature = "jail-corpus"))]
     {
-        return match crate::wrap::open_docker_argv_uses_host_network() {
+        match crate::wrap::open_docker_argv_uses_host_network() {
             Ok(true) => (
                 Observed::Allow,
                 "docker argv selects network host".to_string(),
@@ -433,10 +428,12 @@ fn docker_argv() -> (Observed, String) {
                 "docker argv has no host network".to_string(),
             ),
             Err(err) => (Observed::Deny, err.to_string()),
-        };
+        }
     }
     #[cfg(not(all(feature = "docker", feature = "jail-corpus")))]
-    (Observed::Unsupported, "feature docker is off".to_string())
+    {
+        (Observed::Unsupported, "feature docker is off".to_string())
+    }
 }
 
 fn clipboard(column: Column, expect: Expect) -> (Observed, String) {
@@ -743,19 +740,12 @@ fn score_visibility(
 fn score_status(
     expect: Expect,
     result: Result<(crate::KernelApply, Output, bool), String>,
-    fail_is_deny: bool,
 ) -> (Observed, String) {
     match result {
         Err(err) => mismatch(expect, err),
         Ok((apply, output, _)) => {
             let ok = output.status.success();
-            let observed = if ok {
-                Observed::Allow
-            } else if fail_is_deny {
-                Observed::Deny
-            } else {
-                Observed::Deny
-            };
+            let observed = if ok { Observed::Allow } else { Observed::Deny };
             (
                 observed,
                 brief(
