@@ -7,7 +7,10 @@
 //! the namespace starts with `CAP_DAC_OVERRIDE`. If unshare is denied,
 //! remount is skipped unless the parent probe already returned Applied
 //! (`require_remount`). Hide, bind-over, read-only remount, or capability
-//! drop errors after a successful unshare fail closed.
+//! drop errors after a successful unshare fail closed. When that
+//! enter succeeds and `/run/WSL` is already a real directory, the same
+//! mode `000` directory is bound over it and remounted read-only.
+//! A missing directory, a symlink, or a skipped enter adds no mount.
 
 use std::io;
 use std::os::unix::ffi::OsStringExt;
@@ -22,7 +25,11 @@ thread_local! {
     static TEST_ENTER: Cell<Option<bool>> = const { Cell::new(None) };
     static TEST_HIDE_FAIL: Cell<bool> = const { Cell::new(false) };
     static TEST_BIND_FAIL: Cell<bool> = const { Cell::new(false) };
+    static TEST_WSL_DIR: Cell<Option<bool>> = const { Cell::new(None) };
 }
+
+/// Interop directory. Not read from the environment.
+const WSL_INTEROP_DIR: &str = "/run/WSL";
 
 fn is_ns_unavailable(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied
@@ -148,12 +155,30 @@ fn remount_all(
         let hide = if path.is_dir() { hide_dir } else { hide_file };
         bind_over(path, hide)?;
     }
+    // Cover only after a real enter. A stub enter must not mount in the
+    // test process, and a skipped unshare must not treat this path as
+    // an extra-root dest.
+    let cover = wsl_interop_cover(real_ns);
+    if let Some(path) = cover {
+        if let Err(err) = mount_bind(path, hide_dir) {
+            if path.exists() {
+                return Err(io::Error::other(format!(
+                    "WSL interop cover failed for {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
     // `lock_namespaces` EPERMs `mount`, so the read-only remount has to
     // land first. Capability drop is last: Landlock and seccomp do not
     // need the user-namespace set, and `CAP_DAC_OVERRIDE` would otherwise
     // read the mode `000` hide.
     if real_ns {
-        remount_binds_readonly(paths)?;
+        let mut readonly = paths.to_vec();
+        if let Some(path) = cover {
+            readonly.push(path.to_path_buf());
+        }
+        remount_binds_readonly(&readonly)?;
     }
     lock_namespaces()?;
     if real_ns {
@@ -591,10 +616,18 @@ fn remount_binds_readonly(paths: &[PathBuf]) -> io::Result<()> {
         };
         if rc != 0 {
             let err = io::Error::last_os_error();
-            return Err(io::Error::other(format!(
-                "dest-deny read-only remount failed for {}: {err}",
-                path.display()
-            )));
+            let sentence = if path == Path::new(WSL_INTEROP_DIR) {
+                format!(
+                    "WSL interop read-only remount failed for {}: {err}",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "dest-deny read-only remount failed for {}: {err}",
+                    path.display()
+                )
+            };
+            return Err(io::Error::other(sentence));
         }
     }
     Ok(())
@@ -707,6 +740,19 @@ fn bind_over(dest: &Path, hide: &Path) -> io::Result<()> {
     if TEST_BIND_FAIL.with(Cell::get) {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
+    if let Err(err) = mount_bind(dest, hide) {
+        if !dest.exists() {
+            return Ok(());
+        }
+        return Err(io::Error::other(format!(
+            "dest-deny remount unavailable; child was not started ({err})"
+        )));
+    }
+    Ok(())
+}
+
+/// Bind `hide` onto `dest`. `Ok` when `dest` is already gone.
+fn mount_bind(dest: &Path, hide: &Path) -> io::Result<()> {
     if !dest.exists() {
         return Ok(());
     }
@@ -724,12 +770,30 @@ fn bind_over(dest: &Path, hide: &Path) -> io::Result<()> {
         )
     };
     if rc != 0 {
-        let err = io::Error::last_os_error();
-        return Err(io::Error::other(format!(
-            "dest-deny remount unavailable; child was not started ({err})"
-        )));
+        return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Real directory at `/run/WSL`. A symlink is not present.
+fn wsl_interop_dir_is_present() -> bool {
+    #[cfg(test)]
+    if let Some(present) = TEST_WSL_DIR.with(Cell::get) {
+        return present;
+    }
+    match std::fs::symlink_metadata(WSL_INTEROP_DIR) {
+        Ok(meta) => meta.file_type().is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// `/run/WSL` only after a real private mount-namespace enter.
+fn wsl_interop_cover(real_ns: bool) -> Option<&'static Path> {
+    if real_ns && wsl_interop_dir_is_present() {
+        Some(Path::new(WSL_INTEROP_DIR))
+    } else {
+        None
+    }
 }
 
 /// Empty dest-deny names created so bind-over has a mount point.
@@ -868,6 +932,78 @@ mod tests {
                 TEST_BIND_FAIL.with(|c| c.set(false));
             }
         }
+    }
+
+    struct WslDir(bool);
+
+    impl WslDir {
+        fn set(present: bool) -> Self {
+            TEST_WSL_DIR.with(|cell| cell.set(Some(present)));
+            Self(true)
+        }
+    }
+
+    impl Drop for WslDir {
+        fn drop(&mut self) {
+            if self.0 {
+                TEST_WSL_DIR.with(|cell| cell.set(None));
+            }
+        }
+    }
+
+    #[test]
+    fn wsl_cover_requires_a_real_enter_and_a_directory() {
+        let _absent = WslDir::set(false);
+        assert!(super::wsl_interop_cover(true).is_none());
+        drop(_absent);
+        let _present = WslDir::set(true);
+        assert!(super::wsl_interop_cover(false).is_none());
+        assert_eq!(super::wsl_interop_cover(true), Some(Path::new("/run/WSL")));
+    }
+
+    #[test]
+    fn unshare_denied_ignores_a_present_wsl_dir() {
+        let _wsl = WslDir::set(true);
+        let _guard = Override::enter(false);
+        let dest = PathBuf::from("/tmp/workpen-dest-deny-wsl-skip.env");
+        apply_dest_deny_remounts(&[dest], Path::new("/tmp"), false)
+            .expect("a present /run/WSL must not fail a skipped enter");
+    }
+
+    #[test]
+    fn stub_enter_does_not_cover_wsl() {
+        let _wsl = WslDir::set(true);
+        let _guard = Override::enter(true);
+        let dest = PathBuf::from("/tmp/workpen-dest-deny-wsl-stub.env");
+        apply_dest_deny_remounts(&[dest], Path::new("/tmp"), true)
+            .expect("stub enter must not mount /run/WSL");
+        assert!(super::wsl_interop_cover(false).is_none());
+    }
+
+    #[test]
+    #[ignore = "live WSL interop requires /run/WSL"]
+    fn live_wsl_interop_cover_is_in_mountinfo() {
+        if !super::wsl_interop_dir_is_present() {
+            panic!("skip is not a pass: /run/WSL is absent");
+        }
+        let dir = tempfile::TempDir::new().expect("workspace");
+        let policy = crate::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let mut cmd = std::process::Command::new("/bin/cat");
+        cmd.arg("/proc/self/mountinfo");
+        let (applied, output, _timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(10))
+            .expect("cat mountinfo");
+        assert_eq!(applied, crate::KernelApply::Applied);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.lines().any(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                fields.len() > 4
+                    && fields[4] == "/run/WSL"
+                    && fields[3].contains("workpen-dest-deny-")
+            }),
+            "{text}"
+        );
     }
 
     #[test]

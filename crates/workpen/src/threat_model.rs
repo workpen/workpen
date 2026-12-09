@@ -393,6 +393,9 @@
 //! After a Linux dest-deny remount, the hide mounts are read-only and
 //! the user namespace capabilities are cleared. A hidden file stays
 //! unreadable when the namespace starts with `CAP_DAC_OVERRIDE`.
+//! When that namespace was entered and `/run/WSL` is already a real
+//! directory, the same mode `000` bind covers it. `RemountSkipped`
+//! and an empty dest list do not. Open network still allows `AF_VSOCK`.
 //!
 //! # 1.0
 //!
