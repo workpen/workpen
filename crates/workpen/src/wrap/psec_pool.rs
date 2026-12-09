@@ -130,12 +130,15 @@ impl Drop for MxcArm {
 }
 
 /// Hand the pre-deny link handle to the corpus thread.
+/// The container still opens that handle when this feature is off.
+#[cfg(feature = "jail-corpus")]
 pub(crate) fn take_link_source(path: &Path) -> Option<std::fs::File> {
     let mut slot = LINK_SOURCES.lock().unwrap_or_else(|err| err.into_inner());
     let index = slot.iter().position(|(got, _)| same_link_path(got, path))?;
     Some(slot.swap_remove(index).1)
 }
 
+#[cfg(feature = "jail-corpus")]
 fn same_link_path(left: &Path, right: &Path) -> bool {
     left.to_string_lossy()
         .eq_ignore_ascii_case(&right.to_string_lossy())

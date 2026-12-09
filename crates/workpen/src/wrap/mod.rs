@@ -72,7 +72,7 @@ pub use windows_docker::{
 mod psec_pool;
 #[cfg(all(feature = "mxc", any(windows, test)))]
 mod windows_mxc;
-#[cfg(all(windows, feature = "mxc"))]
+#[cfg(all(windows, feature = "mxc", feature = "jail-corpus"))]
 pub(crate) use psec_pool::take_link_source;
 #[cfg(all(windows, feature = "mxc", feature = "jail-corpus"))]
 pub(crate) use windows_mxc::{MxcOneLock, lock_mxc_one};
@@ -5034,10 +5034,12 @@ impl DestInodeHide {
         }
     }
 
+    #[cfg(feature = "docker")]
     fn docker(policy: &KernelPolicy) -> Result<Self, KernelError> {
         Self::hide(policy)
     }
 
+    #[cfg(any(feature = "docker", target_os = "macos"))]
     fn hide(policy: &KernelPolicy) -> Result<Self, KernelError> {
         use std::os::unix::fs::PermissionsExt;
         let mut saved = Vec::new();
@@ -5058,7 +5060,7 @@ impl DestInodeHide {
             }
             let mode = meta.permissions().mode() & 0o777;
             let mut perms = meta.permissions();
-            perms.set_mode(0);
+            perms.set_mode(0o0);
             if let Err(err) = std::fs::set_permissions(path, perms) {
                 for (saved_path, saved_mode) in saved.drain(..) {
                     let restore = std::fs::Permissions::from_mode(saved_mode);
