@@ -3983,6 +3983,37 @@ fn continue_debug(event: &DebugEvent, status: u32) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// One retry. The first call can fail while the event is still held.
+fn ensure_continued(event: &DebugEvent, status: u32) -> Result<(), KernelError> {
+    match continue_debug(event, status) {
+        Ok(()) => Ok(()),
+        Err(_) => continue_debug(event, status),
+    }
+}
+
+fn continue_debug_failed(err: &KernelError) -> bool {
+    matches!(
+        err,
+        KernelError::Apply(msg) if msg.starts_with("ContinueDebugEvent failed")
+    )
+}
+
+/// Continue `event` before the exit pump. `WaitForDebugEvent` cannot
+/// run while this event is outstanding, and the caller then joins
+/// pipe readers that stay open until that exit is continued.
+fn release_outstanding_event(
+    event: &DebugEvent,
+    root_process: Handle,
+    root_pid: u32,
+    children: &mut Vec<DebugChild>,
+    inbox: &mut DebugInbox,
+) -> Result<(), KernelError> {
+    ensure_continued(event, DBG_CONTINUE)?;
+    let _ = finish_debugged_timeout(root_process, root_pid, children, inbox);
+    close_debug_children(children, root_process, root_pid, inbox);
+    Ok(())
+}
+
 struct DebugChild {
     pid: u32,
     process: Handle,
@@ -4705,6 +4736,18 @@ fn wait_debugged_root(
             let code = event.words[0] as u32;
             let address = event.words[2] as usize;
             if code == STATUS_BREAKPOINT {
+                if test_msys_flag("WORKPEN_TEST_FAIL_HELD_BREAK") {
+                    note_test_child_pid(root_pid);
+                    let err = KernelError::Apply("held breakpoint was not continued".into());
+                    release_outstanding_event(
+                        &event,
+                        root_process,
+                        root_pid,
+                        &mut children,
+                        inbox,
+                    )?;
+                    return Err(err);
+                }
                 match redirect_create_break(
                     event.pid,
                     event.tid,
@@ -4716,13 +4759,18 @@ fn wait_debugged_root(
                     &mut create_breaks,
                 ) {
                     Ok(true) => {
-                        continue_debug(&event, DBG_CONTINUE)?;
+                        ensure_continued(&event, DBG_CONTINUE)?;
                         continue;
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        let _ =
-                            finish_debugged_timeout(root_process, root_pid, &mut children, inbox);
+                        release_outstanding_event(
+                            &event,
+                            root_process,
+                            root_pid,
+                            &mut children,
+                            inbox,
+                        )?;
                         return Err(err);
                     }
                 }
@@ -4736,7 +4784,7 @@ fn wait_debugged_root(
                     &mut create_breaks,
                 )
             {
-                continue_debug(&event, DBG_CONTINUE)?;
+                ensure_continued(&event, DBG_CONTINUE)?;
                 continue;
             }
         }
@@ -4832,7 +4880,7 @@ fn wait_debugged_root(
             // them here first reuses the value for a later thread.
             children.swap_remove(index);
         }
-        continue_debug(&event, status)?;
+        ensure_continued(&event, status)?;
         if event.code == EXIT_PROCESS_DEBUG_EVENT && event.pid == root_pid {
             close_debug_children(&mut children, root_process, root_pid, inbox);
             return Ok(false);
@@ -8863,10 +8911,15 @@ fn spawn_prepared_child(
     ) {
         Ok(fired) => fired,
         Err(err) => {
-            let _ = join_drain(stdout_drain);
-            let _ = join_drain(stderr_drain);
-            join_copy(stdout_fwd);
-            join_copy(stderr_fwd);
+            // A failed `ContinueDebugEvent` still holds the event.
+            // Joining here waits on a write end that suspended debuggee
+            // never closes.
+            if !continue_debug_failed(&err) {
+                let _ = join_drain(stdout_drain);
+                let _ = join_drain(stderr_drain);
+                join_copy(stdout_fwd);
+                join_copy(stderr_fwd);
+            }
             return Err(err);
         }
     };
