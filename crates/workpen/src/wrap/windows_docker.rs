@@ -12,11 +12,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{KernelError, KernelPolicy};
 
+const GUEST_DOTENV_AMD64: &[u8] = include_bytes!("../../guest_dotenv_amd64.so");
+const GUEST_DOTENV_ARM64: &[u8] = include_bytes!("../../guest_dotenv_arm64.so");
 const DEFAULT_DOCKER_IMAGE: &str = "ubuntu:24.04";
 const DOCKER_ARGV_LIMIT: usize = 30_000;
 const HOOK_NOT_CHECKED: u8 = 0;
@@ -1394,7 +1397,7 @@ pub(super) fn prepare_docker_run(
     cmd: &Command,
     timeout: Option<Duration>,
 ) -> Result<DockerPrepared, KernelError> {
-    let argv = docker_child_argv(policy, cmd)?;
+    let mut argv = docker_child_argv(policy, cmd)?;
     docker_host_override_from_env()?;
     let image = policy.docker_image();
     match daemon_hook() {
@@ -1428,14 +1431,91 @@ pub(super) fn prepare_docker_run(
     let hide_dir = hide_dir_from_argv(&argv)?;
     materialize_hide(&hide_dir, &argv)?;
     let workspace = workspace_of(policy)?;
+    let cli_env = cli_env_from_parent();
+    let so_timeout = timeout
+        .unwrap_or(Duration::from_secs(5))
+        .min(Duration::from_secs(5));
+    let library = guest_dotenv_library(&cli, &cli_env, &workspace, so_timeout)?;
+    insert_guest_dotenv(&mut argv, &library)?;
     Ok(DockerPrepared {
         args: argv.into_iter().skip(1).collect(),
         name,
         hide_dir,
         workspace,
         cli,
-        cli_env: cli_env_from_parent(),
+        cli_env,
     })
+}
+
+/// Bind the guest `open` interposer. Caller `LD_PRELOAD` is still refused.
+fn insert_guest_dotenv(argv: &mut Vec<String>, host: &Path) -> Result<(), KernelError> {
+    refuse_mount_path(host)?;
+    let source = dunce::simplified(host).to_string_lossy().into_owned();
+    if source.is_empty()
+        || source.contains('\0')
+        || source.contains('\n')
+        || source.contains(',')
+        || source.contains('=')
+    {
+        return Err(backend("docker guest library path is not usable"));
+    }
+    let at = argv
+        .iter()
+        .position(|arg| arg == "-w")
+        .unwrap_or(argv.len());
+    let mount = format!("type=bind,source={source},target=/workpen-deny.so,readonly");
+    argv.splice(
+        at..at,
+        [
+            "--mount".to_string(),
+            mount,
+            "-e".to_string(),
+            "LD_PRELOAD=/workpen-deny.so".to_string(),
+        ],
+    );
+    Ok(())
+}
+
+fn guest_dotenv_object(arch: &str) -> Result<(&'static [u8], &'static str), KernelError> {
+    match arch.trim() {
+        "x86_64" | "amd64" => Ok((GUEST_DOTENV_AMD64, "amd64")),
+        "aarch64" | "arm64" => Ok((GUEST_DOTENV_ARM64, "arm64")),
+        other => Err(backend(format!("docker guest arch is not usable: {other}"))),
+    }
+}
+
+fn guest_dotenv_library(
+    cli: &Path,
+    env: &[(String, String)],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<PathBuf, KernelError> {
+    static FILE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = FILE.get() {
+        return Ok(path.clone());
+    }
+    let runner = ProcessDockerCli {
+        program: cli.to_path_buf(),
+        env: env.to_vec(),
+        cwd: cwd.to_path_buf(),
+    };
+    let output = runner.run(&["info", "--format", "{{.Architecture}}"], timeout)?;
+    if !output.status_ok {
+        return Err(backend("docker guest arch is not usable"));
+    }
+    let (bytes, name) = guest_dotenv_object(&output.stdout)?;
+    let path = std::env::temp_dir().join(format!("workpen-guest-dotenv-{name}.so"));
+    if std::fs::read(&path).ok().as_deref() != Some(bytes) {
+        std::fs::write(&path, bytes)
+            .map_err(|err| backend(format!("docker guest library: {err}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _ = FILE.set(path.clone());
+    Ok(path)
 }
 
 fn workspace_of(policy: &KernelPolicy) -> Result<PathBuf, KernelError> {
@@ -1992,6 +2072,41 @@ mod tests {
             .map(str::to_string)
             .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn guest_dotenv_mount_is_before_the_workdir() {
+        let mut argv = vec![
+            "docker".to_string(),
+            "run".to_string(),
+            "-w".to_string(),
+            "/work".to_string(),
+            "--entrypoint".to_string(),
+            "bash".to_string(),
+        ];
+        super::insert_guest_dotenv(&mut argv, Path::new("/tmp/guest.so")).expect("mount");
+        let mount = argv.iter().position(|arg| arg == "--mount").expect("mount");
+        let workdir = argv.iter().position(|arg| arg == "-w").expect("workdir");
+        assert!(mount < workdir);
+        assert_eq!(
+            argv[mount + 1],
+            "type=bind,source=/tmp/guest.so,target=/workpen-deny.so,readonly"
+        );
+        assert_eq!(argv[mount + 2], "-e");
+        assert_eq!(argv[mount + 3], "LD_PRELOAD=/workpen-deny.so");
+    }
+
+    #[test]
+    fn guest_dotenv_objects_match_their_elf_machine() {
+        let machine = |bytes: &[u8]| u16::from_le_bytes([bytes[18], bytes[19]]);
+        assert_eq!(machine(super::guest_dotenv_object("amd64").unwrap().0), 62);
+        assert_eq!(machine(super::guest_dotenv_object("x86_64").unwrap().0), 62);
+        assert_eq!(machine(super::guest_dotenv_object("arm64").unwrap().0), 183);
+        assert_eq!(
+            machine(super::guest_dotenv_object("aarch64").unwrap().0),
+            183
+        );
+        assert!(super::guest_dotenv_object("ppc64le").is_err());
     }
 
     #[test]

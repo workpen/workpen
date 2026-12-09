@@ -5439,6 +5439,82 @@ fn install_file_syscall_hook(
     Ok(())
 }
 
+/// Deny a newly created `.env` leaf before the real file syscall.
+///
+/// The token jail already does this inside its NUL hook. The process
+/// container does not, so its suspended root gets this copy.
+#[cfg(feature = "mxc")]
+pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelError> {
+    if process.is_null() || process_is_wow64(process) {
+        return Ok(());
+    }
+    for export in [b"NtCreateFile\0".as_slice(), b"NtOpenFile\0".as_slice()] {
+        install_dotenv_export(process, export)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mxc")]
+fn install_dotenv_export(process: Handle, export: &[u8]) -> Result<(), KernelError> {
+    let stub = ntdll_export(export)?;
+    let mut head = [0u8; 8];
+    let read = unsafe {
+        ReadProcessMemory(
+            process,
+            stub.cast(),
+            head.as_mut_ptr(),
+            head.len(),
+            ptr::null_mut(),
+        )
+    };
+    let name = String::from_utf8_lossy(export.split(|b| *b == 0).next().unwrap_or(export));
+    if read == 0 {
+        return Err(last_error(&format!("ReadProcessMemory {name}")));
+    }
+    if head[0] == 0xE9 {
+        return Ok(());
+    }
+    if head[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
+        return Err(KernelError::Apply(format!(
+            "{name} stub {:02x?}",
+            &head[..]
+        )));
+    }
+    let syscall = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    let code = nul_hook::nul_hook_bytes_for(0, 0, &[], syscall);
+    let cave = alloc_hook_cave(process, stub as usize);
+    if cave.is_null() {
+        return Err(last_error(&format!("VirtualAllocEx {name} hook")));
+    }
+    if !write_remote(process, cave, &code) {
+        return Err(last_error(&format!("WriteProcessMemory {name} hook")));
+    }
+    let rel = (cave as isize).wrapping_sub(stub as isize + 5);
+    let rel = i32::try_from(rel)
+        .map_err(|_| KernelError::Apply(format!("{name} hook cave is out of rel32 range")))?;
+    let mut patch = vec![0xE9];
+    patch.extend_from_slice(&rel.to_le_bytes());
+    if !write_remote(process, stub.cast(), &patch) {
+        return Err(last_error(&format!("WriteProcessMemory {name}")));
+    }
+    Ok(())
+}
+
+/// World deny on existing dest files, restored when this value drops.
+///
+/// A hard link created later shares the file, so the new name is denied too.
+#[cfg(any(feature = "mxc", feature = "docker"))]
+pub(super) struct DestDenyHold {
+    _guards: Vec<AclRestore>,
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+pub(super) fn hold_world_dest_files(paths: &[PathBuf]) -> Result<DestDenyHold, KernelError> {
+    let world = WorldSid::new()?;
+    let guards = deny_dest_aces(paths, world.0)?;
+    Ok(DestDenyHold { _guards: guards })
+}
+
 fn grant_isolated_msys(
     process: Handle,
     leaf: &str,

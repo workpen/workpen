@@ -67,8 +67,13 @@ pub use windows_docker::{
     DockerDoctorReport, collect_docker_doctor, docker_doctor_fails, docker_doctor_lines,
     docker_policy_lines,
 };
+#[cfg(all(windows, feature = "mxc"))]
+#[path = "psec_pool.rs"]
+mod psec_pool;
 #[cfg(all(feature = "mxc", any(windows, test)))]
 mod windows_mxc;
+#[cfg(all(windows, feature = "mxc"))]
+pub(crate) use psec_pool::take_link_source;
 #[cfg(all(windows, feature = "mxc", feature = "jail-corpus"))]
 pub(crate) use windows_mxc::{MxcOneLock, lock_mxc_one};
 // The decision is tested without feature `mxc`. The MXC launch calls it
@@ -1743,6 +1748,12 @@ fn spawn_confirmed_docker(
     io: WindowsChildIo,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
     let prepared = windows_docker::prepare_docker_run(policy, cmd, timeout)?;
+    let paths: Vec<PathBuf> = policy
+        .dest_denies()
+        .iter()
+        .map(|deny| deny.path.clone())
+        .collect();
+    let _hide = windows::hold_world_dest_files(&paths)?;
     let capture = match io {
         WindowsChildIo::Inherit => windows::StdioCapture::Inherit,
         WindowsChildIo::Collect => windows::StdioCapture::Collect,
@@ -2766,9 +2777,11 @@ impl KernelPolicy {
         }
         let mut policy = self.clone();
         let temp = attach_private_temp(&mut policy, cmd)?;
+        let inodes = DestInodeHide::seatbelt(&policy)?;
         Ok(UnixStart::Seatbelt(UnixHold {
             policy,
             _temp: temp,
+            _inodes: inodes,
         }))
     }
 
@@ -4994,6 +5007,83 @@ enum UnixStart {
 struct UnixHold {
     policy: KernelPolicy,
     _temp: PrivateTemp,
+    _inodes: DestInodeHide,
+}
+
+/// Clears the read bits on existing dest-deny files for the jail lifetime.
+///
+/// A hard link created after launch shares the inode, so the new name
+/// cannot be read. Landlock does not use this. Seatbelt does, and so
+/// does the Docker guest.
+#[cfg(unix)]
+struct DestInodeHide {
+    saved: Vec<(PathBuf, u32)>,
+}
+
+#[cfg(unix)]
+impl DestInodeHide {
+    fn seatbelt(policy: &KernelPolicy) -> Result<Self, KernelError> {
+        #[cfg(target_os = "macos")]
+        {
+            Self::hide(policy)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = policy;
+            Ok(Self { saved: Vec::new() })
+        }
+    }
+
+    fn docker(policy: &KernelPolicy) -> Result<Self, KernelError> {
+        Self::hide(policy)
+    }
+
+    fn hide(policy: &KernelPolicy) -> Result<Self, KernelError> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut saved = Vec::new();
+        for deny in policy.dest_denies() {
+            let path = &deny.path;
+            let meta = match std::fs::symlink_metadata(path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(KernelError::Apply(format!(
+                        "{}: {err}; child was not started",
+                        path.display()
+                    )));
+                }
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            let mut perms = meta.permissions();
+            perms.set_mode(0);
+            if let Err(err) = std::fs::set_permissions(path, perms) {
+                for (saved_path, saved_mode) in saved.drain(..) {
+                    let restore = std::fs::Permissions::from_mode(saved_mode);
+                    let _ = std::fs::set_permissions(saved_path, restore);
+                }
+                return Err(KernelError::Apply(format!(
+                    "{}: {err}; child was not started",
+                    path.display()
+                )));
+            }
+            saved.push((path.clone(), mode));
+        }
+        Ok(Self { saved })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DestInodeHide {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in self.saved.drain(..) {
+            let perms = std::fs::Permissions::from_mode(mode);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -5099,6 +5189,7 @@ fn run_unix_docker(
     #[cfg(feature = "docker")]
     {
         let prepared = windows_docker::prepare_docker_run(policy, cmd, timeout)?;
+        let _hide = DestInodeHide::docker(policy)?;
         let mut docker = Command::new(&prepared.cli);
         docker.args(&prepared.args);
         docker.env_clear();

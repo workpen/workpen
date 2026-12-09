@@ -120,6 +120,17 @@ fn nul_hook_assemble(
         0x4D, 0x85, 0xD2, // test r10, r10
     ]);
     jz(&mut code, &mut jumps);
+    // r10 is the path buffer and r11d is its byte length. A new `.env`
+    // name is denied here, before NUL handling, on every file syscall.
+    code.extend_from_slice(&[0x41, 0x52, 0x41, 0x53]);
+    code.extend_from_slice(&[0x4C, 0x89, 0xD1, 0x44, 0x89, 0xDA]);
+    code.push(0xE8);
+    let dotenv_call = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    code.extend_from_slice(&[0x41, 0x5B, 0x41, 0x5A, 0x85, 0xC0, 0x0F, 0x85]);
+    let deny_jump = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    jumps.push((deny_jump, Jump::Deny));
     let mut volume_jumps = Vec::new();
     for (handle, pattern) in volume {
         if *handle != 0 && !pattern.is_empty() {
@@ -179,7 +190,7 @@ fn nul_hook_assemble(
     ]);
     jne(&mut code, &mut jumps);
 
-    let match_at = code.len();
+    let match_at_nul = code.len();
     code.extend_from_slice(&[0x48, 0xBA]);
     code.extend_from_slice(&nul.to_le_bytes());
     let dup_body = code.len();
@@ -261,12 +272,24 @@ fn nul_hook_assemble(
         code.extend_from_slice(next);
     }
 
+    let deny_at = code.len();
+    code.extend_from_slice(&[
+        0xB8, 0x22, 0x00, 0x00, 0xC0, // mov eax, STATUS_ACCESS_DENIED
+        0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3,
+    ]);
+    let match_at = code.len();
+    code.extend_from_slice(&dotenv_match_code());
+    let call_next = dotenv_call + 4;
+    let call_rel = i32::try_from(match_at as isize - call_next as isize).expect("dotenv call");
+    code[dotenv_call..call_next].copy_from_slice(&call_rel.to_le_bytes());
+
     for (at, target) in jumps {
         let dest = match target {
             Jump::Original => original,
-            Jump::Match => match_at,
+            Jump::Match => match_at_nul,
             Jump::DupFail => dup_fail,
             Jump::NoIos => no_ios,
+            Jump::Deny => deny_at,
         };
         let rel = i32::try_from(dest as isize - (at as isize + 4)).expect("hook jump");
         code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
@@ -342,6 +365,141 @@ enum Jump {
     Match,
     DupFail,
     NoIos,
+    Deny,
+}
+
+/// `rcx` is UTF-16 units. `edx` is the byte length. Returns `eax` 1 when
+/// the leaf name is `.env` in any ASCII case.
+pub(crate) fn dotenv_match_code() -> Vec<u8> {
+    let mut code = Vec::new();
+    let mut yes = Vec::new();
+    code.extend_from_slice(&[0x31, 0xC0]);
+    code.extend_from_slice(&[0x83, 0xFA, 0x0A]);
+    let jb_try8 = emit_near(&mut code, 0x82);
+    code.extend_from_slice(&[0x49, 0x89, 0xC8, 0x49, 0x01, 0xD0, 0x49, 0x83, 0xE8, 0x0A]);
+    code.extend_from_slice(&[0x45, 0x0F, 0xB7, 0x08]);
+    code.extend_from_slice(&[0x41, 0x83, 0xF9, 0x5C]);
+    let je_dot = code.len();
+    code.extend_from_slice(&[0x74, 0x00]);
+    code.extend_from_slice(&[0x41, 0x83, 0xF9, 0x2F]);
+    let jne_try8 = emit_near(&mut code, 0x85);
+    let dot = code.len();
+    code[je_dot + 1] = u8::try_from(dot - (je_dot + 2)).expect("dot rel8");
+    code.extend_from_slice(&[0x49, 0x83, 0xC0, 0x02]);
+    emit_env_letters(&mut code, &mut yes);
+    let try8 = code.len();
+    patch_near(&mut code, jb_try8, try8);
+    patch_near(&mut code, jne_try8, try8);
+    code.extend_from_slice(&[0x83, 0xFA, 0x08]);
+    let jne_no = emit_near(&mut code, 0x85);
+    code.extend_from_slice(&[0x49, 0x89, 0xC8]);
+    emit_env_letters(&mut code, &mut yes);
+    let no = code.len();
+    patch_near(&mut code, jne_no, no);
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]);
+    let yes_at = code.len();
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+    for at in yes {
+        patch_near(&mut code, at, yes_at);
+    }
+    code
+}
+
+fn emit_near(code: &mut Vec<u8>, opcode: u8) -> usize {
+    code.extend_from_slice(&[0x0F, opcode]);
+    let at = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    at
+}
+
+fn patch_near(code: &mut [u8], at: usize, dest: usize) {
+    let rel = i32::try_from(dest as isize - (at as isize + 4)).expect("near");
+    code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+}
+
+/// `r8` points at `.`. Jumps to each recorded site on a match. Falls through otherwise.
+fn emit_env_letters(code: &mut Vec<u8>, yes: &mut Vec<usize>) {
+    let mut fails = Vec::new();
+    // word at [r8] == '.'
+    code.extend_from_slice(&[0x45, 0x0F, 0xB7, 0x08, 0x41, 0x83, 0xF9, 0x2E]);
+    fails.push(emit_short_jne(code));
+    for (disp, letter) in [(2u8, b'e'), (4, b'n'), (6, b'v')] {
+        code.extend_from_slice(&[0x45, 0x0F, 0xB7, 0x48, disp]);
+        code.extend_from_slice(&[0x41, 0xF7, 0xC1, 0x00, 0xFF, 0x00, 0x00]);
+        fails.push(emit_short_jne(code));
+        code.extend_from_slice(&[0x41, 0x80, 0xC9, 0x20, 0x41, 0x80, 0xF9, letter]);
+        fails.push(emit_short_jne(code));
+    }
+    code.push(0xE9);
+    yes.push(code.len());
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    let fail_at = code.len();
+    for at in fails {
+        let rel = i8::try_from(fail_at as isize - (at as isize + 1)).expect("letter rel8");
+        code[at] = rel as u8;
+    }
+}
+
+fn emit_short_jne(code: &mut Vec<u8>) -> usize {
+    code.push(0x75);
+    let at = code.len();
+    code.push(0);
+    at
+}
+
+/// Deny a final `.env` name, then run `next` with the original arguments.
+///
+/// The MXC MSYS launcher replaces `NtCreateFile` with the pipe rewrite
+/// only. That image is the one that opens the file.
+#[allow(dead_code)]
+pub(crate) fn deny_env_then(next: &[u8]) -> Vec<u8> {
+    let mut code = Vec::new();
+    let mut jumps = Vec::new();
+    let jcc = |code: &mut Vec<u8>, jumps: &mut Vec<(usize, bool)>, op: u8| {
+        code.extend_from_slice(&[0x0F, op]);
+        let at = code.len();
+        code.extend_from_slice(&[0, 0, 0, 0]);
+        jumps.push((at, false));
+    };
+    code.extend_from_slice(&[0x53, 0x56, 0x57, 0x41, 0x54]);
+    code.extend_from_slice(&[0x48, 0x89, 0xCB, 0x48, 0x89, 0xD6, 0x4C, 0x89, 0xC7, 0x4D, 0x89, 0xCC]);
+    code.extend_from_slice(&[0x48, 0x85, 0xFF]);
+    jcc(&mut code, &mut jumps, 0x84);
+    code.extend_from_slice(&[0x48, 0x8B, 0x47, 0x10, 0x48, 0x85, 0xC0]);
+    jcc(&mut code, &mut jumps, 0x84);
+    code.extend_from_slice(&[0x0F, 0xB7, 0x10, 0x83, 0xFA, 0x08]);
+    jcc(&mut code, &mut jumps, 0x82);
+    code.extend_from_slice(&[0x48, 0x8B, 0x48, 0x08, 0x48, 0x85, 0xC9]);
+    jcc(&mut code, &mut jumps, 0x84);
+    code.push(0xE8);
+    let call_at = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    code.extend_from_slice(&[0x85, 0xC0]);
+    code.extend_from_slice(&[0x0F, 0x85]);
+    let deny_jump = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    jumps.push((deny_jump, true));
+    let restore = code.len();
+    code.extend_from_slice(&[0x48, 0x89, 0xD9, 0x48, 0x89, 0xF2, 0x49, 0x89, 0xF8, 0x4D, 0x89, 0xE1]);
+    code.extend_from_slice(&[0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xE9]);
+    let next_jump = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    let deny = code.len();
+    code.extend_from_slice(&[0xB8, 0x22, 0x00, 0x00, 0xC0, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3]);
+    let match_at = code.len();
+    code.extend_from_slice(&dotenv_match_code());
+    let next_at = code.len();
+    code.extend_from_slice(next);
+    let call_rel = i32::try_from(match_at as isize - (call_at as isize + 4)).expect("env call");
+    code[call_at..call_at + 4].copy_from_slice(&call_rel.to_le_bytes());
+    let next_rel = i32::try_from(next_at as isize - (next_jump as isize + 4)).expect("env next");
+    code[next_jump..next_jump + 4].copy_from_slice(&next_rel.to_le_bytes());
+    for (at, is_deny) in jumps {
+        let dest = if is_deny { deny } else { restore };
+        let rel = i32::try_from(dest as isize - (at as isize + 4)).expect("env jump");
+        code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    code
 }
 
 #[cfg(test)]
