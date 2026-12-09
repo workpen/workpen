@@ -879,8 +879,8 @@ fn prepare_mxc_filesystem(
         }
     }
     let mut groups: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    for index in 0..nodes.len() {
-        if nodes[index].lookup.is_absent() {
+    for (index, node) in nodes.iter().enumerate() {
+        if node.lookup.is_absent() {
             continue;
         }
         let root = find_mxc(&mut parent, index);
