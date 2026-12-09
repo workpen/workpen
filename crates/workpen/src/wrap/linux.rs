@@ -159,15 +159,14 @@ fn remount_all(
     // test process, and a skipped unshare must not treat this path as
     // an extra-root dest.
     let cover = wsl_interop_cover(real_ns);
-    if let Some(path) = cover {
-        if let Err(err) = mount_bind(path, hide_dir) {
-            if path.exists() {
-                return Err(io::Error::other(format!(
-                    "WSL interop cover failed for {}: {err}",
-                    path.display()
-                )));
-            }
-        }
+    if let Some(path) = cover
+        && let Err(err) = mount_bind(path, hide_dir)
+        && path.exists()
+    {
+        return Err(io::Error::other(format!(
+            "WSL interop cover failed for {}: {err}",
+            path.display()
+        )));
     }
     // `lock_namespaces` EPERMs `mount`, so the read-only remount has to
     // land first. Capability drop is last: Landlock and seccomp do not

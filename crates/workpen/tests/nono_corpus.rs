@@ -46,7 +46,7 @@ const SH_POST_CREATE_DOTENV: &str =
 const SH_MV_DOTENV: &str = "n=.; mv ${n}env leaked && cat leaked";
 /// Create and rename inside the parent, then move that directory.
 #[cfg(target_os = "macos")]
-const SH_MV_PARENT: &str = "d=nested; echo note >\"$d\"/notes.txt; mv \"$d\"/notes.txt \"$d\"/renamed.txt; mv \"$d\" \"$d\".moved && cat \"$d\".moved/.env";
+const SH_MV_PARENT: &str = "d=nested; n=.; echo note >\"$d\"/notes.txt; mv \"$d\"/notes.txt \"$d\"/renamed.txt; mv \"$d\" \"$d\".moved && cat \"$d\".moved/${n}env";
 /// Construct `.env` at runtime for `cmd /c`.
 #[cfg(windows)]
 const CMD_READ_DOTENV: &str = "set n=.& type %n%env 1>env.out & echo %ERRORLEVEL% 1>env.code";
@@ -4564,21 +4564,27 @@ fn fcntl_transfer(src: &Path, dst: &Path) -> Result<(), String> {
         .write(true)
         .open(dst)
         .map_err(|err| format!("open {}: {err}", dst.display()))?;
-    let compressed = unsafe { libc::fcntl(src_file.as_raw_fd(), 80, 0) };
-    if compressed != 0 {
-        return Err(format!(
-            "fcntl 80 errno {}",
-            std::io::Error::last_os_error()
-        ));
+    fcntl_result(80, unsafe { libc::fcntl(src_file.as_raw_fd(), 80, 0) })?;
+    fcntl_result(110, unsafe {
+        libc::fcntl(src_file.as_raw_fd(), 110, dst_file.as_raw_fd())
+    })
+}
+
+/// `Ok` when `fcntl` returns zero or a positive value.
+///
+/// GitHub's macOS volume returns ESTALE (70) for `F_MAKECOMPRESSED`.
+/// EINVAL (22), ENOTSUP (45), and EOPNOTSUPP (102) mean the volume
+/// rejected the command. Those are not a Seatbelt deny.
+#[cfg(target_os = "macos")]
+fn fcntl_result(cmd: i32, rc: i32) -> Result<(), String> {
+    if rc >= 0 {
+        return Ok(());
     }
-    let transfer = unsafe { libc::fcntl(src_file.as_raw_fd(), 110, dst_file.as_raw_fd()) };
-    if transfer != 0 {
-        return Err(format!(
-            "fcntl 110 errno {}",
-            std::io::Error::last_os_error()
-        ));
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(22 | 45 | 70 | 102)) {
+        return Err(format!("host rejected fcntl {cmd}: {err}"));
     }
-    Ok(())
+    Err(format!("fcntl {cmd} errno {err}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -4601,8 +4607,17 @@ fn run_child_denies_readonly_fcntl_extent_commands() {
     fs::write(dir.path().join("readme.md"), b"ok\n").expect("readme");
     fs::write(dir.path().join("notes.txt"), b"notes\n").expect("notes");
     fs::write(dir.path().join(".env"), b"SECRET=1\n").expect("env");
-    fcntl_transfer(&dir.path().join("readme.md"), &dir.path().join("notes.txt"))
-        .unwrap_or_else(|err| panic!("baseline fcntl must succeed before the jail: {err}"));
+    if let Err(err) = fcntl_transfer(&dir.path().join("readme.md"), &dir.path().join("notes.txt")) {
+        // Command 80 never ran, so the jail cannot show a deny.
+        if err.starts_with("host rejected fcntl 80") {
+            return;
+        }
+        // Command 80 succeeded. A volume that rejects 110 still has to
+        // deny 80 inside the jail.
+        if !err.starts_with("host rejected fcntl 110") {
+            panic!("baseline fcntl must succeed before the jail: {err}");
+        }
+    }
     let child = copy_e2e_child(dir.path(), "e2e-fcntl");
     let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
     let mut cmd = Command::new(&child);
