@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.15.1](https://github.com/workpen/workpen/compare/v0.15.0...v0.15.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cli:** exit 1 when why refuses a home root ([#515](https://github.com/workpen/workpen/issues/515)) ([4639fb8](https://github.com/workpen/workpen/commit/4639fb865fa6438a2d20df6b0a21d505e00ad7a4))
+* fail closed on one-file signal scope and keep the MXC launcher out of the workspace ([#511](https://github.com/workpen/workpen/issues/511)) ([f156f2d](https://github.com/workpen/workpen/commit/f156f2d4617bfdfaff0b2bd4e916e9c51a22cb8c))
+* **windows:** continue a held breakpoint before joining pipes ([#516](https://github.com/workpen/workpen/issues/516)) ([f1d9f17](https://github.com/workpen/workpen/commit/f1d9f179d270ac3d0d503e9533958d7644c0c581))
+* **windows:** continue the debug exit before joining stdio ([#513](https://github.com/workpen/workpen/issues/513)) ([001a8f8](https://github.com/workpen/workpen/commit/001a8f80d1dcaa635ee08f425094811cf09b48f7))
+* **windows:** continue the debug exit when the debug wait fails ([#514](https://github.com/workpen/workpen/issues/514)) ([efddc48](https://github.com/workpen/workpen/commit/efddc48926f453695127e744af6e021849d3e287))
+
 ## [0.15.0](https://github.com/workpen/workpen/compare/v0.14.2...v0.15.0) (2026-12-08)
 
 
