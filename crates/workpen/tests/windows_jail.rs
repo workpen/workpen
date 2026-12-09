@@ -296,6 +296,20 @@ fn windows_jail_debug_wait_failure_returns() {
     );
 }
 
+/// A breakpoint is still the current debug event. Continuing it has to
+/// happen before the pipe readers are joined.
+#[test]
+fn windows_jail_held_break_returns() {
+    if std::env::var_os("WORKPEN_TEST_FAIL_HELD_BREAK").is_some() {
+        forced_failure_body("held breakpoint");
+        return;
+    }
+    spawn_forced_failure(
+        "windows_jail_held_break_returns",
+        "WORKPEN_TEST_FAIL_HELD_BREAK",
+    );
+}
+
 #[test]
 fn windows_jail_runs_git_usr_bin_cat() {
     with_jail_lock(|| {
