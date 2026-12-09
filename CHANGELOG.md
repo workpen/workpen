@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/workpen/workpen/compare/v0.15.2...v0.16.0) (2026-12-09)
+
+
+### Features
+
+* cover WSL interop, macOS dest-deny, MXC preflight, and the jail corpus ([#529](https://github.com/workpen/workpen/issues/529)) ([5d5e0d0](https://github.com/workpen/workpen/commit/5d5e0d0c102fffc2ec9895ab28c9b4cfed50f6d2))
+
 ## [0.15.2](https://github.com/workpen/workpen/compare/v0.15.1...v0.15.2) (2026-12-09)
 
 
