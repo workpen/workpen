@@ -488,6 +488,29 @@ fn remember(bytes: Vec<u8>, handle: *mut core::ffi::c_void) {
     pool.specs.push((bytes, handle));
 }
 
+fn wide_leaf_is(path: *const u16, leaf: &str) -> bool {
+    if path.is_null() {
+        return false;
+    }
+    let mut units = [0u16; 260];
+    let mut count = 0usize;
+    while count < units.len() {
+        let unit = unsafe { *path.add(count) };
+        if unit == 0 {
+            break;
+        }
+        units[count] = unit;
+        count += 1;
+    }
+    let start = units[..count]
+        .iter()
+        .rposition(|unit| *unit == u16::from(b'\\') || *unit == u16::from(b'/'))
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let got = String::from_utf16_lossy(&units[start..count]);
+    got.eq_ignore_ascii_case(leaf)
+}
+
 fn pooled(handle: *mut core::ffi::c_void) -> bool {
     if handle.is_null() {
         return false;
@@ -551,10 +574,22 @@ unsafe extern "system" fn hooked_create_process(
     let depth = MXC_DEPTH.with(Cell::get);
     if ok != 0 && depth > 0 && !info.is_null() {
         let process = unsafe { (*info).process };
+        let thread = unsafe { (*info).thread };
         if !process.is_null()
             && let Err(err) = super::windows::install_dotenv_name_hook(process)
         {
             eprintln!("workpen: dotenv hook skipped: {err}");
+        }
+        // Still suspended. `user32.dll` is mapped by the loader after
+        // resume, before the program entry point. `conhost.exe` is not
+        // the jailed program.
+        if !process.is_null()
+            && !thread.is_null()
+            && flags & 0x4 != 0
+            && !wide_leaf_is(app, "conhost.exe")
+            && let Err(err) = super::windows::install_clipboard_load_hook(process, thread)
+        {
+            eprintln!("workpen: clipboard hook skipped: {err}");
         }
     }
     ok
