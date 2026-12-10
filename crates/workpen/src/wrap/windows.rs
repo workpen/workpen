@@ -5563,7 +5563,7 @@ fn remote_peb(process: Handle) -> Result<u64, KernelError> {
         fn NtQueryInformationProcess(
             process: Handle,
             class: u32,
-            info: *mut u8,
+            info: *mut core::ffi::c_void,
             len: u32,
             ret: *mut u32,
         ) -> i32;
@@ -5574,7 +5574,7 @@ fn remote_peb(process: Handle) -> Result<u64, KernelError> {
         NtQueryInformationProcess(
             process,
             0,
-            info.as_mut_ptr(),
+            info.as_mut_ptr().cast(),
             info.len() as u32,
             &mut returned,
         )
