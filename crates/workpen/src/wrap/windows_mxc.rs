@@ -2451,6 +2451,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn twenty_process_containers_share_one_lowbox_number() {
+        if !super::probe_available() {
+            return;
+        }
         let _lock = lock_mxc_container();
         let before = sels_outstanding();
         if before < 0 {
