@@ -266,6 +266,16 @@ fn expect_prefix(addr: *const u8, prefix: &[u8], name: &str) -> Result<(), Kerne
     }
 }
 
+fn host_dll_error(dll: &str, detail: String) -> KernelError {
+    // A hosted runner has no process-container DLL. That is the backend
+    // missing, not a policy that failed to apply.
+    if dll.eq_ignore_ascii_case("processmodel.dll") {
+        KernelError::WindowsBackend(detail)
+    } else {
+        KernelError::Apply(detail)
+    }
+}
+
 fn proc_addr(dll: &str, export: &std::ffi::CStr) -> Result<*const u8, KernelError> {
     unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
@@ -277,14 +287,14 @@ fn proc_addr(dll: &str, export: &std::ffi::CStr) -> Result<*const u8, KernelErro
     let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
     let module = unsafe { LoadLibraryW(wide.as_ptr()) };
     if module.is_null() {
-        return Err(KernelError::Apply(format!("{dll} did not load")));
+        return Err(host_dll_error(dll, format!("{dll} did not load")));
     }
     let addr = unsafe { GetProcAddress(module, export.as_ptr().cast()) };
     if addr.is_null() {
-        return Err(KernelError::Apply(format!(
-            "{} is missing from {dll}",
-            export.to_string_lossy()
-        )));
+        return Err(host_dll_error(
+            dll,
+            format!("{} is missing from {dll}", export.to_string_lossy()),
+        ));
     }
     Ok(addr.cast())
 }

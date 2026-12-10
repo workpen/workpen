@@ -115,6 +115,12 @@ fn guest_sources_rebuild_and_block_a_raw_open() {
 
 #[cfg(target_os = "linux")]
 fn expect_guard_ok(label: &str, guard: &Path, probe: &Path, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(guard)
+        .unwrap_or_else(|err| panic!("{label} mode: {err}"))
+        .permissions();
+    perms.set_mode(perms.mode() | 0o755);
+    std::fs::set_permissions(guard, perms).unwrap_or_else(|err| panic!("{label} chmod: {err}"));
     let mut child = Command::new(guard)
         .arg(probe)
         .current_dir(dir)
