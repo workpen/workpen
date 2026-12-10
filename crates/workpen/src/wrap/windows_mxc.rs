@@ -230,7 +230,13 @@ fn run_sdk(
     program: &std::ffi::OsStr,
     leader: Option<&std::path::Path>,
 ) -> ChildRun {
+    let paths: Vec<std::path::PathBuf> = policy
+        .dest_denies()
+        .iter()
+        .map(|deny| deny.path.clone())
+        .collect();
     let request = sdk_container_request(policy, cmd, timeout, containment, program, leader)?;
+    let _arm = super::psec_pool::MxcArm::enter(paths);
     finish_sdk_run(
         mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default())
             .map_err(|err| super::KernelError::WindowsBackend(err.to_string())),
@@ -340,10 +346,15 @@ fn overlay_host_container_env(
 #[cfg(windows)]
 fn host_env_string(key: &str) -> Result<String, super::KernelError> {
     let raw = std::env::var_os(key).unwrap_or_default();
-    match raw.to_str() {
-        Some(text) if !text.is_empty() => Ok(text.to_string()),
-        _ => Err(super::KernelError::Apply(format!(
+    if raw.is_empty() {
+        return Err(super::KernelError::Apply(format!(
             "{key} is empty; child was not started"
+        )));
+    }
+    match raw.to_str() {
+        Some(text) => Ok(text.to_string()),
+        None => Err(super::KernelError::Apply(format!(
+            "{key} is not Unicode; child was not started"
         ))),
     }
 }
@@ -454,10 +465,9 @@ fn msys_helper_dir(
     policy: &super::KernelPolicy,
     cmd: &std::process::Command,
 ) -> Result<std::path::PathBuf, super::KernelError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let name = format!("workpen-msys-{}-{n}", std::process::id());
+    // One directory for this process. The container spec includes it.
+    // A new directory on every command is a new lowbox number.
+    let name = format!("workpen-msys-{}", std::process::id());
     let mut parents = vec![std::env::temp_dir()];
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
@@ -557,10 +567,9 @@ impl MsysLauncher {
 #[cfg(windows)]
 impl Drop for MsysLauncher {
     fn drop(&mut self) {
+        // Keep the directory. The next command grants the same path,
+        // and deleting it would replace the object the container allows.
         let _ = std::fs::remove_file(&self.path);
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::remove_dir(dir);
-        }
     }
 }
 
@@ -2395,6 +2404,164 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains(r"C:\caller"), "{shown}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_unicode_system_drive_is_not_called_empty() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let mut units: Vec<u16> = std::ffi::OsStr::new("C:").encode_wide().collect();
+        units.push(0xD800);
+        let bad = OsString::from_wide(&units);
+        assert!(bad.to_str().is_none());
+        for key in ["SystemDrive", "LOCALAPPDATA"] {
+            let saved = std::env::var_os(key);
+            struct Restore {
+                key: &'static str,
+                previous: Option<OsString>,
+            }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    match self.previous.take() {
+                        Some(value) => unsafe { std::env::set_var(self.key, value) },
+                        None => unsafe { std::env::remove_var(self.key) },
+                    }
+                }
+            }
+            let _restore = Restore {
+                key,
+                previous: saved.clone(),
+            };
+            unsafe { std::env::set_var(key, &bad) };
+            let err = super::host_env_string(key)
+                .expect_err("non-Unicode host value")
+                .to_string();
+            assert!(err.contains("not Unicode"), "{err}");
+            assert!(!err.contains("is empty"), "{err}");
+            drop(_restore);
+            assert_eq!(std::env::var_os(key), saved, "{key}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn twenty_process_containers_share_one_lowbox_number() {
+        if !super::probe_available() {
+            return;
+        }
+        let _lock = lock_mxc_container();
+        let before = sels_outstanding();
+        if before < 0 {
+            eprintln!("SeLs tag was not readable");
+            return;
+        }
+        let Some(printf) = git_printf() else {
+            eprintln!("printf was not found");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp");
+        for index in 0..20 {
+            let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+                .expect("jail")
+                .with_windows_backend(crate::WindowsBackend::Mxc);
+            let mut cmd = std::process::Command::new(&printf);
+            cmd.arg("MXC_POOL").current_dir(dir.path());
+            let (applied, output, timed_out) = policy
+                .run_child_timeout_output(cmd, std::time::Duration::from_secs(30))
+                .unwrap_or_else(|err| panic!("container {index}: {err}"));
+            assert!(!timed_out, "container {index} timed out");
+            assert!(
+                output.status.success(),
+                "container {index} {applied:?} status {:?} stderr {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let after = sels_outstanding();
+        let (calls, hits) = super::super::psec_pool::pool_stats();
+        assert!(after >= 0, "SeLs tag was not readable");
+        let growth = after - before;
+        assert!(
+            calls >= 20 && hits + 1 >= calls,
+            "process security environment was not reused; SeLs {before} -> {after}; pool calls={calls} hits={hits} diff={}",
+            super::super::psec_pool::first_spec_diff().unwrap_or_default()
+        );
+        assert!(
+            (1..8).contains(&growth),
+            "SeLs grew by {growth} ({before} -> {after}); pool calls={calls} hits={hits} diff={}",
+            super::super::psec_pool::first_spec_diff().unwrap_or_default()
+        );
+    }
+
+    #[cfg(windows)]
+    fn git_printf() -> Option<std::path::PathBuf> {
+        let mut candidates = vec![std::path::PathBuf::from(
+            r"C:\Program Files\Git\usr\bin\printf.exe",
+        )];
+        if let Some(root) = std::env::var_os("ProgramFiles") {
+            candidates.push(std::path::PathBuf::from(root).join(r"Git\usr\bin\printf.exe"));
+        }
+        candidates.into_iter().find(|path| path.is_file())
+    }
+
+    #[cfg(windows)]
+    fn sels_outstanding() -> i64 {
+        #[repr(C)]
+        struct SystemPooltag {
+            tag: [u8; 4],
+            paged_allocs: u32,
+            paged_frees: u32,
+            paged_used: usize,
+            nonpaged_allocs: u32,
+            nonpaged_frees: u32,
+            nonpaged_used: usize,
+        }
+        unsafe extern "system" {
+            fn NtQuerySystemInformation(
+                class: u32,
+                buf: *mut core::ffi::c_void,
+                len: u32,
+                ret: *mut u32,
+            ) -> i32;
+        }
+        const CLASS: u32 = 22;
+        const MISMATCH: i32 = 0xC000_0004u32 as i32;
+        let mut cap: usize = 1 << 20;
+        let buf = loop {
+            let mut bytes = vec![0u8; cap];
+            let mut ret = 0u32;
+            let status = unsafe {
+                NtQuerySystemInformation(CLASS, bytes.as_mut_ptr().cast(), cap as u32, &mut ret)
+            };
+            if status >= 0 {
+                break bytes;
+            }
+            if status == MISMATCH && cap < (64 << 20) {
+                cap *= 2;
+                continue;
+            }
+            return -1;
+        };
+        let count = unsafe { *(buf.as_ptr() as *const u32) } as usize;
+        let tag = *b"SeLs";
+        (0..count)
+            .map(|index| unsafe {
+                &*buf
+                    .as_ptr()
+                    .add(8 + index * std::mem::size_of::<SystemPooltag>())
+                    .cast::<SystemPooltag>()
+            })
+            .filter(|entry| entry.tag == tag)
+            .map(|entry| {
+                (entry.paged_allocs as i64 - entry.paged_frees as i64)
+                    + (entry.nonpaged_allocs as i64 - entry.nonpaged_frees as i64)
+            })
+            .sum()
     }
 
     #[test]

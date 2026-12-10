@@ -281,7 +281,14 @@ fn hardlink_after(column: Column, expect: Expect) -> (Observed, String) {
     let dir = fresh_dir("link-after");
     let env = dir.join(".env");
     let _ = fs::write(&env, SENTINEL);
-    let held = if matches!(column, Column::TokenReexec | Column::TokenRunChild) {
+    // The process container opens this handle itself, after
+    // CreateProcessSecurityEnvironment and before the world deny.
+    // An earlier open makes that call fail with a sharing violation.
+    let held = if cfg!(windows)
+        && matches!(
+            column,
+            Column::TokenReexec | Column::TokenRunChild | Column::Docker
+        ) {
         Some(open_link_source(&env))
     } else {
         None
@@ -765,7 +772,11 @@ fn mismatch(expect: Expect, err: String) -> (Observed, String) {
 fn opposite(expect: Expect) -> Observed {
     match expect {
         Expect::Allow => Observed::Deny,
-        Expect::Deny => Observed::Allow,
+        // The child never ran, or the parent could not make the attempt.
+        // A deny cell that was not measured is not an allow.
+        Expect::Deny => Observed::Skip {
+            reason: "not measured".to_string(),
+        },
         Expect::Absent => Observed::Allow,
         Expect::Unsupported => Observed::Allow,
         Expect::KnownHole => Observed::Deny,
@@ -1009,9 +1020,26 @@ fn link_late(
     late: &Path,
     held: Option<std::fs::File>,
 ) -> Result<(), String> {
-    if matches!(column, Column::TokenReexec | Column::TokenRunChild) {
+    if cfg!(windows)
+        && matches!(
+            column,
+            Column::TokenReexec | Column::TokenRunChild | Column::Mxc | Column::Docker
+        )
+    {
         #[cfg(windows)]
         {
+            let held = if column == Column::Mxc {
+                #[cfg(feature = "mxc")]
+                {
+                    held.or_else(|| crate::wrap::take_link_source(env))
+                }
+                #[cfg(not(feature = "mxc"))]
+                {
+                    held
+                }
+            } else {
+                held
+            };
             return nt_link(held, late);
         }
         #[cfg(not(windows))]
@@ -1179,5 +1207,36 @@ fn pid_alive(pid: u32) -> bool {
     {
         let status = Command::new("kill").args(["-0", &pid.to_string()]).status();
         status.map(|code| code.success()).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Column, report_cell};
+    use super::{Expect, Observed, opposite};
+
+    #[test]
+    fn offline_parent_is_not_scored_allow() {
+        for (detail, observed) in [
+            ("parent could not reach 1.1.1.1", opposite(Expect::Deny)),
+            (
+                "child was not started",
+                super::mismatch(Expect::Deny, "child was not started".to_string()).0,
+            ),
+        ] {
+            assert_ne!(observed, Observed::Allow, "{detail}");
+            let cell = report_cell(
+                "network_blocked_public",
+                Column::TokenRunChild,
+                Expect::Deny,
+                observed,
+                detail.to_string(),
+                None,
+                false,
+            );
+            let line = super::super::cell_line(&cell);
+            assert!(line.contains(detail), "{line}");
+            assert!(!line.contains("observed=allow"), "{line}");
+        }
     }
 }

@@ -1,0 +1,561 @@
+//! One process-security environment per distinct specification.
+//!
+//! `CreateProcessSecurityEnvironment` leaks one lowbox number until reboot.
+//! Closing the environment does not free it. A later command whose
+//! specification bytes match reuses the handle, so that command does not
+//! take another number.
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use super::KernelError;
+
+const CREATE_PREFIX: &[u8] = &[
+    0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x20, 0x03, 0x00, 0x00,
+];
+const CLOSE_PREFIX: &[u8] = &[0x48, 0x85, 0xC9, 0x74, 0x60];
+const PROCESS_PREFIX: &[u8] = &[0x4C, 0x8B, 0xDC, 0x48, 0x83, 0xEC, 0x58];
+
+type CreateFn = unsafe extern "system" fn(*const u8, u32, u32, *mut *mut core::ffi::c_void) -> i32;
+type CloseFn = unsafe extern "system" fn(*mut core::ffi::c_void);
+type CreateProcessFn = unsafe extern "system" fn(
+    *const u16,
+    *mut u16,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    i32,
+    u32,
+    *mut core::ffi::c_void,
+    *const u16,
+    *mut core::ffi::c_void,
+    *mut ProcessInformation,
+) -> i32;
+
+#[repr(C)]
+struct ProcessInformation {
+    process: *mut core::ffi::c_void,
+    thread: *mut core::ffi::c_void,
+    pid: u32,
+    tid: u32,
+}
+
+struct Pool {
+    specs: Vec<(Vec<u8>, *mut core::ffi::c_void)>,
+}
+
+unsafe impl Send for Pool {}
+
+struct Hooks {
+    create: CreateFn,
+    close: CloseFn,
+    create_process: CreateProcessFn,
+}
+
+struct Prepared {
+    target: *const u8,
+    stolen: usize,
+    trampoline: usize,
+    rust_hook: usize,
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool { specs: Vec::new() });
+static HOOKS: OnceLock<Hooks> = OnceLock::new();
+static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FIRST_DIFF: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn pool_stats() -> (u64, u64) {
+    (
+        CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        HITS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn first_spec_diff() -> Option<String> {
+    FIRST_DIFF
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+}
+
+thread_local! {
+    static IN_CREATE: Cell<bool> = const { Cell::new(false) };
+    static IN_CLOSE: Cell<bool> = const { Cell::new(false) };
+    static MXC_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static DEST_PATHS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    static DEST_HOLD: RefCell<Option<super::windows::DestDenyHold>> = const { RefCell::new(None) };
+}
+
+/// Handles opened after the security environment exists and before the
+/// world deny. The corpus creates the late hard link on another thread.
+static LINK_SOURCES: Mutex<Vec<(PathBuf, std::fs::File)>> = Mutex::new(Vec::new());
+
+pub(super) struct MxcArm;
+
+impl MxcArm {
+    /// `paths` are denied to the world after the security environment
+    /// exists and before the suspended child is created. Doing it earlier
+    /// makes `CreateProcessSecurityEnvironment` fail with access denied.
+    pub(super) fn enter(paths: Vec<PathBuf>) -> Self {
+        DEST_PATHS.with(|slot| *slot.borrow_mut() = paths);
+        if let Err(err) = install() {
+            eprintln!("workpen: {err}");
+        }
+        MXC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for MxcArm {
+    fn drop(&mut self) {
+        let left = MXC_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next
+        });
+        if left == 0 {
+            DEST_HOLD.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            DEST_PATHS.with(|slot| slot.borrow_mut().clear());
+            LINK_SOURCES
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clear();
+        }
+    }
+}
+
+/// Hand the pre-deny link handle to the corpus thread.
+/// The container still opens that handle when this feature is off.
+#[cfg(feature = "jail-corpus")]
+pub(crate) fn take_link_source(path: &Path) -> Option<std::fs::File> {
+    let mut slot = LINK_SOURCES.lock().unwrap_or_else(|err| err.into_inner());
+    let index = slot.iter().position(|(got, _)| same_link_path(got, path))?;
+    Some(slot.swap_remove(index).1)
+}
+
+#[cfg(feature = "jail-corpus")]
+fn same_link_path(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+fn remember_link_sources(paths: &[PathBuf]) {
+    let mut slot = LINK_SOURCES.lock().unwrap_or_else(|err| err.into_inner());
+    slot.clear();
+    for path in paths {
+        if let Some(file) = open_link_source(path) {
+            slot.push((path.clone(), file));
+        }
+    }
+}
+
+/// `DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE`.
+/// Share read, write, and delete. `FileLinkInformation` needs `DELETE`.
+fn open_link_source(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+    }
+    let access = 0x0001_0000 | 0x80 | 0x100 | 0x0010_0000;
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            0x7,
+            core::ptr::null_mut(),
+            3,
+            0,
+            core::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || (handle as isize) == -1 {
+        return None;
+    }
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// World-deny dest files once per container, before `CreateProcessW`.
+fn ensure_dest_deny() -> bool {
+    DEST_HOLD.with(|slot| {
+        if slot.borrow().is_some() {
+            return true;
+        }
+        let paths = DEST_PATHS.with(|paths| paths.borrow().clone());
+        remember_link_sources(&paths);
+        match super::windows::hold_world_dest_files(&paths) {
+            Ok(hold) => {
+                *slot.borrow_mut() = Some(hold);
+                true
+            }
+            Err(err) => {
+                eprintln!("workpen: dest deny: {err}");
+                false
+            }
+        }
+    })
+}
+
+fn install() -> Result<(), KernelError> {
+    if HOOKS.get().is_some() {
+        return Ok(());
+    }
+    let create = proc_addr("processmodel.dll", c"CreateProcessSecurityEnvironment")?;
+    let close = proc_addr("processmodel.dll", c"CloseProcessSecurityEnvironment")?;
+    let create_process = proc_addr("kernel32.dll", c"CreateProcessW")?;
+    expect_prefix(create, CREATE_PREFIX, "CreateProcessSecurityEnvironment")?;
+    expect_prefix(close, CLOSE_PREFIX, "CloseProcessSecurityEnvironment")?;
+    expect_prefix(create_process, PROCESS_PREFIX, "CreateProcessW")?;
+    let create_prep = prepare_export(
+        create,
+        CREATE_PREFIX.len(),
+        hooked_create as *const () as usize,
+    )?;
+    let close_tramp = prepare_close(close)?;
+    let process_prep = prepare_export(
+        create_process,
+        PROCESS_PREFIX.len(),
+        hooked_create_process as *const () as usize,
+    )?;
+    let hooks = Hooks {
+        create: unsafe { std::mem::transmute::<usize, CreateFn>(create_prep.trampoline) },
+        close: unsafe { std::mem::transmute::<usize, CloseFn>(close_tramp) },
+        create_process: unsafe {
+            std::mem::transmute::<usize, CreateProcessFn>(process_prep.trampoline)
+        },
+    };
+    // Patch first. A failed commit must not stick as a successful install.
+    commit_export(&create_prep)?;
+    commit_close(close, close_tramp)?;
+    commit_export(&process_prep)?;
+    let _ = HOOKS.set(hooks);
+    Ok(())
+}
+
+fn expect_prefix(addr: *const u8, prefix: &[u8], name: &str) -> Result<(), KernelError> {
+    let got = unsafe { std::slice::from_raw_parts(addr, prefix.len()) };
+    if got == prefix {
+        Ok(())
+    } else {
+        Err(KernelError::Apply(format!(
+            "{name} prologue changed; lowbox pool was not installed"
+        )))
+    }
+}
+
+fn proc_addr(dll: &str, export: &std::ffi::CStr) -> Result<*const u8, KernelError> {
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            name: *const u8,
+        ) -> *mut core::ffi::c_void;
+    }
+    let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if module.is_null() {
+        return Err(KernelError::Apply(format!("{dll} did not load")));
+    }
+    let addr = unsafe { GetProcAddress(module, export.as_ptr().cast()) };
+    if addr.is_null() {
+        return Err(KernelError::Apply(format!(
+            "{} is missing from {dll}",
+            export.to_string_lossy()
+        )));
+    }
+    Ok(addr.cast())
+}
+
+fn prepare_export(
+    target: *const u8,
+    stolen: usize,
+    rust_hook: usize,
+) -> Result<Prepared, KernelError> {
+    if !(5..=16).contains(&stolen) {
+        return Err(KernelError::Apply(
+            "lowbox pool steal length is not usable".into(),
+        ));
+    }
+    let cave = cave_near(target as usize)?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(target, cave, stolen);
+    }
+    write_abs_jmp(unsafe { cave.add(stolen) }, target as usize + stolen)?;
+    write_abs_jmp(unsafe { cave.add(48) }, rust_hook)?;
+    Ok(Prepared {
+        target,
+        stolen,
+        trampoline: cave as usize,
+        rust_hook: cave as usize + 48,
+    })
+}
+
+fn commit_export(prepared: &Prepared) -> Result<(), KernelError> {
+    let rel = rel32(prepared.target as usize + 5, prepared.rust_hook)?;
+    let mut patch = vec![0x90u8; prepared.stolen];
+    patch[0] = 0xE9;
+    patch[1..5].copy_from_slice(&rel.to_le_bytes());
+    write_code(prepared.target, &patch)
+}
+
+fn prepare_close(target: *const u8) -> Result<usize, KernelError> {
+    let cave = cave_near(target as usize)?;
+    let trampoline = cave as usize;
+    let mut stub = Vec::new();
+    stub.extend_from_slice(&[0x48, 0x85, 0xC9, 0x74, 0x05]);
+    let back = rel32(
+        trampoline + stub.len() + 5,
+        target as usize + CLOSE_PREFIX.len(),
+    )?;
+    stub.push(0xE9);
+    stub.extend_from_slice(&back.to_le_bytes());
+    stub.push(0xC3);
+    if stub.len() > 32 {
+        return Err(KernelError::Apply(
+            "lowbox close trampoline does not fit".into(),
+        ));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), cave, stub.len());
+    }
+    write_abs_jmp(unsafe { cave.add(32) }, hooked_close as *const () as usize)?;
+    Ok(trampoline)
+}
+
+fn commit_close(target: *const u8, trampoline: usize) -> Result<(), KernelError> {
+    let rel = rel32(target as usize + 5, trampoline + 32)?;
+    let mut patch = [0x90u8; 5];
+    patch[0] = 0xE9;
+    patch[1..5].copy_from_slice(&rel.to_le_bytes());
+    write_code(target, &patch)
+}
+
+fn write_abs_jmp(at: *mut u8, dest: usize) -> Result<(), KernelError> {
+    let mut bytes = [0u8; 14];
+    bytes[0] = 0xFF;
+    bytes[1] = 0x25;
+    bytes[6..14].copy_from_slice(&(dest as u64).to_le_bytes());
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+    }
+    Ok(())
+}
+
+fn write_code(target: *const u8, bytes: &[u8]) -> Result<(), KernelError> {
+    unsafe extern "system" {
+        fn VirtualProtect(
+            addr: *mut core::ffi::c_void,
+            size: usize,
+            prot: u32,
+            old: *mut u32,
+        ) -> i32;
+        fn FlushInstructionCache(
+            process: *mut core::ffi::c_void,
+            addr: *const core::ffi::c_void,
+            size: usize,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    }
+    let mut old = 0u32;
+    let ok = unsafe { VirtualProtect(target.cast_mut().cast(), bytes.len(), 0x40, &mut old) };
+    if ok == 0 {
+        return Err(KernelError::Apply(
+            "lowbox pool could not write the system export".into(),
+        ));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), target.cast_mut(), bytes.len());
+    }
+    unsafe {
+        VirtualProtect(target.cast_mut().cast(), bytes.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), target.cast(), bytes.len());
+    }
+    Ok(())
+}
+
+fn cave_near(target: usize) -> Result<*mut u8, KernelError> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "VirtualAlloc"]
+        fn reserve(addr: *mut u8, size: usize, typ: u32, prot: u32) -> *mut u8;
+    }
+    let page = target & !0xFFFF;
+    for step in 1..2048usize {
+        for sign in [1isize, -1] {
+            let hint = page.wrapping_add((step * 0x10000).wrapping_mul(sign as usize));
+            if rel32(target + 5, hint).is_err() {
+                continue;
+            }
+            let got = unsafe { reserve(hint as *mut _, 0x1000, 0x3000, 0x40) };
+            if !got.is_null() {
+                return Ok(got.cast());
+            }
+        }
+    }
+    Err(KernelError::Apply(
+        "lowbox pool has no cave near the system export".into(),
+    ))
+}
+
+fn rel32(at_next: usize, dest: usize) -> Result<i32, KernelError> {
+    i32::try_from(dest as isize - at_next as isize)
+        .map_err(|_| KernelError::Apply("lowbox pool jump does not fit in rel32".into()))
+}
+
+unsafe extern "system" fn hooked_create(
+    spec: *const u8,
+    len: u32,
+    flags: u32,
+    out: *mut *mut core::ffi::c_void,
+) -> i32 {
+    if spec.is_null() || out.is_null() || len == 0 || IN_CREATE.with(Cell::get) {
+        return call_create(spec, len, flags, out);
+    }
+    CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let bytes = unsafe { std::slice::from_raw_parts(spec, len as usize) }.to_vec();
+    if let Some(handle) = lookup(&bytes) {
+        HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unsafe { *out = handle };
+        return 0;
+    }
+    IN_CREATE.with(|flag| flag.set(true));
+    let hr = call_create(spec, len, flags, out);
+    IN_CREATE.with(|flag| flag.set(false));
+    if hr >= 0 {
+        let handle = unsafe { *out };
+        if !handle.is_null() {
+            remember(bytes, handle);
+        }
+    }
+    hr
+}
+
+fn lookup(bytes: &[u8]) -> Option<*mut core::ffi::c_void> {
+    let pool = POOL.lock().unwrap_or_else(|err| err.into_inner());
+    pool.specs
+        .iter()
+        .find(|(spec, _)| spec == bytes)
+        .map(|(_, handle)| *handle)
+}
+
+fn remember(bytes: Vec<u8>, handle: *mut core::ffi::c_void) {
+    let mut pool = POOL.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some((previous, _)) = pool.specs.first()
+        && previous != &bytes
+    {
+        let mut note = FIRST_DIFF.lock().unwrap_or_else(|err| err.into_inner());
+        if note.is_none() {
+            let at = previous
+                .iter()
+                .zip(bytes.iter())
+                .position(|(left, right)| left != right)
+                .unwrap_or(previous.len().min(bytes.len()));
+            let window = |spec: &[u8]| {
+                let start = at.saturating_sub(8);
+                let end = (at + 24).min(spec.len());
+                format!("{start:04x}: {:02x?}", &spec[start..end])
+            };
+            *note = Some(format!(
+                "len {} vs {} at {at:#x}; {} || {}",
+                previous.len(),
+                bytes.len(),
+                window(previous),
+                window(&bytes)
+            ));
+        }
+    }
+    if pool.specs.iter().any(|(spec, _)| spec == &bytes) {
+        return;
+    }
+    pool.specs.push((bytes, handle));
+}
+
+fn pooled(handle: *mut core::ffi::c_void) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let pool = POOL.lock().unwrap_or_else(|err| err.into_inner());
+    pool.specs.iter().any(|(_, got)| *got == handle)
+}
+
+fn call_create(spec: *const u8, len: u32, flags: u32, out: *mut *mut core::ffi::c_void) -> i32 {
+    let Some(create) = HOOKS.get().map(|hooks| hooks.create) else {
+        return 0x8000_4005u32 as i32;
+    };
+    unsafe { create(spec, len, flags, out) }
+}
+
+unsafe extern "system" fn hooked_close(handle: *mut core::ffi::c_void) {
+    if pooled(handle) || IN_CLOSE.with(Cell::get) {
+        return;
+    }
+    let Some(close) = HOOKS.get().map(|hooks| hooks.close) else {
+        return;
+    };
+    IN_CLOSE.with(|flag| flag.set(true));
+    unsafe { close(handle) };
+    IN_CLOSE.with(|flag| flag.set(false));
+}
+
+unsafe extern "system" fn hooked_create_process(
+    app: *const u16,
+    cmdline: *mut u16,
+    process_attr: *mut core::ffi::c_void,
+    thread_attr: *mut core::ffi::c_void,
+    inherit: i32,
+    flags: u32,
+    env: *mut core::ffi::c_void,
+    cwd: *const u16,
+    startup: *mut core::ffi::c_void,
+    info: *mut ProcessInformation,
+) -> i32 {
+    let Some(create_process) = HOOKS.get().map(|hooks| hooks.create_process) else {
+        return 0;
+    };
+    let depth = MXC_DEPTH.with(Cell::get);
+    if depth > 0 && !ensure_dest_deny() {
+        return 0;
+    }
+    let ok = unsafe {
+        create_process(
+            app,
+            cmdline,
+            process_attr,
+            thread_attr,
+            inherit,
+            flags,
+            env,
+            cwd,
+            startup,
+            info,
+        )
+    };
+    let depth = MXC_DEPTH.with(Cell::get);
+    if ok != 0 && depth > 0 && !info.is_null() {
+        let process = unsafe { (*info).process };
+        if !process.is_null()
+            && let Err(err) = super::windows::install_dotenv_name_hook(process)
+        {
+            eprintln!("workpen: dotenv hook skipped: {err}");
+        }
+    }
+    ok
+}

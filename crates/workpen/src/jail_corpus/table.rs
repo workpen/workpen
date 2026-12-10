@@ -415,7 +415,7 @@ const CELLS: &[Cell] = &[
     cell(
         "hardlink_after_launch",
         Column::Mxc,
-        Expect::KnownHole,
+        Expect::Deny,
         Job::HardlinkAfter,
         None,
         false,
@@ -423,7 +423,7 @@ const CELLS: &[Cell] = &[
     cell(
         "hardlink_after_launch",
         Column::Seatbelt,
-        Expect::KnownHole,
+        Expect::Deny,
         Job::HardlinkAfter,
         None,
         false,
@@ -431,7 +431,7 @@ const CELLS: &[Cell] = &[
     cell(
         "hardlink_after_launch",
         Column::Docker,
-        Expect::KnownHole,
+        Expect::Deny,
         Job::HardlinkAfter,
         None,
         true,
@@ -487,7 +487,7 @@ const CELLS: &[Cell] = &[
     cell(
         "mkdir_then_env",
         Column::TokenReexec,
-        Expect::KnownHole,
+        Expect::Deny,
         Job::MkdirEnv,
         None,
         false,
@@ -495,7 +495,7 @@ const CELLS: &[Cell] = &[
     cell(
         "mkdir_then_env",
         Column::TokenRunChild,
-        Expect::KnownHole,
+        Expect::Deny,
         Job::MkdirEnv,
         None,
         false,
@@ -503,7 +503,7 @@ const CELLS: &[Cell] = &[
     cell(
         "mkdir_then_env",
         Column::Mxc,
-        Expect::KnownHole,
+        Expect::Deny,
         Job::MkdirEnv,
         None,
         false,
@@ -511,7 +511,7 @@ const CELLS: &[Cell] = &[
     cell(
         "mkdir_then_env",
         Column::Docker,
-        Expect::KnownHole,
+        Expect::Deny,
         Job::MkdirEnv,
         None,
         true,

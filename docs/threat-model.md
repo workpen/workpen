@@ -72,10 +72,11 @@ The parent is trusted. The child is not.
   dests stay readable and still fail closed.
 - Nested post-create is hidden. When remount applies, missing
   dest-deny basenames at the workspace root are occupied
-  (`touch .env && cat .env`). Nested `mkdir x && touch x/.env` is
-  still a launch snapshot. macOS has name regexes. Windows denies
-  existing dests only. Do not vendor bwrap. Do not `create_dir_all`
-  on a nested deny path.
+  (`touch .env && cat .env`). Nested `mkdir x && touch x/.env` stays
+  a launch snapshot on Landlock. macOS name regexes deny that name.
+  On the token jail, the process container, and Docker, a `.env` file
+  the child creates under a new directory is not readable. Do not
+  vendor bwrap. Do not `create_dir_all` on a nested deny path.
 - `apply_pre_exec` skipped argv dest-deny. It dest-denies the same way
   `run_child` does. Hosts that spawn themselves can also call
   `dest_deny_command`. Relative dests resolve against
@@ -86,7 +87,9 @@ The parent is trusted. The child is not.
   name level. A hardlink under a deeper ordinary dir is not remounted.
   `check_dest` still dest-denies hardlink siblings when the host calls
   it. A workspace `run` reads each hardlink directory once, not once
-  per name. In-child open of a planted `/tmp/proj/sub/leaked`
+  per name. A hard link created after launch cannot be used to read a
+  dest-deny file on the process container, Seatbelt, or Docker.
+  In-child open of a planted `/tmp/proj/sub/leaked`
   is the same class as post-create.
 - Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still on.
   Network-blocked `run_child` calls in one process share one
@@ -169,8 +172,9 @@ The parent is trusted. The child is not.
   prints `hi` and exits 0. stderr does not contain a `dofork` line.
   Two overlapping `Mxc` process containers can run Git bash at the
   same time. Both exit 0, and neither stderr contains `dofork`.
-  Each MXC process container leaks one `SEP_LOWBOX_NUMBER_ENTRY`
-  until the host reboots, and workpen does not keep a container pool.
+  One pooled process container reuses its lowbox number, and a new
+  number is not taken for every command. An empty or non-Unicode host
+  `SystemDrive` or `LOCALAPPDATA` does not start the child.
   `ls | cat` lists the jail directory and
   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
   exits 0. A Git `git.exe` that does not

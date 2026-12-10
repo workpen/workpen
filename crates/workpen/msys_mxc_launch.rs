@@ -22,6 +22,9 @@ use std::process::ExitCode;
 #[rustfmt::skip]
 #[path = "msys_hook_bytes.rs"]
 mod msys_hook;
+#[rustfmt::skip]
+#[path = "nul_hook_bytes.rs"]
+mod nul_hook;
 
 fn main() -> ExitCode {
     #[cfg(windows)]
@@ -1157,7 +1160,9 @@ fn install_hooks(process: *mut core::ffi::c_void, namespace: isize) -> Result<()
     install_code(process, ntdll, pipe, &pipe_code)?;
     for export in [b"NtCreateFile\0".as_slice(), b"NtOpenFile\0".as_slice()] {
         let number = syscall(process, ntdll, export)?;
-        let code = msys_hook::pipe_open_shellcode(&prefix, number);
+        let pipe = msys_hook::pipe_open_shellcode(&prefix, number);
+        // The helper is not the image that opens the file.
+        let code = nul_hook::deny_env_then(&pipe);
         install_code(process, ntdll, export, &code)?;
     }
     // A null DACL does not grant the package SID. The forked image

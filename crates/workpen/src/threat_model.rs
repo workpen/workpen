@@ -84,9 +84,11 @@
 //!   missing dest-deny **basenames** at the workspace root (and
 //!   extra-roots that are not `/tmp`) are occupied, then unlinked after
 //!   the child exits. `touch .env && cat .env` at the root is then hide,
-//!   not a leak. Nested `mkdir x && touch x/.env` is still userspace-only.
-//!   macOS has name regexes. Windows denies existing dests only.
-//!   Do not `create_dir_all` on a nested deny path. Do not vendor bwrap.
+//!   not a leak. Nested `mkdir x && touch x/.env` stays a launch snapshot
+//!   on Landlock. macOS name regexes deny that name. On the token jail,
+//!   the process container, and Docker, a `.env` file the child creates
+//!   under a new directory is not readable. Do not `create_dir_all` on a
+//!   nested deny path. Do not vendor bwrap.
 //! * `apply_pre_exec` skipped argv dest-deny. It dest-denies argv, then
 //!   installs the hook. Hosts that cannot use `run_child` still call
 //!   [`crate::KernelPolicy::dest_deny_command`]. That check resolves
@@ -101,6 +103,8 @@
 //!   same inode. Userspace [`crate::check_dest`] still dest-denies
 //!   hardlink siblings when the host calls it. A workspace `run` reads
 //!   each hardlink directory once, not once per name.
+//!   A hard link created after launch cannot be used to read a dest-deny
+//!   file on the process container, Seatbelt, or Docker.
 //!   In-child open of a planted `/tmp/proj/sub/leaked` is the same
 //!   class as post-create.
 //! * Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still
@@ -188,8 +192,9 @@
 //!   prints `hi` and exits 0. stderr does not contain a `dofork` line.
 //!   Two overlapping `Mxc` process containers can run Git bash at the
 //!   same time. Both exit 0, and neither stderr contains `dofork`.
-//!   Each MXC process container leaks one `SEP_LOWBOX_NUMBER_ENTRY`
-//!   until the host reboots, and workpen does not keep a container pool.
+//!   One pooled process container reuses its lowbox number, and a new
+//!   number is not taken for every command. An empty or non-Unicode host
+//!   `SystemDrive` or `LOCALAPPDATA` does not start the child.
 //!   `ls | cat` lists the jail directory and
 //!   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
 //!   exits 0. A Git `git.exe` that does not
