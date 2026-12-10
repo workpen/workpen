@@ -12656,7 +12656,9 @@ mod finding_fix_tests {
             code.extend_from_slice(&value.to_le_bytes());
         };
         code.extend_from_slice(&[0x41, 0x54]);
-        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x58]);
+        // Thread entry is 8 mod 16. One push makes it 0, so this
+        // allocation stays a multiple of 16 before `call CreateProcessW`.
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x60]);
         code.extend_from_slice(&[0x31, 0xC9]);
         imm(&mut code, &[0x48, 0xBA], cmdline);
         code.extend_from_slice(&[0x4D, 0x31, 0xC0, 0x4D, 0x31, 0xC9]);
@@ -12677,7 +12679,7 @@ mod finding_fix_tests {
         imm(&mut code, &[0x48, 0xB9], err_slot);
         code.extend_from_slice(&[0x89, 0x01]);
         code.extend_from_slice(&[0x4C, 0x89, 0xE0]);
-        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x58, 0x41, 0x5C, 0xC3]);
+        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x60, 0x41, 0x5C, 0xC3]);
         code
     }
 }
