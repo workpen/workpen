@@ -87,9 +87,11 @@ pub(super) fn forget(path: &Path) {
 
 /// `force_own_pid` restores this process even though it is still running.
 /// That is the console-close path. The kill path leaves a live pid alone.
+/// `apply` returns true when the record was restored and should be
+/// deleted. False leaves the file so a later repair can still use it.
 pub(super) fn replay(
     force_own_pid: bool,
-    mut apply: impl FnMut(&Record) -> Result<(), KernelError>,
+    mut apply: impl FnMut(&Record) -> Result<bool, KernelError>,
 ) -> Result<(), KernelError> {
     let Ok(dir) = directory() else {
         return Ok(());
@@ -136,7 +138,8 @@ pub(super) fn replay(
     let mut first_err = None;
     for record in records {
         match apply(&record) {
-            Ok(()) => forget(&record.file),
+            Ok(true) => forget(&record.file),
+            Ok(false) => {}
             Err(err) => {
                 // The file or directory is already gone. Nothing remains
                 // to put back.

@@ -839,7 +839,7 @@ impl AclRestore {
             self.mark_restored();
             return Ok(());
         }
-        if other_live_journal_holder(&self.path, self.journal.as_deref()) {
+        if other_live_journal_holder(&self.path, self.journal.as_deref(), None) {
             // Another process still needs the deny. Forget our record only.
             self.mark_restored();
             return Ok(());
@@ -991,10 +991,11 @@ fn file_dacl_journal(record: &acl_journal::Record) -> bool {
     record.object_type == SE_FILE_OBJECT || record.object_type == FILE_NO_PROPAGATE
 }
 
-fn other_live_journal_holder(path: &[u16], own: Option<&Path>) -> bool {
+fn other_live_journal_holder(path: &[u16], own: Option<&Path>, ignore_pid: Option<u32>) -> bool {
     acl_journal::read_records().into_iter().any(|record| {
         file_dacl_journal(&record)
             && same_journal_path(&record.path, path)
+            && ignore_pid.is_none_or(|pid| record.pid != pid)
             && acl_journal::pid_is_running(record.pid)
             && own.is_none_or(|own| record.file != own)
     })
@@ -1136,15 +1137,22 @@ fn dacl_from_bytes(sd: &[u8]) -> Result<Handle, KernelError> {
     Ok(dacl)
 }
 
-fn apply_journal_record(record: &acl_journal::Record) -> Result<(), KernelError> {
-    if other_live_journal_holder(&record.path, Some(&record.file)) {
-        return Ok(());
+fn apply_journal_record(
+    record: &acl_journal::Record,
+    force_same_pid: bool,
+) -> Result<bool, KernelError> {
+    let ignore_pid = force_same_pid.then_some(record.pid);
+    if other_live_journal_holder(&record.path, Some(&record.file), ignore_pid) {
+        // Keep the file. The live holder may have saved a later copy.
+        return Ok(false);
     }
     if record.object_type == READ_TREE_REVOKE {
-        return revoke_journal_tree(&record.path, &record.sd);
+        revoke_journal_tree(&record.path, &record.sd)?;
+        return Ok(true);
     }
     let dacl = dacl_from_bytes(&record.sd)?;
-    apply_saved_dacl(&record.path, record.object_type, dacl)
+    apply_saved_dacl(&record.path, record.object_type, dacl)?;
+    Ok(true)
 }
 
 pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
@@ -1154,7 +1162,7 @@ pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
     // later descriptor is what remains.
     #[cfg(test)]
     let _lock = hold_acl_journal_test_lock()?;
-    acl_journal::replay(false, apply_journal_record)?;
+    acl_journal::replay(false, |record| apply_journal_record(record, false))?;
     repair_platform_temp_grants()
 }
 
@@ -1254,7 +1262,7 @@ unsafe extern "system" fn acl_ctrl_handler(kind: u32) -> i32 {
     const CTRL_SHUTDOWN_EVENT: u32 = 6;
     if kind == CTRL_CLOSE_EVENT || kind == CTRL_LOGOFF_EVENT || kind == CTRL_SHUTDOWN_EVENT {
         let _ = release_temp_holds_for_pid_key(std::process::id(), None);
-        let _ = acl_journal::replay(true, apply_journal_record);
+        let _ = acl_journal::replay(true, |record| apply_journal_record(record, true));
     }
     0
 }
@@ -2445,12 +2453,6 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
         NO_INHERITANCE,
     )
     .expect("ace");
-    // That edit journals this process. Repair will not roll a dead pid
-    // back while a live holder record is still on disk. This test is
-    // only the dead pid.
-    if let Some(path) = guard.journal.take() {
-        acl_journal::forget(&path);
-    }
     let mid = file_dacl_bytes(dir.path()).expect("mid");
     let mid_acl = file_acl_bytes(dir.path()).expect("mid acl");
     assert_ne!(original_acl, mid_acl);
@@ -2459,18 +2461,33 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
     let _lock = hold_acl_journal_test_lock().expect("journal lock");
     acl_journal::write(dead, 1, &wide, SE_FILE_OBJECT, &original).expect("order 1");
     acl_journal::write(dead, 2, &wide, SE_FILE_OBJECT, &mid).expect("order 2");
+    let prefix = format!("{dead:010}-");
+    let dead_record_left = |prefix: &str| {
+        std::fs::read_dir(acl_journal_directory().expect("LOCALAPPDATA"))
+            .expect("journal dir")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+    };
+    repair_abandoned_acl_journals().expect("repair while a live journal remains");
+    assert_eq!(
+        file_acl_bytes(dir.path()).expect("held"),
+        mid_acl,
+        "a live journal keeps the current descriptor"
+    );
+    assert!(
+        dead_record_left(&prefix),
+        "a live journal keeps the dead pid records"
+    );
+    if let Some(path) = guard.journal.take() {
+        acl_journal::forget(&path);
+    }
     repair_abandoned_acl_journals().expect("repair dead");
     assert_eq!(
         file_acl_bytes(dir.path()).expect("final"),
         original_acl,
         "the earlier descriptor is restored last"
     );
-    let prefix = format!("{dead:010}-");
-    let left = std::fs::read_dir(acl_journal_directory().expect("LOCALAPPDATA"))
-        .expect("journal dir")
-        .filter_map(|entry| entry.ok())
-        .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix));
-    assert!(!left, "dead pid records are deleted");
+    assert!(!dead_record_left(&prefix), "dead pid records are deleted");
     drop(guard);
 }
 
