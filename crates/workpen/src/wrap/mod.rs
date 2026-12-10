@@ -5053,7 +5053,6 @@ impl DestInodeHide {
 
 #[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
 struct ModeHold {
-    mode: u32,
     count: usize,
 }
 
@@ -5099,8 +5098,8 @@ fn acquire_mode(path: &Path) -> Result<bool, KernelError> {
         return Ok(true);
     }
     let mode = meta.permissions().mode() & 0o7777;
-    let mode = hold_mode_across_processes(path, &meta, mode, std::process::id())?;
-    table.push((path.to_path_buf(), ModeHold { mode, count: 1 }));
+    hold_mode_across_processes(path, &meta, mode, std::process::id())?;
+    table.push((path.to_path_buf(), ModeHold { count: 1 }));
     Ok(true)
 }
 
@@ -5248,10 +5247,10 @@ fn parse_mode_record(text: &str) -> ModeRecord {
                 mode = value;
                 existed = true;
             }
-        } else if let Some(rest) = line.strip_prefix("pid ") {
-            if let Ok(pid) = rest.trim().parse::<u32>() {
-                pids.push(pid);
-            }
+        } else if let Some(rest) = line.strip_prefix("pid ")
+            && let Ok(pid) = rest.trim().parse::<u32>()
+        {
+            pids.push(pid);
         }
     }
     ModeRecord {
