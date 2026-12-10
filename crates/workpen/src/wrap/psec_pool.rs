@@ -99,14 +99,19 @@ impl MxcArm {
     /// `paths` are denied to the world after the security environment
     /// exists and before the suspended child is created. Doing it earlier
     /// makes `CreateProcessSecurityEnvironment` fail with access denied.
-    pub(super) fn enter(paths: Vec<PathBuf>) -> Self {
-        DEST_PATHS.with(|slot| *slot.borrow_mut() = paths);
-        if let Err(err) = install() {
-            eprintln!("workpen: {err}");
-        }
-        MXC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self
+    pub(super) fn enter(paths: Vec<PathBuf>) -> Result<Self, KernelError> {
+        finish_enter(install(), paths)
     }
+}
+
+fn finish_enter(
+    installed: Result<(), KernelError>,
+    paths: Vec<PathBuf>,
+) -> Result<MxcArm, KernelError> {
+    installed?;
+    DEST_PATHS.with(|slot| *slot.borrow_mut() = paths);
+    MXC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    Ok(MxcArm)
 }
 
 impl Drop for MxcArm {
@@ -261,6 +266,16 @@ fn expect_prefix(addr: *const u8, prefix: &[u8], name: &str) -> Result<(), Kerne
     }
 }
 
+fn host_dll_error(dll: &str, detail: String) -> KernelError {
+    // A hosted runner has no process-container DLL. That is the backend
+    // missing, not a policy that failed to apply.
+    if dll.eq_ignore_ascii_case("processmodel.dll") {
+        KernelError::WindowsBackend(detail)
+    } else {
+        KernelError::Apply(detail)
+    }
+}
+
 fn proc_addr(dll: &str, export: &std::ffi::CStr) -> Result<*const u8, KernelError> {
     unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
@@ -272,14 +287,14 @@ fn proc_addr(dll: &str, export: &std::ffi::CStr) -> Result<*const u8, KernelErro
     let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
     let module = unsafe { LoadLibraryW(wide.as_ptr()) };
     if module.is_null() {
-        return Err(KernelError::Apply(format!("{dll} did not load")));
+        return Err(host_dll_error(dll, format!("{dll} did not load")));
     }
     let addr = unsafe { GetProcAddress(module, export.as_ptr().cast()) };
     if addr.is_null() {
-        return Err(KernelError::Apply(format!(
-            "{} is missing from {dll}",
-            export.to_string_lossy()
-        )));
+        return Err(host_dll_error(
+            dll,
+            format!("{} is missing from {dll}", export.to_string_lossy()),
+        ));
     }
     Ok(addr.cast())
 }
@@ -575,10 +590,30 @@ unsafe extern "system" fn hooked_create_process(
     if ok != 0 && depth > 0 && !info.is_null() {
         let process = unsafe { (*info).process };
         let thread = unsafe { (*info).thread };
-        if !process.is_null()
-            && let Err(err) = super::windows::install_dotenv_name_hook(process)
-        {
-            eprintln!("workpen: dotenv hook skipped: {err}");
+        let hook_this = !process.is_null() && !wide_leaf_is(app, "conhost.exe");
+        // `CREATE_SUSPENDED` is 0x4. A running thread can execute a torn
+        // `jmp` while the stub is patched.
+        let pause = hook_this && flags & 0x4 == 0 && !thread.is_null();
+        if pause && !super::windows::suspend_thread(thread) {
+            eprintln!("workpen: dotenv hook failed: thread was not suspended");
+            super::windows::abandon_unhooked_child(process, thread);
+            unsafe {
+                (*info).process = core::ptr::null_mut();
+                (*info).thread = core::ptr::null_mut();
+            }
+            return 0;
+        }
+        if hook_this && let Err(err) = super::windows::install_dotenv_name_hook(process) {
+            eprintln!("workpen: dotenv hook failed: {err}");
+            super::windows::abandon_unhooked_child(process, thread);
+            unsafe {
+                (*info).process = core::ptr::null_mut();
+                (*info).thread = core::ptr::null_mut();
+            }
+            return 0;
+        }
+        if pause {
+            super::windows::resume_thread(thread);
         }
         // Still suspended. `user32.dll` is mapped by the loader after
         // resume, before the program entry point. `conhost.exe` is not
@@ -593,4 +628,26 @@ unsafe extern "system" fn hooked_create_process(
         }
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::super::KernelError;
+    use super::{DEST_PATHS, MXC_DEPTH, finish_enter};
+    use std::cell::Cell;
+
+    #[test]
+    fn failed_hook_install_does_not_arm() {
+        let before = MXC_DEPTH.with(Cell::get);
+        let paths_before = DEST_PATHS.with(|slot| slot.borrow().len());
+        let err = finish_enter(
+            Err(KernelError::Apply("prologue changed".into())),
+            vec![PathBuf::from("x")],
+        );
+        assert!(err.is_err());
+        assert_eq!(MXC_DEPTH.with(Cell::get), before);
+        assert_eq!(DEST_PATHS.with(|slot| slot.borrow().len()), paths_before);
+    }
 }

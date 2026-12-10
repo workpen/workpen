@@ -20,6 +20,8 @@ use super::{KernelError, KernelPolicy};
 
 const GUEST_DOTENV_AMD64: &[u8] = include_bytes!("../../guest_dotenv_amd64.so");
 const GUEST_DOTENV_ARM64: &[u8] = include_bytes!("../../guest_dotenv_arm64.so");
+const GUEST_GUARD_AMD64: &[u8] = include_bytes!("../../guest_guard_amd64");
+const GUEST_GUARD_ARM64: &[u8] = include_bytes!("../../guest_guard_arm64");
 const DEFAULT_DOCKER_IMAGE: &str = "ubuntu:24.04";
 const DOCKER_ARGV_LIMIT: usize = 30_000;
 const HOOK_NOT_CHECKED: u8 = 0;
@@ -1435,8 +1437,9 @@ pub(super) fn prepare_docker_run(
     let so_timeout = timeout
         .unwrap_or(Duration::from_secs(5))
         .min(Duration::from_secs(5));
-    let library = guest_dotenv_library(&cli, &cli_env, &workspace, so_timeout)?;
+    let (library, supervisor) = guest_artifacts(&cli, &cli_env, &workspace, so_timeout)?;
     insert_guest_dotenv(&mut argv, &library)?;
+    insert_guest_supervisor(&mut argv, &supervisor)?;
     Ok(DockerPrepared {
         args: argv.into_iter().skip(1).collect(),
         name,
@@ -1476,6 +1479,38 @@ fn insert_guest_dotenv(argv: &mut Vec<String>, host: &Path) -> Result<(), Kernel
     Ok(())
 }
 
+fn insert_guest_supervisor(argv: &mut Vec<String>, host: &Path) -> Result<(), KernelError> {
+    refuse_mount_path(host)?;
+    let source = dunce::simplified(host).to_string_lossy().into_owned();
+    if source.is_empty()
+        || source.contains('\0')
+        || source.contains('\n')
+        || source.contains(',')
+        || source.contains('=')
+    {
+        return Err(backend("docker guest library path is not usable"));
+    }
+    let at = argv
+        .iter()
+        .position(|arg| arg == "-w")
+        .unwrap_or(argv.len());
+    let mount = format!("type=bind,source={source},target=/workpen-deny-wrap,readonly");
+    argv.splice(at..at, ["--mount".to_string(), mount]);
+    let flag = argv
+        .iter()
+        .position(|arg| arg == "--entrypoint")
+        .ok_or_else(|| backend("docker argv is missing the entrypoint"))?;
+    let program_at = flag + 1;
+    let image_at = program_at + 1;
+    if image_at >= argv.len() {
+        return Err(backend("docker argv is missing the entrypoint"));
+    }
+    let program = argv[program_at].clone();
+    argv[program_at] = "/workpen-deny-wrap".to_string();
+    argv.insert(image_at + 1, program);
+    Ok(())
+}
+
 fn guest_dotenv_object(arch: &str) -> Result<(&'static [u8], &'static str), KernelError> {
     match arch.trim() {
         "x86_64" | "amd64" => Ok((GUEST_DOTENV_AMD64, "amd64")),
@@ -1484,15 +1519,23 @@ fn guest_dotenv_object(arch: &str) -> Result<(&'static [u8], &'static str), Kern
     }
 }
 
-fn guest_dotenv_library(
+fn guest_guard_object(arch: &str) -> Result<&'static [u8], KernelError> {
+    match arch.trim() {
+        "x86_64" | "amd64" => Ok(GUEST_GUARD_AMD64),
+        "aarch64" | "arm64" => Ok(GUEST_GUARD_ARM64),
+        other => Err(backend(format!("docker guest arch is not usable: {other}"))),
+    }
+}
+
+fn guest_artifacts(
     cli: &Path,
     env: &[(String, String)],
     cwd: &Path,
     timeout: Duration,
-) -> Result<PathBuf, KernelError> {
-    static FILE: OnceLock<PathBuf> = OnceLock::new();
-    if let Some(path) = FILE.get() {
-        return Ok(path.clone());
+) -> Result<(PathBuf, PathBuf), KernelError> {
+    static FILES: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    if let Some(paths) = FILES.get() {
+        return Ok(paths.clone());
     }
     let runner = ProcessDockerCli {
         program: cli.to_path_buf(),
@@ -1504,7 +1547,16 @@ fn guest_dotenv_library(
         return Err(backend("docker guest arch is not usable"));
     }
     let (bytes, name) = guest_dotenv_object(&output.stdout)?;
-    let path = std::env::temp_dir().join(format!("workpen-guest-dotenv-{name}.so"));
+    let library = publish_guest_file(&format!("workpen-guest-dotenv-{name}.so"), bytes)?;
+    let guard = guest_guard_object(&output.stdout)?;
+    let supervisor = publish_guest_file(&format!("workpen-guest-guard-{name}"), guard)?;
+    let paths = (library, supervisor);
+    let _ = FILES.set(paths.clone());
+    Ok(paths)
+}
+
+fn publish_guest_file(name: &str, bytes: &[u8]) -> Result<PathBuf, KernelError> {
+    let path = std::env::temp_dir().join(name);
     if std::fs::read(&path).ok().as_deref() != Some(bytes) {
         std::fs::write(&path, bytes)
             .map_err(|err| backend(format!("docker guest library: {err}")))?;
@@ -1514,7 +1566,6 @@ fn guest_dotenv_library(
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
         }
     }
-    let _ = FILE.set(path.clone());
     Ok(path)
 }
 
@@ -2097,6 +2148,76 @@ mod tests {
     }
 
     #[test]
+    fn guest_supervisor_replaces_the_entrypoint() {
+        let mut argv = vec![
+            "docker".to_string(),
+            "run".to_string(),
+            "-w".to_string(),
+            "/work".to_string(),
+            "--entrypoint".to_string(),
+            "bash".to_string(),
+            "ubuntu:24.04".to_string(),
+            "-lc".to_string(),
+            "echo hi".to_string(),
+        ];
+        super::insert_guest_supervisor(&mut argv, Path::new("/tmp/guest-wrap")).expect("wrap");
+        let entry = argv
+            .iter()
+            .position(|arg| arg == "--entrypoint")
+            .expect("entry");
+        assert_eq!(argv[entry + 1], "/workpen-deny-wrap");
+        assert_eq!(argv[entry + 2], "ubuntu:24.04");
+        assert_eq!(argv[entry + 3], "bash");
+        assert_eq!(argv[entry + 4], "-lc");
+        let mount = argv.iter().position(|arg| arg == "--mount").expect("mount");
+        assert!(
+            argv[mount + 1].contains("target=/workpen-deny-wrap,readonly"),
+            "{}",
+            argv[mount + 1]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlapping_world_denies_last_until_the_last_drop() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join(".env");
+        std::fs::write(&path, b"secret").expect("write");
+        let first = crate::wrap::windows::hold_world_dest_files(std::slice::from_ref(&path))
+            .expect("first");
+        let second = crate::wrap::windows::hold_world_dest_files(std::slice::from_ref(&path))
+            .expect("second");
+        drop(first);
+        assert!(
+            std::fs::read(&path).is_err(),
+            "first drop removed the world deny"
+        );
+        drop(second);
+        assert_eq!(std::fs::read(&path).expect("restored"), b"secret");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlapping_hard_link_names_stay_denied_until_the_last_drop() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join(".env");
+        let link = dir.path().join("alias.env");
+        std::fs::write(&path, b"secret").expect("write");
+        std::fs::hard_link(&path, &link).expect("link");
+        let first = crate::wrap::windows::hold_world_dest_files(std::slice::from_ref(&path))
+            .expect("first");
+        let second = crate::wrap::windows::hold_world_dest_files(std::slice::from_ref(&link))
+            .expect("second");
+        drop(first);
+        assert!(
+            std::fs::read(&link).is_err(),
+            "first hard-link drop removed the world deny"
+        );
+        drop(second);
+        assert_eq!(std::fs::read(&path).expect("restored"), b"secret");
+    }
+
+    #[test]
     fn guest_dotenv_objects_match_their_elf_machine() {
         let machine = |bytes: &[u8]| u16::from_le_bytes([bytes[18], bytes[19]]);
         assert_eq!(machine(super::guest_dotenv_object("amd64").unwrap().0), 62);
@@ -2107,6 +2228,9 @@ mod tests {
             183
         );
         assert!(super::guest_dotenv_object("ppc64le").is_err());
+        assert_eq!(machine(super::guest_guard_object("amd64").unwrap()), 62);
+        assert_eq!(machine(super::guest_guard_object("arm64").unwrap()), 183);
+        assert!(super::guest_guard_object("ppc64le").is_err());
     }
 
     #[test]

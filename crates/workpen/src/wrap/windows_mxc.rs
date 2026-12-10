@@ -214,7 +214,7 @@ pub fn run_wslc(
 /// Clipboard, system-parameter, and logoff limits stay.
 #[cfg(all(windows, test))]
 fn arm_hooks_for_test() {
-    let _arm = super::psec_pool::MxcArm::enter(Vec::new());
+    super::psec_pool::MxcArm::enter(Vec::new()).expect("process container hooks");
 }
 
 #[cfg(windows)]
@@ -241,7 +241,7 @@ fn run_sdk(
         .map(|deny| deny.path.clone())
         .collect();
     let request = sdk_container_request(policy, cmd, timeout, containment, program, leader)?;
-    let _arm = super::psec_pool::MxcArm::enter(paths);
+    let _arm = super::psec_pool::MxcArm::enter(paths)?;
     finish_sdk_run(
         mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default())
             .map_err(|err| super::KernelError::WindowsBackend(err.to_string())),

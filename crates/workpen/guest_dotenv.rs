@@ -1,13 +1,16 @@
 //! Guest `open` and `openat` interposer. A final path component `.env`
-//! returns `EACCES`.
+//! in any ASCII case returns `EACCES`.
 //!
 //! `guest_dotenv_amd64.so` and `guest_dotenv_arm64.so` are this file
 //! compiled as a Linux cdylib (`panic=abort`, `opt-level=s`, no debug
 //! info, `rust-lld -shared -nostdlib`). The dynamic loader resolves
 //! `__errno_location` in the guest libc. Every other call is the
-//! `openat` syscall.
+//! `openat` syscall. A direct syscall does not enter this object.
+//! `/workpen-deny-wrap` is the guest entrypoint and checks that syscall.
 
 #![no_std]
+
+include!("guest_leaf.rs");
 
 const EACCES: i32 = 13;
 const AT_FDCWD: i32 = -100;
@@ -63,31 +66,19 @@ unsafe extern "C" {
 
 fn is_env_leaf(path: *const u8) -> bool {
     if path.is_null() {
-        return false;
+        return true;
     }
-    let mut index = 0usize;
-    let mut leaf = 0usize;
-    loop {
-        let byte = unsafe { *path.add(index) };
+    let mut buf = [0u8; 4096];
+    let mut len = 0usize;
+    while len < buf.len() {
+        let byte = unsafe { *path.add(len) };
         if byte == 0 {
-            break;
+            return leaf_is_env(&buf[..len]);
         }
-        if byte == b'/' {
-            leaf = index + 1;
-        }
-        index += 1;
-        if index > 4096 {
-            return false;
-        }
+        buf[len] = byte;
+        len += 1;
     }
-    let len = index - leaf;
-    len == 4
-        && unsafe {
-            *path.add(leaf) == b'.'
-                && *path.add(leaf + 1) == b'e'
-                && *path.add(leaf + 2) == b'n'
-                && *path.add(leaf + 3) == b'v'
-        }
+    true
 }
 
 fn raw_openat(dirfd: i32, path: *const u8, flags: i32, mode: i32) -> i64 {

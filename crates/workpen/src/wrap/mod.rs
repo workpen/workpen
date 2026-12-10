@@ -5014,10 +5014,11 @@ struct UnixHold {
 ///
 /// A hard link created after launch shares the inode, so the new name
 /// cannot be read. Landlock does not use this. Seatbelt does, and so
-/// does the Docker guest.
+/// does the Docker guest. Overlapping jails share one saved mode and
+/// restore it when the last holder drops.
 #[cfg(unix)]
 struct DestInodeHide {
-    saved: Vec<(PathBuf, u32)>,
+    paths: Vec<PathBuf>,
 }
 
 #[cfg(unix)]
@@ -5030,7 +5031,7 @@ impl DestInodeHide {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = policy;
-            Ok(Self { saved: Vec::new() })
+            Ok(Self { paths: Vec::new() })
         }
     }
 
@@ -5041,50 +5042,150 @@ impl DestInodeHide {
 
     #[cfg(any(feature = "docker", target_os = "macos"))]
     fn hide(policy: &KernelPolicy) -> Result<Self, KernelError> {
-        use std::os::unix::fs::PermissionsExt;
-        let mut saved = Vec::new();
-        for deny in policy.dest_denies() {
-            let path = &deny.path;
-            let meta = match std::fs::symlink_metadata(path) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(KernelError::Apply(format!(
-                        "{}: {err}; child was not started",
-                        path.display()
-                    )));
-                }
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            let mode = meta.permissions().mode() & 0o777;
-            let mut perms = meta.permissions();
-            perms.set_mode(0o0);
-            if let Err(err) = std::fs::set_permissions(path, perms) {
-                for (saved_path, saved_mode) in saved.drain(..) {
-                    let restore = std::fs::Permissions::from_mode(saved_mode);
-                    let _ = std::fs::set_permissions(saved_path, restore);
-                }
-                return Err(KernelError::Apply(format!(
-                    "{}: {err}; child was not started",
-                    path.display()
-                )));
-            }
-            saved.push((path.clone(), mode));
+        let paths: Vec<PathBuf> = policy
+            .dest_denies()
+            .iter()
+            .map(|deny| deny.path.clone())
+            .collect();
+        Self::hide_paths(&paths)
+    }
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+struct ModeHold {
+    mode: u32,
+    count: usize,
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn mode_table() -> &'static std::sync::Mutex<Vec<(PathBuf, ModeHold)>> {
+    static TABLE: std::sync::Mutex<Vec<(PathBuf, ModeHold)>> = std::sync::Mutex::new(Vec::new());
+    &TABLE
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn same_inode(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(left_meta), Ok(right_meta)) => {
+            left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino()
         }
-        Ok(Self { saved })
+        _ => false,
+    }
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn acquire_mode(path: &Path) -> Result<bool, KernelError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut table = mode_table().lock().unwrap_or_else(|err| err.into_inner());
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(KernelError::Apply(format!(
+                "{}: {err}; child was not started",
+                path.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    if let Some((_, slot)) = table.iter_mut().find(|(got, _)| same_inode(got, path)) {
+        slot.count = slot.count.saturating_add(1);
+        return Ok(true);
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    let mut perms = meta.permissions();
+    perms.set_mode(0o0);
+    if let Err(err) = std::fs::set_permissions(path, perms) {
+        return Err(KernelError::Apply(format!(
+            "{}: {err}; child was not started",
+            path.display()
+        )));
+    }
+    table.push((path.to_path_buf(), ModeHold { mode, count: 1 }));
+    Ok(true)
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn release_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut table = mode_table().lock().unwrap_or_else(|err| err.into_inner());
+    let Some(index) = table.iter().position(|(got, _)| same_inode(got, path)) else {
+        return;
+    };
+    if table[index].1.count > 1 {
+        table[index].1.count -= 1;
+        return;
+    }
+    let (saved_path, hold) = table.swap_remove(index);
+    let perms = std::fs::Permissions::from_mode(hold.mode);
+    // Stay on this lock until the mode is back. A new hide must not
+    // sample mode 000 and then lose the race to this restore.
+    let _ = std::fs::set_permissions(saved_path, perms);
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+impl DestInodeHide {
+    fn hide_paths(paths: &[PathBuf]) -> Result<Self, KernelError> {
+        let mut held = Vec::new();
+        for path in paths {
+            match acquire_mode(path) {
+                Ok(true) => held.push(path.clone()),
+                Ok(false) => {}
+                Err(err) => {
+                    for path in held.iter().rev() {
+                        release_mode(path);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Self { paths: held })
     }
 }
 
 #[cfg(unix)]
 impl Drop for DestInodeHide {
     fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        for (path, mode) in self.saved.drain(..) {
-            let perms = std::fs::Permissions::from_mode(mode);
-            let _ = std::fs::set_permissions(path, perms);
+        for path in self.paths.drain(..).rev() {
+            #[cfg(any(test, feature = "docker", target_os = "macos"))]
+            release_mode(&path);
+            #[cfg(not(any(test, feature = "docker", target_os = "macos")))]
+            let _ = path;
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod inode_hide_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::DestInodeHide;
+
+    #[test]
+    fn overlapping_hides_restore_after_the_last_drop() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join(".env");
+        std::fs::write(&path, b"secret").expect("write");
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&path, perms).expect("mode");
+        let first = DestInodeHide::hide_paths(std::slice::from_ref(&path)).expect("first");
+        let second = DestInodeHide::hide_paths(std::slice::from_ref(&path)).expect("second");
+        drop(first);
+        let mid = std::fs::metadata(&path).expect("mid").permissions().mode() & 0o777;
+        assert_eq!(
+            mid, 0,
+            "first drop restored the file while the second hide remained"
+        );
+        drop(second);
+        let end = std::fs::metadata(&path).expect("end").permissions().mode() & 0o777;
+        assert_eq!(end, 0o644);
     }
 }
 
