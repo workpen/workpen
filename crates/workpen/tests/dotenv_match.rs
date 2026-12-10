@@ -36,8 +36,18 @@ fn dotenv_match_accepts_only_the_env_leaf() {
         "notenv",
         r"sub\.env.bak",
         "",
+        r"sub\.env.bak::$DATA",
+        r"file.txt::$DATA",
     ] {
         assert_eq!(check(name), 0, "{name}");
+    }
+    for name in [
+        r"sub\.env::$DATA",
+        r"sub\.ENV:$DATA",
+        r"\??\C:\work\.env::$DATA",
+        r".env:",
+    ] {
+        assert_eq!(check(name), 1, "{name}");
     }
     unsafe { free_page(page) };
 }
@@ -92,6 +102,8 @@ fn deny_env_then_falls_through_unless_the_leaf_is_env() {
         call(0, 0, &object, 0)
     };
     assert_eq!(check(r"\??\C:\work\sub\.env"), 0xC000_0022);
+    assert_eq!(check(r"\??\C:\work\sub\.env::$DATA"), 0xC000_0022);
+    assert_eq!(check(r"sub\.ENV:$DATA"), 0xC000_0022);
     assert_eq!(check(".env"), 0xC000_0022);
     assert_eq!(check(".ENV"), 0xC000_0022);
     assert_eq!(check(r"\??\C:\work\file.txt"), 1);

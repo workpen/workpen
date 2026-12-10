@@ -75,10 +75,13 @@ The parent is trusted. The child is not.
   (`touch .env && cat .env`). Nested `mkdir x && touch x/.env` stays
   a launch snapshot on Landlock. macOS name regexes deny that name.
   On the token jail, the process container, and Docker, a `.env` file
-  the child creates under a new directory is not readable. Docker checks
-  that name in the guest entrypoint, including a direct `openat` and any
-  ASCII case. Do not vendor bwrap. Do not `create_dir_all` on a nested
-  deny path.
+  the child creates under a new directory is not readable. The process
+  container treats the Win32 stream spelling `name::$DATA` as that name.
+  Its name hook is installed before the new thread runs, and again in
+  each process that child starts. A 32-bit process container is refused.
+  Docker checks that name in the guest entrypoint, including a direct
+  `openat` and any ASCII case. Do not vendor bwrap. Do not `create_dir_all`
+  on a nested deny path.
 - `apply_pre_exec` skipped argv dest-deny. It dest-denies the same way
   `run_child` does. Hosts that spawn themselves can also call
   `dest_deny_command`. Relative dests resolve against
@@ -91,7 +94,8 @@ The parent is trusted. The child is not.
   it. A workspace `run` reads each hardlink directory once, not once
   per name. A hard link created after launch cannot be used to read a
   dest-deny file on the process container, Seatbelt, or Docker.
-  Overlapping jails keep that deny until the last one exits.
+  Overlapping jails, including two OS processes, keep that deny until
+  the last one exits.
   In-child open of a planted `/tmp/proj/sub/leaked`
   is the same class as post-create.
 - Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still on.

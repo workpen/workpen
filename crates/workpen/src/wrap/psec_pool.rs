@@ -91,7 +91,7 @@ thread_local! {
 
 /// Handles opened after the security environment exists and before the
 /// world deny. The corpus creates the late hard link on another thread.
-static LINK_SOURCES: Mutex<Vec<(PathBuf, std::fs::File)>> = Mutex::new(Vec::new());
+static LINK_SOURCES: Mutex<Vec<(PathBuf, std::fs::File, usize)>> = Mutex::new(Vec::new());
 
 pub(super) struct MxcArm;
 
@@ -102,6 +102,11 @@ impl MxcArm {
     pub(super) fn enter(paths: Vec<PathBuf>) -> Result<Self, KernelError> {
         finish_enter(install(), paths)
     }
+}
+
+/// A container create is suspended until the name hook is in place.
+pub(super) fn create_flags_for_container(depth: u32, flags: u32) -> u32 {
+    if depth > 0 { flags | 0x4 } else { flags }
 }
 
 fn finish_enter(
@@ -125,25 +130,24 @@ impl Drop for MxcArm {
             DEST_HOLD.with(|slot| {
                 slot.borrow_mut().take();
             });
-            DEST_PATHS.with(|slot| slot.borrow_mut().clear());
-            LINK_SOURCES
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .clear();
+            let paths = DEST_PATHS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+            release_link_sources(&paths);
         }
     }
 }
 
 /// Hand the pre-deny link handle to the corpus thread.
+/// The handle stays open until the last overlapping container releases it.
 /// The container still opens that handle when this feature is off.
 #[cfg(feature = "jail-corpus")]
 pub(crate) fn take_link_source(path: &Path) -> Option<std::fs::File> {
     let mut slot = LINK_SOURCES.lock().unwrap_or_else(|err| err.into_inner());
-    let index = slot.iter().position(|(got, _)| same_link_path(got, path))?;
+    let index = slot
+        .iter()
+        .position(|(got, _, _)| same_link_path(got, path))?;
     Some(slot.swap_remove(index).1)
 }
 
-#[cfg(feature = "jail-corpus")]
 fn same_link_path(left: &Path, right: &Path) -> bool {
     left.to_string_lossy()
         .eq_ignore_ascii_case(&right.to_string_lossy())
@@ -151,12 +155,46 @@ fn same_link_path(left: &Path, right: &Path) -> bool {
 
 fn remember_link_sources(paths: &[PathBuf]) {
     let mut slot = LINK_SOURCES.lock().unwrap_or_else(|err| err.into_inner());
-    slot.clear();
     for path in paths {
+        if let Some((_, _, count)) = slot
+            .iter_mut()
+            .find(|(got, _, _)| same_link_path(got, path))
+        {
+            *count = count.saturating_add(1);
+            continue;
+        }
         if let Some(file) = open_link_source(path) {
-            slot.push((path.clone(), file));
+            slot.push((path.clone(), file, 1));
         }
     }
+}
+
+fn release_link_sources(paths: &[PathBuf]) {
+    let mut slot = LINK_SOURCES.lock().unwrap_or_else(|err| err.into_inner());
+    for path in paths {
+        let Some(index) = slot
+            .iter()
+            .position(|(got, _, _)| same_link_path(got, path))
+        else {
+            continue;
+        };
+        if slot[index].2 > 1 {
+            slot[index].2 -= 1;
+        } else {
+            slot.swap_remove(index);
+        }
+    }
+}
+
+#[cfg(test)]
+fn link_source_count(path: &Path) -> usize {
+    LINK_SOURCES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .find(|(got, _, _)| same_link_path(got, path))
+        .map(|(_, _, count)| *count)
+        .unwrap_or(0)
 }
 
 /// `DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE`.
@@ -572,6 +610,9 @@ unsafe extern "system" fn hooked_create_process(
     if depth > 0 && !ensure_dest_deny() {
         return 0;
     }
+    // The primary thread must not run until the name hook is installed.
+    let caller_suspended = flags & 0x4 != 0;
+    let flags = create_flags_for_container(depth, flags);
     let ok = unsafe {
         create_process(
             app,
@@ -591,18 +632,6 @@ unsafe extern "system" fn hooked_create_process(
         let process = unsafe { (*info).process };
         let thread = unsafe { (*info).thread };
         let hook_this = !process.is_null() && !wide_leaf_is(app, "conhost.exe");
-        // `CREATE_SUSPENDED` is 0x4. A running thread can execute a torn
-        // `jmp` while the stub is patched.
-        let pause = hook_this && flags & 0x4 == 0 && !thread.is_null();
-        if pause && !super::windows::suspend_thread(thread) {
-            eprintln!("workpen: dotenv hook failed: thread was not suspended");
-            super::windows::abandon_unhooked_child(process, thread);
-            unsafe {
-                (*info).process = core::ptr::null_mut();
-                (*info).thread = core::ptr::null_mut();
-            }
-            return 0;
-        }
         if hook_this && let Err(err) = super::windows::install_dotenv_name_hook(process) {
             eprintln!("workpen: dotenv hook failed: {err}");
             super::windows::abandon_unhooked_child(process, thread);
@@ -612,7 +641,7 @@ unsafe extern "system" fn hooked_create_process(
             }
             return 0;
         }
-        if pause {
+        if !caller_suspended && !thread.is_null() {
             super::windows::resume_thread(thread);
         }
         // Still suspended. `user32.dll` is mapped by the loader after
@@ -620,7 +649,7 @@ unsafe extern "system" fn hooked_create_process(
         // the jailed program.
         if !process.is_null()
             && !thread.is_null()
-            && flags & 0x4 != 0
+            && caller_suspended
             && !wide_leaf_is(app, "conhost.exe")
             && let Err(err) = super::windows::install_clipboard_load_hook(process, thread)
         {
@@ -649,5 +678,44 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(MXC_DEPTH.with(Cell::get), before);
         assert_eq!(DEST_PATHS.with(|slot| slot.borrow().len()), paths_before);
+    }
+
+    #[test]
+    fn container_create_is_suspended_until_the_hook_is_installed() {
+        assert_eq!(super::create_flags_for_container(0, 0), 0);
+        assert_eq!(super::create_flags_for_container(1, 0), 0x4);
+        assert_eq!(super::create_flags_for_container(1, 0x4), 0x4);
+        assert_eq!(super::create_flags_for_container(2, 0x10), 0x14);
+    }
+
+    #[test]
+    fn overlapping_link_sources_stay_until_the_last_release() {
+        let dir = tempfile::tempdir().expect("temp");
+        let first = dir.path().join(".env");
+        let second = dir.path().join("other.env");
+        std::fs::write(&first, b"secret").expect("write");
+        std::fs::write(&second, b"other").expect("write");
+        super::remember_link_sources(&[first.clone()]);
+        super::remember_link_sources(&[first.clone(), second.clone()]);
+        assert_eq!(super::link_source_count(&first), 2);
+        assert_eq!(super::link_source_count(&second), 1);
+        super::release_link_sources(&[first.clone()]);
+        assert_eq!(super::link_source_count(&first), 1);
+        assert_eq!(super::link_source_count(&second), 1);
+        super::release_link_sources(std::slice::from_ref(&second));
+        assert_eq!(super::link_source_count(&second), 0);
+        assert_eq!(super::link_source_count(&first), 1);
+        super::release_link_sources(std::slice::from_ref(&first));
+        assert_eq!(super::link_source_count(&first), 0);
+    }
+
+    #[test]
+    fn our_jmp_prologue_is_the_env_cave() {
+        assert!(super::super::windows::dotenv_jmp_is_ours(&[
+            0x53, 0x56, 0x57, 0x41, 0x54
+        ]));
+        assert!(!super::super::windows::dotenv_jmp_is_ours(&[
+            0x90, 0x90, 0x90, 0x90
+        ]));
     }
 }

@@ -228,7 +228,32 @@ fn read_u64(bytes: &[u8], at: &mut usize) -> Option<u64> {
     Some(u64::from_le_bytes(chunk.try_into().ok()?))
 }
 
-fn pid_is_running(pid: u32) -> bool {
+pub(super) fn read_records() -> Vec<Record> {
+    let Ok(dir) = directory() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("wpacl") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Some(mut record) = decode(&bytes) else {
+            continue;
+        };
+        record.file = path;
+        records.push(record);
+    }
+    records
+}
+
+pub(super) fn pid_is_running(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
