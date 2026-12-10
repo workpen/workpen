@@ -1507,6 +1507,95 @@ mod tests {
         );
     }
 
+    /// The contained `OpenClipboard` starts with the deny jump.
+    ///
+    /// When this session can open the clipboard, the parent report is
+    /// `clip-ok` and the unpatched prologue. The child must write
+    /// `clip-fail` and the patched prologue. A busy clipboard does not
+    /// skip that check.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_child_cannot_open_clipboard() {
+        if !super::probe_available() {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        let src = r#"
+fn main() {
+    let out = std::env::args().nth(1).unwrap_or_else(|| "clip.txt".to_string());
+    let fail = unsafe { OpenClipboard(std::ptr::null_mut()) } == 0;
+    if !fail { unsafe { CloseClipboard(); } }
+    let mut head = [0u8; 8];
+    unsafe {
+        let module = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        let proc = GetProcAddress(module, b"OpenClipboard\0".as_ptr());
+        if !proc.is_null() {
+            head = std::ptr::read_unaligned(proc.cast());
+        }
+    }
+    let hex: String = head.iter().map(|byte| format!("{byte:02x}")).collect();
+    let word = if fail { "clip-fail" } else { "clip-ok" };
+    std::fs::write(out, format!("{word} {hex}")).unwrap();
+}
+unsafe extern "system" {
+    fn OpenClipboard(hwnd: *mut u8) -> i32;
+    fn CloseClipboard() -> i32;
+    fn GetModuleHandleA(name: *const u8) -> *mut u8;
+    fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8;
+}
+"#;
+        let rs = dir.path().join("clip.rs");
+        let exe = dir.path().join("clip.exe");
+        std::fs::write(&rs, src).expect("clip source");
+        let status = std::process::Command::new("rustc")
+            .arg("-o")
+            .arg(&exe)
+            .arg("-l")
+            .arg("user32")
+            .arg(&rs)
+            .status()
+            .expect("rustc");
+        assert!(status.success(), "rustc {status}");
+        let report = dir.path().join("parent.txt");
+        let parent = std::process::Command::new(&exe)
+            .arg(&report)
+            .output()
+            .expect("parent clip");
+        let parent_text = std::fs::read_to_string(&report).unwrap_or_default();
+        let parent_open = parent.status.success() && parent_text.contains("clip-ok");
+        if !parent_open {
+            eprintln!("mxc clipboard parent probe skipped: {parent_text}");
+        }
+        let _ = std::fs::remove_file(&report);
+        let child_report = dir.path().join("child.txt");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg(&child_report).current_dir(dir.path());
+        let (applied, output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(30))
+            .expect("mxc clip");
+        let text = std::fs::read_to_string(&child_report).unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success()
+                && !timed_out
+                && text.contains("clip-fail e9")
+                && !text.contains("clip-ok"),
+            "parent={parent_text} apply={applied:?} status={:?} report={text} stdout={stdout} stderr={stderr}",
+            output.status.code()
+        );
+        if parent_open {
+            assert!(
+                parent_text.contains("4053"),
+                "parent OpenClipboard was patched: {parent_text}"
+            );
+        }
+    }
+
     /// Git bash loads `USER32`. Desktop UI isolation has to let it print.
     #[cfg(windows)]
     #[test]

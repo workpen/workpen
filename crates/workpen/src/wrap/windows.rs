@@ -5230,11 +5230,10 @@ fn install_long_path_fallback(process: Handle, remote_fn: *mut u8) -> Result<(),
 /// `OpenClipboard` returns 0 and sets `ERROR_ACCESS_DENIED`.
 /// The bytes write `LastErrorValue` at TEB+0x68. No remote thread.
 fn clipboard_deny_stub() -> [u8; 16] {
+    // The process container writes these same bytes into the child.
     [
-        0xB8, 0x05, 0x00, 0x00, 0x00, // mov eax, 5
-        0x65, 0x89, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00, // mov gs:[0x68], eax
-        0x31, 0xC0, // xor eax, eax
-        0xC3, // ret
+        0xB8, 0x05, 0x00, 0x00, 0x00, 0x65, 0x89, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00, 0x31, 0xC0,
+        0xC3,
     ]
 }
 
@@ -5452,6 +5451,406 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
         install_dotenv_export(process, export)?;
     }
     Ok(())
+}
+
+/// Point `OpenClipboard` at the deny stub before the program runs.
+///
+/// Static imports are mapped by the loader, which does not call exported
+/// `LdrLoadDll`. The token jail sees that map as a debug event. This
+/// process is not a debugger. The program entry point is the first
+/// instruction after those imports are mapped, and `main` has not run.
+/// The thread is still suspended here. A waiter releases the entry point
+/// after the export patch.
+#[cfg(feature = "mxc")]
+pub(super) fn install_clipboard_load_hook(
+    process: Handle,
+    thread: Handle,
+) -> Result<(), KernelError> {
+    if process.is_null() || thread.is_null() || process_is_wow64(process) {
+        return Ok(());
+    }
+    if export_rva("user32.dll", c"OpenClipboard")
+        .filter(|rva| *rva < 0x0200_0000)
+        .is_none()
+        && export_rva("win32u.dll", c"NtUserOpenClipboard")
+            .filter(|rva| *rva < 0x0200_0000)
+            .is_none()
+    {
+        return Ok(());
+    }
+    let peb = remote_peb(process)?;
+    if remote_image_is_conhost(process, peb) {
+        return Ok(());
+    }
+    let image = remote_u64(process, peb + 0x10)?;
+    let entry = remote_exe_entry(process, image)?;
+    let mut original = [0u8; 2];
+    read_remote(process, entry, &mut original)?;
+    if original == [0xEB, 0xFE] {
+        return Ok(());
+    }
+    let owned = duplicate_same(process)?;
+    let owned_thread = match duplicate_same(thread) {
+        Ok(handle) => handle,
+        Err(err) => {
+            unsafe { CloseHandle(owned) };
+            return Err(err);
+        }
+    };
+    let near = match ntdll_export(b"LdrLoadDll\0") {
+        Ok(addr) => addr,
+        Err(err) => {
+            unsafe {
+                CloseHandle(owned);
+                CloseHandle(owned_thread);
+            }
+            return Err(err);
+        }
+    };
+    let cave = alloc_hook_cave(process, near as usize);
+    if cave.is_null() {
+        unsafe {
+            CloseHandle(owned);
+            CloseHandle(owned_thread);
+        }
+        return Err(last_error("VirtualAllocEx clipboard deny stub"));
+    }
+    let deny = clipboard_deny_stub();
+    if !write_remote(process, cave, &deny) {
+        unsafe {
+            CloseHandle(owned);
+            CloseHandle(owned_thread);
+        }
+        return Err(last_error("WriteProcessMemory clipboard deny stub"));
+    }
+    // `EB FE` is `jmp $`. The loader runs, maps `user32.dll`, and stops
+    // here. Nothing in the program has executed.
+    if !write_remote(process, entry as *mut core::ffi::c_void, &[0xEB, 0xFE]) {
+        unsafe {
+            CloseHandle(owned);
+            CloseHandle(owned_thread);
+        }
+        return Err(last_error("WriteProcessMemory entry point"));
+    }
+    unsafe { FlushInstructionCache(process, entry as *const core::ffi::c_void, 2) };
+    spawn_clipboard_entry_waiter(owned, owned_thread, entry, original, cave as usize);
+    Ok(())
+}
+
+#[cfg(feature = "mxc")]
+fn duplicate_same(source: Handle) -> Result<Handle, KernelError> {
+    let mut owned = ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            source,
+            GetCurrentProcess(),
+            &mut owned,
+            0,
+            0,
+            2,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("DuplicateHandle clipboard waiter"));
+    }
+    Ok(owned)
+}
+
+#[cfg(feature = "mxc")]
+fn remote_peb(process: Handle) -> Result<u64, KernelError> {
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process: Handle,
+            class: u32,
+            info: *mut u8,
+            len: u32,
+            ret: *mut u32,
+        ) -> i32;
+    }
+    let mut info = [0u8; 48];
+    let mut returned = 0u32;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            0,
+            info.as_mut_ptr(),
+            info.len() as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 {
+        return Err(KernelError::Apply(format!(
+            "NtQueryInformationProcess failed (ntstatus {status:#x})"
+        )));
+    }
+    let peb = u64::from_le_bytes(info[8..16].try_into().unwrap());
+    if peb == 0 {
+        return Err(KernelError::Apply(
+            "clipboard process PEB is null".to_string(),
+        ));
+    }
+    Ok(peb)
+}
+
+#[cfg(feature = "mxc")]
+fn remote_u64(process: Handle, address: u64) -> Result<u64, KernelError> {
+    let mut buf = [0u8; 8];
+    read_remote(process, address, &mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+#[cfg(feature = "mxc")]
+fn remote_unicode(process: Handle, address: u64) -> Result<String, KernelError> {
+    let mut header = [0u8; 16];
+    read_remote(process, address, &mut header)?;
+    let len = usize::from(u16::from_le_bytes(header[0..2].try_into().unwrap()));
+    let buf = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    if len == 0 || buf == 0 {
+        return Ok(String::new());
+    }
+    if len > 1024 {
+        return Err(KernelError::Apply(
+            "clipboard remote string is too long".to_string(),
+        ));
+    }
+    let mut bytes = vec![0u8; len];
+    read_remote(process, buf, &mut bytes)?;
+    let mut units = Vec::with_capacity(len / 2);
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        units.push(u16::from_le_bytes([bytes[index], bytes[index + 1]]));
+        index += 2;
+    }
+    Ok(String::from_utf16_lossy(&units))
+}
+
+#[cfg(feature = "mxc")]
+fn path_leaf(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// `conhost.exe` is the console host. Stopping its entry point would
+/// keep the jailed program from printing.
+#[cfg(feature = "mxc")]
+fn remote_image_is_conhost(process: Handle, peb: u64) -> bool {
+    let Ok(params) = remote_u64(process, peb + 0x20) else {
+        return false;
+    };
+    if params == 0 {
+        return false;
+    }
+    let Ok(image) = remote_unicode(process, params + 0x60) else {
+        return false;
+    };
+    path_leaf(image.trim_end_matches('\0')).eq_ignore_ascii_case("conhost.exe")
+}
+
+#[cfg(feature = "mxc")]
+fn remote_exe_entry(process: Handle, image: u64) -> Result<u64, KernelError> {
+    let mut dos = [0u8; 0x40];
+    read_remote(process, image, &mut dos)?;
+    if dos[0] != b'M' || dos[1] != b'Z' {
+        return Err(KernelError::Apply(
+            "clipboard image is not MZ".to_string(),
+        ));
+    }
+    let lfanew = u32::from_le_bytes(dos[0x3C..0x40].try_into().unwrap());
+    if lfanew > 0x1000 {
+        return Err(KernelError::Apply(
+            "clipboard image header is out of range".to_string(),
+        ));
+    }
+    let mut nt = [0u8; 64];
+    read_remote(process, image + u64::from(lfanew), &mut nt)?;
+    if nt[0..4] != *b"PE\0\0" {
+        return Err(KernelError::Apply(
+            "clipboard image is not PE".to_string(),
+        ));
+    }
+    let magic = u16::from_le_bytes(nt[24..26].try_into().unwrap());
+    if magic != 0x20B {
+        return Err(KernelError::Apply(format!(
+            "clipboard image magic {magic:#x}"
+        )));
+    }
+    let rva = u32::from_le_bytes(nt[40..44].try_into().unwrap());
+    if rva == 0 {
+        return Err(KernelError::Apply(
+            "clipboard image has no entry point".to_string(),
+        ));
+    }
+    Ok(image + u64::from(rva))
+}
+
+#[cfg(feature = "mxc")]
+fn remote_module_base(process: Handle, leaf: &str) -> Option<u64> {
+    let peb = remote_peb(process).ok()?;
+    let ldr = remote_u64(process, peb + 0x18).ok()?;
+    if ldr == 0 {
+        return None;
+    }
+    let head = ldr + 0x20;
+    let mut link = remote_u64(process, head).ok()?;
+    for _ in 0..96 {
+        if link == 0 || link == head {
+            break;
+        }
+        let entry = link.wrapping_sub(0x10);
+        let base = remote_u64(process, entry + 0x30).ok()?;
+        if let Ok(name) = remote_unicode(process, entry + 0x58)
+            && path_leaf(name.trim_end_matches('\0')).eq_ignore_ascii_case(leaf)
+        {
+            return Some(base);
+        }
+        let next = remote_u64(process, link).ok()?;
+        if next == link {
+            break;
+        }
+        link = next;
+    }
+    None
+}
+
+#[cfg(feature = "mxc")]
+fn patch_clipboard_exports(process: Handle, stub: *const u8) {
+    for (module, name) in [
+        ("user32.dll", c"OpenClipboard"),
+        ("win32u.dll", c"NtUserOpenClipboard"),
+    ] {
+        let Some(base) = remote_module_base(process, module) else {
+            continue;
+        };
+        let Some(rva) = export_rva(module, name).filter(|rva| *rva < 0x0200_0000) else {
+            continue;
+        };
+        let remote = base.wrapping_add(rva as u64) as usize as *mut u8;
+        if let Err(err) = redirect_export_to_stub(process, remote, stub) {
+            eprintln!("workpen: clipboard hook skipped: {err}");
+        }
+    }
+}
+
+#[cfg(feature = "mxc")]
+fn redirect_export_to_stub(
+    process: Handle,
+    remote_fn: *mut u8,
+    stub: *const u8,
+) -> Result<(), KernelError> {
+    let mut head = [0u8; 14];
+    let read = unsafe {
+        ReadProcessMemory(
+            process,
+            remote_fn.cast(),
+            head.as_mut_ptr(),
+            head.len(),
+            ptr::null_mut(),
+        )
+    };
+    if read == 0 {
+        return Err(last_error("ReadProcessMemory OpenClipboard"));
+    }
+    if head[0] == 0xE9 || (head[0] == 0xFF && head[1] == 0x25) {
+        return Ok(());
+    }
+    let rel = (stub as isize).wrapping_sub(remote_fn as isize + 5);
+    let patch = if let Ok(rel) = i32::try_from(rel) {
+        let mut patch = vec![0xE9];
+        patch.extend_from_slice(&rel.to_le_bytes());
+        patch
+    } else {
+        let mut patch = vec![0xFF, 0x25, 0x00, 0x00, 0x00, 0x00];
+        patch.extend_from_slice(&(stub as u64).to_le_bytes());
+        patch
+    };
+    if !write_remote(process, remote_fn.cast(), &patch) {
+        return Err(last_error("WriteProcessMemory OpenClipboard"));
+    }
+    unsafe { FlushInstructionCache(process, remote_fn.cast(), patch.len()) };
+    Ok(())
+}
+
+#[cfg(feature = "mxc")]
+fn spawn_clipboard_entry_waiter(
+    process: Handle,
+    thread: Handle,
+    entry: u64,
+    original: [u8; 2],
+    stub: usize,
+) {
+    let process = process as usize;
+    let thread = thread as usize;
+    std::thread::spawn(move || {
+        clipboard_entry_waiter(process, thread, entry, original, stub);
+    });
+}
+
+#[cfg(feature = "mxc")]
+fn clipboard_entry_waiter(
+    process: usize,
+    thread: usize,
+    entry: u64,
+    original: [u8; 2],
+    stub: usize,
+) {
+    unsafe extern "system" {
+        fn SuspendThread(thread: Handle) -> u32;
+    }
+    let process = process as Handle;
+    let thread = thread as Handle;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut released = false;
+    while std::time::Instant::now() < deadline {
+        if unsafe { WaitForSingleObject(process, 0) } == 0 {
+            break;
+        }
+        if unsafe { SuspendThread(thread) } == u32::MAX {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        let mut ctx = ThreadCtx::new();
+        let rip = if unsafe { GetThreadContext(thread, ctx.0.as_mut_ptr()) } != 0 {
+            ctx.read_u64(ThreadCtx::RIP_AT)
+        } else {
+            0
+        };
+        if rip == entry || rip == entry.wrapping_add(1) {
+            patch_clipboard_exports(process, stub as *const u8);
+            let _ = write_remote(process, entry as *mut core::ffi::c_void, &original);
+            unsafe { FlushInstructionCache(process, entry as *const core::ffi::c_void, original.len()) };
+            ctx.write_u64(ThreadCtx::RIP_AT, entry);
+            unsafe { SetThreadContext(thread, ctx.0.as_ptr()) };
+            unsafe { ResumeThread(thread) };
+            released = true;
+            break;
+        }
+        unsafe { ResumeThread(thread) };
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if !released {
+        if unsafe { WaitForSingleObject(process, 0) } != 0
+            && unsafe { SuspendThread(thread) } != u32::MAX
+        {
+            let _ = write_remote(process, entry as *mut core::ffi::c_void, &original);
+            unsafe {
+                FlushInstructionCache(process, entry as *const core::ffi::c_void, original.len());
+            }
+            let mut ctx = ThreadCtx::new();
+            if unsafe { GetThreadContext(thread, ctx.0.as_mut_ptr()) } != 0 {
+                let rip = ctx.read_u64(ThreadCtx::RIP_AT);
+                if rip == entry || rip == entry.wrapping_add(1) {
+                    ctx.write_u64(ThreadCtx::RIP_AT, entry);
+                    unsafe { SetThreadContext(thread, ctx.0.as_ptr()) };
+                }
+            }
+            unsafe { ResumeThread(thread) };
+        }
+        eprintln!("workpen: clipboard hook skipped: entry point was not reached");
+    }
+    unsafe {
+        CloseHandle(thread);
+        CloseHandle(process);
+    }
 }
 
 #[cfg(feature = "mxc")]
