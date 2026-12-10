@@ -5651,9 +5651,7 @@ fn remote_exe_entry(process: Handle, image: u64) -> Result<u64, KernelError> {
     let mut dos = [0u8; 0x40];
     read_remote(process, image, &mut dos)?;
     if dos[0] != b'M' || dos[1] != b'Z' {
-        return Err(KernelError::Apply(
-            "clipboard image is not MZ".to_string(),
-        ));
+        return Err(KernelError::Apply("clipboard image is not MZ".to_string()));
     }
     let lfanew = u32::from_le_bytes(dos[0x3C..0x40].try_into().unwrap());
     if lfanew > 0x1000 {
@@ -5664,9 +5662,7 @@ fn remote_exe_entry(process: Handle, image: u64) -> Result<u64, KernelError> {
     let mut nt = [0u8; 64];
     read_remote(process, image + u64::from(lfanew), &mut nt)?;
     if nt[0..4] != *b"PE\0\0" {
-        return Err(KernelError::Apply(
-            "clipboard image is not PE".to_string(),
-        ));
+        return Err(KernelError::Apply("clipboard image is not PE".to_string()));
     }
     let magic = u16::from_le_bytes(nt[24..26].try_into().unwrap());
     if magic != 0x20B {
@@ -5817,7 +5813,9 @@ fn clipboard_entry_waiter(
         if rip == entry || rip == entry.wrapping_add(1) {
             patch_clipboard_exports(process, stub as *const u8);
             let _ = write_remote(process, entry as *mut core::ffi::c_void, &original);
-            unsafe { FlushInstructionCache(process, entry as *const core::ffi::c_void, original.len()) };
+            unsafe {
+                FlushInstructionCache(process, entry as *const core::ffi::c_void, original.len())
+            };
             ctx.write_u64(ThreadCtx::RIP_AT, entry);
             unsafe { SetThreadContext(thread, ctx.0.as_ptr()) };
             unsafe { ResumeThread(thread) };
