@@ -1195,13 +1195,19 @@ fn pid_alive(pid: u32) -> bool {
             fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
             fn GetLastError() -> u32;
         }
+        unsafe extern "system" {
+            fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
+        }
         let handle = unsafe { OpenProcess(0x1000, 0, pid) };
         if handle.is_null() {
             // Access denied means the pid exists. A dead pid is error 87.
             return unsafe { GetLastError() } == 5;
         }
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
         unsafe { CloseHandle(handle) };
-        return true;
+        // An exited process can still be opened. Still running is 259.
+        ok != 0 && code == 259
     }
     #[cfg(not(windows))]
     {
