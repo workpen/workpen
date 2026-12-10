@@ -212,6 +212,11 @@ pub fn run_wslc(
 /// Default isolation is `container`, which sets
 /// `JOB_OBJECT_UILIMIT_HANDLES`. Desktop isolation does not.
 /// Clipboard, system-parameter, and logoff limits stay.
+#[cfg(all(windows, test))]
+fn arm_hooks_for_test() {
+    let _arm = super::psec_pool::MxcArm::enter(Vec::new());
+}
+
 #[cfg(windows)]
 fn process_containment() -> mxc_sdk::v1::Containment {
     let mut config = mxc_sdk::v1::configs::ProcessContainerConfig::default();
@@ -1431,6 +1436,23 @@ mod tests {
         assert_eq!(
             line,
             r#"C:\jail\.wpnh-test.exe "C:\Program Files\Git\usr\bin\printf.exe" MXC_PRINTF"#
+        );
+    }
+
+    /// The corpus `None` sleeper is `start /b`. MXC leaves
+    /// `CreateProcessW` hooked in this process. The descendant must
+    /// still be running when the batch returns.
+    #[cfg(windows)]
+    #[test]
+    fn userspace_sleeper_survives_after_mxc() {
+        if !super::probe_available() {
+            return;
+        }
+        let _lock = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        super::arm_hooks_for_test();
+        super::super::windows::userspace_timeout_tests::assert_start_b_descendant_still_running(
+            dir.path(),
         );
     }
 

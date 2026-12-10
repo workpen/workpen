@@ -10509,15 +10509,27 @@ pub(super) fn run_userspace(
         });
     }
     let status = status.ok_or_else(|| KernelError::Apply("GetExitCodeProcess failed".into()))?;
-    let output = finish_userspace_io(
-        capture,
-        status,
-        stdout_drain,
-        stderr_drain,
-        stdout_fwd,
-        stderr_fwd,
-        true,
-    );
+    let output = if timed_out {
+        finish_userspace_io(
+            capture,
+            status,
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+            true,
+        )
+    } else {
+        finish_userspace_after_exit(
+            &io_threads,
+            capture,
+            status,
+            stdout_drain,
+            stderr_drain,
+            stdout_fwd,
+            stderr_fwd,
+        )
+    };
     if let Some(job) = job.take() {
         job.release();
     }
@@ -10682,6 +10694,65 @@ fn abandon_userspace_io(
     let _ = take_drain(stderr_drain, false);
     take_copy(stdout_fwd, false);
     take_copy(stderr_fwd, false);
+}
+
+/// Collect stdio after the direct child has exited.
+///
+/// `start /b` inherits the captured stdout pipe. Joining until EOF
+/// waits for that grandchild to exit, and a later alive check then
+/// sees a finished process. If the drain does not reach EOF promptly,
+/// cancel the read and keep the bytes already collected.
+fn finish_userspace_after_exit(
+    threads: &Mutex<Vec<CloseOnDrop>>,
+    capture: StdioCapture,
+    status: ExitStatus,
+    stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stdout_fwd: Option<std::thread::JoinHandle<()>>,
+    stderr_fwd: Option<std::thread::JoinHandle<()>>,
+) -> Option<std::process::Output> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(200);
+    loop {
+        if thread_done(&stdout_drain)
+            && thread_done(&stderr_drain)
+            && thread_done(&stdout_fwd)
+            && thread_done(&stderr_fwd)
+        {
+            return finish_userspace_io(
+                capture,
+                status,
+                stdout_drain,
+                stderr_drain,
+                stdout_fwd,
+                stderr_fwd,
+                true,
+            );
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cancel_userspace_stdio(
+        threads,
+        &stdout_drain,
+        &stderr_drain,
+        &stdout_fwd,
+        &stderr_fwd,
+    );
+    let finished = thread_done(&stdout_drain)
+        && thread_done(&stderr_drain)
+        && thread_done(&stdout_fwd)
+        && thread_done(&stderr_fwd);
+    finish_userspace_io(
+        capture,
+        status,
+        stdout_drain,
+        stderr_drain,
+        stdout_fwd,
+        stderr_fwd,
+        finished,
+    )
 }
 
 fn finish_userspace_io(
@@ -11609,8 +11680,115 @@ mod env_block_tests {
 }
 
 #[cfg(test)]
-mod userspace_timeout_tests {
+pub(super) mod userspace_timeout_tests {
     use super::{StdioCapture, join_userspace_stdio};
+
+    /// Corpus `None` cell: `start /b` must still be running when the
+    /// batch returns, and a normal command must keep its stdout.
+    #[cfg(windows)]
+    pub(crate) fn assert_start_b_descendant_still_running(dir: &std::path::Path) {
+        let mut echo = std::process::Command::new("cmd");
+        echo.args(["/d", "/c", "echo hello-stdio"]).current_dir(dir);
+        let (apply, output, timed_out) =
+            crate::process_jail(dir, std::iter::empty::<&std::path::Path>())
+                .expect("policy")
+                .with_windows_backend(crate::WindowsBackend::None)
+                .run_child_timeout_output(echo, std::time::Duration::from_secs(8))
+                .expect("echo");
+        assert_eq!(apply, super::super::KernelApply::UserspaceOnly);
+        assert!(!timed_out, "echo timed out");
+        assert!(output.status.success(), "{:?}", output.status.code());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("hello-stdio"),
+            "stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let src = dir.join("sleeper.rs");
+        std::fs::write(
+            &src,
+            "fn main() {\n    std::fs::write(\"sleeper.pid\", std::process::id().to_string()).unwrap();\n    std::thread::sleep(std::time::Duration::from_secs(20));\n}\n",
+        )
+        .expect("src");
+        let exe = dir.join("sleeper.exe");
+        let compiled = std::process::Command::new("rustc")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .status()
+            .expect("rustc");
+        assert!(compiled.success(), "rustc failed");
+        let bat = format!(
+            "@echo off\r\nstart /b \"\" \"{}\"\r\n:wait\r\nif exist sleeper.pid goto done\r\ntimeout /t 1 /nobreak >NUL\r\ngoto wait\r\n:done\r\n",
+            exe.display()
+        );
+        std::fs::write(dir.join("sleep.bat"), bat).expect("bat");
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/d", "/c", "sleep.bat"]).current_dir(dir);
+        let started = std::time::Instant::now();
+        let (apply, output, timed_out) =
+            crate::process_jail(dir, std::iter::empty::<&std::path::Path>())
+                .expect("policy")
+                .with_windows_backend(crate::WindowsBackend::None)
+                .run_child_timeout_output(cmd, std::time::Duration::from_secs(8))
+                .expect("sleeper");
+        let elapsed_ms = started.elapsed().as_millis();
+        let pid_text = std::fs::read_to_string(dir.join("sleeper.pid")).unwrap_or_default();
+        let pid = pid_text.trim().parse::<u32>().ok();
+        let alive = pid.is_some_and(process_still_running);
+        if let Some(pid) = pid {
+            stop_process(pid);
+        }
+        assert_eq!(apply, super::super::KernelApply::UserspaceOnly);
+        assert!(
+            !timed_out && output.status.success() && alive && elapsed_ms < 3_000,
+            "elapsed_ms={elapsed_ms} alive={alive} status={:?} pid={pid_text:?} err={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    fn process_still_running(pid: u32) -> bool {
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+            fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        let handle = unsafe { OpenProcess(0x1000, 0, pid) };
+        if handle.is_null() {
+            return unsafe { GetLastError() } == 5;
+        }
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        unsafe { CloseHandle(handle) };
+        ok != 0 && code == 259
+    }
+
+    #[cfg(windows)]
+    fn stop_process(pid: u32) {
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+            fn TerminateProcess(process: *mut core::ffi::c_void, code: u32) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        let handle = unsafe { OpenProcess(0x0001, 0, pid) };
+        if !handle.is_null() {
+            unsafe {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn start_b_descendant_is_still_running_after_userspace_collect() {
+        let dir = tempfile::tempdir().expect("temp");
+        assert_start_b_descendant_still_running(dir.path());
+    }
 
     #[test]
     fn timeout_forward_does_not_join_after_the_kill() {
