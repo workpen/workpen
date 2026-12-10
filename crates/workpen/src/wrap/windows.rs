@@ -2437,7 +2437,7 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
     let original = file_dacl_bytes(dir.path()).expect("original");
     let original_acl = file_acl_bytes(dir.path()).expect("original acl");
     let user = current_user_sid().expect("user");
-    let guard = set_acl_entry(
+    let mut guard = set_acl_entry(
         dir.path(),
         user_sid_handle(&user),
         GENERIC_ALL,
@@ -2445,6 +2445,12 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
         NO_INHERITANCE,
     )
     .expect("ace");
+    // That edit journals this process. Repair will not roll a dead pid
+    // back while a live holder record is still on disk. This test is
+    // only the dead pid.
+    if let Some(path) = guard.journal.take() {
+        acl_journal::forget(&path);
+    }
     let mid = file_dacl_bytes(dir.path()).expect("mid");
     let mid_acl = file_acl_bytes(dir.path()).expect("mid acl");
     assert_ne!(original_acl, mid_acl);
