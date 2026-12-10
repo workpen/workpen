@@ -12419,7 +12419,7 @@ pub(super) mod userspace_timeout_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "mxc", feature = "docker")))]
 mod finding_fix_tests {
     use super::*;
 
