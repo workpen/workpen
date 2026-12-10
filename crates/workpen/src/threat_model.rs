@@ -87,7 +87,9 @@
 //!   not a leak. Nested `mkdir x && touch x/.env` stays a launch snapshot
 //!   on Landlock. macOS name regexes deny that name. On the token jail,
 //!   the process container, and Docker, a `.env` file the child creates
-//!   under a new directory is not readable. Do not `create_dir_all` on a
+//!   under a new directory is not readable. Docker checks that name in
+//!   the guest entrypoint, including a direct `openat` and any ASCII
+//!   case. Do not `create_dir_all` on a
 //!   nested deny path. Do not vendor bwrap.
 //! * `apply_pre_exec` skipped argv dest-deny. It dest-denies argv, then
 //!   installs the hook. Hosts that cannot use `run_child` still call
@@ -104,7 +106,8 @@
 //!   hardlink siblings when the host calls it. A workspace `run` reads
 //!   each hardlink directory once, not once per name.
 //!   A hard link created after launch cannot be used to read a dest-deny
-//!   file on the process container, Seatbelt, or Docker.
+//!   file on the process container, Seatbelt, or Docker. Overlapping
+//!   jails keep that deny until the last one exits.
 //!   In-child open of a planted `/tmp/proj/sub/leaked` is the same
 //!   class as post-create.
 //! * Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still

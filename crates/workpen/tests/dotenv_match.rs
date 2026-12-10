@@ -111,6 +111,26 @@ fn deny_env_then_falls_through_unless_the_leaf_is_env() {
     unsafe { free_page(page) };
 }
 
+#[test]
+fn dotenv_syscall_hook_runs_the_syscall_stub_for_nul() {
+    let code = nul_hook::dotenv_syscall_hook(0x55);
+    let stub = [
+        0x4C, 0x8B, 0xD1, 0xB8, 0x55, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3,
+    ];
+    assert!(
+        code.windows(stub.len()).any(|window| window == stub),
+        "syscall stub missing"
+    );
+    let null_call = [
+        0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xD0,
+    ];
+    assert!(
+        code.windows(null_call.len())
+            .all(|window| window != null_call),
+        "NUL path calls address 0"
+    );
+}
+
 fn exec_page(code: &[u8]) -> *const () {
     #[link(name = "kernel32")]
     unsafe extern "system" {

@@ -331,6 +331,8 @@ unsafe extern "system" {
     ) -> Bool;
     fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
     fn ResumeThread(h_thread: Handle) -> Dword;
+    #[cfg(feature = "mxc")]
+    fn SuspendThread(h_thread: Handle) -> Dword;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
     fn WaitForDebugEvent(event: *mut DebugEvent, milliseconds: Dword) -> Bool;
     fn ContinueDebugEvent(process_id: u32, thread_id: u32, continue_status: u32) -> Bool;
@@ -363,6 +365,13 @@ unsafe extern "system" {
         h_file: Handle,
         lp_file_information: *mut ByHandleFileInformation,
     ) -> Bool;
+    #[cfg(any(feature = "mxc", feature = "docker"))]
+    fn GetFileInformationByHandleEx(
+        file: *mut core::ffi::c_void,
+        class: i32,
+        out: *mut core::ffi::c_void,
+        size: u32,
+    ) -> i32;
     fn GetModuleHandleW(lp_module_name: *const u16) -> Handle;
     fn LoadLibraryW(lp_file_name: *const u16) -> Handle;
     fn GetProcAddress(h_module: Handle, lp_proc_name: *const u8) -> *mut core::ffi::c_void;
@@ -1275,6 +1284,131 @@ pub(super) fn path_grant_file_id(path: &Path) -> Result<Option<super::FileId>, K
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         let err = unsafe { GetLastError() };
         if err == 2 || err == 3 {
+            return Ok(None);
+        }
+        return Err(KernelError::Root(format!(
+            "{}: win32 {err}",
+            path.display()
+        )));
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    grant_file_id(&file).map(Some)
+}
+
+/// File id for a dest-deny path. A later hard link is denied too, so the
+/// open can fail. The parent directory listing still has the file index.
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn lookup_file_id(path: &Path) -> Option<super::FileId> {
+    if let Ok(Some(id)) = dest_file_id(path) {
+        return Some(id);
+    }
+    file_id_from_parent(path).ok().flatten()
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn file_id_from_parent(path: &Path) -> Result<Option<super::FileId>, KernelError> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let Some(leaf) = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return Ok(None);
+    };
+    let wide = wide_path(parent);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            1,
+            FILE_SHARE_ALL,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            0x0200_0000,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Ok(None);
+    }
+    let dir = unsafe { std::fs::File::from_raw_handle(handle) };
+    let volume = grant_file_id(&dir)?.volume;
+    let mut size = 65_536usize;
+    let buf = loop {
+        let mut buf = vec![0u8; size];
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                11,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+            )
+        };
+        if ok != 0 {
+            break buf;
+        }
+        // ERROR_MORE_DATA. A partial buffer is not safe to walk.
+        if unsafe { GetLastError() } != 234 || size >= 8 * 1024 * 1024 {
+            return Ok(None);
+        }
+        size *= 2;
+    };
+    let mut offset = 0usize;
+    while offset + 104 <= buf.len() {
+        let next = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+        let name_len =
+            u32::from_le_bytes(buf[offset + 60..offset + 64].try_into().unwrap()) as usize;
+        let name_at = offset + 104;
+        if name_len % 2 == 0 && name_at + name_len <= buf.len() {
+            let units: Vec<u16> = buf[name_at..name_at + name_len]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            if String::from_utf16_lossy(&units).eq_ignore_ascii_case(&leaf) {
+                let id =
+                    i64::from_le_bytes(buf[offset + 96..offset + 104].try_into().unwrap()) as u64;
+                return Ok(Some(super::FileId {
+                    volume,
+                    index_high: (id >> 32) as u32,
+                    index_low: id as u32,
+                }));
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        offset += next;
+    }
+    Ok(None)
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn dest_file_id(path: &Path) -> Result<Option<super::FileId>, KernelError> {
+    if let Some(id) = file_id_with_access(path, 0)? {
+        return Ok(Some(id));
+    }
+    file_id_with_access(path, FILE_READ_ATTRIBUTES)
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn file_id_with_access(path: &Path, access: Dword) -> Result<Option<super::FileId>, KernelError> {
+    use std::os::windows::io::FromRawHandle;
+    let wide = wide_path(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_ALL,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        let err = unsafe { GetLastError() };
+        if err == 2 || err == 3 || err == 5 {
             return Ok(None);
         }
         return Err(KernelError::Root(format!(
@@ -5447,10 +5581,41 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
     if process.is_null() || process_is_wow64(process) {
         return Ok(());
     }
+    if let Ok(peb) = remote_peb(process)
+        && remote_image_is_conhost(process, peb)
+    {
+        return Ok(());
+    }
     for export in [b"NtCreateFile\0".as_slice(), b"NtOpenFile\0".as_slice()] {
         install_dotenv_export(process, export)?;
     }
     Ok(())
+}
+
+/// The child already exists. A missing name hook would let it read a
+/// `.env` it creates, so the process does not stay running.
+#[cfg(feature = "mxc")]
+pub(super) fn abandon_unhooked_child(process: Handle, thread: Handle) {
+    if !process.is_null() {
+        unsafe { TerminateProcess(process, 1) };
+        unsafe { CloseHandle(process) };
+    }
+    if !thread.is_null() {
+        unsafe { CloseHandle(thread) };
+    }
+    unsafe { SetLastError(5) };
+}
+
+#[cfg(feature = "mxc")]
+pub(super) fn suspend_thread(thread: Handle) -> bool {
+    !thread.is_null() && unsafe { SuspendThread(thread) != u32::MAX }
+}
+
+#[cfg(feature = "mxc")]
+pub(super) fn resume_thread(thread: Handle) {
+    if !thread.is_null() {
+        unsafe { ResumeThread(thread) };
+    }
 }
 
 /// Point `OpenClipboard` at the deny stub before the program runs.
@@ -5878,7 +6043,7 @@ fn install_dotenv_export(process: Handle, export: &[u8]) -> Result<(), KernelErr
         )));
     }
     let syscall = u32::from_le_bytes(head[4..8].try_into().unwrap());
-    let code = nul_hook::nul_hook_bytes_for(0, 0, &[], syscall);
+    let code = nul_hook::dotenv_syscall_hook(syscall);
     let cave = alloc_hook_cave(process, stub as usize);
     if cave.is_null() {
         return Err(last_error(&format!("VirtualAllocEx {name} hook")));
@@ -5886,6 +6051,7 @@ fn install_dotenv_export(process: Handle, export: &[u8]) -> Result<(), KernelErr
     if !write_remote(process, cave, &code) {
         return Err(last_error(&format!("WriteProcessMemory {name} hook")));
     }
+    unsafe { FlushInstructionCache(process, cave, code.len()) };
     let rel = (cave as isize).wrapping_sub(stub as isize + 5);
     let rel = i32::try_from(rel)
         .map_err(|_| KernelError::Apply(format!("{name} hook cave is out of rel32 range")))?;
@@ -5894,22 +6060,180 @@ fn install_dotenv_export(process: Handle, export: &[u8]) -> Result<(), KernelErr
     if !write_remote(process, stub.cast(), &patch) {
         return Err(last_error(&format!("WriteProcessMemory {name}")));
     }
+    // The loader can already be inside ntdll. Without this flush the
+    // child can run the old stub, or a torn one.
+    unsafe { FlushInstructionCache(process, stub.cast(), patch.len()) };
     Ok(())
 }
 
-/// World deny on existing dest files, restored when this value drops.
+/// World deny on existing dest files, restored when the last holder drops.
 ///
 /// A hard link created later shares the file, so the new name is denied too.
+/// Two jails on the same path share one saved DACL. The first jail to finish
+/// must not put that DACL back while the other jail is still running.
 #[cfg(any(feature = "mxc", feature = "docker"))]
-pub(super) struct DestDenyHold {
-    _guards: Vec<AclRestore>,
+pub(crate) struct DestDenyHold {
+    paths: Vec<PathBuf>,
 }
 
 #[cfg(any(feature = "mxc", feature = "docker"))]
-pub(super) fn hold_world_dest_files(paths: &[PathBuf]) -> Result<DestDenyHold, KernelError> {
-    let world = WorldSid::new()?;
-    let guards = deny_dest_aces(paths, world.0)?;
-    Ok(DestDenyHold { _guards: guards })
+enum ShareState {
+    Live {
+        count: usize,
+        restore: AclRestore,
+    },
+    /// The saved DACL is being put back. The entry stays until that
+    /// write finishes, so a new jail cannot sample the still-denied ACL.
+    Restoring,
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+// SAFETY: the ACL restore pointer stays inside this mutex. Drop of the
+// restore runs only after the entry is marked `Restoring` and the mutex
+// is released, and the entry is removed after that Drop returns.
+unsafe impl Send for ShareState {}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+struct WorldDeny {
+    id: super::FileId,
+    path: PathBuf,
+    state: ShareState,
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn world_deny_table() -> &'static std::sync::Mutex<Vec<WorldDeny>> {
+    static TABLE: std::sync::Mutex<Vec<WorldDeny>> = std::sync::Mutex::new(Vec::new());
+    &TABLE
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn same_hide_path(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn same_world_deny(entry: &WorldDeny, path: &Path, id: Option<super::FileId>) -> bool {
+    if id.is_some_and(|id| entry.id == id) {
+        return true;
+    }
+    same_hide_path(&entry.path, path)
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn acquire_world_deny(path: &Path) -> Result<bool, KernelError> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let id = lookup_file_id(path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(181);
+    loop {
+        let mut table = world_deny_table()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(entry) = table
+            .iter_mut()
+            .find(|entry| same_world_deny(entry, path, id))
+        {
+            match &mut entry.state {
+                ShareState::Restoring => {
+                    drop(table);
+                    if std::time::Instant::now() > deadline {
+                        return Err(KernelError::Apply(
+                            "dest deny restore still in progress; child was not started".into(),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                ShareState::Live { count, .. } => {
+                    *count = count.saturating_add(1);
+                    return Ok(true);
+                }
+            }
+        }
+        let Some(id) = id else {
+            return Err(KernelError::Apply(format!(
+                "{}: file id unavailable; child was not started",
+                path.display()
+            )));
+        };
+        let world = WorldSid::new()?;
+        let restore = deny_dest_ace(path, world.0)?;
+        table.push(WorldDeny {
+            id,
+            path: path.to_path_buf(),
+            state: ShareState::Live { count: 1, restore },
+        });
+        return Ok(true);
+    }
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn release_world_deny(path: &Path) {
+    let id = lookup_file_id(path);
+    let restore = {
+        let mut table = world_deny_table()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(index) = table
+            .iter()
+            .position(|entry| same_world_deny(entry, path, id))
+        else {
+            return;
+        };
+        let state = std::mem::replace(&mut table[index].state, ShareState::Restoring);
+        let ShareState::Live { count, restore } = state else {
+            return;
+        };
+        if count > 1 {
+            table[index].state = ShareState::Live {
+                count: count - 1,
+                restore,
+            };
+            return;
+        }
+        restore
+    };
+    // `AclRestore` takes the MSYS grant lock. That must not run while
+    // this table lock is held. The `Restoring` entry stops a new jail
+    // from saving the still-denied DACL.
+    drop(restore);
+    let mut table = world_deny_table()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some(index) = table.iter().position(|entry| {
+        same_world_deny(entry, path, id) && matches!(entry.state, ShareState::Restoring)
+    }) {
+        table.swap_remove(index);
+    }
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+impl Drop for DestDenyHold {
+    fn drop(&mut self) {
+        for path in self.paths.drain(..).rev() {
+            release_world_deny(&path);
+        }
+    }
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+pub(crate) fn hold_world_dest_files(paths: &[PathBuf]) -> Result<DestDenyHold, KernelError> {
+    let mut held = Vec::new();
+    for path in paths {
+        match acquire_world_deny(path) {
+            Ok(true) => held.push(path.clone()),
+            Ok(false) => {}
+            Err(err) => {
+                for path in held.iter().rev() {
+                    release_world_deny(path);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(DestDenyHold { paths: held })
 }
 
 fn grant_isolated_msys(

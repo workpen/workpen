@@ -447,6 +447,20 @@ fn emit_short_jne(code: &mut Vec<u8>) -> usize {
     at
 }
 
+/// Deny a `.env` leaf, then run the original `NtCreateFile` syscall.
+///
+/// The process container installs this in the suspended child. The NUL
+/// rewrite is not included: a null duplicate handle would be called for
+/// `NUL`.
+#[allow(dead_code)]
+pub(crate) fn dotenv_syscall_hook(syscall: u32) -> Vec<u8> {
+    let mut next = Vec::with_capacity(12);
+    next.extend_from_slice(&[0x4C, 0x8B, 0xD1, 0xB8]);
+    next.extend_from_slice(&syscall.to_le_bytes());
+    next.extend_from_slice(&[0x0F, 0x05, 0xC3]);
+    deny_env_then(&next)
+}
+
 /// Deny a final `.env` name, then run `next` with the original arguments.
 ///
 /// The MXC MSYS launcher replaces `NtCreateFile` with the pipe rewrite
