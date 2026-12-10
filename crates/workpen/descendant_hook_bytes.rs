@@ -36,6 +36,8 @@ pub(crate) struct DescendantApis {
 
 pub(crate) struct HookImage {
     pub bytes: Vec<u8>,
+    /// Byte offset of the create-process entry. Read by the image test.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub create_entry: usize,
     pub ldr_entry: usize,
 }
