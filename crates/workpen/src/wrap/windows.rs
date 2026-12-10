@@ -331,8 +331,6 @@ unsafe extern "system" {
     ) -> Bool;
     fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
     fn ResumeThread(h_thread: Handle) -> Dword;
-    #[cfg(feature = "mxc")]
-    fn SuspendThread(h_thread: Handle) -> Dword;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
     fn WaitForDebugEvent(event: *mut DebugEvent, milliseconds: Dword) -> Bool;
     fn ContinueDebugEvent(process_id: u32, thread_id: u32, continue_status: u32) -> Bool;
@@ -841,6 +839,11 @@ impl AclRestore {
             self.mark_restored();
             return Ok(());
         }
+        if other_live_journal_holder(&self.path, self.journal.as_deref(), None) {
+            // Another process still needs the deny. Forget our record only.
+            self.mark_restored();
+            return Ok(());
+        }
         apply_saved_dacl(&self.path, self.object_type, self.dacl)?;
         self.mark_restored();
         Ok(())
@@ -977,6 +980,75 @@ fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), 
     Ok(())
 }
 
+fn same_journal_path(left: &[u16], right: &[u16]) -> bool {
+    let text = |path: &[u16]| {
+        String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path))
+    };
+    text(left).eq_ignore_ascii_case(&text(right))
+}
+
+fn file_dacl_journal(record: &acl_journal::Record) -> bool {
+    record.object_type == SE_FILE_OBJECT || record.object_type == FILE_NO_PROPAGATE
+}
+
+fn other_live_journal_holder(path: &[u16], own: Option<&Path>, ignore_pid: Option<u32>) -> bool {
+    acl_journal::read_records().into_iter().any(|record| {
+        file_dacl_journal(&record)
+            && same_journal_path(&record.path, path)
+            && ignore_pid.is_none_or(|pid| record.pid != pid)
+            && acl_journal::pid_is_running(record.pid)
+            && own.is_none_or(|own| record.file != own)
+    })
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn join_live_world_deny(path: &Path) -> Result<Option<AclRestore>, KernelError> {
+    let wide = wide_path(path);
+    let mut records: Vec<_> = acl_journal::read_records()
+        .into_iter()
+        .filter(|record| {
+            file_dacl_journal(record)
+                && same_journal_path(&record.path, &wide)
+                && acl_journal::pid_is_running(record.pid)
+        })
+        .collect();
+    records.sort_by_key(|record| record.order);
+    let Some(record) = records.into_iter().next() else {
+        return Ok(None);
+    };
+    let sd = sd_local(&record.sd)?;
+    let dacl =
+        dacl_from_bytes(unsafe { std::slice::from_raw_parts(sd.0.cast::<u8>(), record.sd.len()) })?;
+    let journal = acl_journal::write(
+        std::process::id(),
+        acl_journal::next_order(),
+        &wide,
+        record.object_type,
+        &record.sd,
+    )?;
+    Ok(Some(AclRestore {
+        path: wide,
+        object_type: record.object_type,
+        _sd: sd,
+        dacl,
+        restored: false,
+        journal: Some(journal),
+    }))
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn sd_local(bytes: &[u8]) -> Result<LocalMem, KernelError> {
+    unsafe extern "system" {
+        fn LocalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
+    }
+    let mem = unsafe { LocalAlloc(0, bytes.len()) };
+    if mem.is_null() {
+        return Err(KernelError::Apply("security descriptor copy failed".into()));
+    }
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), mem.cast(), bytes.len()) };
+    Ok(LocalMem(mem))
+}
+
 fn journal_saved_dacl(
     path: &[u16],
     object_type: u32,
@@ -1065,12 +1137,22 @@ fn dacl_from_bytes(sd: &[u8]) -> Result<Handle, KernelError> {
     Ok(dacl)
 }
 
-fn apply_journal_record(record: &acl_journal::Record) -> Result<(), KernelError> {
+fn apply_journal_record(
+    record: &acl_journal::Record,
+    force_same_pid: bool,
+) -> Result<bool, KernelError> {
+    let ignore_pid = force_same_pid.then_some(record.pid);
+    if other_live_journal_holder(&record.path, Some(&record.file), ignore_pid) {
+        // Keep the file. The live holder may have saved a later copy.
+        return Ok(false);
+    }
     if record.object_type == READ_TREE_REVOKE {
-        return revoke_journal_tree(&record.path, &record.sd);
+        revoke_journal_tree(&record.path, &record.sd)?;
+        return Ok(true);
     }
     let dacl = dacl_from_bytes(&record.sd)?;
-    apply_saved_dacl(&record.path, record.object_type, dacl)
+    apply_saved_dacl(&record.path, record.object_type, dacl)?;
+    Ok(true)
 }
 
 pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
@@ -1080,7 +1162,7 @@ pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
     // later descriptor is what remains.
     #[cfg(test)]
     let _lock = hold_acl_journal_test_lock()?;
-    acl_journal::replay(false, apply_journal_record)?;
+    acl_journal::replay(false, |record| apply_journal_record(record, false))?;
     repair_platform_temp_grants()
 }
 
@@ -1180,7 +1262,7 @@ unsafe extern "system" fn acl_ctrl_handler(kind: u32) -> i32 {
     const CTRL_SHUTDOWN_EVENT: u32 = 6;
     if kind == CTRL_CLOSE_EVENT || kind == CTRL_LOGOFF_EVENT || kind == CTRL_SHUTDOWN_EVENT {
         let _ = release_temp_holds_for_pid_key(std::process::id(), None);
-        let _ = acl_journal::replay(true, apply_journal_record);
+        let _ = acl_journal::replay(true, |record| apply_journal_record(record, true));
     }
     0
 }
@@ -1307,6 +1389,14 @@ fn lookup_file_id(path: &Path) -> Option<super::FileId> {
 
 #[cfg(any(feature = "mxc", feature = "docker"))]
 fn file_id_from_parent(path: &Path) -> Result<Option<super::FileId>, KernelError> {
+    file_id_from_parent_sized(path, 65_536)
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn file_id_from_parent_sized(
+    path: &Path,
+    start: usize,
+) -> Result<Option<super::FileId>, KernelError> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
         return Ok(None);
@@ -1334,26 +1424,42 @@ fn file_id_from_parent(path: &Path) -> Result<Option<super::FileId>, KernelError
     }
     let dir = unsafe { std::fs::File::from_raw_handle(handle) };
     let volume = grant_file_id(&dir)?.volume;
-    let mut size = 65_536usize;
-    let buf = loop {
+    // Class 11 restarts. Class 10 continues. A full buffer is not the
+    // end of the directory.
+    let mut class = 11i32;
+    let mut size = start.max(128);
+    for _ in 0..10_000 {
         let mut buf = vec![0u8; size];
         let ok = unsafe {
             GetFileInformationByHandleEx(
                 dir.as_raw_handle(),
-                11,
+                class,
                 buf.as_mut_ptr().cast(),
                 buf.len() as u32,
             )
         };
-        if ok != 0 {
-            break buf;
-        }
-        // ERROR_MORE_DATA. A partial buffer is not safe to walk.
-        if unsafe { GetLastError() } != 234 || size >= 8 * 1024 * 1024 {
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == 18 || err == 2 {
+                return Ok(None);
+            }
+            if err == 234 && size < 8 * 1024 * 1024 {
+                size *= 2;
+                continue;
+            }
             return Ok(None);
         }
-        size *= 2;
-    };
+        if let Some(id) = file_id_in_dir_buffer(&buf, &leaf, volume) {
+            return Ok(Some(id));
+        }
+        class = 10;
+        size = start.max(128);
+    }
+    Ok(None)
+}
+
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn file_id_in_dir_buffer(buf: &[u8], leaf: &str, volume: u32) -> Option<super::FileId> {
     let mut offset = 0usize;
     while offset + 104 <= buf.len() {
         let next = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
@@ -1368,11 +1474,11 @@ fn file_id_from_parent(path: &Path) -> Result<Option<super::FileId>, KernelError
             if String::from_utf16_lossy(&units).eq_ignore_ascii_case(&leaf) {
                 let id =
                     i64::from_le_bytes(buf[offset + 96..offset + 104].try_into().unwrap()) as u64;
-                return Ok(Some(super::FileId {
+                return Some(super::FileId {
                     volume,
                     index_high: (id >> 32) as u32,
                     index_low: id as u32,
-                }));
+                });
             }
         }
         if next == 0 {
@@ -1380,7 +1486,7 @@ fn file_id_from_parent(path: &Path) -> Result<Option<super::FileId>, KernelError
         }
         offset += next;
     }
-    Ok(None)
+    None
 }
 
 #[cfg(any(feature = "mxc", feature = "docker"))]
@@ -2339,7 +2445,7 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
     let original = file_dacl_bytes(dir.path()).expect("original");
     let original_acl = file_acl_bytes(dir.path()).expect("original acl");
     let user = current_user_sid().expect("user");
-    let guard = set_acl_entry(
+    let mut guard = set_acl_entry(
         dir.path(),
         user_sid_handle(&user),
         GENERIC_ALL,
@@ -2355,18 +2461,33 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
     let _lock = hold_acl_journal_test_lock().expect("journal lock");
     acl_journal::write(dead, 1, &wide, SE_FILE_OBJECT, &original).expect("order 1");
     acl_journal::write(dead, 2, &wide, SE_FILE_OBJECT, &mid).expect("order 2");
+    let prefix = format!("{dead:010}-");
+    let dead_record_left = |prefix: &str| {
+        std::fs::read_dir(acl_journal_directory().expect("LOCALAPPDATA"))
+            .expect("journal dir")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+    };
+    repair_abandoned_acl_journals().expect("repair while a live journal remains");
+    assert_eq!(
+        file_acl_bytes(dir.path()).expect("held"),
+        mid_acl,
+        "a live journal keeps the current descriptor"
+    );
+    assert!(
+        dead_record_left(&prefix),
+        "a live journal keeps the dead pid records"
+    );
+    if let Some(path) = guard.journal.take() {
+        acl_journal::forget(&path);
+    }
     repair_abandoned_acl_journals().expect("repair dead");
     assert_eq!(
         file_acl_bytes(dir.path()).expect("final"),
         original_acl,
         "the earlier descriptor is restored last"
     );
-    let prefix = format!("{dead:010}-");
-    let left = std::fs::read_dir(acl_journal_directory().expect("LOCALAPPDATA"))
-        .expect("journal dir")
-        .filter_map(|entry| entry.ok())
-        .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix));
-    assert!(!left, "dead pid records are deleted");
+    assert!(!dead_record_left(&prefix), "dead pid records are deleted");
     drop(guard);
 }
 
@@ -2950,6 +3071,10 @@ fn wide_os(s: &OsStr) -> Vec<u16> {
 mod nul_hook {
     include!("../../nul_hook_bytes.rs");
 }
+
+#[cfg(feature = "mxc")]
+#[path = "../../descendant_hook_bytes.rs"]
+mod descendant_hook;
 
 #[cfg(test)]
 thread_local! {
@@ -5578,8 +5703,14 @@ fn install_file_syscall_hook(
 /// container does not, so its suspended root gets this copy.
 #[cfg(feature = "mxc")]
 pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelError> {
-    if process.is_null() || process_is_wow64(process) {
+    if process.is_null() {
         return Ok(());
+    }
+    // The x64 cave access-violates in a 32-bit ntdll. Refuse the child.
+    if process_is_wow64(process) {
+        return Err(KernelError::Apply(
+            "32-bit process has no .env name hook; child was not started".into(),
+        ));
     }
     if let Ok(peb) = remote_peb(process)
         && remote_image_is_conhost(process, peb)
@@ -5589,7 +5720,117 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
     for export in [b"NtCreateFile\0".as_slice(), b"NtOpenFile\0".as_slice()] {
         install_dotenv_export(process, export)?;
     }
+    install_descendant_create_hook(process)?;
     Ok(())
+}
+
+/// Patch `LdrLoadDll` so the child patches `CreateProcessW` once kernel32
+/// is mapped. The grandchild gets the same image before its main thread runs.
+#[cfg(feature = "mxc")]
+fn install_descendant_create_hook(process: Handle) -> Result<(), KernelError> {
+    if process.is_null() {
+        return Ok(());
+    }
+    let ldr = module_export("ntdll.dll", b"LdrLoadDll\0")?;
+    let create = module_export("kernel32.dll", b"CreateProcessW\0")?;
+    let ldr_bytes =
+        unsafe { std::slice::from_raw_parts(ldr, descendant_hook::LDR_LOAD_PREFIX.len()) };
+    if ldr_bytes != descendant_hook::LDR_LOAD_PREFIX {
+        return Err(KernelError::Apply(
+            "LdrLoadDll prologue is not the descendant hook".into(),
+        ));
+    }
+    let create_bytes =
+        unsafe { std::slice::from_raw_parts(create, descendant_hook::CREATE_PROCESS_PREFIX.len()) };
+    if create_bytes != descendant_hook::CREATE_PROCESS_PREFIX {
+        return Err(KernelError::Apply(
+            "CreateProcessW prologue is not the descendant hook".into(),
+        ));
+    }
+    let mut remote = [0u8; 8];
+    read_remote(process, ldr as u64, &mut remote)?;
+    if remote[0] == 0xE9 {
+        let rel = i32::from_le_bytes(remote[1..5].try_into().unwrap());
+        let target = ldr.wrapping_offset((5 + rel) as isize);
+        let mut sig = [0u8; 4];
+        read_remote(process, target as u64, &mut sig)?;
+        if sig == [0x90, 0x65, 0x48, 0x8B] {
+            return Ok(());
+        }
+        return Err(KernelError::Apply(
+            "LdrLoadDll stub is already hooked".into(),
+        ));
+    }
+    if remote[..descendant_hook::LDR_LOAD_PREFIX.len()] != descendant_hook::LDR_LOAD_PREFIX {
+        return Err(KernelError::Apply(
+            "child LdrLoadDll prologue is not the descendant hook".into(),
+        ));
+    }
+    let apis = descendant_apis(ldr, create)?;
+    let image = descendant_hook::descendant_hook_image(&apis);
+    let cave = alloc_hook_cave(process, ldr as usize);
+    if cave.is_null() {
+        return Err(last_error("VirtualAllocEx descendant hook"));
+    }
+    if !write_remote(process, cave, &image.bytes) {
+        return Err(last_error("WriteProcessMemory descendant hook"));
+    }
+    let entry = (cave as usize).wrapping_add(image.ldr_entry);
+    let rel = i32::try_from(entry as isize - (ldr as usize as isize + 5))
+        .map_err(|_| KernelError::Apply("descendant hook cave is out of rel32 range".into()))?;
+    let mut patch = [0x90u8; 7];
+    patch[0] = 0xE9;
+    patch[1..5].copy_from_slice(&rel.to_le_bytes());
+    if !write_remote(process, ldr.cast(), &patch) {
+        return Err(last_error("WriteProcessMemory LdrLoadDll"));
+    }
+    unsafe {
+        FlushInstructionCache(process, ldr.cast(), patch.len());
+        FlushInstructionCache(process, cave, image.bytes.len());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mxc")]
+fn descendant_apis(
+    ldr: *mut u8,
+    create: *mut u8,
+) -> Result<descendant_hook::DescendantApis, KernelError> {
+    let k = |name: &[u8]| module_export("kernel32.dll", name).map(|addr| addr as u64);
+    let n = |name: &[u8]| module_export("ntdll.dll", name).map(|addr| addr as u64);
+    Ok(descendant_hook::DescendantApis {
+        create_process: create as u64,
+        nt_create: n(b"NtCreateFile\0")?,
+        nt_open: n(b"NtOpenFile\0")?,
+        ldr_load: ldr as u64,
+        read_memory: k(b"ReadProcessMemory\0")?,
+        write_memory: k(b"WriteProcessMemory\0")?,
+        virtual_alloc: k(b"VirtualAllocEx\0")?,
+        virtual_free: k(b"VirtualFreeEx\0")?,
+        flush: k(b"FlushInstructionCache\0")?,
+        is_wow64: k(b"IsWow64Process\0")?,
+        terminate: k(b"TerminateProcess\0")?,
+        resume: k(b"ResumeThread\0")?,
+        close_handle: k(b"CloseHandle\0")?,
+        set_error: k(b"SetLastError\0")?,
+        query_memory: n(b"NtQueryVirtualMemory\0")?,
+        protect_memory: n(b"NtProtectVirtualMemory\0")?,
+        nt_terminate: n(b"NtTerminateProcess\0")?,
+    })
+}
+
+#[cfg(feature = "mxc")]
+fn module_export(module: &str, name: &[u8]) -> Result<*mut u8, KernelError> {
+    let wide = wide_os(OsStr::new(module));
+    let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if handle.is_null() {
+        return Err(last_error(module));
+    }
+    let addr = unsafe { GetProcAddress(handle, name.as_ptr()) };
+    if addr.is_null() {
+        return Err(last_error(module));
+    }
+    Ok(addr.cast())
 }
 
 /// The child already exists. A missing name hook would let it read a
@@ -5604,11 +5845,6 @@ pub(super) fn abandon_unhooked_child(process: Handle, thread: Handle) {
         unsafe { CloseHandle(thread) };
     }
     unsafe { SetLastError(5) };
-}
-
-#[cfg(feature = "mxc")]
-pub(super) fn suspend_thread(thread: Handle) -> bool {
-    !thread.is_null() && unsafe { SuspendThread(thread) != u32::MAX }
 }
 
 #[cfg(feature = "mxc")]
@@ -6016,6 +6252,12 @@ fn clipboard_entry_waiter(
     }
 }
 
+/// This cave starts with `push rbx; push rsi; push rdi; push r12`.
+#[cfg(feature = "mxc")]
+pub(super) fn dotenv_jmp_is_ours(sig: &[u8]) -> bool {
+    sig.starts_with(&[0x53, 0x56, 0x57, 0x41])
+}
+
 #[cfg(feature = "mxc")]
 fn install_dotenv_export(process: Handle, export: &[u8]) -> Result<(), KernelError> {
     let stub = ntdll_export(export)?;
@@ -6034,7 +6276,24 @@ fn install_dotenv_export(process: Handle, export: &[u8]) -> Result<(), KernelErr
         return Err(last_error(&format!("ReadProcessMemory {name}")));
     }
     if head[0] == 0xE9 {
-        return Ok(());
+        let rel = i32::from_le_bytes(head[1..5].try_into().unwrap());
+        let target = stub.wrapping_offset((5 + rel) as isize);
+        let mut sig = [0u8; 4];
+        let got = unsafe {
+            ReadProcessMemory(
+                process,
+                target.cast(),
+                sig.as_mut_ptr(),
+                sig.len(),
+                ptr::null_mut(),
+            )
+        };
+        // A second install of this cave starts with push rbx/rsi/rdi/r12.
+        // Any other jmp is not the .env check.
+        if got != 0 && dotenv_jmp_is_ours(&sig) {
+            return Ok(());
+        }
+        return Err(KernelError::Apply(format!("{name} stub is already hooked")));
     }
     if head[0..4] != [0x4C, 0x8B, 0xD1, 0xB8] {
         return Err(KernelError::Apply(format!(
@@ -6158,6 +6417,20 @@ fn acquire_world_deny(path: &Path) -> Result<bool, KernelError> {
                 path.display()
             )));
         };
+        if let Some(restore) = join_live_world_deny(path)? {
+            // The live journal is the original descriptor. The file may
+            // not be denied yet if the writer died after the journal.
+            if let Err(err) = ensure_world_deny_ace(path) {
+                drop(restore);
+                return Err(err);
+            }
+            table.push(WorldDeny {
+                id,
+                path: path.to_path_buf(),
+                state: ShareState::Live { count: 1, restore },
+            });
+            return Ok(true);
+        }
         let world = WorldSid::new()?;
         let restore = deny_dest_ace(path, world.0)?;
         table.push(WorldDeny {
@@ -10131,6 +10404,24 @@ pub(super) fn fail_next_ace_on(path: PathBuf) {
     TEST_ACE_FAIL_ON.with(|c| *c.borrow_mut() = Some(path));
 }
 
+#[cfg(any(feature = "mxc", feature = "docker"))]
+fn ensure_world_deny_ace(path: &Path) -> Result<(), KernelError> {
+    let world = WorldSid::new()?;
+    let inherit = if path.is_dir() {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    } else {
+        NO_INHERITANCE
+    };
+    let mut made = set_acl_entry(path, world.0, GENERIC_ALL, DENY_ACCESS, inherit)?;
+    // The joined record already stores the original descriptor.
+    // Keeping this journal would restore the pre-image on drop.
+    made.restored = true;
+    if let Some(journal) = made.journal.take() {
+        acl_journal::forget(&journal);
+    }
+    Ok(())
+}
+
 fn deny_dest_ace(path: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
     #[cfg(test)]
     if TEST_ACE_FAIL_ON.with(|c| {
@@ -12125,5 +12416,293 @@ pub(super) mod userspace_timeout_tests {
         assert!(join_userspace_stdio(StdioCapture::Collect, true));
         assert!(join_userspace_stdio(StdioCapture::Inherit, true));
         assert!(!join_userspace_stdio(StdioCapture::Inherit, false));
+    }
+}
+
+#[cfg(all(test, any(feature = "mxc", feature = "docker")))]
+mod finding_fix_tests {
+    use super::*;
+
+    #[cfg(any(feature = "mxc", feature = "docker"))]
+    #[test]
+    fn file_id_from_parent_reads_past_the_first_buffer() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mut target = None;
+        for index in 0..24 {
+            let name = format!("leaf-{index:02}-{}", "n".repeat(32));
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").expect("write");
+            target = Some(path);
+        }
+        let target = target.expect("file");
+        let listed = file_id_from_parent_sized(&target, 1024)
+            .expect("walk")
+            .expect("id");
+        let direct = path_grant_file_id(&target).expect("direct").expect("id");
+        assert_eq!(listed, direct);
+    }
+
+    #[cfg(any(feature = "mxc", feature = "docker"))]
+    #[test]
+    fn cross_process_journal_keeps_the_deny_until_the_other_pid_exits() {
+        let _lock = hold_acl_journal_test_lock().expect("lock");
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join(".env");
+        std::fs::write(&path, b"secret").expect("write");
+        let original = file_dacl_bytes(&path).expect("sd");
+        let child = std::process::Command::new("ping.exe")
+            .args(["127.0.0.1", "-n", "30"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("ping");
+        struct Stop(Option<std::process::Child>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                if let Some(child) = self.0.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let pid = child.id();
+        let child = Stop(Some(child));
+        let journal = acl_journal::write(pid, 1, &wide_path(&path), SE_FILE_OBJECT, &original)
+            .expect("journal");
+        let hold = hold_world_dest_files(std::slice::from_ref(&path)).expect("deny");
+        assert!(
+            std::fs::read(&path).is_err(),
+            "a second process did not keep the world deny"
+        );
+        drop(hold);
+        assert!(
+            std::fs::read(&path).is_err(),
+            "the first process restored the file while another pid was live"
+        );
+        drop(child);
+        repair_abandoned_acl_journals().expect("repair");
+        assert_eq!(std::fs::read(&path).expect("restored"), b"secret");
+        acl_journal::forget(&journal);
+    }
+
+    #[cfg(feature = "mxc")]
+    #[test]
+    fn descendant_loader_patches_create_process_and_hooks_a_grandchild() {
+        unsafe { descendant_hook_proof() }
+    }
+
+    #[cfg(feature = "mxc")]
+    unsafe fn descendant_hook_proof() {
+        unsafe extern "system" {
+            fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+            fn CloseHandle(handle: Handle) -> i32;
+            fn TerminateProcess(process: Handle, code: u32) -> i32;
+        }
+        let mut cmd = wide_cmd(r"C:\Windows\System32\ping.exe 127.0.0.1 -n 30");
+        let mut startup: StartupInfoW = unsafe { std::mem::zeroed() };
+        startup.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        let mut info: ProcessInformation = unsafe { std::mem::zeroed() };
+        let created = unsafe {
+            CreateProcessW(
+                ptr::null(),
+                cmd.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                4,
+                ptr::null_mut(),
+                ptr::null(),
+                &mut startup,
+                &mut info,
+            )
+        };
+        assert_ne!(created, 0, "CreateProcessW {}", unsafe { GetLastError() });
+        let process = info.h_process;
+        let thread = info.h_thread;
+        struct Kill(Handle, Handle);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                unsafe extern "system" {
+                    fn TerminateProcess(process: Handle, code: u32) -> i32;
+                    fn CloseHandle(handle: Handle) -> i32;
+                }
+                unsafe {
+                    TerminateProcess(self.0, 1);
+                    CloseHandle(self.1);
+                    CloseHandle(self.0);
+                }
+            }
+        }
+        let host = Kill(process, thread);
+        install_dotenv_name_hook(host.0).expect("hook");
+        resume_thread(host.1);
+        let create = module_export("kernel32.dll", b"CreateProcessW\0").expect("create") as u64;
+        let ldr = module_export("ntdll.dll", b"LdrLoadDll\0").expect("ldr") as u64;
+        let mut head = [0u8; 8];
+        let mut patched = false;
+        for _ in 0..100 {
+            let mut code = 0u32;
+            if unsafe { GetExitCodeProcess(host.0, &mut code) } != 0 && code != 259 {
+                panic!("host exited {code} before CreateProcessW was patched");
+            }
+            if read_remote(host.0, create, &mut head).is_ok() && head[0] == 0xE9 {
+                patched = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(patched, "CreateProcessW was not patched: {head:02x?}");
+        let rel = i32::from_le_bytes(head[1..5].try_into().unwrap());
+        let target = (create as isize + 5 + rel as isize) as u64;
+        let mut sig = [0u8; 4];
+        read_remote(host.0, target, &mut sig).expect("cave");
+        assert_eq!(sig, [0x65, 0x48, 0x8B, 0x04], "cave {sig:02x?}");
+        let native = remote_spawn(host.0, create, r"C:\Windows\System32\cmd.exe /c exit", 4);
+        assert_ne!(
+            native.pid, 0,
+            "native create failed status={} last={}",
+            native.status, native.last_error
+        );
+        let grand = unsafe { OpenProcess(0x1411, 0, native.pid) };
+        assert!(!grand.is_null(), "open grandchild {}", native.pid);
+        let mut ghead = [0u8; 8];
+        read_remote(grand, ldr, &mut ghead).expect("grandchild ldr");
+        assert_eq!(ghead[0], 0xE9, "grandchild LdrLoadDll {ghead:02x?}");
+        unsafe {
+            TerminateProcess(grand, 1);
+            CloseHandle(grand);
+        }
+        let wow = remote_spawn(host.0, create, r"C:\Windows\SysWOW64\cmd.exe /c exit", 4);
+        assert_eq!(wow.status, 0, "wow64 create stayed live pid {}", wow.pid);
+        assert_eq!(wow.last_error, 5, "wow64 last error {}", wow.last_error);
+    }
+
+    #[cfg(feature = "mxc")]
+    struct RemoteSpawn {
+        status: u32,
+        last_error: u32,
+        pid: u32,
+    }
+
+    #[cfg(feature = "mxc")]
+    fn remote_spawn(process: Handle, create: u64, command: &str, flags: u32) -> RemoteSpawn {
+        unsafe extern "system" {
+            fn CreateRemoteThread(
+                process: Handle,
+                attr: *mut core::ffi::c_void,
+                stack: usize,
+                start: *mut core::ffi::c_void,
+                param: *mut core::ffi::c_void,
+                flags: u32,
+                tid: *mut u32,
+            ) -> Handle;
+            fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+            fn GetExitCodeThread(thread: Handle, code: *mut u32) -> i32;
+            fn CloseHandle(handle: Handle) -> i32;
+            fn GetLastError() -> u32;
+        }
+        let remote = unsafe { VirtualAllocEx(process, ptr::null_mut(), 0x1000, 0x3000, 0x40) };
+        assert!(!remote.is_null(), "remote alloc {}", unsafe {
+            GetLastError()
+        });
+        let base = remote as u64;
+        let si = base + 0x200;
+        let pi = base + 0x280;
+        let err_slot = base + 0x2A0;
+        let cmdline = base + 0x2C0;
+        let wide = wide_cmd(command);
+        let get_last = module_export("kernel32.dll", b"GetLastError\0").expect("gle") as u64;
+        let code = remote_create_stub(create, cmdline, si, pi, flags, err_slot, get_last);
+        assert!(write_remote(process, remote, &code), "write stub");
+        let mut startup = [0u8; 104];
+        startup[..4].copy_from_slice(&104u32.to_le_bytes());
+        assert!(write_remote(process, si as *mut _, &startup));
+        assert!(write_remote(process, pi as *mut _, &[0u8; 24]));
+        assert!(write_remote(
+            process,
+            cmdline as *mut _,
+            &wide
+                .iter()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect::<Vec<_>>()
+        ));
+        let thread = unsafe {
+            CreateRemoteThread(
+                process,
+                ptr::null_mut(),
+                0,
+                remote,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            )
+        };
+        assert!(!thread.is_null(), "remote thread {}", unsafe {
+            GetLastError()
+        });
+        let wait = unsafe { WaitForSingleObject(thread, 10_000) };
+        assert_eq!(wait, 0, "remote thread wait {wait}");
+        let mut status = 0u32;
+        assert_ne!(unsafe { GetExitCodeThread(thread, &mut status) }, 0);
+        unsafe { CloseHandle(thread) };
+        let mut err = [0u8; 4];
+        read_remote(process, err_slot, &mut err).expect("err");
+        let mut info = [0u8; 24];
+        read_remote(process, pi, &mut info).expect("pi");
+        let pid = u32::from_le_bytes(info[16..20].try_into().unwrap());
+        RemoteSpawn {
+            status,
+            last_error: u32::from_le_bytes(err),
+            pid,
+        }
+    }
+
+    #[cfg(feature = "mxc")]
+    fn wide_cmd(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[cfg(feature = "mxc")]
+    fn remote_create_stub(
+        create: u64,
+        cmdline: u64,
+        si: u64,
+        pi: u64,
+        flags: u32,
+        err_slot: u64,
+        get_last: u64,
+    ) -> Vec<u8> {
+        let mut code = Vec::new();
+        let imm = |code: &mut Vec<u8>, opcode: &[u8], value: u64| {
+            code.extend_from_slice(opcode);
+            code.extend_from_slice(&value.to_le_bytes());
+        };
+        code.extend_from_slice(&[0x41, 0x54]);
+        // Thread entry is 8 mod 16. One push makes it 0, so this
+        // allocation stays a multiple of 16 before `call CreateProcessW`.
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x60]);
+        code.extend_from_slice(&[0x31, 0xC9]);
+        imm(&mut code, &[0x48, 0xBA], cmdline);
+        code.extend_from_slice(&[0x4D, 0x31, 0xC0, 0x4D, 0x31, 0xC9]);
+        code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00]);
+        code.extend_from_slice(&[0xC7, 0x44, 0x24, 0x28]);
+        code.extend_from_slice(&flags.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00]);
+        code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x38, 0x00, 0x00, 0x00, 0x00]);
+        imm(&mut code, &[0x48, 0xB8], si);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]);
+        imm(&mut code, &[0x48, 0xB8], pi);
+        code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x48]);
+        imm(&mut code, &[0x48, 0xB8], create);
+        code.extend_from_slice(&[0xFF, 0xD0]);
+        code.extend_from_slice(&[0x49, 0x89, 0xC4]);
+        imm(&mut code, &[0x48, 0xB8], get_last);
+        code.extend_from_slice(&[0xFF, 0xD0]);
+        imm(&mut code, &[0x48, 0xB9], err_slot);
+        code.extend_from_slice(&[0x89, 0x01]);
+        code.extend_from_slice(&[0x4C, 0x89, 0xE0]);
+        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x60, 0x41, 0x5C, 0xC3]);
+        code
     }
 }

@@ -370,81 +370,90 @@ enum Jump {
 
 /// `rcx` is UTF-16 units. `edx` is the byte length. Returns `eax` 1 when
 /// the leaf name is `.env` in any ASCII case.
+///
+/// The final component is cut at the first `:`, so `name::$DATA` is `name`.
 pub(crate) fn dotenv_match_code() -> Vec<u8> {
     let mut code = Vec::new();
-    let mut yes = Vec::new();
-    code.extend_from_slice(&[0x31, 0xC0]);
-    code.extend_from_slice(&[0x83, 0xFA, 0x0A]);
-    let jb_try8 = emit_near(&mut code, 0x82);
-    code.extend_from_slice(&[0x49, 0x89, 0xC8, 0x49, 0x01, 0xD0, 0x49, 0x83, 0xE8, 0x0A]);
-    code.extend_from_slice(&[0x45, 0x0F, 0xB7, 0x08]);
-    code.extend_from_slice(&[0x41, 0x83, 0xF9, 0x5C]);
-    let je_dot = code.len();
-    code.extend_from_slice(&[0x74, 0x00]);
-    code.extend_from_slice(&[0x41, 0x83, 0xF9, 0x2F]);
-    let jne_try8 = emit_near(&mut code, 0x85);
-    let dot = code.len();
-    code[je_dot + 1] = u8::try_from(dot - (je_dot + 2)).expect("dot rel8");
-    code.extend_from_slice(&[0x49, 0x83, 0xC0, 0x02]);
-    emit_env_letters(&mut code, &mut yes);
-    let try8 = code.len();
-    patch_near(&mut code, jb_try8, try8);
-    patch_near(&mut code, jne_try8, try8);
-    code.extend_from_slice(&[0x83, 0xFA, 0x08]);
-    let jne_no = emit_near(&mut code, 0x85);
-    code.extend_from_slice(&[0x49, 0x89, 0xC8]);
-    emit_env_letters(&mut code, &mut yes);
-    let no = code.len();
-    patch_near(&mut code, jne_no, no);
-    code.extend_from_slice(&[0x31, 0xC0, 0xC3]);
-    let yes_at = code.len();
+    let mut sites: Vec<(usize, &'static str)> = Vec::new();
+    let mut labels: Vec<(&'static str, usize)> = Vec::new();
+    let jcc =
+        |code: &mut Vec<u8>, sites: &mut Vec<(usize, &'static str)>, op: u8, dest: &'static str| {
+            code.extend_from_slice(&[0x0F, op]);
+            let at = code.len();
+            code.extend_from_slice(&[0, 0, 0, 0]);
+            sites.push((at, dest));
+        };
+    let mark = |labels: &mut Vec<(&'static str, usize)>, name: &'static str, at: usize| {
+        labels.push((name, at));
+    };
+    // Empty or odd lengths are not a UTF-16 leaf.
+    code.extend_from_slice(&[0x31, 0xC0, 0x85, 0xD2]);
+    jcc(&mut code, &mut sites, 0x84, "no");
+    code.extend_from_slice(&[0xF6, 0xC2, 0x01]);
+    jcc(&mut code, &mut sites, 0x85, "no");
+    // r8 = end, r9 = leaf start, r10 = cursor.
+    code.extend_from_slice(&[
+        0x4C, 0x8B, 0xC1, 0x49, 0x01, 0xD0, 0x4C, 0x8B, 0xC9, 0x4C, 0x8B, 0xD1,
+    ]);
+    mark(&mut labels, "sep", code.len());
+    code.extend_from_slice(&[0x4D, 0x3B, 0xD0]);
+    jcc(&mut code, &mut sites, 0x83, "colon");
+    code.extend_from_slice(&[0x41, 0x0F, 0xB7, 0x02, 0x66, 0x83, 0xF8, 0x5C]);
+    jcc(&mut code, &mut sites, 0x84, "mark");
+    code.extend_from_slice(&[0x66, 0x83, 0xF8, 0x2F]);
+    jcc(&mut code, &mut sites, 0x85, "advance");
+    mark(&mut labels, "mark", code.len());
+    code.extend_from_slice(&[0x4D, 0x8D, 0x4A, 0x02]);
+    mark(&mut labels, "advance", code.len());
+    code.extend_from_slice(&[0x49, 0x83, 0xC2, 0x02, 0xE9]);
+    let back = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    sites.push((back, "sep"));
+    mark(&mut labels, "colon", code.len());
+    code.extend_from_slice(&[0x4D, 0x89, 0xCA]);
+    mark(&mut labels, "colon_loop", code.len());
+    code.extend_from_slice(&[0x4D, 0x3B, 0xD0]);
+    jcc(&mut code, &mut sites, 0x83, "check");
+    code.extend_from_slice(&[0x41, 0x0F, 0xB7, 0x02, 0x66, 0x83, 0xF8, 0x3A]);
+    jcc(&mut code, &mut sites, 0x85, "colon_next");
+    code.extend_from_slice(&[0x4D, 0x89, 0xD0, 0xE9]);
+    let cut = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    sites.push((cut, "check"));
+    mark(&mut labels, "colon_next", code.len());
+    code.extend_from_slice(&[0x49, 0x83, 0xC2, 0x02, 0xE9]);
+    let colon_back = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    sites.push((colon_back, "colon_loop"));
+    mark(&mut labels, "check", code.len());
+    code.extend_from_slice(&[0x4C, 0x89, 0xC0, 0x4C, 0x29, 0xC8, 0x48, 0x83, 0xF8, 0x08]);
+    jcc(&mut code, &mut sites, 0x85, "no");
+    code.extend_from_slice(&[0x41, 0x0F, 0xB7, 0x01, 0x66, 0x83, 0xF8, 0x2E]);
+    jcc(&mut code, &mut sites, 0x85, "no");
+    for (disp, letter) in [(2u8, b'e'), (4, b'n'), (6, b'v')] {
+        code.extend_from_slice(&[0x41, 0x0F, 0xB7, 0x41, disp]);
+        code.extend_from_slice(&[0xF7, 0xC0, 0x00, 0xFF, 0x00, 0x00]);
+        jcc(&mut code, &mut sites, 0x85, "no");
+        code.extend_from_slice(&[0x0C, 0x20, 0x3C, letter]);
+        jcc(&mut code, &mut sites, 0x85, "no");
+    }
     code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
-    for at in yes {
-        patch_near(&mut code, at, yes_at);
+    mark(&mut labels, "no", code.len());
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]);
+    for (at, name) in sites {
+        let dest = labels
+            .iter()
+            .find(|(label, _)| *label == name)
+            .map(|(_, at)| *at)
+            .expect(name);
+        patch_near(&mut code, at, dest);
     }
     code
-}
-
-fn emit_near(code: &mut Vec<u8>, opcode: u8) -> usize {
-    code.extend_from_slice(&[0x0F, opcode]);
-    let at = code.len();
-    code.extend_from_slice(&[0, 0, 0, 0]);
-    at
 }
 
 fn patch_near(code: &mut [u8], at: usize, dest: usize) {
     let rel = i32::try_from(dest as isize - (at as isize + 4)).expect("near");
     code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
-}
-
-/// `r8` points at `.`. Jumps to each recorded site on a match. Falls through otherwise.
-fn emit_env_letters(code: &mut Vec<u8>, yes: &mut Vec<usize>) {
-    let mut fails = Vec::new();
-    // word at [r8] == '.'
-    code.extend_from_slice(&[0x45, 0x0F, 0xB7, 0x08, 0x41, 0x83, 0xF9, 0x2E]);
-    fails.push(emit_short_jne(code));
-    for (disp, letter) in [(2u8, b'e'), (4, b'n'), (6, b'v')] {
-        code.extend_from_slice(&[0x45, 0x0F, 0xB7, 0x48, disp]);
-        code.extend_from_slice(&[0x41, 0xF7, 0xC1, 0x00, 0xFF, 0x00, 0x00]);
-        fails.push(emit_short_jne(code));
-        code.extend_from_slice(&[0x41, 0x80, 0xC9, 0x20, 0x41, 0x80, 0xF9, letter]);
-        fails.push(emit_short_jne(code));
-    }
-    code.push(0xE9);
-    yes.push(code.len());
-    code.extend_from_slice(&[0, 0, 0, 0]);
-    let fail_at = code.len();
-    for at in fails {
-        let rel = i8::try_from(fail_at as isize - (at as isize + 1)).expect("letter rel8");
-        code[at] = rel as u8;
-    }
-}
-
-fn emit_short_jne(code: &mut Vec<u8>) -> usize {
-    code.push(0x75);
-    let at = code.len();
-    code.push(0);
-    at
 }
 
 /// Deny a `.env` leaf, then run the original `NtCreateFile` syscall.
@@ -476,7 +485,9 @@ pub(crate) fn deny_env_then(next: &[u8]) -> Vec<u8> {
         jumps.push((at, false));
     };
     code.extend_from_slice(&[0x53, 0x56, 0x57, 0x41, 0x54]);
-    code.extend_from_slice(&[0x48, 0x89, 0xCB, 0x48, 0x89, 0xD6, 0x4C, 0x89, 0xC7, 0x4D, 0x89, 0xCC]);
+    code.extend_from_slice(&[
+        0x48, 0x89, 0xCB, 0x48, 0x89, 0xD6, 0x4C, 0x89, 0xC7, 0x4D, 0x89, 0xCC,
+    ]);
     code.extend_from_slice(&[0x48, 0x85, 0xFF]);
     jcc(&mut code, &mut jumps, 0x84);
     code.extend_from_slice(&[0x48, 0x8B, 0x47, 0x10, 0x48, 0x85, 0xC0]);
@@ -494,12 +505,16 @@ pub(crate) fn deny_env_then(next: &[u8]) -> Vec<u8> {
     code.extend_from_slice(&[0, 0, 0, 0]);
     jumps.push((deny_jump, true));
     let restore = code.len();
-    code.extend_from_slice(&[0x48, 0x89, 0xD9, 0x48, 0x89, 0xF2, 0x49, 0x89, 0xF8, 0x4D, 0x89, 0xE1]);
+    code.extend_from_slice(&[
+        0x48, 0x89, 0xD9, 0x48, 0x89, 0xF2, 0x49, 0x89, 0xF8, 0x4D, 0x89, 0xE1,
+    ]);
     code.extend_from_slice(&[0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xE9]);
     let next_jump = code.len();
     code.extend_from_slice(&[0, 0, 0, 0]);
     let deny = code.len();
-    code.extend_from_slice(&[0xB8, 0x22, 0x00, 0x00, 0xC0, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3]);
+    code.extend_from_slice(&[
+        0xB8, 0x22, 0x00, 0x00, 0xC0, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3,
+    ]);
     let match_at = code.len();
     code.extend_from_slice(&dotenv_match_code());
     let next_at = code.len();
@@ -584,7 +599,8 @@ mod tests {
             "NUL suffix immediate missing"
         );
         assert!(
-            code.windows(8).any(|window| window == 0x2222u64.to_le_bytes()),
+            code.windows(8)
+                .any(|window| window == 0x2222u64.to_le_bytes()),
             "NUL handle missing"
         );
     }

@@ -5053,7 +5053,6 @@ impl DestInodeHide {
 
 #[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
 struct ModeHold {
-    mode: u32,
     count: usize,
 }
 
@@ -5098,22 +5097,14 @@ fn acquire_mode(path: &Path) -> Result<bool, KernelError> {
         slot.count = slot.count.saturating_add(1);
         return Ok(true);
     }
-    let mode = meta.permissions().mode() & 0o777;
-    let mut perms = meta.permissions();
-    perms.set_mode(0o0);
-    if let Err(err) = std::fs::set_permissions(path, perms) {
-        return Err(KernelError::Apply(format!(
-            "{}: {err}; child was not started",
-            path.display()
-        )));
-    }
-    table.push((path.to_path_buf(), ModeHold { mode, count: 1 }));
+    let mode = meta.permissions().mode() & 0o7777;
+    hold_mode_across_processes(path, &meta, mode, std::process::id())?;
+    table.push((path.to_path_buf(), ModeHold { count: 1 }));
     Ok(true)
 }
 
 #[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
 fn release_mode(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     let mut table = mode_table().lock().unwrap_or_else(|err| err.into_inner());
     let Some(index) = table.iter().position(|(got, _)| same_inode(got, path)) else {
         return;
@@ -5122,11 +5113,179 @@ fn release_mode(path: &Path) {
         table[index].1.count -= 1;
         return;
     }
-    let (saved_path, hold) = table.swap_remove(index);
-    let perms = std::fs::Permissions::from_mode(hold.mode);
-    // Stay on this lock until the mode is back. A new hide must not
-    // sample mode 000 and then lose the race to this restore.
-    let _ = std::fs::set_permissions(saved_path, perms);
+    let (saved_path, _hold) = table.swap_remove(index);
+    drop(table);
+    release_mode_across_processes(&saved_path, std::process::id());
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn hold_mode_across_processes(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    current_mode: u32,
+    pid: u32,
+) -> Result<u32, KernelError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let saved = with_mode_record(meta.dev(), meta.ino(), |record| {
+        record
+            .pids
+            .retain(|holder| mode_pid_running(*holder) || *holder == pid);
+        let saved = if record.pids.is_empty() {
+            if record.existed && current_mode & 0o777 == 0 {
+                record.mode
+            } else {
+                current_mode & 0o7777
+            }
+        } else {
+            record.mode
+        };
+        if !record.pids.contains(&pid) {
+            record.pids.push(pid);
+        }
+        record.mode = saved;
+        let mut perms = meta.permissions();
+        perms.set_mode(0o0);
+        std::fs::set_permissions(path, perms).map_err(|err| {
+            KernelError::Apply(format!("{}: {err}; child was not started", path.display()))
+        })?;
+        Ok(saved)
+    })?;
+    Ok(saved)
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn release_mode_across_processes(path: &Path, pid: u32) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let _ = with_mode_record(meta.dev(), meta.ino(), |record| {
+        record
+            .pids
+            .retain(|holder| mode_pid_running(*holder) && *holder != pid);
+        if record.pids.is_empty() {
+            let mut perms = meta.permissions();
+            perms.set_mode(record.mode & 0o7777);
+            std::fs::set_permissions(path, perms)
+                .map_err(|err| KernelError::Apply(format!("{}: {err}", path.display())))?;
+            record.delete = true;
+        }
+        Ok(())
+    });
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+struct ModeRecord {
+    mode: u32,
+    pids: Vec<u32>,
+    existed: bool,
+    delete: bool,
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn with_mode_record<T>(
+    dev: u64,
+    ino: u64,
+    body: impl FnOnce(&mut ModeRecord) -> Result<T, KernelError>,
+) -> Result<T, KernelError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+    let mut dir = std::env::temp_dir();
+    dir.push("workpen-mode-hold");
+    std::fs::create_dir_all(&dir).map_err(|err| KernelError::Apply(format!("mode hold: {err}")))?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let path = dir.join(format!("{dev:x}-{ino:x}"));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| KernelError::Apply(format!("mode hold: {err}")))?;
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if locked != 0 {
+        return Err(KernelError::Apply("mode hold lock failed".into()));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|err| KernelError::Apply(format!("mode hold: {err}")))?;
+    let mut record = parse_mode_record(&text);
+    let result = body(&mut record);
+    if result.is_ok() {
+        let written = if record.delete {
+            std::fs::remove_file(&path).or_else(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            })
+        } else {
+            let bytes = format_mode_record(&record);
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| file.write_all(bytes.as_bytes()))
+                .and_then(|_| file.set_len(bytes.len() as u64))
+        };
+        if let Err(err) = written {
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return Err(KernelError::Apply(format!("mode hold: {err}")));
+        }
+    }
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    result
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn parse_mode_record(text: &str) -> ModeRecord {
+    let mut mode = 0u32;
+    let mut pids = Vec::new();
+    let mut existed = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("mode ") {
+            if let Ok(value) = u32::from_str_radix(rest.trim(), 8) {
+                mode = value;
+                existed = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("pid ")
+            && let Ok(pid) = rest.trim().parse::<u32>()
+        {
+            pids.push(pid);
+        }
+    }
+    ModeRecord {
+        mode,
+        pids,
+        existed,
+        delete: false,
+    }
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn format_mode_record(record: &ModeRecord) -> String {
+    let mut out = format!("mode {:o}\n", record.mode);
+    for pid in &record.pids {
+        out.push_str(&format!("pid {pid}\n"));
+    }
+    out
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn mode_pid_running(pid: u32) -> bool {
+    #[cfg(test)]
+    if let Some(alive) = MODE_ALIVE.with(|slot| slot.borrow().clone()) {
+        return alive.contains(&pid);
+    }
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static MODE_ALIVE: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
@@ -5186,6 +5345,72 @@ mod inode_hide_tests {
         drop(second);
         let end = std::fs::metadata(&path).expect("end").permissions().mode() & 0o777;
         assert_eq!(end, 0o644);
+    }
+
+    #[test]
+    fn mode_hold_keeps_setuid_until_the_last_pid() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join(".env");
+        std::fs::write(&path, b"secret").expect("write");
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o4755);
+        std::fs::set_permissions(&path, perms).expect("mode");
+        let meta = std::fs::symlink_metadata(&path).expect("meta");
+        let _guard = AlivePids::new(vec![11, 22]);
+        let saved = super::hold_mode_across_processes(&path, &meta, 0o4755, 11).expect("hold");
+        assert_eq!(saved, 0o4755);
+        assert_eq!(mode_of(&path), 0);
+        let meta = std::fs::symlink_metadata(&path).expect("meta");
+        let saved = super::hold_mode_across_processes(&path, &meta, 0, 22).expect("join");
+        assert_eq!(saved, 0o4755);
+        super::release_mode_across_processes(&path, 11);
+        assert_eq!(mode_of(&path), 0);
+        super::release_mode_across_processes(&path, 22);
+        assert_eq!(mode_of(&path), 0o4755);
+    }
+
+    #[test]
+    fn dead_mode_holder_does_not_sample_the_hidden_mode() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join(".env");
+        std::fs::write(&path, b"secret").expect("write");
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o4755);
+        std::fs::set_permissions(&path, perms).expect("mode");
+        let meta = std::fs::symlink_metadata(&path).expect("meta");
+        let _guard = AlivePids::new(vec![11]);
+        super::hold_mode_across_processes(&path, &meta, 0o4755, 11).expect("hold");
+        assert_eq!(mode_of(&path), 0);
+        let _guard = AlivePids::new(vec![22]);
+        let meta = std::fs::symlink_metadata(&path).expect("meta");
+        let saved = super::hold_mode_across_processes(&path, &meta, 0, 22).expect("revive");
+        assert_eq!(saved, 0o4755);
+        assert_eq!(mode_of(&path), 0);
+        super::release_mode_across_processes(&path, 22);
+        assert_eq!(mode_of(&path), 0o4755);
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    struct AlivePids;
+
+    impl AlivePids {
+        fn new(pids: Vec<u32>) -> Self {
+            super::MODE_ALIVE.with(|slot| *slot.borrow_mut() = Some(pids));
+            Self
+        }
+    }
+
+    impl Drop for AlivePids {
+        fn drop(&mut self) {
+            super::MODE_ALIVE.with(|slot| *slot.borrow_mut() = None);
+        }
     }
 }
 
