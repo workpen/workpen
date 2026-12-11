@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.16.1](https://github.com/workpen/workpen/compare/v0.16.0...v0.16.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* deny OpenClipboard inside a process container ([#540](https://github.com/workpen/workpen/issues/540)) ([2f9c6c6](https://github.com/workpen/workpen/commit/2f9c6c64ce6cf41da34ee9b30002a1b409e4f94c))
+* **jail:** hook descendant creates and hold dest deny across processes ([#553](https://github.com/workpen/workpen/issues/553)) ([46d5c28](https://github.com/workpen/workpen/commit/46d5c28d93e793973fc0124f31d2c473c6b2ddc7))
+* **jail:** keep dest deny until the last jail exits ([#543](https://github.com/workpen/workpen/issues/543)) ([e22a448](https://github.com/workpen/workpen/commit/e22a448995d7a47373c368ebb8d265cb687d3a59))
+* **jail:** undo a failed mode hide and retry an interrupted guest wait ([#554](https://github.com/workpen/workpen/issues/554)) ([dac1795](https://github.com/workpen/workpen/commit/dac179524b78921049be0b76e41f6a5b0f7544dc))
+* score unmeasured cells and close post-launch jail reads ([#537](https://github.com/workpen/workpen/issues/537)) ([fa1a005](https://github.com/workpen/workpen/commit/fa1a0053890aca8e2468498375d9186f249a3661))
+* **windows:** return while a start /b descendant is still running ([#541](https://github.com/workpen/workpen/issues/541)) ([d3461d9](https://github.com/workpen/workpen/commit/d3461d95df7d155cb51d83daa6d09b8a51d0a0c5))
+
 ## [0.16.0](https://github.com/workpen/workpen/compare/v0.15.2...v0.16.0) (2026-12-09)
 
 
