@@ -5143,14 +5143,38 @@ fn hold_mode_across_processes(
             record.pids.push(pid);
         }
         record.mode = saved;
-        let mut perms = meta.permissions();
-        perms.set_mode(0o0);
-        std::fs::set_permissions(path, perms).map_err(|err| {
-            KernelError::Apply(format!("{}: {err}; child was not started", path.display()))
-        })?;
         Ok(saved)
     })?;
+    // The record is durable before the hide. A failed chmod only removes
+    // this pid from the record. Restoring the file mode uses the same
+    // chmod, and a second failure would leave the pid in place.
+    let mut perms = meta.permissions();
+    perms.set_mode(0o0);
+    if let Err(err) = std::fs::set_permissions(path, perms) {
+        return Err(match drop_mode_pid(meta.dev(), meta.ino(), pid) {
+            Ok(()) => {
+                KernelError::Apply(format!("{}: {err}; child was not started", path.display()))
+            }
+            Err(roll_err) => KernelError::Apply(format!(
+                "{}: {err}; mode hold rollback failed: {roll_err}; child was not started",
+                path.display()
+            )),
+        });
+    }
     Ok(saved)
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn drop_mode_pid(dev: u64, ino: u64, pid: u32) -> Result<(), KernelError> {
+    with_mode_record(dev, ino, |record| {
+        record
+            .pids
+            .retain(|holder| mode_pid_running(*holder) && *holder != pid);
+        if record.pids.is_empty() {
+            record.delete = true;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
@@ -5183,19 +5207,50 @@ struct ModeRecord {
 }
 
 #[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn mode_hold_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = MODE_HOLD_DIR.with(|slot| slot.borrow().clone()) {
+        return dir;
+    }
+    let mut dir = std::env::temp_dir();
+    dir.push("workpen-mode-hold");
+    dir
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+fn ensure_mode_hold_dir() -> Result<(), KernelError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = mode_hold_dir();
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(KernelError::Apply(format!("mode hold: {err}"))),
+    }
+    // O_NOFOLLOW rejects a symlink at this path. fchmod changes that
+    // directory inode, not a directory the link points at.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&dir)
+        .map_err(|err| KernelError::Apply(format!("mode hold: {err}")))?;
+    let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o700) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(KernelError::Apply(format!("mode hold: {err}")));
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
 fn with_mode_record<T>(
     dev: u64,
     ino: u64,
     body: impl FnOnce(&mut ModeRecord) -> Result<T, KernelError>,
 ) -> Result<T, KernelError> {
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::io::AsRawFd;
-    let mut dir = std::env::temp_dir();
-    dir.push("workpen-mode-hold");
-    std::fs::create_dir_all(&dir).map_err(|err| KernelError::Apply(format!("mode hold: {err}")))?;
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    let path = dir.join(format!("{dev:x}-{ino:x}"));
+    ensure_mode_hold_dir()?;
+    let path = mode_hold_dir().join(format!("{dev:x}-{ino:x}"));
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -5228,6 +5283,14 @@ fn with_mode_record<T>(
                 .and_then(|_| file.set_len(bytes.len() as u64))
         };
         if let Err(err) = written {
+            // A failed write can leave a prefix of the new record. Put the
+            // previous bytes back before returning the error.
+            if !record.delete {
+                let _ = file
+                    .seek(SeekFrom::Start(0))
+                    .and_then(|_| file.write_all(text.as_bytes()))
+                    .and_then(|_| file.set_len(text.len() as u64));
+            }
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
             return Err(KernelError::Apply(format!("mode hold: {err}")));
         }
@@ -5286,6 +5349,7 @@ fn mode_pid_running(pid: u32) -> bool {
 #[cfg(all(test, unix))]
 thread_local! {
     static MODE_ALIVE: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+    static MODE_HOLD_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
@@ -5390,6 +5454,54 @@ mod inode_hide_tests {
         assert_eq!(mode_of(&path), 0o4755);
     }
 
+    #[test]
+    fn failed_hide_drops_the_pid_and_keeps_the_file_mode() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join(".env");
+        std::fs::write(&path, b"secret").expect("write");
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&path, perms).expect("mode");
+        let meta = std::fs::symlink_metadata(&path).expect("meta");
+        let record = super::mode_hold_dir().join(format!("{:x}-{:x}", meta.dev(), meta.ino()));
+        let _guard = AlivePids::new(vec![11, 22]);
+        super::with_mode_record(meta.dev(), meta.ino(), |slot| {
+            slot.mode = 0o4755;
+            slot.pids.push(22);
+            Ok(())
+        })
+        .expect("seed");
+        let missing = dir.path().join("missing");
+        let err = super::hold_mode_across_processes(&missing, &meta, 0o644, 11).expect_err("chmod");
+        assert_eq!(mode_of(&path), 0o644, "{err}");
+        let text = std::fs::read_to_string(&record).expect("record");
+        assert!(text.contains("pid 22"), "{err} {text}");
+        assert!(!text.contains("pid 11"), "{err} {text}");
+        assert!(text.contains("mode 4755"), "{err} {text}");
+    }
+
+    #[test]
+    fn mode_hold_directory_symlink_is_not_followed() {
+        let root = tempfile::tempdir().expect("temp");
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).expect("target");
+        let mut perms = std::fs::metadata(&target).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&target, perms).expect("mode");
+        let link = root.path().join("hold");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        let _guard = HoldDir::new(link);
+        let err = super::with_mode_record(1, 2, |_record| Ok(())).expect_err("symlink");
+        let mode = std::fs::metadata(&target)
+            .expect("target")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "{err}");
+        assert!(target.read_dir().expect("read").next().is_none(), "{err}");
+    }
+
     fn mode_of(path: &std::path::Path) -> u32 {
         std::fs::symlink_metadata(path)
             .expect("meta")
@@ -5410,6 +5522,21 @@ mod inode_hide_tests {
     impl Drop for AlivePids {
         fn drop(&mut self) {
             super::MODE_ALIVE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    struct HoldDir;
+
+    impl HoldDir {
+        fn new(path: std::path::PathBuf) -> Self {
+            super::MODE_HOLD_DIR.with(|slot| *slot.borrow_mut() = Some(path));
+            Self
+        }
+    }
+
+    impl Drop for HoldDir {
+        fn drop(&mut self) {
+            super::MODE_HOLD_DIR.with(|slot| *slot.borrow_mut() = None);
         }
     }
 }

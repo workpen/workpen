@@ -10,6 +10,20 @@ mod leaf {
     include!("../guest_leaf.rs");
 }
 
+mod wait {
+    const EINTR: i64 = 4;
+    include!("../guest_wait.rs");
+}
+
+#[test]
+fn guest_wait_retries_when_wait4_is_interrupted() {
+    assert_eq!(wait::child_wait(0, 0), None);
+    assert_eq!(wait::child_wait(-4, 0), None);
+    assert_eq!(wait::child_wait(-1, 0), Some(1));
+    assert_eq!(wait::child_wait(1, 0x0100), Some(1));
+    assert_eq!(wait::child_wait(1, 9), Some(128 + 9));
+}
+
 #[test]
 fn guest_leaf_denies_env_in_any_ascii_case() {
     assert!(leaf::leaf_is_env(b".env"));

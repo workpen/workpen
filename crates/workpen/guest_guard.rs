@@ -13,6 +13,7 @@
 #![no_main]
 
 include!("guest_leaf.rs");
+include!("guest_wait.rs");
 
 const AT_FDCWD: i64 = -100;
 const EACCES: i64 = 13;
@@ -713,18 +714,7 @@ fn reap(child: i32) -> Option<i32> {
             0,
         )
     };
-    if pid == 0 {
-        return None;
-    }
-    if pid < 0 {
-        return Some(1);
-    }
-    let signal = status & 0x7f;
-    if signal == 0 {
-        Some((status >> 8) & 0xff)
-    } else {
-        Some(128 + signal)
-    }
+    child_wait(pid, status)
 }
 
 fn handle_one(listener: i32) {

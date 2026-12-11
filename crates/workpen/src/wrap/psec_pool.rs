@@ -81,12 +81,17 @@ pub(super) fn first_spec_diff() -> Option<String> {
         .clone()
 }
 
+struct DestFrame {
+    paths: Vec<PathBuf>,
+    ensured: bool,
+    hold: Option<super::windows::DestDenyHold>,
+}
+
 thread_local! {
     static IN_CREATE: Cell<bool> = const { Cell::new(false) };
     static IN_CLOSE: Cell<bool> = const { Cell::new(false) };
     static MXC_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static DEST_PATHS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-    static DEST_HOLD: RefCell<Option<super::windows::DestDenyHold>> = const { RefCell::new(None) };
+    static DEST_FRAMES: RefCell<Vec<DestFrame>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Handles opened after the security environment exists and before the
@@ -114,7 +119,13 @@ fn finish_enter(
     paths: Vec<PathBuf>,
 ) -> Result<MxcArm, KernelError> {
     installed?;
-    DEST_PATHS.with(|slot| *slot.borrow_mut() = paths);
+    DEST_FRAMES.with(|slot| {
+        slot.borrow_mut().push(DestFrame {
+            paths,
+            ensured: false,
+            hold: None,
+        });
+    });
     MXC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
     Ok(MxcArm)
 }
@@ -126,12 +137,13 @@ impl Drop for MxcArm {
             depth.set(next);
             next
         });
-        if left == 0 {
-            DEST_HOLD.with(|slot| {
-                slot.borrow_mut().take();
-            });
-            let paths = DEST_PATHS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-            release_link_sources(&paths);
+        let _ = left;
+        let frame = DEST_FRAMES.with(|slot| slot.borrow_mut().pop());
+        if let Some(frame) = frame {
+            drop(frame.hold);
+            if frame.ensured {
+                release_link_sources(&frame.paths);
+            }
         }
     }
 }
@@ -238,23 +250,47 @@ fn open_link_source(path: &Path) -> Option<std::fs::File> {
 
 /// World-deny dest files once per container, before `CreateProcessW`.
 fn ensure_dest_deny() -> bool {
-    DEST_HOLD.with(|slot| {
-        if slot.borrow().is_some() {
-            return true;
+    let paths = DEST_FRAMES.with(|slot| {
+        let frames = slot.borrow();
+        let frame = frames.last()?;
+        if frame.ensured {
+            return None;
         }
-        let paths = DEST_PATHS.with(|paths| paths.borrow().clone());
-        remember_link_sources(&paths);
-        match super::windows::hold_world_dest_files(&paths) {
-            Ok(hold) => {
-                *slot.borrow_mut() = Some(hold);
+        Some(frame.paths.clone())
+    });
+    let Some(paths) = paths else {
+        return DEST_FRAMES.with(|slot| slot.borrow().last().is_some_and(|frame| frame.ensured));
+    };
+    remember_link_sources(&paths);
+    match super::windows::hold_world_dest_files(&paths) {
+        Ok(hold) => {
+            let stored = DEST_FRAMES.with(|slot| {
+                let mut frames = slot.borrow_mut();
+                let Some(frame) = frames.last_mut() else {
+                    return false;
+                };
+                frame.ensured = true;
+                frame.hold = Some(hold);
                 true
+            });
+            if !stored {
+                release_link_sources(&paths);
+                return false;
             }
-            Err(err) => {
-                eprintln!("workpen: dest deny: {err}");
-                false
-            }
+            true
         }
-    })
+        Err(err) => {
+            eprintln!("workpen: dest deny: {err}");
+            finish_link_hold(&paths, false)
+        }
+    }
+}
+
+fn finish_link_hold(paths: &[PathBuf], held: bool) -> bool {
+    if !held {
+        release_link_sources(paths);
+    }
+    held
 }
 
 fn install() -> Result<(), KernelError> {
@@ -664,20 +700,44 @@ mod tests {
     use std::path::PathBuf;
 
     use super::super::KernelError;
-    use super::{DEST_PATHS, MXC_DEPTH, finish_enter};
+    use super::{DEST_FRAMES, MXC_DEPTH, finish_enter};
     use std::cell::Cell;
 
     #[test]
     fn failed_hook_install_does_not_arm() {
         let before = MXC_DEPTH.with(Cell::get);
-        let paths_before = DEST_PATHS.with(|slot| slot.borrow().len());
+        let paths_before = DEST_FRAMES.with(|slot| slot.borrow().len());
         let err = finish_enter(
             Err(KernelError::Apply("prologue changed".into())),
             vec![PathBuf::from("x")],
         );
         assert!(err.is_err());
         assert_eq!(MXC_DEPTH.with(Cell::get), before);
-        assert_eq!(DEST_PATHS.with(|slot| slot.borrow().len()), paths_before);
+        assert_eq!(DEST_FRAMES.with(|slot| slot.borrow().len()), paths_before);
+    }
+
+    #[test]
+    fn nested_enter_keeps_the_outer_paths() {
+        let outer = finish_enter(Ok(()), vec![PathBuf::from("outer")]).expect("outer");
+        let inner = finish_enter(Ok(()), vec![PathBuf::from("inner")]).expect("inner");
+        let top = DEST_FRAMES.with(|slot| slot.borrow().last().expect("inner frame").paths.clone());
+        assert_eq!(top, vec![PathBuf::from("inner")]);
+        drop(inner);
+        let top = DEST_FRAMES.with(|slot| slot.borrow().last().expect("outer frame").paths.clone());
+        assert_eq!(top, vec![PathBuf::from("outer")]);
+        drop(outer);
+        assert!(DEST_FRAMES.with(|slot| slot.borrow().is_empty()));
+    }
+
+    #[test]
+    fn failed_hold_does_not_keep_the_link_count() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join(".env");
+        std::fs::write(&path, b"secret").expect("write");
+        super::remember_link_sources(std::slice::from_ref(&path));
+        assert_eq!(super::link_source_count(&path), 1);
+        assert!(!super::finish_link_hold(std::slice::from_ref(&path), false));
+        assert_eq!(super::link_source_count(&path), 0);
     }
 
     #[test]
