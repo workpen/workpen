@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.2](https://github.com/workpen/workpen/compare/v0.16.1...v0.16.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **mxc:** start a pooled container and drop a nested write grant ([#558](https://github.com/workpen/workpen/issues/558)) ([691ee89](https://github.com/workpen/workpen/commit/691ee89b565d67f52cde9e852d7164eb2e7315c9))
+
 ## [0.16.1](https://github.com/workpen/workpen/compare/v0.16.0...v0.16.1) (2026-12-11)
 
 
