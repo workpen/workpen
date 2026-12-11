@@ -61,6 +61,8 @@ struct Prepared {
 
 static POOL: Mutex<Pool> = Mutex::new(Pool { specs: Vec::new() });
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
+/// Cave address the `CreateProcessW` jump lands on after `install`.
+static PROCESS_HOOK_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FIRST_DIFF: Mutex<Option<String>> = Mutex::new(None);
@@ -325,8 +327,41 @@ fn install() -> Result<(), KernelError> {
     commit_export(&create_prep)?;
     commit_close(close, close_tramp)?;
     commit_export(&process_prep)?;
+    PROCESS_HOOK_TARGET.store(process_prep.rust_hook, std::sync::atomic::Ordering::Relaxed);
     let _ = HOOKS.set(hooks);
     Ok(())
+}
+
+/// The descendant hook compares this export with the original prologue.
+/// The pool replaces those bytes with a jump into its own cave. The
+/// child maps a fresh `kernel32`, so that jump is not a foreign patch.
+pub(super) fn create_process_prologue_allows_descendant_hook(export: *const u8) -> bool {
+    if export.is_null() {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(export, PROCESS_PREFIX.len()) };
+    let target = PROCESS_HOOK_TARGET.load(std::sync::atomic::Ordering::Relaxed);
+    prologue_bytes_allow_descendant_hook(export as usize, bytes, target)
+}
+
+pub(super) fn prologue_bytes_allow_descendant_hook(
+    export: usize,
+    bytes: &[u8],
+    pool_target: usize,
+) -> bool {
+    bytes == PROCESS_PREFIX || (pool_target != 0 && pool_jump_lands(export, bytes, pool_target))
+}
+
+fn pool_jump_lands(export: usize, bytes: &[u8], target: usize) -> bool {
+    if bytes.len() < PROCESS_PREFIX.len()
+        || bytes[0] != 0xE9
+        || bytes[5] != 0x90
+        || bytes[6] != 0x90
+    {
+        return false;
+    }
+    let rel = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+    export.wrapping_add(5).wrapping_add(rel as isize as usize) == target
 }
 
 fn expect_prefix(addr: *const u8, prefix: &[u8], name: &str) -> Result<(), KernelError> {
@@ -702,6 +737,42 @@ mod tests {
     use super::super::KernelError;
     use super::{DEST_FRAMES, MXC_DEPTH, finish_enter};
     use std::cell::Cell;
+
+    #[test]
+    fn pool_jump_is_not_a_foreign_create_process_prologue() {
+        let export = 0x1800_0100usize;
+        let target = 0x1800_2000usize;
+        let rel = i32::try_from(target as isize - (export as isize + 5)).expect("rel32");
+        let mut patched = vec![0xE9];
+        patched.extend_from_slice(&rel.to_le_bytes());
+        patched.extend_from_slice(&[0x90, 0x90]);
+        assert!(super::prologue_bytes_allow_descendant_hook(
+            export, &patched, target
+        ));
+        assert!(super::prologue_bytes_allow_descendant_hook(
+            export,
+            super::PROCESS_PREFIX,
+            0
+        ));
+        let mut foreign = patched.clone();
+        foreign[1] ^= 0xFF;
+        assert!(!super::prologue_bytes_allow_descendant_hook(
+            export, &foreign, target
+        ));
+        assert!(!super::prologue_bytes_allow_descendant_hook(
+            export, &[0xCC; 7], target
+        ));
+        let export = 0x1800_2000usize;
+        let target = 0x1800_0100usize;
+        let rel = i32::try_from(target as isize - (export as isize + 5)).expect("rel32");
+        assert!(rel < 0);
+        let mut backward = vec![0xE9];
+        backward.extend_from_slice(&rel.to_le_bytes());
+        backward.extend_from_slice(&[0x90, 0x90]);
+        assert!(super::prologue_bytes_allow_descendant_hook(
+            export, &backward, target
+        ));
+    }
 
     #[test]
     fn failed_hook_install_does_not_arm() {

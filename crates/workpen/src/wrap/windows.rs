@@ -5647,6 +5647,16 @@ mod long_path_hook_tests {
         assert_eq!(n, 10, "{text}");
         assert!(text.eq_ignore_ascii_case(r"C:\Windows"), "{text}");
     }
+
+    #[cfg(feature = "mxc")]
+    #[test]
+    fn msys_launcher_leaf_is_not_a_foreign_image() {
+        assert!(super::image_leaf_is_msys_launcher(".wpmsys-12-0.exe"));
+        assert!(super::image_leaf_is_msys_launcher(".WPMSYS-9-1.EXE"));
+        assert!(!super::image_leaf_is_msys_launcher("printf.exe"));
+        assert!(!super::image_leaf_is_msys_launcher(".wpmsys-.exe"));
+        assert!(!super::image_leaf_is_msys_launcher("not-.wpmsys-1-0.exe"));
+    }
 }
 
 fn install_file_syscall_hook(
@@ -5713,8 +5723,11 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
         ));
     }
     if let Ok(peb) = remote_peb(process)
-        && remote_image_is_conhost(process, peb)
+        && (remote_image_is_conhost(process, peb) || remote_image_is_msys_launcher(process, peb))
     {
+        // The MSYS launcher reads `NtCreateFile` for the syscall number
+        // and installs the `.env` hook in the program. Patching those
+        // stubs here hides the number, and the program never starts.
         return Ok(());
     }
     for export in [b"NtCreateFile\0".as_slice(), b"NtOpenFile\0".as_slice()] {
@@ -5740,9 +5753,9 @@ fn install_descendant_create_hook(process: Handle) -> Result<(), KernelError> {
             "LdrLoadDll prologue is not the descendant hook".into(),
         ));
     }
-    let create_bytes =
-        unsafe { std::slice::from_raw_parts(create, descendant_hook::CREATE_PROCESS_PREFIX.len()) };
-    if create_bytes != descendant_hook::CREATE_PROCESS_PREFIX {
+    // The lowbox pool may already have overwritten this export. The
+    // child still has the original prologue in its own `kernel32`.
+    if !super::psec_pool::create_process_prologue_allows_descendant_hook(create) {
         return Err(KernelError::Apply(
             "CreateProcessW prologue is not the descendant hook".into(),
         ));
@@ -6045,6 +6058,32 @@ fn remote_image_is_conhost(process: Handle, peb: u64) -> bool {
         return false;
     };
     path_leaf(image.trim_end_matches('\0')).eq_ignore_ascii_case("conhost.exe")
+}
+
+/// `.wpmsys-*.exe` is the process-container MSYS launcher.
+#[cfg(feature = "mxc")]
+fn remote_image_is_msys_launcher(process: Handle, peb: u64) -> bool {
+    let Ok(params) = remote_u64(process, peb + 0x20) else {
+        return false;
+    };
+    if params == 0 {
+        return false;
+    }
+    let Ok(image) = remote_unicode(process, params + 0x60) else {
+        return false;
+    };
+    let leaf = path_leaf(image.trim_end_matches('\0'));
+    image_leaf_is_msys_launcher(leaf)
+}
+
+#[cfg(feature = "mxc")]
+fn image_leaf_is_msys_launcher(leaf: &str) -> bool {
+    leaf.len() > ".wpmsys-.exe".len()
+        && leaf
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".wpmsys-"))
+        && leaf.as_bytes()[leaf.len() - 4..].eq_ignore_ascii_case(b".exe")
 }
 
 #[cfg(feature = "mxc")]
