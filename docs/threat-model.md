@@ -180,7 +180,14 @@ The parent is trusted. The child is not.
   Two overlapping `Mxc` process containers can run Git bash at the
   same time. Both exit 0, and neither stderr contains `dofork`.
   One pooled process container reuses its lowbox number, and a new
-  number is not taken for every command. An empty or non-Unicode host
+  number is not taken for every command. A write file inside a
+  read-write root is not its own specification, so that command does
+  not keep another lowbox number. Two write paths that are not inside
+  one read-write root do not share an environment. Closing an
+  environment still does not free its number until reboot.
+  `run_child_timeout` on this backend returns `KernelError::Timeout`
+  when the deadline wins, not exit code 1.
+  An empty or non-Unicode host
   `SystemDrive` or `LOCALAPPDATA` does not start the child.
   `ls | cat` lists the jail directory and
   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
