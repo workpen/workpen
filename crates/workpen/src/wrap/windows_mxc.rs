@@ -552,15 +552,8 @@ impl MsysLauncher {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".wpmsys-{}-{n}.exe", std::process::id()));
-        if let Err(err) = std::fs::write(&path, MSYS_LAUNCHER) {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_dir(dir);
-            return Err(super::KernelError::Apply(format!(
-                "write msys launcher {}: {err}",
-                path.display()
-            )));
-        }
+        let name = format!(".wpmsys-{}-{n}.exe", std::process::id());
+        let path = write_msys_launcher(dir, &name, MSYS_LAUNCHER)?;
         Ok(Self { path })
     }
 
@@ -576,6 +569,25 @@ impl Drop for MsysLauncher {
         // and deleting it would replace the object the container allows.
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Write the launcher file. A failed write removes only that file.
+/// The helper directory stays, because the next command grants the same path.
+#[cfg(windows)]
+fn write_msys_launcher(
+    dir: &std::path::Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, super::KernelError> {
+    let path = dir.join(file_name);
+    if let Err(err) = std::fs::write(&path, bytes) {
+        let _ = std::fs::remove_file(&path);
+        return Err(super::KernelError::Apply(format!(
+            "write msys launcher {}: {err}",
+            path.display()
+        )));
+    }
+    Ok(path)
 }
 
 fn command_line(program: &std::ffi::OsStr, cmd: &std::process::Command) -> String {
@@ -1285,6 +1297,15 @@ fn wslc_request_parts(
 mod tests {
     #[cfg(not(windows))]
     use super::super::KernelError;
+
+    #[cfg(windows)]
+    #[test]
+    fn launcher_write_failure_keeps_the_helper_directory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let err = super::write_msys_launcher(dir.path(), "?", b"nope").expect_err("name");
+        assert!(dir.path().is_dir(), "{err}");
+    }
+
     use super::super::{default_windows_backend, process_jail};
     use super::{default_backend, probe_available, set_probe_hook};
     #[cfg(not(windows))]
