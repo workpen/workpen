@@ -741,6 +741,37 @@ fn nt_is_under(child: &str, dir: &str) -> bool {
     rest.starts_with('\\') && rest.len() > 1
 }
 
+fn omit_covered_readwrite(paths: &[String]) -> Vec<String> {
+    let keys: Vec<String> = paths
+        .iter()
+        .map(|path| windows_path_key_text(path))
+        .collect();
+    paths
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !readwrite_key_is_covered(&keys, *index))
+        .map(|(_, path)| path.clone())
+        .collect()
+}
+
+fn readwrite_key_is_covered(keys: &[String], index: usize) -> bool {
+    let child = &keys[index];
+    keys.iter()
+        .enumerate()
+        .any(|(other, parent)| other != index && readwrite_key_contains(parent, child))
+}
+
+fn readwrite_key_contains(parent: &str, child: &str) -> bool {
+    let parent = parent.trim_end_matches('\\');
+    if parent.is_empty() {
+        return false;
+    }
+    match child.strip_prefix(parent) {
+        Some(rest) => rest.starts_with('\\'),
+        None => false,
+    }
+}
+
 fn expand_readwrite(
     readwrite: &[String],
     mut volume_root: impl FnMut(&str) -> bool,
@@ -846,7 +877,13 @@ fn prepare_mxc_filesystem(
     list_children: impl FnMut(&str) -> Result<Vec<String>, super::KernelError>,
     mut lookup: impl FnMut(&str) -> MxcLookup,
 ) -> Result<PreparedPaths, super::KernelError> {
-    let expanded = expand_readwrite(readwrite, volume_root, list_children)?;
+    // A file inside a read-write directory is already writable. A
+    // separate path changes the security specification and keeps
+    // another lowbox number until reboot. Paths that are not inside
+    // one of those roots stay, so those grants do not share an
+    // environment.
+    let readwrite = omit_covered_readwrite(readwrite);
+    let expanded = expand_readwrite(&readwrite, volume_root, list_children)?;
     let mut nodes = Vec::new();
     for (path, generated) in expanded {
         let key = windows_path_key_text(&path);
@@ -2290,6 +2327,35 @@ unsafe extern "system" {
     }
 
     #[test]
+    fn nested_write_file_is_not_a_second_specification() {
+        let prepare = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
+            super::prepare_mxc_filesystem(
+                &paths,
+                &[],
+                &[],
+                |_| false,
+                |_| panic!("list_children"),
+                |_| super::MxcLookup::Absent,
+            )
+            .expect("prepare")
+            .0
+        };
+        let under_root = prepare(&[r"C:\jail", r"C:\jail\a.txt"]);
+        let other_file = prepare(&[r"C:\jail", r"\\?\C:\jail\b.txt"]);
+        assert_eq!(under_root, vec![r"C:\jail".to_string()]);
+        assert_eq!(under_root, other_file);
+        assert_eq!(
+            prepare(&[r"C:\one\a.txt", r"C:\two\b.txt", r"C:\temporary\c.txt"]),
+            vec![
+                r"C:\one\a.txt".to_string(),
+                r"C:\two\b.txt".to_string(),
+                r"C:\temporary\c.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn volume_root_children_replace_the_root() {
         let listed = std::cell::RefCell::new(Vec::new());
         let (readwrite, readonly, denied) = super::prepare_mxc_filesystem(
@@ -2628,6 +2694,112 @@ unsafe extern "system" {
             "SeLs grew by {growth} ({before} -> {after}); pool calls={calls} hits={hits} diff={}",
             super::super::psec_pool::first_spec_diff().unwrap_or_default()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn distinct_write_grants_do_not_keep_a_lowbox_number() {
+        if !super::probe_available() {
+            return;
+        }
+        let _lock = lock_mxc_container();
+        let before = sels_outstanding();
+        if before < 0 {
+            eprintln!("SeLs tag was not readable");
+            return;
+        }
+        let Some(printf) = git_printf() else {
+            eprintln!("printf was not found");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp");
+        for index in 0..20 {
+            let file = dir.path().join(format!("grant-{index}.txt"));
+            let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+                .expect("jail")
+                .with_write_file(&file)
+                .expect("write grant")
+                .with_windows_backend(crate::WindowsBackend::Mxc);
+            let mut cmd = std::process::Command::new(&printf);
+            cmd.arg("MXC_POOL").current_dir(dir.path());
+            let (applied, output, timed_out) = policy
+                .run_child_timeout_output(cmd, std::time::Duration::from_secs(30))
+                .unwrap_or_else(|err| panic!("container {index}: {err}"));
+            assert!(!timed_out, "container {index} timed out");
+            assert!(
+                output.status.success(),
+                "container {index} {applied:?} status {:?} stderr {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let after = sels_outstanding();
+        assert!(after >= 0, "SeLs tag was not readable");
+        let growth = after - before;
+        assert!(
+            (1..8).contains(&growth),
+            "SeLs grew by {growth} ({before} -> {after})"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_container_run_child_timeout_is_kernel_timeout() {
+        if !super::probe_available() {
+            return;
+        }
+        let _lock = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        let sleeper = write_mxc_sleep_probe(dir.path(), 30);
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let mut cmd = std::process::Command::new(&sleeper);
+        cmd.current_dir(dir.path());
+        let start = std::time::Instant::now();
+        let err = policy
+            .run_child_timeout(cmd, std::time::Duration::from_secs(1))
+            .expect_err("deadline");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "returned in {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(err, super::super::KernelError::Timeout), "{err}");
+        let mut cmd = std::process::Command::new(&sleeper);
+        cmd.current_dir(dir.path());
+        let start = std::time::Instant::now();
+        let (applied, _output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(1))
+            .expect("output deadline");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "output returned in {:?}",
+            start.elapsed()
+        );
+        assert_eq!(applied, super::super::KernelApply::Applied);
+        assert!(timed_out, "run_child_timeout_output dropped the deadline");
+    }
+
+    #[cfg(windows)]
+    fn write_mxc_sleep_probe(dir: &std::path::Path, secs: u64) -> std::path::PathBuf {
+        let src = dir.join("sleep_probe.rs");
+        let exe = dir.join("sleep_probe.exe");
+        std::fs::write(
+            &src,
+            format!(
+                "fn main() {{ std::thread::sleep(std::time::Duration::from_secs({secs})); }}\n"
+            ),
+        )
+        .expect("probe src");
+        let status = std::process::Command::new("rustc")
+            .args(["--edition=2021", "-C", "debuginfo=0", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .status()
+            .expect("rustc probe");
+        assert!(status.success(), "rustc sleep_probe failed: {status:?}");
+        exe
     }
 
     #[cfg(windows)]

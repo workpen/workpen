@@ -3332,8 +3332,12 @@ impl KernelPolicy {
         #[cfg(windows)]
         {
             let mut cmd = cmd;
-            dispatch_windows_child(self, &mut cmd, Some(timeout), WindowsChildIo::Inherit)
-                .map(|(applied, status, _, _)| (applied, status))
+            let (applied, status, _, timed_out) =
+                dispatch_windows_child(self, &mut cmd, Some(timeout), WindowsChildIo::Inherit)?;
+            if timed_out {
+                return Err(KernelError::Timeout);
+            }
+            Ok((applied, status))
         }
         #[cfg(not(any(unix, windows)))]
         {
