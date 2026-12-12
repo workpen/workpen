@@ -200,7 +200,21 @@
 //!   Two overlapping `Mxc` process containers can run Git bash at the
 //!   same time. Both exit 0, and neither stderr contains `dofork`.
 //!   One pooled process container reuses its lowbox number, and a new
-//!   number is not taken for every command. An empty or non-Unicode host
+//!   number is not taken for every command. A write file inside a
+//!   read-write root is not its own specification. A write file
+//!   directly under the platform temp directory is not part of that
+//!   specification either. The platform temp directory is readable
+//!   for that command, so the child can still read the file. That
+//!   read is the whole directory, so other files there are readable
+//!   too. A listed deny in that directory stays denied. The file is
+//!   not a write path in the specification. A read grant for one file
+//!   directly under that directory is left out the same way. A write
+//!   file outside that directory, and outside every read-write root,
+//!   stays in the specification and does not share an environment.
+//!   A path whose file id cannot be read does not cancel the container
+//!   when its path string cannot be the same object as a path that
+//!   already has an id. Two unresolved paths that could still be one
+//!   hard link still cancel the child. An empty or non-Unicode host
 //!   `SystemDrive` or `LOCALAPPDATA` does not start the child.
 //!   `ls | cat` lists the jail directory and
 //!   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
@@ -335,6 +349,8 @@
 //!   call returns. That allow does not include
 //!   `FILE_DELETE_CHILD`. It is not copied onto files that were already
 //!   there. An AppContainer child cannot read or change those files.
+//!   That allow is the token jail. The process container does not
+//!   apply it.
 //!   A desktop write-restricted token cannot change a file that does
 //!   not already allow the restricting SID. If the allow
 //!   cannot be set, the child is not started and the error names that

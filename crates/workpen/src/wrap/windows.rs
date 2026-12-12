@@ -8465,7 +8465,7 @@ fn grant_package_root(
 }
 
 /// Parent of the per-jail temp directory. This path is not modified.
-fn platform_temp_dir() -> PathBuf {
+pub(super) fn platform_temp_dir() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let path = PathBuf::from(local).join("Temp");
         if path.is_dir() {

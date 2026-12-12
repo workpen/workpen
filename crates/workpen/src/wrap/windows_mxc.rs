@@ -828,6 +828,82 @@ fn same_mxc_lookup(left: &MxcLookup, right: &MxcLookup) -> Result<bool, ()> {
     Err(())
 }
 
+/// Equal path keys, or one directory key containing the other.
+fn path_keys_can_be_one_object(left: &str, right: &str) -> bool {
+    left == right || readwrite_key_contains(left, right) || readwrite_key_contains(right, left)
+}
+
+/// `Ok(false)` when one path has no file id and the path strings cannot
+/// name one object. Two unresolved paths can still be one hard link, so
+/// that pair stays a failure. Two known paths that do not share an id
+/// kind stay a failure too.
+fn same_mxc_object(
+    left: &MxcLookup,
+    right: &MxcLookup,
+    left_key: &str,
+    right_key: &str,
+) -> Result<bool, ()> {
+    match same_mxc_lookup(left, right) {
+        Ok(same) => Ok(same),
+        Err(()) => {
+            let left_open = matches!(left, MxcLookup::Unresolved { .. });
+            let right_open = matches!(right, MxcLookup::Unresolved { .. });
+            if left_open && right_open {
+                return Err(());
+            }
+            if left_open != right_open && !path_keys_can_be_one_object(left_key, right_key) {
+                return Ok(false);
+            }
+            Err(())
+        }
+    }
+}
+
+/// Drops a file directly under the platform temp directory. A directory
+/// there stays, so the workspace grant is unchanged. The returned
+/// directory is added as one stable read so the child can still read
+/// the file. A new file name on every command would otherwise keep
+/// another lowbox number.
+fn omit_direct_platform_temp_files(paths: &[String]) -> (Vec<String>, Option<String>) {
+    #[cfg(windows)]
+    {
+        let parent = super::windows::platform_temp_dir();
+        let parent = std::fs::canonicalize(&parent).unwrap_or(parent);
+        let parent_key = windows_path_key_text(&parent.to_string_lossy());
+        let mut omitted = false;
+        let kept = paths
+            .iter()
+            .filter(|path| {
+                let drop_file = direct_platform_temp_file(&parent_key, path);
+                omitted |= drop_file;
+                !drop_file
+            })
+            .cloned()
+            .collect();
+        let dir = omitted.then(|| parent.display().to_string());
+        (kept, dir)
+    }
+    #[cfg(not(windows))]
+    {
+        (paths.to_vec(), None)
+    }
+}
+
+#[cfg(windows)]
+fn direct_platform_temp_file(parent_key: &str, path: &str) -> bool {
+    let child = windows_path_key_text(path);
+    let Some(rest) = child.strip_prefix(parent_key) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('\\') else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('\\') {
+        return false;
+    }
+    !std::path::Path::new(path).is_dir()
+}
+
 fn hardlink_group_is_exempt(nodes: &[MxcNode], group: &[usize]) -> bool {
     let mut keys = std::collections::HashSet::new();
     let mut shared: Option<(u64, u128)> = None;
@@ -879,10 +955,20 @@ fn prepare_mxc_filesystem(
 ) -> Result<PreparedPaths, super::KernelError> {
     // A file inside a read-write directory is already writable. A
     // separate path changes the security specification and keeps
-    // another lowbox number until reboot. Paths that are not inside
-    // one of those roots stay, so those grants do not share an
+    // another lowbox number until reboot. A file directly under the
+    // platform temp directory is left out of that specification. The
+    // directory is added as one read after the identity pass, so it
+    // does not become a known ancestor of an unresolved caller path.
+    // The child can read the file. It is not a write grant. A write
+    // file that is not under that directory, and not inside a
+    // read-write root, stays, so those grants do not share an
     // environment.
-    let readwrite = omit_covered_readwrite(readwrite);
+    let (readwrite, from_write) =
+        omit_direct_platform_temp_files(&omit_covered_readwrite(readwrite));
+    // A read grant of one file in that directory changes the
+    // specification the same way. The directory read covers it.
+    let (readonly, from_read) = omit_direct_platform_temp_files(readonly);
+    let temp_read = from_write.or(from_read);
     let expanded = expand_readwrite(&readwrite, volume_root, list_children)?;
     let mut nodes = Vec::new();
     for (path, generated) in expanded {
@@ -923,7 +1009,12 @@ fn prepare_mxc_filesystem(
             if nodes[right].lookup.is_absent() {
                 continue;
             }
-            match same_mxc_lookup(&nodes[left].lookup, &nodes[right].lookup) {
+            match same_mxc_object(
+                &nodes[left].lookup,
+                &nodes[right].lookup,
+                &nodes[left].key,
+                &nodes[right].key,
+            ) {
                 Ok(true) => {
                     let left_root = find_mxc(&mut parent, left);
                     let right_root = find_mxc(&mut parent, right);
@@ -1025,6 +1116,18 @@ fn prepare_mxc_filesystem(
                     denied_out.push(node.path.clone());
                 }
             }
+        }
+    }
+    // After identity. A caller path under this directory must not be
+    // treated as nested under a path the caller did not pass.
+    if let Some(dir) = temp_read {
+        let key = windows_path_key_text(&dir);
+        let already = readwrite_out.iter().chain(readonly_out.iter()).any(|path| {
+            let got = windows_path_key_text(path);
+            got == key || readwrite_key_contains(&got, &key)
+        });
+        if !already && seen_ro.insert(key) {
+            readonly_out.push(dir);
         }
     }
     Ok((readwrite_out, readonly_out, denied_out))
@@ -2355,6 +2458,124 @@ unsafe extern "system" {
         );
     }
 
+    /// A file directly under the platform temp directory is not a second
+    /// specification. A directory there, and a file outside it, stay.
+    #[cfg(windows)]
+    #[test]
+    fn direct_temp_file_is_not_a_specification_path() {
+        let temp = std::env::var_os("LOCALAPPDATA")
+            .map(|local| std::path::PathBuf::from(local).join("Temp"))
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let workspace = tempfile::tempdir().expect("workspace");
+        let file = temp.join(format!("workpen-spec-omit-{}.txt", std::process::id()));
+        std::fs::write(&file, b"TEMPFILE").expect("temp file");
+        let outside = r"C:\workpen-not-temp\grant.txt";
+        let read_file = temp.join(format!("workpen-spec-read-{}.txt", std::process::id()));
+        std::fs::write(&read_file, b"READ").expect("read grant");
+        let prepared = super::prepare_mxc_filesystem(
+            &[
+                workspace.path().display().to_string(),
+                file.display().to_string(),
+                outside.to_string(),
+            ],
+            &[read_file.display().to_string()],
+            &[],
+            |_| false,
+            |_| panic!("list_children"),
+            |_| super::MxcLookup::Absent,
+        )
+        .expect("prepare");
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&read_file);
+        let (readwrite, readonly, _) = prepared;
+        assert!(
+            readwrite
+                .iter()
+                .any(|path| path == &workspace.path().display().to_string()),
+            "{readwrite:?}"
+        );
+        assert!(
+            readwrite.iter().any(|path| path == outside),
+            "{readwrite:?}"
+        );
+        assert!(
+            !readwrite
+                .iter()
+                .any(|path| path.contains("workpen-spec-omit-")),
+            "{readwrite:?}"
+        );
+        assert!(
+            !readonly
+                .iter()
+                .any(|path| path.contains("workpen-spec-read-")),
+            "{readonly:?}"
+        );
+        let temp_key = super::windows_path_key_text(&temp.to_string_lossy());
+        assert!(
+            readonly
+                .iter()
+                .any(|path| super::windows_path_key_text(path) == temp_key),
+            "platform temp directory was not readable: {readonly:?}"
+        );
+    }
+
+    /// The stable temp read is not an ancestor in the identity pass.
+    /// An unresolved deny next to the workspace must still start.
+    #[cfg(windows)]
+    #[test]
+    fn temp_directory_read_does_not_nest_an_unresolved_sibling() {
+        let temp = std::env::var_os("LOCALAPPDATA")
+            .map(|local| std::path::PathBuf::from(local).join("Temp"))
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let workspace = tempfile::tempdir().expect("workspace");
+        let grant = temp.join(format!("workpen-nest-grant-{}.txt", std::process::id()));
+        std::fs::write(&grant, b"GRANT").expect("grant");
+        let deny = temp.join(format!("workpen-nest-deny-{}.pem", std::process::id()));
+        let (readwrite, readonly, denied) = super::prepare_mxc_filesystem(
+            &[
+                workspace.path().display().to_string(),
+                grant.display().to_string(),
+            ],
+            &[],
+            &[deny.display().to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.contains("workpen-nest-deny") {
+                    super::MxcLookup::Unresolved { reparse: false }
+                } else if path.contains("workpen-nest-grant") {
+                    super::MxcLookup::Unresolved { reparse: false }
+                } else {
+                    known_dir((2, 2), r"\Device\HarddiskVolume2\ws")
+                }
+            },
+        )
+        .expect("unresolved sibling under temp");
+        let _ = std::fs::remove_file(&grant);
+        assert!(
+            readwrite
+                .iter()
+                .any(|path| path == &workspace.path().display().to_string()),
+            "{readwrite:?}"
+        );
+        assert!(
+            !readwrite
+                .iter()
+                .any(|path| path.contains("workpen-nest-grant")),
+            "{readwrite:?}"
+        );
+        assert_eq!(denied, vec![deny.display().to_string()]);
+        let temp_key = super::windows_path_key_text(&temp.to_string_lossy());
+        assert!(
+            readonly
+                .iter()
+                .any(|path| super::windows_path_key_text(path) == temp_key),
+            "{readonly:?}"
+        );
+    }
+
     #[test]
     fn volume_root_children_replace_the_root() {
         let listed = std::cell::RefCell::new(Vec::new());
@@ -2455,21 +2676,58 @@ unsafe extern "system" {
             &[r"C:\secret.env".to_string()],
             |_| false,
             |_| panic!("list_children"),
-            |path| {
-                if path.ends_with("work") {
-                    super::MxcLookup::Unresolved { reparse: false }
-                } else {
-                    known_file((1, 4), r"\Device\HarddiskVolume2\secret.env", 1, false)
-                }
-            },
+            |_| super::MxcLookup::Unresolved { reparse: false },
         )
-        .expect_err("unresolved pair");
+        .expect_err("two unresolved names can be one hard link");
         let shown = err.to_string();
         assert!(
             shown.contains("cannot tell these paths apart: C:\\work and C:\\secret.env"),
             "{shown}"
         );
         assert!(shown.contains("child was not started"), "{shown}");
+        let err = super::prepare_mxc_filesystem(
+            &[r"C:\work".to_string()],
+            &[],
+            &[r"C:\work\secret.env".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("secret.env") {
+                    super::MxcLookup::Unresolved { reparse: false }
+                } else {
+                    known_dir((1, 4), r"\Device\HarddiskVolume2\work")
+                }
+            },
+        )
+        .expect_err("a nested unresolved name can be that directory");
+        let shown = err.to_string();
+        assert!(
+            shown.contains("cannot tell these paths apart: C:\\work and C:\\work\\secret.env"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn unresolved_deny_beside_a_known_root_does_not_stop() {
+        let workspace = r"C:\Users\sebta\AppData\Local\Temp\.tmpEU7VOV\ws";
+        let pem = r"C:\Users\sebta\AppData\Local\Programs\Python\Python311\Lib\site-packages\pip\_vendor\certifi\cacert.pem";
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+            &[workspace.to_string()],
+            &[],
+            &[pem.to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("ws") {
+                    known_dir((1, 8), r"\Device\HarddiskVolume2\ws")
+                } else {
+                    super::MxcLookup::Unresolved { reparse: false }
+                }
+            },
+        )
+        .expect("distinct unresolved deny");
+        assert_eq!(readwrite, vec![workspace.to_string()]);
+        assert_eq!(denied, vec![pem.to_string()]);
     }
 
     #[test]
@@ -2739,6 +2997,152 @@ unsafe extern "system" {
         assert!(
             (1..8).contains(&growth),
             "SeLs grew by {growth} ({before} -> {after})"
+        );
+    }
+
+    /// Two write files directly under the platform temp directory share
+    /// one environment, and each child can read its own file. A write
+    /// file outside that directory, and outside the read-write root,
+    /// keeps its own environment.
+    #[cfg(windows)]
+    #[test]
+    fn platform_temp_write_files_share_one_environment() {
+        if !super::probe_available() {
+            return;
+        }
+        let _lock = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("workspace");
+        let temp = super::super::windows::platform_temp_dir();
+        let mut created = Vec::new();
+        let (before_calls, before_hits) = super::super::psec_pool::pool_stats();
+        for (index, marker) in ["TEMP_A", "TEMP_B"].into_iter().enumerate() {
+            let file = temp.join(format!(
+                "workpen-gitconfig-{}-{index}.txt",
+                std::process::id()
+            ));
+            std::fs::write(&file, marker).expect("temp grant");
+            created.push(file.clone());
+            let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+                .expect("jail")
+                .with_write_file(&file)
+                .expect("write grant")
+                .with_windows_backend(crate::WindowsBackend::Mxc);
+            let script = dir.path().join("readtemp.cmd");
+            std::fs::write(
+                &script,
+                format!(
+                    "@echo off\r\ntype \"{}\"\r\necho WS_OK> \"%~dp0wrote.txt\"\r\necho NOWRITE>> \"{}\"\r\nexit /b 0\r\n",
+                    file.display(),
+                    file.display()
+                ),
+            )
+            .expect("reader");
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/d", "/c", "readtemp.cmd"])
+                .current_dir(dir.path());
+            let (applied, output, timed_out) = policy
+                .run_child_timeout_output(cmd, std::time::Duration::from_secs(30))
+                .unwrap_or_else(|err| panic!("temp file {index}: {err}"));
+            assert!(!timed_out, "temp file {index} timed out");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains(marker),
+                "temp file {index} {applied:?} status {:?} stdout {stdout} stderr {stderr}",
+                output.status.code()
+            );
+            let wrote = std::fs::read_to_string(dir.path().join("wrote.txt")).unwrap_or_default();
+            assert!(
+                wrote.contains("WS_OK"),
+                "workspace was not writable while the temp directory was readable: {wrote}"
+            );
+            let body = std::fs::read_to_string(&file).unwrap_or_default();
+            assert!(
+                !body.contains("NOWRITE"),
+                "omitted temp file was still writable: {body}"
+            );
+        }
+        let (calls, hits) = super::super::psec_pool::pool_stats();
+        assert!(
+            calls >= before_calls + 2 && hits > before_hits,
+            "temp write files did not share an environment; calls {before_calls}->{calls} hits {before_hits}->{hits} diff={}",
+            super::super::psec_pool::first_spec_diff().unwrap_or_default()
+        );
+        let secret = temp.join(format!("workpen-temp-secret-{}.txt", std::process::id()));
+        std::fs::write(&secret, b"SECRET").expect("secret");
+        created.push(secret.clone());
+        let mut policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_write_file(&created[0])
+            .expect("write grant")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        policy.dest_denies.push(crate::deny::DestDeny {
+            kind: crate::deny::DestDenyKind::DenyGlob,
+            path: secret.clone(),
+            display: secret.display().to_string(),
+            matched: Some("secret".into()),
+        });
+        let script = dir.path().join("readsecret.cmd");
+        std::fs::write(
+            &script,
+            format!("@echo off\r\ntype \"{}\"\r\n", secret.display()),
+        )
+        .expect("secret reader");
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/d", "/c", "readsecret.cmd"])
+            .current_dir(dir.path());
+        let (applied, output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(30))
+            .unwrap_or_else(|err| panic!("denied temp file: {err}"));
+        assert!(!timed_out, "denied temp file timed out");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains("SECRET"),
+            "temp directory read exposed a denied file {applied:?} stdout {stdout} stderr {stderr}"
+        );
+        let outside = temp
+            .parent()
+            .expect("temp parent")
+            .join(format!("workpen-spec-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        let (mid_calls, mid_hits) = super::super::psec_pool::pool_stats();
+        for index in 0..2 {
+            let file = outside.join(format!("grant-{index}.txt"));
+            std::fs::write(&file, format!("OUT{index}")).expect("outside file");
+            created.push(file.clone());
+            let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+                .expect("jail")
+                .with_write_file(&file)
+                .expect("outside grant")
+                .with_windows_backend(crate::WindowsBackend::Mxc);
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/d", "/c", "echo", "OUTSIDE"])
+                .current_dir(dir.path());
+            let (applied, output, timed_out) = policy
+                .run_child_timeout_output(cmd, std::time::Duration::from_secs(30))
+                .unwrap_or_else(|err| panic!("outside file {index}: {err}"));
+            assert!(!timed_out, "outside file {index} timed out");
+            assert!(
+                output.status.success(),
+                "outside file {index} {applied:?} status {:?} stderr {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let (calls, hits) = super::super::psec_pool::pool_stats();
+        for path in &created {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&outside);
+        assert_eq!(
+            calls - mid_calls,
+            2,
+            "outside write files did not each reach the pool"
+        );
+        assert_eq!(
+            hits, mid_hits,
+            "a write file outside the platform temp directory shared an environment"
         );
     }
 
