@@ -2559,12 +2559,20 @@ impl KernelPolicy {
             #[cfg(target_os = "linux")]
             let require_remount = remount == KernelApply::Applied;
             #[cfg(target_os = "linux")]
-            let (secret_sock, secrets) = linux_secret::prepare(&dests, self.deny_policy.globs())
-                .map_err(|err| {
-                    KernelError::Apply(format!(
-                        "dest-deny open filter: {err}; child was not started"
-                    ))
-                })?;
+            let writes: Vec<PathBuf> = self
+                .grants()
+                .iter()
+                .filter(|grant| grant.access == KernelAccess::ReadWrite)
+                .map(|grant| grant.path.clone())
+                .collect();
+            let (secret_sock, secrets) =
+                linux_secret::prepare(&dests, self.deny_policy.globs(), &writes).map_err(
+                    |err| {
+                        KernelError::Apply(format!(
+                            "dest-deny open filter: {err}; child was not started"
+                        ))
+                    },
+                )?;
             // Safety: the set and dest list are built in the parent; the hook
             // only applies them and maps failure to io::Error.
             // The write fd is captured by value. The parent keeps the

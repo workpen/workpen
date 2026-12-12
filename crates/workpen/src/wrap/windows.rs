@@ -12328,8 +12328,9 @@ mod ace_tests {
         let blocked = root.join("blocked");
         std::fs::create_dir_all(&blocked).expect("blocked");
         std::fs::write(blocked.join("secret.txt"), b"x").expect("file");
-        let _reset = AclReset(&blocked);
-        deny_directory_list(&blocked);
+        // An elevated token still lists a directory after `icacls /deny`.
+        // A share-none handle makes `read_dir` fail for that token too.
+        let _hold = hold_directory_exclusive(&blocked);
         assert!(
             std::fs::read_dir(&blocked).is_err(),
             "fixture must hide the child listing"
@@ -12344,42 +12345,25 @@ mod ace_tests {
         assert!(text.contains("cannot list"), "{text}");
     }
 
-    struct AclReset<'a>(&'a Path);
-    impl Drop for AclReset<'_> {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("icacls")
-                .arg(self.0)
-                .arg("/reset")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-    }
-
-    fn deny_directory_list(dir: &Path) {
-        let out = std::process::Command::new("whoami")
-            .output()
-            .expect("whoami");
-        assert!(out.status.success(), "whoami");
-        let user = String::from_utf8_lossy(&out.stdout);
-        let user = user.trim();
-        let status = std::process::Command::new("icacls")
-            .arg(dir)
-            .arg("/inheritance:r")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("icacls inheritance");
-        assert!(status.success(), "icacls /inheritance:r");
-        let status = std::process::Command::new("icacls")
-            .arg(dir)
-            .arg("/deny")
-            .arg(format!("{user}:(R)"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("icacls deny");
-        assert!(status.success(), "icacls deny {user}");
+    fn hold_directory_exclusive(dir: &Path) -> super::CloseOnDrop {
+        let wide = super::wide_path(dir);
+        let handle = unsafe {
+            super::CreateFileW(
+                wide.as_ptr(),
+                super::FILE_LIST_DIRECTORY,
+                0,
+                std::ptr::null_mut(),
+                super::OPEN_EXISTING,
+                super::FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(
+            !handle.is_null() && handle != super::INVALID_HANDLE_VALUE,
+            "exclusive directory open win32 {}",
+            unsafe { super::GetLastError() }
+        );
+        super::CloseOnDrop(handle)
     }
 
     #[test]

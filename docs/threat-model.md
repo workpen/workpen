@@ -73,9 +73,7 @@ The parent is trusted. The child is not.
   dests stay readable and still fail closed.
 - Nested post-create is hidden. When remount applies, missing
   dest-deny basenames at the workspace root are occupied
-  (`touch .env && cat .env`). Landlock hides dest-deny names that exist
-  at launch, including a name created under a new directory and a hard
-  link created after launch. The check includes a direct `openat` and
+  (`touch .env && cat .env`). Landlock hides dest-deny names that exist at launch, including a name created under a new directory and a hard link created after launch. The check includes a direct `openat` and
   any ASCII case. macOS name regexes deny that name.
   On the token jail, the process container, and Docker, a `.env` file
   the child creates under a new directory is not readable. The process

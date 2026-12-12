@@ -109,9 +109,11 @@ pub(super) fn shutdown_stashed() {
 pub(super) fn prepare(
     dests: &[PathBuf],
     globs: &[String],
+    writes: &[PathBuf],
 ) -> io::Result<(i32, Option<Supervisor>)> {
     let globs = globs.to_vec();
     let inodes = secret_inodes(dests);
+    let writes = granted_writes(writes);
     if globs.is_empty() && inodes.is_empty() {
         return Ok((-1, None));
     }
@@ -120,7 +122,7 @@ pub(super) fn prepare(
     let child_fd = child_sock.as_raw_fd();
     let thread = std::thread::Builder::new()
         .name("workpen-secret".to_string())
-        .spawn(move || serve(parent_sock, shutdown_read, globs, inodes))?;
+        .spawn(move || serve(parent_sock, shutdown_read, globs, inodes, writes))?;
     Ok((
         child_fd,
         Some(Supervisor {
@@ -164,7 +166,13 @@ fn secret_inodes(dests: &[PathBuf]) -> HashSet<(u64, u64)> {
     out
 }
 
-fn serve(parent: OwnedFd, shutdown_read: OwnedFd, globs: Vec<String>, inodes: HashSet<(u64, u64)>) {
+fn serve(
+    parent: OwnedFd,
+    shutdown_read: OwnedFd,
+    globs: Vec<String>,
+    inodes: HashSet<(u64, u64)>,
+    writes: Vec<String>,
+) {
     let Some(listener) = recv_fd_or_shutdown(parent.as_raw_fd(), shutdown_read.as_raw_fd()) else {
         return;
     };
@@ -189,22 +197,27 @@ fn serve(parent: OwnedFd, shutdown_read: OwnedFd, globs: Vec<String>, inodes: Ha
             continue;
         };
         if notif.data.arch != AUDIT_ARCH {
-            let _ = respond(listener.as_raw_fd(), notif.id, libc::EACCES, 0);
+            let _ = deny(listener.as_raw_fd(), notif.id);
             continue;
         }
-        let secret = open_is_secret(&notif, &globs, &inodes);
+        let secret = open_is_secret(&notif, &globs, &inodes, &writes);
         if secret {
-            let _ = respond(listener.as_raw_fd(), notif.id, libc::EACCES, 0);
+            let _ = deny(listener.as_raw_fd(), notif.id);
             continue;
         }
         // Continue in the child. Sending a parent fd would skip Landlock.
         if !respond(listener.as_raw_fd(), notif.id, 0, CONTINUE) {
-            let _ = respond(listener.as_raw_fd(), notif.id, libc::EACCES, 0);
+            let _ = deny(listener.as_raw_fd(), notif.id);
         }
     }
 }
 
-fn open_is_secret(notif: &SeccompNotif, globs: &[String], inodes: &HashSet<(u64, u64)>) -> bool {
+fn open_is_secret(
+    notif: &SeccompNotif,
+    globs: &[String],
+    inodes: &HashSet<(u64, u64)>,
+    writes: &[String],
+) -> bool {
     let Some((dirfd, path_addr)) = open_args(notif.data.nr, &notif.data.args) else {
         return true;
     };
@@ -214,7 +227,15 @@ fn open_is_secret(notif: &SeccompNotif, globs: &[String], inodes: &HashSet<(u64,
         return false;
     };
     let inode = child_inode(notif.pid, dirfd, &path);
-    blocks_open_bytes(&path, globs, inodes, inode)
+    blocks_open_bytes(&path, globs, inodes, inode, writes)
+}
+
+fn granted_writes(writes: &[PathBuf]) -> Vec<String> {
+    writes
+        .iter()
+        .filter_map(|path| normalize_open_path(&path.to_string_lossy()))
+        .filter(|path| !path.is_empty() && path != "/")
+        .collect()
 }
 
 fn open_args(nr: i32, args: &[u64; 6]) -> Option<(i64, u64)> {
@@ -233,13 +254,26 @@ fn blocks_open_bytes(
     globs: &[String],
     inodes: &HashSet<(u64, u64)>,
     inode: Option<(u64, u64)>,
+    writes: &[String],
 ) -> bool {
-    if let Ok(text) = std::str::from_utf8(path)
-        && name_is_secret(globs, text)
-    {
-        return true;
+    if let Ok(text) = std::str::from_utf8(path) {
+        // An explicit write grant removed this path from the dest list.
+        // The deny glob still names it. The grant wins for this path.
+        if is_granted_write(text, writes) {
+            return false;
+        }
+        if name_is_secret(globs, text) {
+            return true;
+        }
     }
     inode.is_some_and(|key| inodes.contains(&key))
+}
+
+fn is_granted_write(path: &str, writes: &[String]) -> bool {
+    let Some(path) = normalize_open_path(path) else {
+        return false;
+    };
+    writes.iter().any(|grant| grant == &path)
 }
 
 fn name_is_secret(globs: &[String], path: &str) -> bool {
@@ -400,6 +434,12 @@ fn recv_notif(fd: i32) -> Option<SeccompNotif> {
     if rc < 0 { None } else { Some(notif) }
 }
 
+fn deny(fd: i32, id: u64) -> bool {
+    // A positive errno is stored in the return register as success.
+    // `open` would then come back as a live descriptor.
+    respond(fd, id, -libc::EACCES, 0)
+}
+
 fn respond(fd: i32, id: u64, error: i32, flags: u32) -> bool {
     let resp = SeccompResp {
         id,
@@ -408,7 +448,7 @@ fn respond(fd: i32, id: u64, error: i32, flags: u32) -> bool {
         flags,
     };
     // SAFETY: `resp` matches `seccomp_notif_resp`. `error` is 0 or a
-    // positive errno. `CONTINUE` requires both `error` and `val` to be 0.
+    // negative errno. `CONTINUE` requires both `error` and `val` to be 0.
     sys_ioctl(
         fd,
         ioctl_send(),
@@ -640,14 +680,31 @@ mod tests {
             b"late.txt",
             &globs,
             &inodes,
-            Some((7, 11))
+            Some((7, 11)),
+            &[]
         ));
         assert!(!blocks_open_bytes(
             b"notes.txt",
             &globs,
             &inodes,
-            Some((1, 2))
+            Some((1, 2)),
+            &[]
         ));
-        assert!(blocks_open_bytes(b"sub/.env", &globs, &inodes, None));
+        assert!(blocks_open_bytes(b"sub/.env", &globs, &inodes, None, &[]));
+        let writes = vec!["/tmp/grok/auth.json".to_string()];
+        assert!(blocks_open_bytes(
+            b"/tmp/grok/auth.json",
+            &globs,
+            &inodes,
+            None,
+            &[]
+        ));
+        assert!(!blocks_open_bytes(
+            b"/tmp/grok/auth.json",
+            &globs,
+            &inodes,
+            Some((7, 11)),
+            &writes
+        ));
     }
 }
