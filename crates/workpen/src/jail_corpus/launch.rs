@@ -1242,7 +1242,7 @@ mod tests {
         }
         #[cfg(unix)]
         {
-            std::os::unix::process::ExitStatusExt::from_raw(code)
+            std::os::unix::process::ExitStatusExt::from_raw(code as i32)
         }
     }
 
