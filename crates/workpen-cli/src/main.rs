@@ -75,6 +75,7 @@ usage: workpen doctor [--windows-backend none|mxc|wslc|docker|token] [--docker-i
 Print whether this machine can jail a child. Does not start a command.
 Exit 0 when a child can be jailed, including when Windows WFP is skipped.
 Exit 1 when the kernel jail is unavailable, or on Linux when secret names cannot be hidden.
+On Windows, windows-backend is the automatic jail. token is not that default.
 --windows-backend docker prints docker lines and exits 1 when that probe fails.
 It does not start a container. A missing CLI is not exit 2.";
 
@@ -120,6 +121,17 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
     let facts = workpen::collect_doctor_facts();
     println!("os: {}", std::env::consts::OS);
     println!("version: {}", workpen::VERSION);
+    #[cfg(windows)]
+    {
+        let auto = match workpen::default_windows_backend() {
+            workpen::WindowsBackend::None => "none",
+            workpen::WindowsBackend::Mxc => "mxc",
+            workpen::WindowsBackend::Wslc => "wslc",
+            workpen::WindowsBackend::Docker => "docker",
+            workpen::WindowsBackend::Token => "token",
+        };
+        println!("windows-backend: {auto}");
+    }
     if facts.kernel_supported {
         println!("kernel: supported");
     } else {

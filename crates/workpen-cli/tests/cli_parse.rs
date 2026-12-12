@@ -2588,6 +2588,11 @@ fn doctor_live_reports_this_machine() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.contains("os:"), "{stdout} {stderr}");
     assert!(stdout.contains("version:"), "{stdout}");
+    #[cfg(windows)]
+    assert!(
+        stdout.contains("windows-backend: mxc") || stdout.contains("windows-backend: none"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("SECRET"));
     assert!(!stdout.contains("docker:"), "{stdout}");
     assert!(!env_path.exists(), "doctor must not plant .env");
