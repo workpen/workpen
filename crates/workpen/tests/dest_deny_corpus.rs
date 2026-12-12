@@ -1399,6 +1399,10 @@ fn windows_trailing_dot_space_and_data_stream_match_secret_globs() {
     assert!(path_matches_deny_glob("*.pem", "secret.pem."));
     assert!(path_matches_deny_glob("*.pem", "secret.pem "));
     assert!(path_matches_deny_glob("**/*.pem", "dir/secret.pem::$DATA"));
+    assert!(path_matches_deny_glob("**/.env", "C:.env"));
+    assert!(path_matches_deny_glob("**/.env", "c:.env"));
+    assert!(path_matches_deny_glob("**/.ssh/**", r"C:.ssh\config"));
+    assert!(path_matches_deny_glob("**/.env", r"C:\.env"));
     assert!(path_matches_deny_glob("id_rsa", "id_rsa."));
     assert!(!path_matches_deny_glob("*.pem", r"\\?\C:\ws\secret.pem."));
     let policy = DenyPolicy::default();
