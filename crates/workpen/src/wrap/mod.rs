@@ -2565,6 +2565,7 @@ impl KernelPolicy {
                 .filter(|grant| grant.access == KernelAccess::ReadWrite)
                 .map(|grant| grant.path.clone())
                 .collect();
+            #[cfg(target_os = "linux")]
             let (secret_sock, secrets) =
                 linux_secret::prepare(&dests, self.deny_policy.globs(), &writes).map_err(
                     |err| {
