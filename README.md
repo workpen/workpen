@@ -18,7 +18,7 @@
 Workpen runs one untrusted command in a project directory. By default
 the child cannot read secret files, cannot read your home directory,
 cannot use the network, and cannot write outside that directory.
-On Windows that OS jail is `--windows-backend token`. Auto on this
+`--windows-backend token` selects the ACL journal. It is not the automatic jail. Auto on this
 release uses Microsoft Execution Containers when that probe succeeds,
 and otherwise does not apply an OS jail. The parent is trusted. This
 is not a VM.
