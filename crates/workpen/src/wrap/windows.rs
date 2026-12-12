@@ -118,6 +118,8 @@ const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
 /// not treat `GENERIC_READ` as list or execute.
 const FILE_READ_EXECUTE: Dword = 0x0012_00A9;
 /// Files and directories already inside one read root. Not a full disk.
+/// Stopping at this cap is not a complete grant. The caller gets an
+/// error and the child does not start.
 const READ_GRANT_WALK_LIMIT: usize = 65_536;
 const READ_GRANT_DEPTH_LIMIT: usize = 64;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -1686,6 +1688,8 @@ fn set_create_dir_aces(
 /// call it. `SetKernelObjectSecurity` changes one object. The finite
 /// walk stamps objects that already exist and skips System32 and
 /// Program Files. A file created afterwards still inherits the ACE.
+/// A walk that stops early, or a directory that cannot be listed, is
+/// an error: files that were not stamped do not inherit the allow.
 /// Restore drops the ACEs this call added. The profile SID is stable,
 /// so a leftover allow would outlive the grant.
 fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
@@ -1698,11 +1702,102 @@ fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<Vec<AclRestore>, K
     guards.push(set_kernel_read_entries(dir, sid, true, true)?.expect("journaled read"));
     guards.push(tree_revoke_guard(dir, sid)?);
     let mut budget = READ_GRANT_WALK_LIMIT;
-    grant_existing_read_children(dir, sid, &mut guards, &mut budget, 0, true)?;
+    grant_existing_read_children(dir, dir, sid, &mut guards, &mut budget, 0, true)?;
     Ok(guards)
 }
 
+/// Fail before a child starts when this directory's existing files
+/// cannot all be stamped. System32 and Program Files are not walked.
+pub(super) fn ensure_read_root_stampable(dir: &Path) -> Result<(), KernelError> {
+    if !dir.is_dir() || is_system_path(dir) || is_system_root_grant(dir) {
+        return Ok(());
+    }
+    let mut budget = READ_GRANT_WALK_LIMIT;
+    let mut guards = Vec::new();
+    grant_existing_read_children(dir, dir, ptr::null_mut(), &mut guards, &mut budget, 0, true)
+}
+
+#[cfg(test)]
+thread_local! {
+    static READ_GRANT_DIR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_grant_dir(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+    #[cfg(test)]
+    READ_GRANT_DIR_READS.with(|slot| slot.set(slot.get().saturating_add(1)));
+    std::fs::read_dir(dir)
+}
+
+#[cfg(test)]
+fn reset_read_grant_dir_reads() {
+    READ_GRANT_DIR_READS.with(|slot| slot.set(0));
+}
+
+#[cfg(test)]
+fn read_grant_dir_reads() -> usize {
+    READ_GRANT_DIR_READS.with(|slot| slot.get())
+}
+
+fn read_root_incomplete(root: &Path, at: &Path, why: &str) -> KernelError {
+    KernelError::Apply(format!(
+        "read root cannot stamp every existing file in {}: {why} at {}",
+        root.display(),
+        at.display()
+    ))
+}
+
+fn revoke_incomplete(dir: &Path, why: &str) -> KernelError {
+    KernelError::Apply(format!(
+        "read grant revoke did not finish in {}: {why}",
+        dir.display()
+    ))
+}
+
+/// `Ok(true)` when this level has nothing left to stamp.
+fn read_grant_level_done(
+    root: &Path,
+    dir: &Path,
+    budget: usize,
+    depth: usize,
+    strict: bool,
+) -> Result<bool, KernelError> {
+    if is_system_path(dir) || is_system_root_grant(dir) {
+        return Ok(true);
+    }
+    if depth < READ_GRANT_DEPTH_LIMIT && budget > 0 {
+        return Ok(false);
+    }
+    if !strict {
+        return Ok(true);
+    }
+    let why = if depth >= READ_GRANT_DEPTH_LIMIT {
+        "depth limit"
+    } else {
+        "walk limit"
+    };
+    let mut entries = match read_grant_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return Err(read_root_incomplete(
+                root,
+                dir,
+                &format!("cannot list ({err})"),
+            ));
+        }
+    };
+    match entries.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Err(read_root_incomplete(root, dir, why)),
+        Some(Err(err)) => Err(read_root_incomplete(
+            root,
+            dir,
+            &format!("cannot list ({err})"),
+        )),
+    }
+}
+
 fn grant_existing_read_children(
+    root: &Path,
     dir: &Path,
     sid: Handle,
     guards: &mut Vec<AclRestore>,
@@ -1710,29 +1805,53 @@ fn grant_existing_read_children(
     depth: usize,
     fail_closed: bool,
 ) -> Result<(), KernelError> {
-    if depth >= READ_GRANT_DEPTH_LIMIT || *budget == 0 {
+    if read_grant_level_done(root, dir, *budget, depth, fail_closed)? {
         return Ok(());
     }
-    if is_system_path(dir) || is_system_root_grant(dir) {
-        return Ok(());
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+    let entries = match read_grant_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if fail_closed => {
+            return Err(read_root_incomplete(
+                root,
+                dir,
+                &format!("cannot list ({err})"),
+            ));
+        }
+        Err(_) => return Ok(()),
     };
     for entry in entries {
         if *budget == 0 {
+            if fail_closed {
+                return Err(read_root_incomplete(root, dir, "walk limit"));
+            }
             break;
         }
-        let Ok(entry) = entry else {
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if fail_closed => {
+                return Err(read_root_incomplete(
+                    root,
+                    dir,
+                    &format!("cannot list ({err})"),
+                ));
+            }
+            Err(_) => continue,
         };
         let path = entry.path();
         *budget -= 1;
         if is_reparse_point(&path) || is_system_path(&path) || is_system_root_grant(&path) {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
-            continue;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(err) if fail_closed => {
+                return Err(read_root_incomplete(
+                    root,
+                    &path,
+                    &format!("cannot list ({err})"),
+                ));
+            }
+            Err(_) => continue,
         };
         if kind.is_symlink() {
             continue;
@@ -1741,14 +1860,16 @@ fn grant_existing_read_children(
         if !inherit_new && !kind.is_file() {
             continue;
         }
-        match set_kernel_read_entries(&path, sid, inherit_new, false) {
-            Ok(Some(guard)) => guards.push(guard),
-            Ok(None) => {}
-            Err(err) if !fail_closed || acl_is_access_denied(&err) => {}
-            Err(err) => return Err(err),
+        if !sid.is_null() {
+            match set_kernel_read_entries(&path, sid, inherit_new, false) {
+                Ok(Some(guard)) => guards.push(guard),
+                Ok(None) => {}
+                Err(err) if !fail_closed || acl_is_access_denied(&err) => {}
+                Err(err) => return Err(err),
+            }
         }
         if inherit_new {
-            grant_existing_read_children(&path, sid, guards, budget, depth + 1, fail_closed)?;
+            grant_existing_read_children(root, &path, sid, guards, budget, depth + 1, fail_closed)?;
         }
     }
     Ok(())
@@ -1977,29 +2098,49 @@ fn revoke_sid_under(
     budget: &mut usize,
     depth: usize,
 ) -> Result<(), KernelError> {
-    if depth >= READ_GRANT_DEPTH_LIMIT || *budget == 0 {
-        return Ok(());
-    }
     if is_system_path(dir) || is_system_root_grant(dir) {
         return Ok(());
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+    if depth >= READ_GRANT_DEPTH_LIMIT || *budget == 0 {
+        let why = if depth >= READ_GRANT_DEPTH_LIMIT {
+            "depth limit"
+        } else {
+            "walk limit"
+        };
+        let mut entries = match read_grant_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Err(revoke_incomplete(dir, &format!("cannot list ({err})")));
+            }
+        };
+        return match entries.next() {
+            None => Ok(()),
+            Some(Ok(_)) => Err(revoke_incomplete(dir, why)),
+            Some(Err(err)) => Err(revoke_incomplete(dir, &format!("cannot list ({err})"))),
+        };
+    }
+    let entries = match read_grant_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => return Err(revoke_incomplete(dir, &format!("cannot list ({err})"))),
     };
     for entry in entries {
         if *budget == 0 {
-            break;
+            return Err(revoke_incomplete(dir, "walk limit"));
         }
-        let Ok(entry) = entry else {
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => return Err(revoke_incomplete(dir, &format!("cannot list ({err})"))),
         };
         let path = entry.path();
         *budget -= 1;
         if is_reparse_point(&path) || is_system_path(&path) || is_system_root_grant(&path) {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
-            continue;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(err) => {
+                return Err(revoke_incomplete(&path, &format!("cannot list ({err})")));
+            }
         };
         if kind.is_symlink() {
             continue;
@@ -8273,7 +8414,7 @@ fn grant_program_execute(
         guards.push(guard);
     }
     let mut budget = READ_GRANT_WALK_LIMIT;
-    let _ = grant_existing_read_children(dir, sid, guards, &mut budget, 0, false);
+    let _ = grant_existing_read_children(dir, dir, sid, guards, &mut budget, 0, false);
     Ok(())
 }
 
@@ -12114,6 +12255,134 @@ mod ace_tests {
         assert!(!super::is_system_path(Path::new(
             r"C:\workpen-not-a-system-dir"
         )));
+    }
+
+    #[test]
+    fn system32_read_root_is_not_walked() {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let system32 = PathBuf::from(root).join("System32");
+        let ws = tempfile::TempDir::new().expect("ws");
+        super::reset_read_grant_dir_reads();
+        let policy =
+            super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
+        policy
+            .with_read_root(&system32)
+            .expect("System32 stays a read root without a walk");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "System32 read root walked existing files"
+        );
+    }
+
+    #[test]
+    fn read_root_over_budget_names_the_directory_and_does_not_build() {
+        let ws = tempfile::TempDir::new().expect("ws");
+        let held = tempfile::TempDir::new().expect("files");
+        let root = held.path().join("stamp-budget");
+        std::fs::create_dir(&root).expect("root");
+        let count = super::READ_GRANT_WALK_LIMIT + 1;
+        for index in 0..count {
+            std::fs::File::create(root.join(format!("f{index}"))).expect("file");
+        }
+        let policy =
+            super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
+        let err = policy
+            .with_read_root(&root)
+            .expect_err("over-budget read root must fail before a child can start");
+        let text = err.to_string();
+        assert!(
+            text.contains("stamp-budget"),
+            "error must name the directory: {text}"
+        );
+        assert!(text.contains("cannot stamp every existing file"), "{text}");
+    }
+
+    #[test]
+    fn read_root_past_depth_limit_names_the_directory() {
+        let ws = tempfile::TempDir::new().expect("ws");
+        let held = tempfile::TempDir::new().expect("files");
+        let root = held.path().join("stamp-depth");
+        std::fs::create_dir(&root).expect("root");
+        let mut cursor = root.clone();
+        for _ in 0..super::READ_GRANT_DEPTH_LIMIT {
+            cursor.push("d");
+            std::fs::create_dir(&cursor).expect("nested");
+        }
+        std::fs::write(cursor.join("f.txt"), b"x").expect("file");
+        let policy =
+            super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
+        let err = policy
+            .with_read_root(&root)
+            .expect_err("depth limit must fail before a child can start");
+        let text = err.to_string();
+        assert!(text.contains("stamp-depth"), "{text}");
+        assert!(text.contains("depth limit"), "{text}");
+    }
+
+    #[test]
+    fn read_root_unlistable_child_is_not_a_full_grant() {
+        let ws = tempfile::TempDir::new().expect("ws");
+        let held = tempfile::TempDir::new().expect("files");
+        let root = held.path().join("stamp-list");
+        let blocked = root.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("blocked");
+        std::fs::write(blocked.join("secret.txt"), b"x").expect("file");
+        // An elevated token still lists a directory after `icacls /deny`.
+        // A share-none handle makes `read_dir` fail for that token too.
+        let _hold = hold_directory_exclusive(&blocked);
+        assert!(
+            std::fs::read_dir(&blocked).is_err(),
+            "fixture must hide the child listing"
+        );
+        let policy =
+            super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
+        let err = policy
+            .with_read_root(&root)
+            .expect_err("unlistable child must not look like a full grant");
+        let text = err.to_string();
+        assert!(text.contains("stamp-list"), "{text}");
+        assert!(text.contains("cannot list"), "{text}");
+    }
+
+    fn hold_directory_exclusive(dir: &Path) -> super::CloseOnDrop {
+        let wide = super::wide_path(dir);
+        let handle = unsafe {
+            super::CreateFileW(
+                wide.as_ptr(),
+                super::FILE_LIST_DIRECTORY,
+                0,
+                std::ptr::null_mut(),
+                super::OPEN_EXISTING,
+                super::FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(
+            !handle.is_null() && handle != super::INVALID_HANDLE_VALUE,
+            "exclusive directory open win32 {}",
+            unsafe { super::GetLastError() }
+        );
+        super::CloseOnDrop(handle)
+    }
+
+    #[test]
+    fn read_root_accepts_three_nested_existing_files() {
+        let ws = tempfile::TempDir::new().expect("ws");
+        let root = ws.path().join("stamp-nested");
+        let nested = root.join("a").join("b");
+        std::fs::create_dir_all(&nested).expect("nested");
+        std::fs::write(nested.join("c.txt"), b"NESTED").expect("file");
+        super::reset_read_grant_dir_reads();
+        let policy =
+            super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
+        policy
+            .with_read_root(&root)
+            .expect("three nested files stay under the walk limit");
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "a user directory was not walked"
+        );
     }
 
     #[test]

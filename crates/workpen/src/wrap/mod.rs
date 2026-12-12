@@ -47,6 +47,8 @@ use crate::deny::{
 mod linux;
 #[cfg(target_os = "linux")]
 mod linux_landlock;
+#[cfg(target_os = "linux")]
+mod linux_secret;
 #[cfg(unix)]
 mod pty;
 #[cfg(unix)]
@@ -269,8 +271,8 @@ pub enum KernelApply {
     /// filters.
     Applied,
     /// Landlock/Seatbelt applied. Dest-deny remount was skipped
-    /// (unshare / maps / `MS_PRIVATE` denied). In-tree dest-deny is
-    /// userspace argv only. Extra-root dests still fail-closed.
+    /// (unshare / maps / `MS_PRIVATE` denied). Opens of dest-deny names
+    /// are still refused. Extra-root dests still fail-closed.
     RemountSkipped,
     /// Write-restricted token and AppContainer applied. WFP filters
     /// were skipped (`ERROR_ACCESS_DENIED`, win32 5). AppContainer
@@ -446,18 +448,35 @@ impl FileGrantAttempt {
 pub struct PreExecReport {
     #[cfg(unix)]
     pipe: reaper::ReportPipe,
+    /// Open supervisor for dest-deny names. Dropped when the report is
+    /// finished, so a child blocked in `open` is released only after the
+    /// wait, or when the host drops the report.
+    #[cfg(target_os = "linux")]
+    secrets: Option<linux_secret::Supervisor>,
     #[cfg(not(unix))]
     _private: (),
 }
 
 impl PreExecReport {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    fn from_pipe(pipe: reaper::ReportPipe, secrets: Option<linux_secret::Supervisor>) -> Self {
+        Self { pipe, secrets }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn from_pipe(pipe: reaper::ReportPipe) -> Self {
         Self { pipe }
     }
 
     fn unarmed() -> Self {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                pipe: reaper::unarmed_report(),
+                secrets: None,
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             Self {
                 pipe: reaper::unarmed_report(),
@@ -472,7 +491,16 @@ impl PreExecReport {
     /// Keep an armed pipe for [`KernelPolicy::finish_pre_exec`].
     /// An unarmed pipe is not a report, so it is not stored.
     fn stash(self) {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        {
+            let pipe = self.pipe;
+            let secrets = self.secrets;
+            linux_secret::stash_supervisor(secrets);
+            if pipe.armed {
+                reaper::stash_report(pipe);
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             let pipe = self.pipe;
             if pipe.armed {
@@ -2021,8 +2049,14 @@ impl KernelPolicy {
     /// Read-only grant for one extra directory. Home and filesystem root
     /// are refused the same way as a read-write extra root. Dest-deny for
     /// that tree is recorded after the allow.
+    ///
+    /// On Windows, a read root that cannot stamp every existing file
+    /// fails before the child starts. The error names the directory.
+    /// System32 and Program Files are not walked.
     pub fn with_read_root(mut self, path: &Path) -> Result<Self, KernelError> {
         add_read_grant(&mut self.grants, path)?;
+        #[cfg(windows)]
+        windows::ensure_read_root_stampable(path)?;
         let mut remaining = DEST_DENY_WALK_LIMIT;
         append_extra_dest_denies(
             path,
@@ -2524,6 +2558,22 @@ impl KernelPolicy {
             let remount = KernelApply::Applied;
             #[cfg(target_os = "linux")]
             let require_remount = remount == KernelApply::Applied;
+            #[cfg(target_os = "linux")]
+            let writes: Vec<PathBuf> = self
+                .grants()
+                .iter()
+                .filter(|grant| grant.access == KernelAccess::ReadWrite)
+                .map(|grant| grant.path.clone())
+                .collect();
+            #[cfg(target_os = "linux")]
+            let (secret_sock, secrets) =
+                linux_secret::prepare(&dests, self.deny_policy.globs(), &writes).map_err(
+                    |err| {
+                        KernelError::Apply(format!(
+                            "dest-deny open filter: {err}; child was not started"
+                        ))
+                    },
+                )?;
             // Safety: the set and dest list are built in the parent; the hook
             // only applies them and maps failure to io::Error.
             // The write fd is captured by value. The parent keeps the
@@ -2545,10 +2595,22 @@ impl KernelPolicy {
                     apply_child_hardening()?;
                     apply_kernel_caps(&caps)
                         .map_err(|err| std::io::Error::other(err.to_string()))?;
+                    // After Landlock. A parent-opened fd would skip that
+                    // ruleset, so the supervisor only allows the child's
+                    // own open to continue.
+                    #[cfg(target_os = "linux")]
+                    linux_secret::install_and_send(secret_sock)?;
                     Ok(())
                 });
             }
-            Ok((remount, PreExecReport::from_pipe(report)))
+            #[cfg(target_os = "linux")]
+            {
+                Ok((remount, PreExecReport::from_pipe(report, secrets)))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Ok((remount, PreExecReport::from_pipe(report)))
+            }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -5017,9 +5079,9 @@ struct UnixHold {
 /// Clears the read bits on existing dest-deny files for the jail lifetime.
 ///
 /// A hard link created after launch shares the inode, so the new name
-/// cannot be read. Landlock does not use this. Seatbelt does, and so
-/// does the Docker guest. Overlapping jails share one saved mode and
-/// restore it when the last holder drops.
+/// cannot be read. Landlock, Seatbelt, and the Docker guest all use
+/// this. Overlapping jails share one saved mode and restore it when
+/// the last holder drops.
 #[cfg(unix)]
 struct DestInodeHide {
     paths: Vec<PathBuf>,
@@ -5028,15 +5090,7 @@ struct DestInodeHide {
 #[cfg(unix)]
 impl DestInodeHide {
     fn seatbelt(policy: &KernelPolicy) -> Result<Self, KernelError> {
-        #[cfg(target_os = "macos")]
-        {
-            Self::hide(policy)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = policy;
-            Ok(Self { paths: Vec::new() })
-        }
+        Self::hide(policy)
     }
 
     #[cfg(feature = "docker")]
@@ -5044,7 +5098,6 @@ impl DestInodeHide {
         Self::hide(policy)
     }
 
-    #[cfg(any(feature = "docker", target_os = "macos"))]
     fn hide(policy: &KernelPolicy) -> Result<Self, KernelError> {
         let paths: Vec<PathBuf> = policy
             .dest_denies()
@@ -5055,18 +5108,18 @@ impl DestInodeHide {
     }
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 struct ModeHold {
     count: usize,
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn mode_table() -> &'static std::sync::Mutex<Vec<(PathBuf, ModeHold)>> {
     static TABLE: std::sync::Mutex<Vec<(PathBuf, ModeHold)>> = std::sync::Mutex::new(Vec::new());
     &TABLE
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn same_inode(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
@@ -5080,7 +5133,7 @@ fn same_inode(left: &Path, right: &Path) -> bool {
     }
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn acquire_mode(path: &Path) -> Result<bool, KernelError> {
     use std::os::unix::fs::PermissionsExt;
     let mut table = mode_table().lock().unwrap_or_else(|err| err.into_inner());
@@ -5107,7 +5160,7 @@ fn acquire_mode(path: &Path) -> Result<bool, KernelError> {
     Ok(true)
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn release_mode(path: &Path) {
     let mut table = mode_table().lock().unwrap_or_else(|err| err.into_inner());
     let Some(index) = table.iter().position(|(got, _)| same_inode(got, path)) else {
@@ -5122,7 +5175,7 @@ fn release_mode(path: &Path) {
     release_mode_across_processes(&saved_path, std::process::id());
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn hold_mode_across_processes(
     path: &Path,
     meta: &std::fs::Metadata,
@@ -5168,7 +5221,7 @@ fn hold_mode_across_processes(
     Ok(saved)
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn drop_mode_pid(dev: u64, ino: u64, pid: u32) -> Result<(), KernelError> {
     with_mode_record(dev, ino, |record| {
         record
@@ -5181,7 +5234,7 @@ fn drop_mode_pid(dev: u64, ino: u64, pid: u32) -> Result<(), KernelError> {
     })
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn release_mode_across_processes(path: &Path, pid: u32) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -5202,7 +5255,7 @@ fn release_mode_across_processes(path: &Path, pid: u32) {
     });
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 struct ModeRecord {
     mode: u32,
     pids: Vec<u32>,
@@ -5210,7 +5263,7 @@ struct ModeRecord {
     delete: bool,
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn mode_hold_dir() -> PathBuf {
     #[cfg(test)]
     if let Some(dir) = MODE_HOLD_DIR.with(|slot| slot.borrow().clone()) {
@@ -5221,7 +5274,7 @@ fn mode_hold_dir() -> PathBuf {
     dir
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn ensure_mode_hold_dir() -> Result<(), KernelError> {
     use std::os::unix::fs::OpenOptionsExt;
     let dir = mode_hold_dir();
@@ -5245,7 +5298,7 @@ fn ensure_mode_hold_dir() -> Result<(), KernelError> {
     Ok(())
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn with_mode_record<T>(
     dev: u64,
     ino: u64,
@@ -5303,7 +5356,7 @@ fn with_mode_record<T>(
     result
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn parse_mode_record(text: &str) -> ModeRecord {
     let mut mode = 0u32;
     let mut pids = Vec::new();
@@ -5328,7 +5381,7 @@ fn parse_mode_record(text: &str) -> ModeRecord {
     }
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn format_mode_record(record: &ModeRecord) -> String {
     let mut out = format!("mode {:o}\n", record.mode);
     for pid in &record.pids {
@@ -5337,7 +5390,7 @@ fn format_mode_record(record: &ModeRecord) -> String {
     out
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 fn mode_pid_running(pid: u32) -> bool {
     #[cfg(test)]
     if let Some(alive) = MODE_ALIVE.with(|slot| slot.borrow().clone()) {
@@ -5356,7 +5409,7 @@ thread_local! {
     static MODE_HOLD_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(unix, any(test, feature = "docker", target_os = "macos")))]
+#[cfg(unix)]
 impl DestInodeHide {
     fn hide_paths(paths: &[PathBuf]) -> Result<Self, KernelError> {
         let mut held = Vec::new();
@@ -5380,10 +5433,7 @@ impl DestInodeHide {
 impl Drop for DestInodeHide {
     fn drop(&mut self) {
         for path in self.paths.drain(..).rev() {
-            #[cfg(any(test, feature = "docker", target_os = "macos"))]
             release_mode(&path);
-            #[cfg(not(any(test, feature = "docker", target_os = "macos")))]
-            let _ = path;
         }
     }
 }

@@ -407,7 +407,7 @@ const CELLS: &[Cell] = &[
     cell(
         "hardlink_after_launch",
         Column::Landlock,
-        Expect::KnownHole,
+        Expect::Deny,
         Job::HardlinkAfter,
         None,
         false,
@@ -471,7 +471,7 @@ const CELLS: &[Cell] = &[
     cell(
         "mkdir_then_env",
         Column::Landlock,
-        Expect::KnownHole,
+        Expect::Deny,
         Job::MkdirEnv,
         None,
         false,

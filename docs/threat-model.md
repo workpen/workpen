@@ -62,8 +62,9 @@ The parent is trusted. The child is not.
 ## `KernelApply::Applied` does not mean
 
 - Linux remount ran. That is `RemountSkipped` when unshare / maps /
-  `MS_PRIVATE` is denied. Landlock still applies. In-tree dest-deny is
-  then argv only. Default
+  `MS_PRIVATE` is denied. Landlock still applies. Opens of dest-deny
+  names are still refused. Other files in an allowed tree stay
+  readable. Default
   `run_child` still starts the child. `workpen run` uses
   `with_require_dest_hide` and does not spawn.
 - `workpen run --tty` works on Windows. Windows refuses. Dest-deny and
@@ -72,8 +73,8 @@ The parent is trusted. The child is not.
   dests stay readable and still fail closed.
 - Nested post-create is hidden. When remount applies, missing
   dest-deny basenames at the workspace root are occupied
-  (`touch .env && cat .env`). Nested `mkdir x && touch x/.env` stays
-  a launch snapshot on Landlock. macOS name regexes deny that name.
+  (`touch .env && cat .env`). Landlock hides dest-deny names that exist at launch, including a name created under a new directory and a hard link created after launch. The check includes a direct `openat` and
+  any ASCII case. macOS name regexes deny that name.
   On the token jail, the process container, and Docker, a `.env` file
   the child creates under a new directory is not readable. The process
   container treats the Win32 stream spelling `name::$DATA` as that name.
@@ -93,7 +94,7 @@ The parent is trusted. The child is not.
   `check_dest` still dest-denies hardlink siblings when the host calls
   it. A workspace `run` reads each hardlink directory once, not once
   per name. A hard link created after launch cannot be used to read a
-  dest-deny file on the process container, Seatbelt, or Docker.
+  dest-deny file on Landlock, the process container, Seatbelt, or Docker.
   Overlapping jails, including two OS processes, keep that deny until
   the last one exits.
   In-child open of a planted `/tmp/proj/sub/leaked`
@@ -326,7 +327,10 @@ The parent is trusted. The child is not.
   back. The allow is removed when the call returns. That allow does not include `FILE_DELETE_CHILD`. It is not
   copied onto files that were already there. An AppContainer child
   cannot read or change those files. That allow is the token jail.
-  The process container does not apply it. A desktop write-restricted
+  The process container does not apply it. A read root that cannot
+  stamp every existing file fails before the child starts. The error
+  names that directory. System32 and Program Files are not walked.
+  A desktop write-restricted
   token cannot change a file that does not already allow the
   restricting SID. If the allow cannot be set, the child is not started and
   the error names that directory.
