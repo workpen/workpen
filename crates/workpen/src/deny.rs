@@ -1789,12 +1789,28 @@ pub fn path_matches_deny_glob(pattern: &str, path: &str) -> bool {
 
 /// Win32 opens `name.`, `name `, and `name::$DATA` as `name`.
 /// An extended `//?/` path is the literal spelling.
+#[cfg(windows)]
+fn strip_drive_current(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes.get(2) != Some(&b'/')
+    {
+        return &path[2..];
+    }
+    path
+}
+
 fn windows_secret_spelling(path: &str) -> String {
     #[cfg(windows)]
     {
         if path.starts_with("//?/") {
             return path.to_string();
         }
+        // `C:.env` is `.env` in the current directory on that drive.
+        // A slash after the colon (`C:/.env`) is already a separate segment.
+        let path = strip_drive_current(path);
         let (dir, name) = match path.rfind('/') {
             Some(i) => (&path[..=i], &path[i + 1..]),
             None => ("", path),

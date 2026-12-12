@@ -265,6 +265,12 @@ fn blocks_open_bytes(
         if name_is_secret(globs, text) {
             return true;
         }
+    } else {
+        // A non-UTF-8 parent must not hide a dest-deny leaf such as `.env`.
+        let lossy = String::from_utf8_lossy(path);
+        if name_is_secret(globs, &lossy) {
+            return true;
+        }
     }
     inode.is_some_and(|key| inodes.contains(&key))
 }
@@ -691,6 +697,20 @@ mod tests {
             &[]
         ));
         assert!(blocks_open_bytes(b"sub/.env", &globs, &inodes, None, &[]));
+        assert!(blocks_open_bytes(
+            b"\xff/.env",
+            &globs,
+            &HashSet::new(),
+            None,
+            &[]
+        ));
+        assert!(!blocks_open_bytes(
+            b"\xff/notes.txt",
+            &globs,
+            &HashSet::new(),
+            None,
+            &[]
+        ));
         let writes = vec!["/tmp/grok/auth.json".to_string()];
         assert!(blocks_open_bytes(
             b"/tmp/grok/auth.json",

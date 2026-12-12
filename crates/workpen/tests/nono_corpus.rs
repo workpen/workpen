@@ -440,11 +440,9 @@ fn run_child_planted_hide_path_does_not_skip_dest_deny() {
     fs::write(dir.path().join("readme.md"), "ok\n").expect("readme");
     let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("policy");
     match linux_run_child_cat_env(&policy, dir.path()) {
-        Ok((true, _)) => {
-            // Unprivileged user ns denied (#92). Remount skip stays Ok.
-            return;
+        Ok((leaked, body)) => {
+            assert!(!leaked, "jailed child read .env: {body:?}");
         }
-        Ok((false, _)) => {}
         Err(KernelError::Apply(_)) => {
             let leaked = fs::read_to_string(dir.path().join("env.out")).unwrap_or_default();
             assert!(
@@ -512,16 +510,21 @@ fn run_child_cannot_read_env_created_after_spawn() {
     match policy.run_child(cmd) {
         Ok((KernelApply::RemountSkipped, status)) => {
             assert!(status.success(), "wrapper must finish: {status:?}");
+            let leaked = fs::read_to_string(dir.path().join("r.out")).unwrap_or_default();
+            assert!(
+                !leaked.contains("SECRET"),
+                "remount skip must still hide a post-spawn .env: {leaked:?}"
+            );
         }
         Ok((KernelApply::Applied, status)) => {
             assert!(status.success(), "wrapper must finish: {status:?}");
             let write_code = fs::read_to_string(dir.path().join("w.code")).unwrap_or_default();
             let read_code = fs::read_to_string(dir.path().join("r.code")).unwrap_or_default();
             let leaked = fs::read_to_string(dir.path().join("r.out")).unwrap_or_default();
-            if leaked.contains("SECRET") {
-                // No dests at spawn, remount was not entered (issue #92).
-                return;
-            }
+            assert!(
+                !leaked.contains("SECRET"),
+                "post-spawn .env must stay unreadable: {leaked:?}"
+            );
             assert!(
                 write_code.trim() != "0" || read_code.trim() != "0",
                 "create or read of post-spawn .env must fail when remount applied, write={write_code:?} read={read_code:?}"

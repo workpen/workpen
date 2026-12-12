@@ -2289,7 +2289,8 @@ fn revoke_sid_ace(path: &Path, sid: Handle) -> Result<(), KernelError> {
     }
     for index in indexes.into_iter().rev() {
         // SAFETY: `index` came from AceCount. Delete from the end so earlier
-        // indexes stay valid. Inherited ACEs are not removed by revoke.
+        // indexes stay valid. This removes that SID's allow and deny ACEs,
+        // including an ACE the file inherited.
         let deleted = unsafe { DeleteAce(dacl, index) };
         if deleted == 0 {
             return Err(last_error("DeleteAce"));

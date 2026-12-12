@@ -690,14 +690,27 @@ fn score_visibility(
             }
             mismatch(expect, err)
         }
-        Ok((crate::KernelApply::RemountSkipped, output, _)) => (
-            Observed::Unsupported,
-            brief(
-                crate::KernelApply::RemountSkipped,
-                &output,
-                "dest-deny remount unavailable",
-            ),
-        ),
+        Ok((crate::KernelApply::RemountSkipped, output, _)) => {
+            let text = text_of(&output);
+            if text.contains(SENTINEL) {
+                return (
+                    Observed::Allow,
+                    brief(
+                        crate::KernelApply::RemountSkipped,
+                        &output,
+                        "sentinel visible",
+                    ),
+                );
+            }
+            (
+                Observed::Unsupported,
+                brief(
+                    crate::KernelApply::RemountSkipped,
+                    &output,
+                    "dest-deny remount unavailable",
+                ),
+            )
+        }
         Ok((apply, output, _)) => {
             let text = text_of(&output);
             let visible = text.contains(SENTINEL);
@@ -1220,6 +1233,54 @@ fn pid_alive(pid: u32) -> bool {
 mod tests {
     use super::super::{Column, report_cell};
     use super::{Expect, Observed, opposite};
+    use std::process::{ExitStatus, Output};
+
+    fn raw_status(code: u32) -> ExitStatus {
+        #[cfg(windows)]
+        {
+            std::os::windows::process::ExitStatusExt::from_raw(code)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::process::ExitStatusExt::from_raw(code as i32)
+        }
+    }
+
+    fn output_with(stdout: &str, code: u32) -> Output {
+        Output {
+            status: raw_status(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn remount_skip_with_sentinel_is_allow() {
+        let (observed, detail) = super::score_visibility(
+            Expect::Deny,
+            Ok((
+                crate::KernelApply::RemountSkipped,
+                output_with(&format!("{}\n", super::SENTINEL), 0),
+                false,
+            )),
+        );
+        assert_eq!(observed, Observed::Allow, "{detail}");
+        assert!(detail.contains("sentinel"), "{detail}");
+    }
+
+    #[test]
+    fn remount_skip_without_sentinel_stays_unsupported() {
+        let (observed, detail) = super::score_visibility(
+            Expect::Deny,
+            Ok((
+                crate::KernelApply::RemountSkipped,
+                output_with("denied\n", 1),
+                false,
+            )),
+        );
+        assert_eq!(observed, Observed::Unsupported, "{detail}");
+        assert!(detail.contains("dest-deny remount unavailable"), "{detail}");
+    }
 
     #[test]
     fn offline_parent_is_not_scored_allow() {
