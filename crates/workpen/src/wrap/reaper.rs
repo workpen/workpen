@@ -349,6 +349,8 @@ pub(super) fn close_parent_report_write() {
 }
 
 pub(super) fn discard_report() {
+    #[cfg(target_os = "linux")]
+    super::linux_secret::shutdown_stashed();
     let prev = STASHED.with(|slot| slot.borrow_mut().take());
     drop(prev);
 }
@@ -357,11 +359,16 @@ pub(super) fn discard_report() {
 /// A timeout ignores the byte: the deadline result wins.
 /// No stashed pipe is a miss, unless the deadline already fired.
 pub(super) fn take_report(timed_out: bool) -> ReportOutcome {
-    match STASHED.with(|slot| slot.borrow_mut().take()) {
+    let outcome = match STASHED.with(|slot| slot.borrow_mut().take()) {
         Some(report) => report.outcome(timed_out),
         None if timed_out => ReportOutcome::Tracked,
         None => ReportOutcome::Miss,
-    }
+    };
+    // The command has exited. Release the open supervisor after the
+    // reaper byte is read, so a blocked `open` cannot outlive the wait.
+    #[cfg(target_os = "linux")]
+    super::linux_secret::shutdown_stashed();
+    outcome
 }
 
 /// Program file name in the shape macOS stores in `pbi_comm`.

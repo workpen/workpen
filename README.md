@@ -149,9 +149,10 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
 - On Linux, if the kernel cannot hide secret names, `workpen run`
   does not start the child. Library `run_child` still starts the child
   (`RemountSkipped`) unless you opt into `with_require_dest_hide`.
-- Nested Linux post-create (`mkdir x && touch x/.env`) is a launch
-  snapshot. Workspace-root missing dest-deny names are occupied when
-  remount applies.
+- Landlock hides dest-deny names that exist at launch, including a
+  name created under a new directory (`mkdir x && touch x/.env`) and a
+  hard link created after launch. Workspace-root missing dest-deny
+  names are occupied when remount applies.
 - Windows WFP without admin is skipped (`WfpSkipped`). AppContainer
   with no network capabilities is the unelevated net deny.
   `read-only` and `strict` reuse one AppContainer per process.

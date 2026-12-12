@@ -208,8 +208,16 @@ fn publish_status_names_the_manifest_and_keeps_the_release_gate() {
     assert!(roadmap.contains("Further publishes wait on a release PR"));
     assert!(roadmap.contains("1.0 freeze"));
     assert!(
-        markdown.contains("launch snapshot"),
-        "mkdir launch-snapshot limit must stay"
+        markdown.contains("Landlock hides dest-deny names that exist at launch"),
+        "Landlock post-launch dest-deny must stay in the threat model"
+    );
+    assert!(
+        rustdoc.contains("Landlock hides dest-deny names that exist at launch"),
+        "threat_model.rs must state the Landlock post-launch hide"
+    );
+    assert!(
+        !markdown.contains("launch snapshot"),
+        "the nested mkdir launch-snapshot limit is closed"
     );
 }
 

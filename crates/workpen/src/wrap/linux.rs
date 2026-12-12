@@ -1,9 +1,11 @@
 //! Linux dest-deny via a private mount namespace and bind-over.
 //!
-//! Landlock cannot dest-deny a file inside an allowed tree. This backend
+//! Landlock cannot name one file inside an allowed tree. This backend
 //! bind-overs existing dest-deny paths (and hardlink names collected by
 //! the list API), remounts those binds read-only, and clears the user
-//! namespace capabilities. A mode `000` hide then stays unread even when
+//! namespace capabilities. The open supervisor also refuses a dest-deny
+//! leaf and an inode that was dest-denied at launch, including a hard
+//! link created after launch. A mode `000` hide then stays unread even when
 //! the namespace starts with `CAP_DAC_OVERRIDE`. If unshare is denied,
 //! remount is skipped unless the parent probe already returned Applied
 //! (`require_remount`). Hide, bind-over, read-only remount, or capability

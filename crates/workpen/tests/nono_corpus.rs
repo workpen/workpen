@@ -356,7 +356,10 @@ fn run_child_cannot_read_workspace_env_linux() {
         );
         return;
     }
-    assert_eq!(applied, KernelApply::Applied);
+    assert!(
+        matches!(applied, KernelApply::Applied | KernelApply::RemountSkipped),
+        "hidden .env should still be a kernel jail: {applied:?}"
+    );
     let code = fs::read_to_string(dir.path().join("env.code")).expect("env.code");
     assert_ne!(code.trim(), "0", "cat .env must fail after remount");
     let leaked = fs::read_to_string(dir.path().join("env.out")).unwrap_or_default();
