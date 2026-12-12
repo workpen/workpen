@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.16.3](https://github.com/workpen/workpen/compare/v0.16.2...v0.16.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* fail a partial Windows read root and hide Landlock secrets created after launch ([#566](https://github.com/workpen/workpen/issues/566)) ([e128ef6](https://github.com/workpen/workpen/commit/e128ef67e9c253e58226c0bc22e8c37f43227d50))
+* fail closed when a skipped remount still shows a secret ([#567](https://github.com/workpen/workpen/issues/567)) ([60d75dd](https://github.com/workpen/workpen/commit/60d75ddd3a83c2bc856d58f889d74a68cee094de))
+* **mxc:** keep an unresolved path from canceling the container ([#564](https://github.com/workpen/workpen/issues/564)) ([5bd2ac4](https://github.com/workpen/workpen/commit/5bd2ac4055451f515d5961c36eb8121b967ca6a3))
+
 ## [0.16.2](https://github.com/workpen/workpen/compare/v0.16.1...v0.16.2) (2026-12-11)
 
 
