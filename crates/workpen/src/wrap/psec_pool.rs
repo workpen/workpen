@@ -116,6 +116,15 @@ pub(super) fn create_flags_for_container(depth: u32, flags: u32) -> u32 {
     if depth > 0 { flags | 0x4 } else { flags }
 }
 
+/// The clipboard hook runs while the thread is still suspended.
+/// We resume only when the caller did not already ask to stay suspended.
+pub(super) fn clipboard_hook_before_resume(
+    caller_suspended: bool,
+    hook_this: bool,
+) -> (bool, bool) {
+    (hook_this, !caller_suspended)
+}
+
 fn finish_enter(
     installed: Result<(), KernelError>,
     paths: Vec<PathBuf>,
@@ -712,19 +721,19 @@ unsafe extern "system" fn hooked_create_process(
             }
             return 0;
         }
-        if !caller_suspended && !thread.is_null() {
-            super::windows::resume_thread(thread);
-        }
-        // Still suspended. `user32.dll` is mapped by the loader after
-        // resume, before the program entry point. `conhost.exe` is not
-        // the jailed program.
-        if !process.is_null()
+        // `user32.dll` is mapped after resume and before the entry
+        // point. The clipboard hook plants `jmp $` first, then we
+        // resume. A caller that already passed `CREATE_SUSPENDED`
+        // resumes later. `conhost.exe` is not the jailed program.
+        let (clipboard, resume) = clipboard_hook_before_resume(caller_suspended, hook_this);
+        if clipboard
             && !thread.is_null()
-            && caller_suspended
-            && !wide_leaf_is(app, "conhost.exe")
             && let Err(err) = super::windows::install_clipboard_load_hook(process, thread)
         {
             eprintln!("workpen: clipboard hook skipped: {err}");
+        }
+        if resume && !thread.is_null() {
+            super::windows::resume_thread(thread);
         }
     }
     ok
@@ -817,6 +826,19 @@ mod tests {
         assert_eq!(super::create_flags_for_container(1, 0), 0x4);
         assert_eq!(super::create_flags_for_container(1, 0x4), 0x4);
         assert_eq!(super::create_flags_for_container(2, 0x10), 0x14);
+    }
+
+    #[test]
+    fn clipboard_hook_runs_before_our_resume() {
+        let (hook, resume) = super::clipboard_hook_before_resume(false, true);
+        assert!(hook, "we added CREATE_SUSPENDED, so the hook runs first");
+        assert!(resume, "we resume after the hook");
+        let (hook, resume) = super::clipboard_hook_before_resume(true, true);
+        assert!(hook);
+        assert!(!resume, "the caller resumes a thread it already suspended");
+        let (hook, resume) = super::clipboard_hook_before_resume(false, false);
+        assert!(!hook, "conhost is not the jailed program");
+        assert!(resume);
     }
 
     #[test]
