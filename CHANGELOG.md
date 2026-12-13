@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.16.4](https://github.com/workpen/workpen/compare/v0.16.3...v0.16.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* hook the clipboard before resume and fail an unreadable read root ([#573](https://github.com/workpen/workpen/issues/573)) ([6c8fadd](https://github.com/workpen/workpen/commit/6c8faddc3c8cf039a1f50408294af6136b0a72c4))
+* **macos:** continue a pre-exec stop waitpid has not reported ([#572](https://github.com/workpen/workpen/issues/572)) ([8b1ef92](https://github.com/workpen/workpen/commit/8b1ef92cb46e2692a2dcfbdc6c0543b58feaf37c))
+* **mxc:** do not cancel when an unresolved file is inside a known directory ([#569](https://github.com/workpen/workpen/issues/569)) ([e273748](https://github.com/workpen/workpen/commit/e273748f0c16ec1514016b15d6d9e38d614b7724))
+
 ## [0.16.3](https://github.com/workpen/workpen/compare/v0.16.2...v0.16.3) (2026-12-12)
 
 
