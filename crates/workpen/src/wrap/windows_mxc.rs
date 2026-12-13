@@ -833,10 +833,11 @@ fn path_keys_can_be_one_object(left: &str, right: &str) -> bool {
     left == right || readwrite_key_contains(left, right) || readwrite_key_contains(right, left)
 }
 
-/// `Ok(false)` when one path has no file id and the path strings cannot
-/// name one object. Two unresolved paths can still be one hard link, so
-/// that pair stays a failure. Two known paths that do not share an id
-/// kind stay a failure too.
+/// `Ok(false)` when the paths are not one object. An unresolved
+/// non-reparse file inside a known directory is not that directory.
+/// Two unresolved paths can still be one hard link, so that pair stays
+/// a failure. Two known paths that do not share an id kind stay a
+/// failure too.
 fn same_mxc_object(
     left: &MxcLookup,
     right: &MxcLookup,
@@ -846,6 +847,11 @@ fn same_mxc_object(
     match same_mxc_lookup(left, right) {
         Ok(same) => Ok(same),
         Err(()) => {
+            if known_dir_contains_unresolved_file(left, right, left_key, right_key)
+                || known_dir_contains_unresolved_file(right, left, right_key, left_key)
+            {
+                return Ok(false);
+            }
             let left_open = matches!(left, MxcLookup::Unresolved { .. });
             let right_open = matches!(right, MxcLookup::Unresolved { .. });
             if left_open && right_open {
@@ -857,6 +863,24 @@ fn same_mxc_object(
             Err(())
         }
     }
+}
+
+/// A file cannot be the directory that contains it. A reparse on the
+/// nested name can still be that directory, so that pair still cancels.
+fn known_dir_contains_unresolved_file(
+    known: &MxcLookup,
+    open: &MxcLookup,
+    known_key: &str,
+    open_key: &str,
+) -> bool {
+    let MxcLookup::Known(dir) = known else {
+        return false;
+    };
+    if dir.is_file {
+        return false;
+    }
+    matches!(open, MxcLookup::Unresolved { reparse: false })
+        && readwrite_key_contains(known_key, open_key)
 }
 
 /// Drops a file directly under the platform temp directory. A directory
@@ -944,7 +968,9 @@ type PreparedPaths = (Vec<String>, Vec<String>, Vec<String>);
 /// A generated name that is a reparse or the same object as a read-only
 /// or denied path is omitted. A caller path takes the stricter intent.
 /// Hard-link file names that share an object id stay on the intents the
-/// caller set. That is not a kernel fix.
+/// caller set. That is not a kernel fix. An unresolved file inside a
+/// directory whose identity is known does not cancel the launch, and
+/// two unresolved paths that are not inside each other still do.
 fn prepare_mxc_filesystem(
     readwrite: &[String],
     readonly: &[String],
@@ -2685,7 +2711,11 @@ unsafe extern "system" {
             "{shown}"
         );
         assert!(shown.contains("child was not started"), "{shown}");
-        let err = super::prepare_mxc_filesystem(
+    }
+
+    #[test]
+    fn unresolved_file_inside_a_known_directory_does_not_stop() {
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
             &[r"C:\work".to_string()],
             &[],
             &[r"C:\work\secret.env".to_string()],
@@ -2699,12 +2729,9 @@ unsafe extern "system" {
                 }
             },
         )
-        .expect_err("a nested unresolved name can be that directory");
-        let shown = err.to_string();
-        assert!(
-            shown.contains("cannot tell these paths apart: C:\\work and C:\\work\\secret.env"),
-            "{shown}"
-        );
+        .expect("a file inside a known directory is not that directory");
+        assert_eq!(readwrite, vec![r"C:\work".to_string()]);
+        assert_eq!(denied, vec![r"C:\work\secret.env".to_string()]);
     }
 
     #[test]
