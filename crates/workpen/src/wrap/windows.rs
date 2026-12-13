@@ -1885,6 +1885,16 @@ fn path_is_reparse(path: &Path) -> std::io::Result<bool> {
 
 /// A real reparse is skipped. A stat failure on a strict walk is an
 /// incomplete grant, because that file was not stamped.
+/// A reparse is skipped. A name that disappeared has no ACE to revoke.
+/// Any other stat failure stops the revoke.
+fn skip_revoke_reparse(path: &Path) -> Result<bool, KernelError> {
+    match path_is_reparse(path) {
+        Ok(reparse) => Ok(reparse),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(revoke_incomplete(path, &format!("cannot stat ({err})"))),
+    }
+}
+
 fn skip_reparse(path: &Path, root: &Path, fail_closed: bool) -> Result<bool, KernelError> {
     match path_is_reparse(path) {
         Ok(reparse) => Ok(reparse),
@@ -2148,12 +2158,8 @@ fn revoke_sid_under(
         };
         let path = entry.path();
         *budget -= 1;
-        match path_is_reparse(&path) {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(err) => {
-                return Err(revoke_incomplete(&path, &format!("cannot stat ({err})")));
-            }
+        if skip_revoke_reparse(&path)? {
+            continue;
         }
         if is_system_path(&path) || is_system_root_grant(&path) {
             continue;
@@ -12366,6 +12372,15 @@ mod ace_tests {
         let text = err.to_string();
         assert!(text.contains("stamp-list"), "{text}");
         assert!(text.contains("cannot list"), "{text}");
+    }
+
+    #[test]
+    fn revoke_skips_a_file_that_disappeared() {
+        let missing = Path::new(r"C:\no-such-workpen-revoke\locked.dll.");
+        assert!(
+            super::skip_revoke_reparse(missing).expect("a gone file is not a revoke error"),
+            "nothing left to revoke"
+        );
     }
 
     #[test]
