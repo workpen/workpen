@@ -12,7 +12,10 @@
 //! before the first poll. An empty `/proc/.../children` read is not
 //! proof that no child exists. macOS has no subreaper. The reaper
 //! stops the command with `kill(pid, SIGSTOP)` until a fork watch is
-//! armed, then continues it. `raise(SIGSTOP)` is not used: it is
+//! armed, then continues it. A stop `proc_pidinfo` already reports is
+//! continued on that scan, even when `waitpid` has not reported it.
+//! The wait bound is only for a stop that is still invisible.
+//! `raise(SIGSTOP)` is not used: it is
 //! `pthread_kill`, which can stay runnable without `SSTOP` and block
 //! `Command::spawn` on the exec pipe. After the continue, the command
 //! writes one handshake byte before Seatbelt or nono run, then a
@@ -60,12 +63,12 @@ const EMPTY_CHILD_POLLS: u32 = 4;
 /// before the reaper runs again, and a zombie no longer answers.
 #[cfg(target_os = "macos")]
 const IDENTITY_POLLS: usize = 4096;
-/// A pre-exec stop that is still invisible after this long is killed.
-/// It is also the floor for the deadline after the apply byte. A
-/// caller timeout shorter than Seatbelt on a slow runner must not
-/// kill that apply. A loaded machine can take more than a couple of
-/// seconds to schedule the stop, so the bound stays well above that
-/// and well under an unbounded spawn.
+/// A pre-exec stop that neither `waitpid` nor `proc_pidinfo` has shown
+/// after this long is killed. It is also the floor for the deadline
+/// after the apply byte. A caller timeout shorter than Seatbelt on a
+/// slow runner must not kill that apply. A loaded machine can take
+/// more than a couple of seconds to schedule the stop, so the bound
+/// stays well above that and well under an unbounded spawn.
 #[cfg(target_os = "macos")]
 const PREEXEC_STOP_BOUND_NS: u64 = 30_000_000_000;
 /// Tests that pause instead of stopping use a shorter bound.
@@ -689,6 +692,16 @@ fn watch_command_macos(cmd: libc::pid_t, report_fd: i32) -> (i32, bool) {
     (kq, true)
 }
 
+/// `WNOHANG | WUNTRACED`. A test can force 0 after the stop is visible
+/// so the scan has to read `proc_pidinfo`.
+#[cfg(target_os = "macos")]
+fn wait_preexec(cmd: libc::pid_t, status: &mut libc::c_int) -> libc::pid_t {
+    if hide_stopped_wait() && bsdinfo(cmd).is_some_and(|info| preexec_stop_needs_continue(&info)) {
+        return 0;
+    }
+    unsafe { libc::waitpid(cmd, status, libc::WNOHANG | libc::WUNTRACED) }
+}
+
 #[cfg(target_os = "macos")]
 fn wait_until_stopped(cmd: libc::pid_t) -> Option<libc::c_int> {
     #[cfg(test)]
@@ -701,7 +714,7 @@ fn wait_until_stopped(cmd: libc::pid_t) -> Option<libc::c_int> {
         if STOP.load(Ordering::Relaxed) != 0 {
             return None;
         }
-        let waited = unsafe { libc::waitpid(cmd, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+        let waited = wait_preexec(cmd, &mut status);
         if waited == cmd {
             if libc::WIFSTOPPED(status) && mono_ns().is_some_and(user_deadline_reached) {
                 kill_preexec(cmd, true);
@@ -719,21 +732,30 @@ fn wait_until_stopped(cmd: libc::pid_t) -> Option<libc::c_int> {
             sleep_scan();
             continue;
         };
+        // `waitpid` can return 0 while this process is already `SSTOP`.
+        // The bound is for a stop that is still invisible, not for one
+        // `proc_pidinfo` can already see.
+        let info = bsdinfo(cmd);
+        if let Some(info) = info.as_ref() {
+            if preexec_stop_needs_continue(info) {
+                if user_deadline_reached(now) {
+                    kill_preexec(cmd, true);
+                    return None;
+                }
+                return Some(stopped_wait_status(libc::SIGSTOP));
+            }
+        }
         if !preexec_bound_hit(started, now) {
             sleep_scan();
             continue;
         }
-        if let Some(info) = bsdinfo(cmd) {
-            if exec_flag_set(&info) {
-                return None;
-            }
-            if preexec_stop_needs_continue(&info) && !user_deadline_reached(now) {
-                return Some(stopped_wait_status(libc::SIGSTOP));
-            }
+        if info.as_ref().is_some_and(|info| exec_flag_set(info)) {
+            return None;
         }
-        // Bound reached and exec is not visible. Kill, including a
-        // stop that showed up only after `--timeout`, and including an
-        // unreadable status. Leaving either one continues the hang.
+        // Bound reached and the stop is still invisible. Kill,
+        // including a stop that showed up only after `--timeout`,
+        // and including an unreadable status. Leaving either one
+        // continues the hang.
         kill_preexec(cmd, user_deadline_reached(now));
         return None;
     }
@@ -1013,6 +1035,39 @@ struct DelayStopGuard;
 fn arm_delay_stop() -> DelayStopGuard {
     DELAY_STOP.with(|flag| flag.set(true));
     DelayStopGuard
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static HIDE_STOPPED_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "macos")]
+fn hide_stopped_wait() -> bool {
+    #[cfg(test)]
+    {
+        HIDE_STOPPED_WAIT.with(|flag| flag.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+struct HideStoppedWaitGuard;
+
+#[cfg(all(test, target_os = "macos"))]
+fn arm_hide_stopped_wait() -> HideStoppedWaitGuard {
+    HIDE_STOPPED_WAIT.with(|flag| flag.set(true));
+    HideStoppedWaitGuard
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for HideStoppedWaitGuard {
+    fn drop(&mut self) {
+        HIDE_STOPPED_WAIT.with(|flag| flag.set(false));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3322,6 +3377,32 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_millis(1800),
             "waited for the late stop: {elapsed:?}"
+        );
+    }
+
+    /// `waitpid` returns 0 while `proc_pidinfo` already shows the
+    /// pre-exec stop. The command must finish without the stop bound.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hidden_waitpid_preexec_stop_finishes() {
+        if !crate::kernel_supported() {
+            return;
+        }
+        let _hide = super::arm_hide_stopped_wait();
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = crate::process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("policy");
+        let mut cmd = std::process::Command::new("/bin/echo");
+        cmd.arg("ok");
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        let started = std::time::Instant::now();
+        let outcome = policy.run_child(cmd).expect("pre-exec continued");
+        let elapsed = started.elapsed();
+        assert!(outcome.1.success(), "command did not run: {outcome:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "visible pre-exec stop waited out the bound: {elapsed:?}"
         );
     }
 
