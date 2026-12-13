@@ -215,8 +215,10 @@
 //!   stays in the specification and does not share an environment.
 //!   A path whose file id cannot be read does not cancel the container
 //!   when its path string cannot be the same object as a path that
-//!   already has an id. Two unresolved paths that could still be one
-//!   hard link still cancel the child. An empty or non-Unicode host
+//!   already has an id. An unresolved file inside a directory whose
+//!   identity is known does not cancel the launch. Two unresolved paths
+//!   that are not inside each other still cancel the child. An empty
+//!   or non-Unicode host
 //!   `SystemDrive` or `LOCALAPPDATA` does not start the child.
 //!   `ls | cat` lists the jail directory and
 //!   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
