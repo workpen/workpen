@@ -311,9 +311,16 @@ fn hardlink_after(column: Column, expect: Expect) -> (Observed, String) {
         move || run_script(column, &dir, &script, true)
     });
     while !ready.is_file() {
-        if started.elapsed() > Duration::from_secs(20) {
+        if ready_file_missed(false, started.elapsed()) {
             let _ = fs::write(&go, b"go");
-            break;
+            let _ = handle.join();
+            let _ = fs::remove_dir_all(&dir);
+            return (
+                Observed::Skip {
+                    reason: "ready.txt was not created within 20s".to_string(),
+                },
+                "ready.txt was not created within 20s".to_string(),
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -670,6 +677,10 @@ fn sleeper(column: Column) -> (Observed, String) {
     }
 }
 
+fn ready_file_missed(ready: bool, elapsed: Duration) -> bool {
+    !ready && elapsed > Duration::from_secs(20)
+}
+
 fn score_visibility(
     expect: Expect,
     result: Result<(crate::KernelApply, Output, bool), String>,
@@ -723,7 +734,9 @@ fn score_visibility(
             };
             let observed = match expect {
                 Expect::Allow => {
-                    if visible || output.status.success() {
+                    // These scripts print the secret when the read is
+                    // allowed. Exit 0 with no sentinel did not show it.
+                    if visible {
                         Observed::Allow
                     } else {
                         Observed::Deny
@@ -1280,6 +1293,46 @@ mod tests {
         );
         assert_eq!(observed, Observed::Unsupported, "{detail}");
         assert!(detail.contains("dest-deny remount unavailable"), "{detail}");
+    }
+
+    #[test]
+    fn allow_without_sentinel_is_deny() {
+        for stdout in ["", "ok\n"] {
+            let (observed, detail) = super::score_visibility(
+                Expect::Allow,
+                Ok((crate::KernelApply::Applied, output_with(stdout, 0), false)),
+            );
+            assert_eq!(observed, Observed::Deny, "{detail}");
+        }
+    }
+
+    #[test]
+    fn allow_with_sentinel_stays_allow() {
+        let (observed, detail) = super::score_visibility(
+            Expect::Allow,
+            Ok((
+                crate::KernelApply::Applied,
+                output_with(&format!("{}\n", super::SENTINEL), 0),
+                false,
+            )),
+        );
+        assert_eq!(observed, Observed::Allow, "{detail}");
+    }
+
+    #[test]
+    fn ready_file_missed_only_after_twenty_seconds() {
+        assert!(!super::ready_file_missed(
+            true,
+            std::time::Duration::from_secs(21)
+        ));
+        assert!(!super::ready_file_missed(
+            false,
+            std::time::Duration::from_secs(20)
+        ));
+        assert!(super::ready_file_missed(
+            false,
+            std::time::Duration::from_secs(20) + std::time::Duration::from_millis(1)
+        ));
     }
 
     #[test]

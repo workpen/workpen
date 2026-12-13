@@ -717,16 +717,18 @@ struct MxcNode {
 }
 
 /// Slash fold, strip a `\\?\` prefix, trim one trailing separator, ASCII lowercase.
+/// The `UNC` marker is folded before the strip so `\\?\unc\` and `\\?\UNC\`
+/// name the same share.
 fn windows_path_key_text(text: &str) -> String {
-    let text = text.replace('/', "\\");
-    let text = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+    let text = text.replace('/', "\\").to_ascii_lowercase();
+    let text = if let Some(rest) = text.strip_prefix("\\\\?\\unc\\") {
         format!("\\\\{rest}")
     } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
         rest.to_string()
     } else {
         text
     };
-    text.trim_end_matches('\\').to_ascii_lowercase()
+    text.trim_end_matches('\\').to_string()
 }
 
 /// NT device path key. Does not strip a DOS `\\?\` prefix.
@@ -2838,6 +2840,20 @@ unsafe extern "system" {
         .expect("generated hard link");
         assert_eq!(readwrite, vec![r"V:\allowed".to_string()], "{hole}");
         assert_eq!(denied, vec![r"C:\denied".to_string()], "{hole}");
+    }
+
+    #[test]
+    fn unc_prefix_case_is_one_key() {
+        let upper = super::windows_path_key_text(r"\\?\UNC\Server\Share\a");
+        let lower = super::windows_path_key_text(r"\\?\unc\Server\Share\a");
+        let dos = super::windows_path_key_text(r"\\Server\Share\a");
+        assert_eq!(upper, r"\\server\share\a");
+        assert_eq!(upper, lower);
+        assert_eq!(upper, dos);
+        assert_eq!(
+            super::windows_path_key_text(r"\\?\C:\Work"),
+            super::windows_path_key_text(r"C:\work")
+        );
     }
 
     #[test]

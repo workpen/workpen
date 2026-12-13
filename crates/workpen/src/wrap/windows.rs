@@ -1839,7 +1839,10 @@ fn grant_existing_read_children(
         };
         let path = entry.path();
         *budget -= 1;
-        if is_reparse_point(&path) || is_system_path(&path) || is_system_root_grant(&path) {
+        if skip_reparse(&path, root, fail_closed)?
+            || is_system_path(&path)
+            || is_system_root_grant(&path)
+        {
             continue;
         }
         let kind = match entry.file_type() {
@@ -1875,11 +1878,33 @@ fn grant_existing_read_children(
     Ok(())
 }
 
-fn is_reparse_point(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return true;
-    };
-    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+fn path_is_reparse(path: &Path) -> std::io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+/// A real reparse is skipped. A stat failure on a strict walk is an
+/// incomplete grant, because that file was not stamped.
+/// A reparse is skipped. A name that disappeared has no ACE to revoke.
+/// Any other stat failure stops the revoke.
+fn skip_revoke_reparse(path: &Path) -> Result<bool, KernelError> {
+    match path_is_reparse(path) {
+        Ok(reparse) => Ok(reparse),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(revoke_incomplete(path, &format!("cannot stat ({err})"))),
+    }
+}
+
+fn skip_reparse(path: &Path, root: &Path, fail_closed: bool) -> Result<bool, KernelError> {
+    match path_is_reparse(path) {
+        Ok(reparse) => Ok(reparse),
+        Err(err) if fail_closed => Err(read_root_incomplete(
+            root,
+            path,
+            &format!("cannot stat ({err})"),
+        )),
+        Err(_) => Ok(true),
+    }
 }
 
 fn inherited_allow_covers(dir: &Path) -> bool {
@@ -2133,7 +2158,10 @@ fn revoke_sid_under(
         };
         let path = entry.path();
         *budget -= 1;
-        if is_reparse_point(&path) || is_system_path(&path) || is_system_root_grant(&path) {
+        if skip_revoke_reparse(&path)? {
+            continue;
+        }
+        if is_system_path(&path) || is_system_root_grant(&path) {
             continue;
         }
         let kind = match entry.file_type() {
@@ -12344,6 +12372,30 @@ mod ace_tests {
         let text = err.to_string();
         assert!(text.contains("stamp-list"), "{text}");
         assert!(text.contains("cannot list"), "{text}");
+    }
+
+    #[test]
+    fn revoke_skips_a_file_that_disappeared() {
+        let missing = Path::new(r"C:\no-such-workpen-revoke\locked.dll.");
+        assert!(
+            super::skip_revoke_reparse(missing).expect("a gone file is not a revoke error"),
+            "nothing left to revoke"
+        );
+    }
+
+    #[test]
+    fn unreadable_file_fails_a_strict_read_root() {
+        let root = Path::new(r"C:\stamp-stat");
+        let missing = root.join("hidden.txt");
+        let err = super::skip_reparse(&missing, root, true).expect_err("stat");
+        let text = err.to_string();
+        assert!(text.contains("cannot stat"), "{text}");
+        assert!(text.contains("hidden.txt"), "{text}");
+        assert!(text.contains("stamp-stat"), "{text}");
+        assert!(
+            super::skip_reparse(&missing, root, false).expect("loose walk skips"),
+            "a non-strict walk still skips a path it cannot stat"
+        );
     }
 
     fn hold_directory_exclusive(dir: &Path) -> super::CloseOnDrop {
