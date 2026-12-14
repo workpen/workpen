@@ -33,10 +33,12 @@ The parent is trusted. The child is not.
    not create. `with_create_files` lets the child create regular files
    in one directory without a dest-deny walk and without granting
    existing siblings or subdirectories. Linux returns
-   `FileGrantReason::Unsupported` for that directory grant. On macOS
-   a prefix limits the new name. Windows records a prefix and cannot
-   enforce it: the child may create any new file in that directory,
-   and a file that already exists does not receive the ACE.
+   `FileGrantReason::Unsupported` because a Landlock path-beneath
+   rule cannot grant one new name without also granting the files
+   beneath that directory. On macOS a prefix limits the new name. On
+   Windows a prefix returns `FileGrantReason::Unsupported` and does
+   not grant the directory. With no prefix, Windows still allows any
+   new file name and does not open a file that already exists.
    Subdirectories are not granted. Windows adds traverse on the file
    parent and a write ACE on the file.
    Linux adds execute on each ancestor directory in the same Landlock
@@ -87,8 +89,9 @@ The parent is trusted. The child is not.
   `run_child` does. Hosts that spawn themselves can also call
   `dest_deny_command`. Relative dests resolve against
   `Command::current_dir` when set, else the jail workspace.
-  `read_only` still uses that directory. The null device stays
-  writable and is not the root.
+  `read_only` still uses that directory. `read_only` removes
+  create-files entries. The null device stays writable and is not
+  the root.
 - Extra-root `/tmp` remounts every hardlink. `/tmp` is one dest-deny
   name level. A hardlink under a deeper ordinary dir is not remounted.
   `check_dest` still dest-denies hardlink siblings when the host calls
@@ -273,8 +276,11 @@ The parent is trusted. The child is not.
   list, not a whole-disk read. The workspace jail uses that same
   allow list. Profile-secret denies are the extra restriction.
   A directory the host passes as a read
-  root grants the files and subdirectories already in it. The walk
-  is finite and skips System32 and Program Files. A file created in
+  root grants the files and subdirectories already in it. The token
+  jail stamps those existing files, including a tree larger than
+  65536, and still fails when a directory cannot be listed or the
+  depth passes 64. System32 and Program Files stay unwalked. The
+  process container does not walk that tree to stamp ACEs. A file created in
   that directory during the call inherits the read allow. That copy
   is removed when the call returns. The workspace grant, including a read-only
   workspace, still includes files that are already in it.
@@ -338,9 +344,10 @@ The parent is trusted. The child is not.
   back. The allow is removed when the call returns. That allow does not include `FILE_DELETE_CHILD`. It is not
   copied onto files that were already there. An AppContainer child
   cannot read or change those files. That allow is the token jail.
-  The process container does not apply it. A read root that cannot
-  stamp every existing file fails before the child starts. The error
-  names that directory. System32 and Program Files are not walked.
+  The process container does not apply it. The token jail still
+  fails before the child starts when a read-root walk cannot finish.
+  The error names that directory. System32 and Program Files are not
+  walked. The process container does not walk that tree to stamp ACEs.
   A desktop write-restricted
   token cannot change a file that does not already allow the
   restricting SID. If the allow cannot be set, the child is not started and

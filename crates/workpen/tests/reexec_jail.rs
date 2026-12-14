@@ -316,8 +316,9 @@ fn windows_write_file() -> Result<(), String> {
 
 /// The child creates `auth-new.json` after spawn and writes the lock
 /// this builder created. It cannot read `notes.txt`, cannot read
-/// `sessions`, and cannot create a subdirectory. Windows ACEs cannot
-/// filter the prefix, so a different new file name is created too.
+/// `sessions`, and cannot create a subdirectory. A prefix is
+/// unsupported and does not start the child. With no prefix, any new
+/// file name in that directory can be created.
 #[cfg(windows)]
 #[test]
 fn reexec_create_files_grant() {
@@ -340,10 +341,21 @@ fn windows_create_files() -> Result<(), String> {
     let other = grok.join("notes-new.txt");
     let extra = grok.join("extra-dir");
     let workspace = tempfile::tempdir().map_err(|err| err.to_string())?;
+    match jail(workspace.path())?.try_create_files(&grok, Some("auth")) {
+        workpen::FileGrantAttempt::Skipped { reason, policy, .. } => {
+            if reason != workpen::FileGrantReason::Unsupported {
+                return Err(format!("prefix reason {reason:?}"));
+            }
+            if !policy.create_files().is_empty() {
+                return Err(format!("prefix stored {:?}", policy.create_files()));
+            }
+        }
+        other => return Err(format!("prefix grant {other:?}")),
+    }
     let policy = jail(workspace.path())?
         .with_write_file(&lock)
         .map_err(|err| err.to_string())?
-        .with_create_files(&grok, Some("auth"))
+        .with_create_files(&grok, None)
         .map_err(|err| err.to_string())?;
     if policy.grants().iter().any(|grant| {
         grant.path == grok || grant.path.ends_with("notes.txt") || grant.path.starts_with(&sessions)
@@ -411,6 +423,83 @@ fn windows_create_files() -> Result<(), String> {
         return Err("a subdirectory was created".into());
     }
     Ok(())
+}
+
+/// `read_only` drops a create-files grant. The token child cannot
+/// create a new file in that directory.
+#[cfg(windows)]
+#[test]
+fn reexec_read_only_drops_create_files() {
+    windows_read_only_drops_create_files().unwrap_or_else(|err| panic!("FAIL: {err}"));
+}
+
+#[cfg(windows)]
+fn windows_read_only_drops_create_files() -> Result<(), String> {
+    if !workpen::kernel_supported() {
+        return Ok(());
+    }
+    let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unset")?;
+    let root = PathBuf::from(base).join(format!("workpen-ro-create-{}", std::process::id()));
+    let _cleanup = RemoveDir(root.clone());
+    let grok = root.join("grok");
+    std::fs::create_dir_all(&grok).map_err(|err| err.to_string())?;
+    let new_file = grok.join("auth-new.json");
+    let workspace = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let policy = jail(workspace.path())?
+        .with_create_files(&grok, None)
+        .map_err(|err| err.to_string())?
+        .read_only();
+    if !policy.create_files().is_empty() {
+        return Err(format!(
+            "create-files survived read_only: {:?}",
+            policy.create_files()
+        ));
+    }
+    let mut cmd = Command::new(std::env::current_exe().map_err(|err| err.to_string())?);
+    cmd.args([
+        "--exact",
+        "reexec_read_only_create_probe_child",
+        "--nocapture",
+    ])
+    .env("WORKPEN_REEXEC_READ_ONLY_CREATE", "1")
+    .env("WORKPEN_REEXEC_NEW", &new_file)
+    .current_dir(workspace.path());
+    let (applied, output) = policy
+        .spawn_reexec_output(cmd)
+        .map_err(|err| format!("spawn_reexec: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "read-only create status {:?} applied {applied:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        ));
+    }
+    if !has_line(&stdout, "CREATE=denied") {
+        return Err(format!(
+            "child created a file after read_only\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        ));
+    }
+    if new_file.exists() {
+        return Err("new file exists after read_only".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn reexec_read_only_create_probe_child() {
+    if std::env::var_os("WORKPEN_REEXEC_READ_ONLY_CREATE").is_none() {
+        return;
+    }
+    let Some(path) = env_path("WORKPEN_REEXEC_NEW") else {
+        println!("PROBE=bad-env");
+        std::process::exit(2);
+    };
+    match std::fs::write(&path, b"x") {
+        Ok(()) => println!("CREATE=wrote"),
+        Err(_) => println!("CREATE=denied"),
+    }
 }
 
 #[cfg(windows)]

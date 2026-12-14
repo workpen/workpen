@@ -1701,7 +1701,7 @@ fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<Vec<AclRestore>, K
     // revoke record so a killed process does not leave those allows.
     guards.push(set_kernel_read_entries(dir, sid, true, true)?.expect("journaled read"));
     guards.push(tree_revoke_guard(dir, sid)?);
-    let mut budget = READ_GRANT_WALK_LIMIT;
+    let mut budget = None;
     grant_existing_read_children(dir, dir, sid, &mut guards, &mut budget, 0, true)?;
     Ok(guards)
 }
@@ -1712,8 +1712,8 @@ pub(super) fn ensure_read_root_stampable(dir: &Path) -> Result<(), KernelError> 
     if !dir.is_dir() || is_system_path(dir) || is_system_root_grant(dir) {
         return Ok(());
     }
-    let mut budget = READ_GRANT_WALK_LIMIT;
     let mut guards = Vec::new();
+    let mut budget = None;
     grant_existing_read_children(dir, dir, ptr::null_mut(), &mut guards, &mut budget, 0, true)
 }
 
@@ -1757,14 +1757,18 @@ fn revoke_incomplete(dir: &Path, why: &str) -> KernelError {
 fn read_grant_level_done(
     root: &Path,
     dir: &Path,
-    budget: usize,
+    budget: Option<usize>,
     depth: usize,
     strict: bool,
 ) -> Result<bool, KernelError> {
     if is_system_path(dir) || is_system_root_grant(dir) {
         return Ok(true);
     }
-    if depth < READ_GRANT_DEPTH_LIMIT && budget > 0 {
+    // `Some(0)` is the capped stop. `None` is an uncapped walk.
+    // A strict walk must not use `Some(0)` to mean "skip": that fails
+    // the first directory.
+    let capped = budget == Some(0);
+    if depth < READ_GRANT_DEPTH_LIMIT && !capped {
         return Ok(false);
     }
     if !strict {
@@ -1801,7 +1805,7 @@ fn grant_existing_read_children(
     dir: &Path,
     sid: Handle,
     guards: &mut Vec<AclRestore>,
-    budget: &mut usize,
+    budget: &mut Option<usize>,
     depth: usize,
     fail_closed: bool,
 ) -> Result<(), KernelError> {
@@ -1820,7 +1824,7 @@ fn grant_existing_read_children(
         Err(_) => return Ok(()),
     };
     for entry in entries {
-        if *budget == 0 {
+        if *budget == Some(0) {
             if fail_closed {
                 return Err(read_root_incomplete(root, dir, "walk limit"));
             }
@@ -1838,7 +1842,9 @@ fn grant_existing_read_children(
             Err(_) => continue,
         };
         let path = entry.path();
-        *budget -= 1;
+        if let Some(left) = budget.as_mut() {
+            *left -= 1;
+        }
         if skip_reparse(&path, root, fail_closed)?
             || is_system_path(&path)
             || is_system_root_grant(&path)
@@ -2112,7 +2118,7 @@ fn revoke_sid_children(
     sid: Handle,
     since: Option<std::time::SystemTime>,
 ) -> Result<(), KernelError> {
-    let mut budget = READ_GRANT_WALK_LIMIT;
+    let mut budget = None;
     revoke_sid_under(dir, sid, since, &mut budget, 0)
 }
 
@@ -2120,13 +2126,13 @@ fn revoke_sid_under(
     dir: &Path,
     sid: Handle,
     since: Option<std::time::SystemTime>,
-    budget: &mut usize,
+    budget: &mut Option<usize>,
     depth: usize,
 ) -> Result<(), KernelError> {
     if is_system_path(dir) || is_system_root_grant(dir) {
         return Ok(());
     }
-    if depth >= READ_GRANT_DEPTH_LIMIT || *budget == 0 {
+    if depth >= READ_GRANT_DEPTH_LIMIT || *budget == Some(0) {
         let why = if depth >= READ_GRANT_DEPTH_LIMIT {
             "depth limit"
         } else {
@@ -2149,7 +2155,7 @@ fn revoke_sid_under(
         Err(err) => return Err(revoke_incomplete(dir, &format!("cannot list ({err})"))),
     };
     for entry in entries {
-        if *budget == 0 {
+        if *budget == Some(0) {
             return Err(revoke_incomplete(dir, "walk limit"));
         }
         let entry = match entry {
@@ -2157,7 +2163,9 @@ fn revoke_sid_under(
             Err(err) => return Err(revoke_incomplete(dir, &format!("cannot list ({err})"))),
         };
         let path = entry.path();
-        *budget -= 1;
+        if let Some(left) = budget.as_mut() {
+            *left -= 1;
+        }
         if skip_revoke_reparse(&path)? {
             continue;
         }
@@ -8470,7 +8478,7 @@ fn grant_program_execute(
     if let Ok(guard) = tree_revoke_guard(dir, sid) {
         guards.push(guard);
     }
-    let mut budget = READ_GRANT_WALK_LIMIT;
+    let mut budget = Some(READ_GRANT_WALK_LIMIT);
     let _ = grant_existing_read_children(dir, dir, sid, guards, &mut budget, 0, false);
     Ok(())
 }
@@ -12315,6 +12323,35 @@ mod ace_tests {
     }
 
     #[test]
+    fn mxc_read_root_skips_token_stamp_walk() {
+        let ws = tempfile::TempDir::new().expect("ws");
+        let root = ws.path().join("mxc-root");
+        std::fs::create_dir(&root).expect("root");
+        std::fs::write(root.join("a.txt"), b"x").expect("file");
+        super::reset_read_grant_dir_reads();
+        super::super::process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("workspace")
+            .with_windows_backend(crate::WindowsBackend::Mxc)
+            .with_read_root(&root)
+            .expect("mxc read root");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "a process-container read root walked for a token stamp"
+        );
+        super::reset_read_grant_dir_reads();
+        super::super::process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("workspace")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root(&root)
+            .expect("token read root");
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "the token jail did not walk the read root"
+        );
+    }
+
+    #[test]
     fn system32_read_root_is_not_walked() {
         let root = std::env::var_os("SystemRoot").expect("SystemRoot");
         let system32 = PathBuf::from(root).join("System32");
@@ -12323,6 +12360,7 @@ mod ace_tests {
         let policy =
             super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
         policy
+            .with_windows_backend(crate::WindowsBackend::Token)
             .with_read_root(&system32)
             .expect("System32 stays a read root without a walk");
         assert_eq!(
@@ -12333,7 +12371,7 @@ mod ace_tests {
     }
 
     #[test]
-    fn read_root_over_budget_names_the_directory_and_does_not_build() {
+    fn token_read_root_stamps_a_tree_past_the_old_cap() {
         let ws = tempfile::TempDir::new().expect("ws");
         let held = tempfile::TempDir::new().expect("files");
         let root = held.path().join("stamp-budget");
@@ -12342,17 +12380,21 @@ mod ace_tests {
         for index in 0..count {
             std::fs::File::create(root.join(format!("f{index}"))).expect("file");
         }
-        let policy =
-            super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
-        let err = policy
+        // The preflight lists every file and does not write an ACE.
+        // A token child reading one nested file is
+        // windows_jail_read_root_reads_nested_file. Writing an ACE on
+        // every file here made the other Windows jail tests miss their
+        // deadline.
+        super::reset_read_grant_dir_reads();
+        super::super::process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("workspace")
+            .with_windows_backend(crate::WindowsBackend::Token)
             .with_read_root(&root)
-            .expect_err("over-budget read root must fail before a child can start");
-        let text = err.to_string();
+            .expect("a token read root walks past 65536 files");
         assert!(
-            text.contains("stamp-budget"),
-            "error must name the directory: {text}"
+            super::read_grant_dir_reads() > 0,
+            "the token preflight did not walk the tree"
         );
-        assert!(text.contains("cannot stamp every existing file"), "{text}");
     }
 
     #[test]
@@ -12370,6 +12412,7 @@ mod ace_tests {
         let policy =
             super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
         let err = policy
+            .with_windows_backend(crate::WindowsBackend::Token)
             .with_read_root(&root)
             .expect_err("depth limit must fail before a child can start");
         let text = err.to_string();
@@ -12395,6 +12438,7 @@ mod ace_tests {
         let policy =
             super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
         let err = policy
+            .with_windows_backend(crate::WindowsBackend::Token)
             .with_read_root(&root)
             .expect_err("unlistable child must not look like a full grant");
         let text = err.to_string();
@@ -12458,8 +12502,9 @@ mod ace_tests {
         let policy =
             super::super::process_jail(ws.path(), std::iter::empty::<&Path>()).expect("workspace");
         policy
+            .with_windows_backend(crate::WindowsBackend::Token)
             .with_read_root(&root)
-            .expect("three nested files stay under the walk limit");
+            .expect("a token read root walks nested files");
         assert!(
             super::read_grant_dir_reads() > 0,
             "a user directory was not walked"
@@ -12680,6 +12725,54 @@ mod env_block_tests {
                 "SystemRoot was not restored"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod create_files_prefix_tests {
+    use super::super::windows_create_files_prefix_limit;
+
+    #[test]
+    fn windows_create_files_prefix_limits_the_new_name() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let grok = root.path().join("grok");
+        std::fs::create_dir_all(&grok).expect("grok");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let lock = grok.join("auth.lock");
+        let started =
+            super::super::process_jail(&workspace, std::iter::empty::<&std::path::Path>())
+                .expect("jail")
+                .with_write_file(&lock)
+                .expect("lock");
+        let skipped = started.try_create_files(&grok, Some("auth"));
+        let super::super::FileGrantAttempt::Skipped { policy, reason, .. } = skipped else {
+            panic!("a Windows prefix is unsupported");
+        };
+        assert_eq!(reason, super::super::FileGrantReason::Unsupported);
+        assert!(policy.create_files().is_empty());
+        assert!(lock.exists(), "a prefix skip keeps the lock");
+        let sentence = windows_create_files_prefix_limit();
+        assert!(sentence.contains("directory ACE"), "{sentence}");
+        let kept = policy.try_create_files(&grok, None);
+        let super::super::FileGrantAttempt::Granted(kept) = kept else {
+            panic!("None still grants");
+        };
+        assert_eq!(kept.create_files().len(), 1);
+        assert_eq!(kept.create_files()[0].prefix, None);
+        let later = kept.try_create_files(&grok, Some("auth"));
+        let super::super::FileGrantAttempt::Skipped {
+            policy: later,
+            reason,
+            ..
+        } = later
+        else {
+            panic!("a later prefix must not roll back the None grant");
+        };
+        assert_eq!(reason, super::super::FileGrantReason::Unsupported);
+        assert_eq!(later.create_files().len(), 1);
+        assert_eq!(later.create_files()[0].prefix, None);
+        assert!(lock.exists());
     }
 }
 
