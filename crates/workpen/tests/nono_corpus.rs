@@ -4549,7 +4549,7 @@ fn run_child_mv_env_parent_stays() {
                 "parent mv must not land"
             );
         }
-        Ok((KernelApply::RemountSkipped | KernelApply::UserspaceOnly, _)) => return,
+        Ok((KernelApply::RemountSkipped | KernelApply::UserspaceOnly, _)) => (),
         Ok((other, _)) => panic!("expected Applied, got {other:?}"),
         Err(KernelError::DestDeny(_)) => {
             panic!("parent mv constructed at runtime must reach the jail")
