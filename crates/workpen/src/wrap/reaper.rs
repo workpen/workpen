@@ -736,14 +736,14 @@ fn wait_until_stopped(cmd: libc::pid_t) -> Option<libc::c_int> {
         // The bound is for a stop that is still invisible, not for one
         // `proc_pidinfo` can already see.
         let info = bsdinfo(cmd);
-        if let Some(info) = info.as_ref() {
-            if preexec_stop_needs_continue(info) {
-                if user_deadline_reached(now) {
-                    kill_preexec(cmd, true);
-                    return None;
-                }
-                return Some(stopped_wait_status(libc::SIGSTOP));
+        if let Some(info) = info.as_ref()
+            && preexec_stop_needs_continue(info)
+        {
+            if user_deadline_reached(now) {
+                kill_preexec(cmd, true);
+                return None;
             }
+            return Some(stopped_wait_status(libc::SIGSTOP));
         }
         if !preexec_bound_hit(started, now) {
             sleep_scan();
