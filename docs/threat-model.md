@@ -186,8 +186,10 @@ The parent is trusted. The child is not.
   not keep another lowbox number. A write file directly under the
   platform temp directory is not part of that specification either.
   The platform temp directory is readable for that command, so the
-  child can still read the file. That read is the whole directory,
-  so other files there are readable too. A listed deny in that
+  child can still read the file. The directory read is not added
+  when that directory, or a path that contains it, is denied. That
+  read is the whole directory, so other files there are readable
+  too. A listed deny in that
   directory stays denied. The file is not a write path in the
   specification. A read grant for one file directly under that
   directory is left out the same way. A write file outside that
