@@ -58,7 +58,10 @@
 //!   does not provide`. A directory grant, and a one-file grant whose
 //!   ancestors are already covered, do not use this ruleset.
 //! * **Userspace dest-deny** refuses secret dests in argv and
-//!   [`crate::check_dest`] before spawn.
+//!   [`crate::check_dest`] before spawn. Dest-deny globs accept brace
+//!   alternation and backslash escapes, with the same meaning in the
+//!   Seatbelt regex and the in-process matcher. `.` and `..` and empty
+//!   segments stay rejected. `.env` stays denied.
 //! * **Kernel dest-deny** hides existing dests after spawn: Linux
 //!   remount bind-over (then read-only, with the user-namespace
 //!   capabilities cleared), macOS Seatbelt last-match (read, write,

@@ -1660,28 +1660,178 @@ pub fn is_env_template_basename(name: &str) -> bool {
 
 /// Gitignore-style dest-deny glob subset.
 ///
-/// Rejects brace alternation, backslash escapes, empty path segments,
-/// and `.` / `..` segments. Default [`default_secret_denies`] rows pass.
+/// Brace alternation and backslash escapes are supported. A backslash
+/// is not a directory separator. Empty path segments and `.` / `..`
+/// segments stay rejected. Default [`default_secret_denies`] rows pass.
 /// Hosts match [`AgentLockError`] when an `agent.lock` extra fails.
 pub fn validate_deny_glob(glob: &str) -> Result<(), &'static str> {
+    let _ = parse_deny_glob(glob)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobAtom {
+    Lit(char),
+    Star,
+    Double,
+    Slash,
+}
+
+fn parse_deny_glob(glob: &str) -> Result<Vec<Vec<GlobAtom>>, &'static str> {
     let glob = glob.trim();
     if glob.is_empty() {
         return Err("empty dest-deny glob");
     }
-    if glob.contains('{') || glob.contains('}') {
-        return Err("brace alternation is not supported");
+    let chars: Vec<char> = glob.chars().collect();
+    let (alts, next) = parse_alt_list(&chars, 0, 0, false)?;
+    if next != chars.len() {
+        return Err("unbalanced brace");
     }
-    if glob.contains('\\') {
-        return Err("backslash escapes are not supported");
+    if alts.len() > 64 {
+        return Err("brace expansion is too large");
     }
-    let normalized = normalize_glob_text(glob);
-    let segs: Vec<&str> = normalized.split('/').collect();
-    if segs.iter().any(|s| s.is_empty()) {
-        return Err("empty path segment");
+    for alt in &alts {
+        check_glob_segments(alt)?;
     }
-    if segs.iter().any(|s| *s == "." || *s == "..") {
-        return Err("'.' / '..' path segment");
+    Ok(alts)
+}
+
+/// The matcher drops a leading `/`, including a `//?/` prefix.
+/// `foo//bar` stays an empty segment. [`validate_deny_glob`] still rejects
+/// a leading slash, which is the `agent.lock` rule.
+fn parse_glob_for_match(glob: &str) -> Result<Vec<Vec<GlobAtom>>, &'static str> {
+    let trimmed = glob.trim();
+    let stripped = trimmed.trim_start_matches('/');
+    if stripped.is_empty() {
+        return Err("empty dest-deny glob");
     }
+    parse_deny_glob(stripped)
+}
+
+fn parse_alt_list(
+    chars: &[char],
+    mut i: usize,
+    depth: usize,
+    in_brace: bool,
+) -> Result<(Vec<Vec<GlobAtom>>, usize), &'static str> {
+    let mut alts = vec![Vec::new()];
+    loop {
+        if i >= chars.len() {
+            if in_brace {
+                return Err("unbalanced brace");
+            }
+            return Ok((alts, i));
+        }
+        let c = chars[i];
+        if c == '\\' {
+            let Some(next) = chars.get(i + 1).copied() else {
+                return Err("incomplete escape");
+            };
+            push_atom(&mut alts, GlobAtom::Lit(next));
+            i += 2;
+            continue;
+        }
+        if c == '{' {
+            if depth >= 4 {
+                return Err("brace expansion is too large");
+            }
+            let mut branches = Vec::new();
+            let mut at = i + 1;
+            loop {
+                let (part, after) = parse_alt_list(chars, at, depth + 1, true)?;
+                branches.extend(part);
+                if after >= chars.len() {
+                    return Err("unbalanced brace");
+                }
+                if chars[after] == ',' {
+                    at = after + 1;
+                    continue;
+                }
+                if chars[after] == '}' {
+                    i = after + 1;
+                    break;
+                }
+                return Err("unbalanced brace");
+            }
+            alts = product(alts, branches)?;
+            continue;
+        }
+        if in_brace && (c == ',' || c == '}') {
+            return Ok((alts, i));
+        }
+        if c == '}' {
+            return Err("unbalanced brace");
+        }
+        if c == '*' {
+            if chars.get(i + 1) == Some(&'*') {
+                push_atom(&mut alts, GlobAtom::Double);
+                i += 2;
+            } else {
+                push_atom(&mut alts, GlobAtom::Star);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' {
+            push_atom(&mut alts, GlobAtom::Slash);
+            i += 1;
+            continue;
+        }
+        push_atom(&mut alts, GlobAtom::Lit(c));
+        i += 1;
+    }
+}
+
+fn push_atom(alts: &mut [Vec<GlobAtom>], atom: GlobAtom) {
+    for alt in alts.iter_mut() {
+        alt.push(atom);
+    }
+}
+
+fn product(
+    left: Vec<Vec<GlobAtom>>,
+    right: Vec<Vec<GlobAtom>>,
+) -> Result<Vec<Vec<GlobAtom>>, &'static str> {
+    if left.len().saturating_mul(right.len()) > 64 {
+        return Err("brace expansion is too large");
+    }
+    let mut out = Vec::with_capacity(left.len() * right.len());
+    for prefix in &left {
+        for suffix in &right {
+            let mut combined = prefix.clone();
+            combined.extend(suffix.iter().copied());
+            out.push(combined);
+        }
+    }
+    if out.len() > 64 {
+        return Err("brace expansion is too large");
+    }
+    Ok(out)
+}
+
+fn check_glob_segments(atoms: &[GlobAtom]) -> Result<(), &'static str> {
+    let mut segment = Vec::new();
+    let flush = |segment: &mut Vec<GlobAtom>| -> Result<(), &'static str> {
+        if segment.is_empty() {
+            return Err("empty path segment");
+        }
+        let dots = segment
+            .iter()
+            .all(|atom| matches!(atom, GlobAtom::Lit('.')));
+        if dots && (segment.len() == 1 || segment.len() == 2) {
+            return Err("'.' / '..' path segment");
+        }
+        segment.clear();
+        Ok(())
+    };
+    for atom in atoms {
+        if matches!(atom, GlobAtom::Slash) {
+            flush(&mut segment)?;
+        } else {
+            segment.push(*atom);
+        }
+    }
+    flush(&mut segment)?;
     Ok(())
 }
 
@@ -1692,61 +1842,97 @@ pub fn validate_deny_glob(glob: &str) -> Result<(), &'static str> {
 /// ASCII letters become `[Aa]` so Seatbelt matches the case-insensitive
 /// userspace glob dialect. SBPL has no in-tree `(?i)` support.
 /// Used by macOS wrap and by the dialect table test on every OS.
+/// Seatbelt regex for a glob that expands to one pattern.
+///
+/// A brace glob uses [`dest_deny_glob_regexes`]. `None` means the glob
+/// is invalid or has more than one alternative. It does not mean the
+/// name is allowed.
 pub fn dest_deny_glob_regex(prefix: &str, glob: &str) -> Option<String> {
-    validate_deny_glob(glob).ok()?;
-    let mut glob = glob.trim();
-    if glob.is_empty() {
-        return None;
+    let mut all = dest_deny_glob_regexes(prefix, glob)?;
+    if all.len() == 1 { all.pop() } else { None }
+}
+
+/// One Seatbelt regex per brace alternative. Do not join them with `|`.
+pub fn dest_deny_glob_regexes(prefix: &str, glob: &str) -> Option<Vec<String>> {
+    let alts = parse_deny_glob(glob).ok()?;
+    let prefix = case_fold_regex_letters(prefix);
+    let mut out = Vec::with_capacity(alts.len());
+    for alt in alts {
+        out.push(regex_for_atoms(&prefix, &alt)?);
     }
-    let nested = glob.starts_with("**/");
+    Some(out)
+}
+
+fn regex_for_atoms(prefix: &str, atoms: &[GlobAtom]) -> Option<String> {
+    let mut atoms = atoms;
+    let nested = matches!(atoms, [GlobAtom::Double, GlobAtom::Slash, ..]);
     if nested {
-        glob = glob.strip_prefix("**/")?;
+        atoms = &atoms[2..];
     }
-    let trailing_dir = glob.ends_with("/**");
+    let trailing_dir = matches!(atoms, [.., GlobAtom::Slash, GlobAtom::Double]);
     if trailing_dir {
-        glob = glob.strip_suffix("/**")?;
+        atoms = &atoms[..atoms.len() - 2];
     }
-    if glob.is_empty() {
+    if atoms.is_empty() && !trailing_dir {
         return None;
     }
     let mut body = String::new();
-    let chars: Vec<char> = glob.chars().collect();
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '*' {
-            if i + 1 < chars.len() && chars[i + 1] == '*' {
+    while i < atoms.len() {
+        match atoms[i] {
+            GlobAtom::Double if double_is_standalone(atoms, i) => {
                 body.push_str("(.*/)?");
-                i += 2;
-                if i < chars.len() && chars[i] == '/' {
+                i += 1;
+                if i < atoms.len() && matches!(atoms[i], GlobAtom::Slash) {
                     i += 1;
                 }
-                continue;
             }
-            body.push_str("[^/]*");
-            i += 1;
-            continue;
+            GlobAtom::Double => {
+                // Glued `**` stays inside the segment. It does not cross `/`.
+                body.push_str("[^/]*[^/]*");
+                i += 1;
+            }
+            GlobAtom::Star => {
+                body.push_str("[^/]*");
+                i += 1;
+            }
+            GlobAtom::Slash => {
+                body.push('/');
+                i += 1;
+            }
+            GlobAtom::Lit(c) => {
+                push_regex_literal(&mut body, c);
+                i += 1;
+            }
         }
-        if matches!(
-            chars[i],
-            '.' | '+' | '?' | '(' | ')' | '[' | ']' | '|' | '^' | '$'
-        ) {
-            body.push('\\');
-            body.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        push_ascii_letter_class(&mut body, chars[i]);
-        i += 1;
     }
     if trailing_dir {
         body.push_str("(/.*)?");
     }
-    let prefix = case_fold_regex_letters(prefix);
     if nested {
         Some(format!("^{prefix}/(.*/)?{body}$"))
     } else {
         Some(format!("^{prefix}/{body}$"))
     }
+}
+
+fn push_regex_literal(body: &mut String, c: char) {
+    if c == '/' {
+        // A slash byte is the directory separator in this regex. A literal
+        // slash atom is one character inside a segment, which a
+        // slash-separated path does not contain. `$` then `/` matches nothing:
+        // `$` is the end, and `/` still has to match.
+        body.push('$');
+        body.push('/');
+        return;
+    }
+    if matches!(
+        c,
+        '.' | '+' | '?' | '(' | ')' | '[' | ']' | '|' | '^' | '$' | '{' | '}' | '*' | '\\'
+    ) {
+        body.push('\\');
+    }
+    push_ascii_letter_class(body, c);
 }
 
 fn push_ascii_letter_class(out: &mut String, c: char) {
@@ -1780,11 +1966,126 @@ fn case_fold_regex_letters(s: &str) -> String {
 }
 
 pub fn path_matches_deny_glob(pattern: &str, path: &str) -> bool {
-    let pattern = normalize_glob_text(pattern);
-    let path = windows_secret_spelling(&normalize_glob_text(path));
-    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    match_glob_segments(&pat, &segs)
+    let Ok(alts) = parse_glob_for_match(pattern) else {
+        return false;
+    };
+    alts.iter().any(|alt| alt_matches_text(alt, path))
+}
+
+fn alt_matches_text(alt: &[GlobAtom], path: &str) -> bool {
+    if segments_match(alt, &slash_segments(&prepare_match_path(path))) {
+        return true;
+    }
+    // `prepare_match_path` turns `\` into `/` so `C:\.env` matches `**/.env`.
+    // A literal backslash atom is a byte in the name, which is what the
+    // Seatbelt regex matches. Compare that form with `\` kept.
+    if alt.iter().any(|atom| matches!(atom, GlobAtom::Lit('\\'))) {
+        return segments_match(alt, &slash_segments(&fold_case_keep_backslash(path)));
+    }
+    false
+}
+
+fn segments_match(alt: &[GlobAtom], segs: &[String]) -> bool {
+    let pat = atoms_to_segments(alt);
+    let pat_refs: Vec<&str> = pat.iter().map(String::as_str).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    match_glob_segments(&pat_refs, &seg_refs)
+}
+
+fn slash_segments(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn prepare_match_path(path: &str) -> String {
+    windows_secret_spelling(&normalize_glob_text(&path.replace('\\', "/")))
+}
+
+fn fold_case_keep_backslash(path: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        macos_apfs_deny_text(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path.to_ascii_lowercase()
+    }
+}
+
+/// `**` is its own segment only when a slash, or an end, is on both sides.
+/// `foo**` and `a**b` stay inside one segment and cannot cross `/`.
+fn double_is_standalone(atoms: &[GlobAtom], index: usize) -> bool {
+    let prev_boundary = index == 0 || matches!(atoms[index - 1], GlobAtom::Slash);
+    let next_boundary = index + 1 == atoms.len() || matches!(atoms[index + 1], GlobAtom::Slash);
+    prev_boundary && next_boundary
+}
+
+fn atoms_to_segments(atoms: &[GlobAtom]) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut current = String::new();
+    let mut lits = String::new();
+    for (index, atom) in atoms.iter().copied().enumerate() {
+        match atom {
+            GlobAtom::Slash => {
+                append_folded_literals(&mut lits, &mut current);
+                segs.push(std::mem::take(&mut current));
+            }
+            GlobAtom::Double if double_is_standalone(atoms, index) => {
+                append_folded_literals(&mut lits, &mut current);
+                if !current.is_empty() {
+                    segs.push(std::mem::take(&mut current));
+                }
+                segs.push("**".to_string());
+            }
+            GlobAtom::Double => {
+                append_folded_literals(&mut lits, &mut current);
+                current.push('*');
+                current.push('*');
+            }
+            GlobAtom::Star => {
+                append_folded_literals(&mut lits, &mut current);
+                current.push('*');
+            }
+            GlobAtom::Lit(c) => lits.push(c),
+        }
+    }
+    append_folded_literals(&mut lits, &mut current);
+    if !current.is_empty() {
+        segs.push(current);
+    }
+    segs.retain(|seg| !seg.is_empty());
+    segs
+}
+
+fn append_folded_literals(lits: &mut String, current: &mut String) {
+    if lits.is_empty() {
+        return;
+    }
+    let folded = fold_glob_literal_run(lits);
+    lits.clear();
+    for c in folded.chars() {
+        // `match_star` treats `\` as an escape. A literal backslash or star
+        // has to be written as an escaped byte or it consumes the next one.
+        if c == '\\' || c == '*' {
+            current.push('\\');
+        }
+        current.push(c);
+    }
+}
+
+/// APFS compares a whole component. Folding one code point at a time
+/// does not compose a decomposed pattern with a composed path.
+fn fold_glob_literal_run(text: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        macos_apfs_deny_component(text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        text.to_ascii_lowercase()
+    }
 }
 
 /// Win32 opens `name.`, `name `, and `name::$DATA` as `name`.
@@ -1877,14 +2178,7 @@ fn first_matching_deny_glob_under(
             if template && is_default_env_star_glob(g) {
                 return false;
             }
-            let slashed = normalize_glob_text(g).contains('/');
-            if outside && slashed && !normalize_glob_text(g).starts_with("**/") {
-                return false;
-            }
-            if path_matches_deny_glob(g, &match_path) {
-                return true;
-            }
-            !slashed && path_matches_deny_glob(g, base)
+            glob_matches_candidate(g, &match_path, base, outside)
         })
         .cloned()
 }
@@ -1985,14 +2279,89 @@ pub(crate) fn first_matching_deny_glob_unscoped(globs: &[String], path: &str) ->
             if template && is_default_env_star_glob(g) {
                 return false;
             }
-            let slashed = normalize_glob_text(g).contains('/');
-            path_matches_deny_glob(g, path) || (!slashed && path_matches_deny_glob(g, base))
+            glob_matches_candidate(g, path, base, false)
         })
         .cloned()
 }
 
+fn glob_matches_candidate(glob: &str, full: &str, base: &str, outside: bool) -> bool {
+    let Ok(alts) = parse_glob_for_match(glob) else {
+        return false;
+    };
+    alts.iter().any(|alt| {
+        let slashed = alt.iter().any(|atom| matches!(atom, GlobAtom::Slash));
+        let leading_recursive = matches!(alt.as_slice(), [GlobAtom::Double, GlobAtom::Slash, ..]);
+        if outside && slashed && !leading_recursive {
+            return false;
+        }
+        if alt_matches_text(alt, full) {
+            return true;
+        }
+        !slashed && alt_matches_text(alt, base)
+    })
+}
+
 pub(crate) fn is_default_env_star_glob(pattern: &str) -> bool {
-    normalize_glob_text(pattern) == "**/.env.*"
+    pattern.trim().eq_ignore_ascii_case("**/.env.*")
+}
+
+/// Literal file and directory names to pre-create for one dest-deny glob.
+///
+/// Brace alternatives and backslash escapes are expanded first. A slash
+/// atom, a star, or a double-star in the occupied component is not a
+/// literal name.
+#[cfg(any(test, target_os = "linux", feature = "docker"))]
+pub(crate) fn dest_deny_occupy_names(glob: &str) -> Vec<(String, bool)> {
+    let Ok(alts) = parse_deny_glob(glob) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for alt in &alts {
+        let Some((name, is_dir)) = occupy_alt(alt) else {
+            continue;
+        };
+        if let Some((_, dir)) = out.iter_mut().find(|(existing, _)| existing == &name) {
+            *dir |= is_dir;
+            continue;
+        }
+        out.push((name, is_dir));
+    }
+    out
+}
+
+#[cfg(any(test, target_os = "linux", feature = "docker"))]
+fn occupy_alt(mut atoms: &[GlobAtom]) -> Option<(String, bool)> {
+    if matches!(atoms, [GlobAtom::Double, GlobAtom::Slash, ..]) {
+        atoms = &atoms[2..];
+    }
+    if matches!(atoms, [.., GlobAtom::Slash, GlobAtom::Double]) {
+        let head = &atoms[..atoms.len() - 2];
+        return literal_occupy_name(head).map(|name| (name, true));
+    }
+    literal_occupy_name(atoms).map(|name| (name, false))
+}
+
+#[cfg(any(test, target_os = "linux", feature = "docker"))]
+fn literal_occupy_name(atoms: &[GlobAtom]) -> Option<String> {
+    if atoms.is_empty() {
+        return None;
+    }
+    let mut name = String::new();
+    for atom in atoms {
+        match atom {
+            GlobAtom::Lit(c) => name.push(*c),
+            _ => return None,
+        }
+    }
+    if !is_plain_occupy_name(&name) {
+        return None;
+    }
+    Some(name)
+}
+
+#[cfg(any(test, target_os = "linux", feature = "docker"))]
+fn is_plain_occupy_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['*', '?', '[', '/', '\\'])
 }
 
 fn path_as_glob(path: &Path) -> String {
@@ -2086,7 +2455,18 @@ fn match_star(pat: &[u8], text: &[u8]) -> bool {
     let mut star_pat: Option<usize> = None;
     let mut star_text = 0;
     while text_i < text.len() {
-        if pat_i < pat.len() && pat[pat_i] == b'*' {
+        if pat_i + 1 < pat.len() && pat[pat_i] == b'\\' {
+            if pat[pat_i + 1] == text[text_i] {
+                pat_i += 2;
+                text_i += 1;
+            } else if let Some(saved) = star_pat {
+                star_text += 1;
+                text_i = star_text;
+                pat_i = saved + 1;
+            } else {
+                return false;
+            }
+        } else if pat_i < pat.len() && pat[pat_i] == b'*' {
             star_pat = Some(pat_i);
             star_text = text_i;
             pat_i += 1;
@@ -3153,5 +3533,55 @@ mod classify_hardlink_tests {
             } => assert_eq!(name, ".env"),
             other => panic!("earlier deny glob must win, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod glob_atom_tests {
+    use super::{
+        atoms_to_segments, dest_deny_occupy_names, match_star, parse_deny_glob,
+        path_matches_deny_glob, validate_deny_glob,
+    };
+
+    #[test]
+    fn absolute_glob_matches_and_stays_invalid_for_agent_lock() {
+        assert!(path_matches_deny_glob("/tmp/ws/.env", "/tmp/ws/.env"));
+        assert!(!path_matches_deny_glob("/tmp/ws/.env", "/tmp/other/.env"));
+        assert!(path_matches_deny_glob("//?/C:/ws/.env", r"\\?\C:\ws\.env"));
+        assert!(!path_matches_deny_glob("foo//bar", "foo/bar"));
+        assert!(validate_deny_glob("/tmp/ws/.env").is_err());
+    }
+
+    #[test]
+    fn literal_backslash_is_a_byte_in_the_segment() {
+        let alts = parse_deny_glob(r"\\secret").expect("parse");
+        let segs = atoms_to_segments(&alts[0]);
+        assert!(match_star(segs[0].as_bytes(), br"\secret"));
+        assert!(!match_star(segs[0].as_bytes(), b"secret"));
+        let star = parse_deny_glob(r"\\*").expect("parse");
+        let star_segs = atoms_to_segments(&star[0]);
+        assert!(match_star(star_segs[0].as_bytes(), br"\hello"));
+        assert!(!match_star(star_segs[0].as_bytes(), b"*"));
+    }
+
+    #[test]
+    fn occupy_expands_braces_and_escapes() {
+        let both = dest_deny_occupy_names("{.env,id_rsa}");
+        assert!(both.contains(&(".env".into(), false)));
+        assert!(both.contains(&("id_rsa".into(), false)));
+        assert_eq!(
+            dest_deny_occupy_names(r"secret\.env"),
+            vec![("secret.env".into(), false)]
+        );
+        assert!(dest_deny_occupy_names("{.env,src/.env}").contains(&(".env".into(), false)));
+        assert!(
+            !dest_deny_occupy_names("{.env,src/.env}")
+                .iter()
+                .any(|(name, _)| name.contains('/'))
+        );
+        let defaults = dest_deny_occupy_names("**/.ssh/**");
+        assert_eq!(defaults, vec![(".ssh".into(), true)]);
+        assert!(dest_deny_occupy_names("**/.env.*").is_empty());
+        assert!(dest_deny_occupy_names("**/*.pem").is_empty());
     }
 }
