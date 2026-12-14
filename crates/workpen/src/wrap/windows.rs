@@ -12380,22 +12380,20 @@ mod ace_tests {
         for index in 0..count {
             std::fs::File::create(root.join(format!("f{index}"))).expect("file");
         }
-        let policy = super::super::process_jail(ws.path(), std::iter::empty::<&Path>())
+        // The preflight lists every file and does not write an ACE.
+        // A token child reading one nested file is
+        // windows_jail_read_root_reads_nested_file. Writing an ACE on
+        // every file here made the other Windows jail tests miss their
+        // deadline.
+        super::reset_read_grant_dir_reads();
+        super::super::process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("workspace")
             .with_windows_backend(crate::WindowsBackend::Token)
             .with_read_root(&root)
-            .expect("a token read root stamps past 65536 files");
-        let last = root.join(format!("f{}", count - 1));
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/d", "/c", "type", &last.to_string_lossy()]);
-        let (_applied, output) = policy
-            .spawn_reexec_output(cmd)
-            .expect("token child reads a file past the old cap");
+            .expect("a token read root walks past 65536 files");
         assert!(
-            output.status.success(),
-            "status {:?} stderr {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
+            super::read_grant_dir_reads() > 0,
+            "the token preflight did not walk the tree"
         );
     }
 

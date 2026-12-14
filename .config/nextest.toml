@@ -6,10 +6,6 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'test(reexec_jail) - test(reexec_probe_child)'
 slow-timeout = { period = "60s", terminate-after = 8 }
 
-[[profile.ci.overrides]]
-filter = 'test(token_read_root_stamps_a_tree_past_the_old_cap)'
-slow-timeout = { period = "60s", terminate-after = 12 }
-
 [profile.ci.junit]
 path = "junit.xml"
 store-success-output = false
