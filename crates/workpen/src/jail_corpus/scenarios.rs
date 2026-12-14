@@ -31,7 +31,6 @@ pub(crate) enum Job {
     OpenLoopback,
     BlockedLoopback,
     OpenPublic,
-    DockerArgv,
     Clipboard,
     CmdEcho,
     GitStatus,

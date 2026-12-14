@@ -263,6 +263,11 @@
 //!   The daemon is trusted. `bash -lc` of `cat .env` is argv dest-deny
 //!   and does not start a container. The exclusion mount is what stops
 //!   a later read whose argv does not name `.env`.
+//!   Without `--net`, Docker gets `--network none`, and `docker-network: blocked` means that.
+//!   With `--net`, an open Docker jail uses `docker run --network host`, so the guest
+//!   can dial the host at `127.0.0.1` when the daemon's host network is the host.
+//!   `docker-network: open` means that mode, not the bridge. On Docker Desktop,
+//!   host networking is the utility VM, not a listener bound on the Windows host.
 //!   [`crate::KernelPolicy::with_write_file`] may still set an
 //!   owner-only DACL. `Drop` restores
 //!   Token ACLs on a normal

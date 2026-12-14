@@ -727,10 +727,10 @@ const CELLS: &[Cell] = &[
     cell(
         "network.open_loopback",
         Column::Docker,
-        Expect::Unsupported,
-        Job::DockerArgv,
+        Expect::Allow,
+        Job::OpenLoopback,
         None,
-        false,
+        true,
     ),
     cell(
         "network.blocked_public",

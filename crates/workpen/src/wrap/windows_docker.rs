@@ -254,10 +254,8 @@ pub(super) fn docker_run_args_limited(
         };
         push_bind(&mut argv, &spec.hide_dir.join(node), &exclusion.guest, true)?;
     }
-    if spec.network_blocked {
-        argv.push("--network".to_string());
-        argv.push("none".to_string());
-    }
+    argv.push("--network".to_string());
+    argv.push(if spec.network_blocked { "none" } else { "host" }.to_string());
     if let Some(user) = spec.user {
         argv.push("--user".to_string());
         argv.push(user.to_string());
@@ -1932,15 +1930,22 @@ mod tests {
         );
         let open = sample(false, ALLOWED_ENV);
         assert!(
-            !open.iter().any(|arg| arg == "--network" || arg == "none"),
+            open.windows(2)
+                .any(|pair| pair[0] == "--network" && pair[1] == "host"),
             "{open:?}"
         );
+        assert!(!open.iter().any(|arg| arg == "none"), "{open:?}");
     }
 
     #[test]
-    fn with_network_false_omits_network_none() {
+    fn with_network_false_uses_host_network() {
         let open = sample(false, ALLOWED_ENV);
-        assert!(!open.iter().any(|arg| arg == "--network"), "{open:?}");
+        assert!(
+            open.windows(2)
+                .any(|pair| pair[0] == "--network" && pair[1] == "host"),
+            "{open:?}"
+        );
+        assert!(!open.iter().any(|arg| arg == "none"), "{open:?}");
     }
 
     #[test]
@@ -2510,6 +2515,7 @@ mod tests {
         assert!(flat.contains("--pull"), "{flat}");
         assert!(flat.contains("never"), "{flat}");
         assert!(!flat.contains("docker.sock"), "{flat}");
+        assert!(flat.contains("--network\nhost"), "{flat}");
         assert!(!flat.contains("--network\nnone"), "{flat}");
     }
 
@@ -3131,6 +3137,8 @@ mod tests {
                 .any(|line| line == "docker-exclude: /work/.env")
         );
         assert!(lines.iter().any(|line| line == "docker-network: blocked"));
+        let open = super::docker_policy_lines(&policy.with_network(false)).expect("open lines");
+        assert!(open.iter().any(|line| line == "docker-network: open"));
         assert!(!lines.iter().any(|line| line.contains("docker.sock")));
     }
 
