@@ -142,14 +142,22 @@ mod tests {
     }
 
     #[test]
-    fn invalid_brace_glob_is_error() {
+    fn brace_glob_is_loaded() {
         let dir = TempDir::new().expect("tmp");
         std::fs::write(dir.path().join(AGENT_LOCK_NAME), "**/{.env,.secret}\n").expect("write");
+        let got = load_agent_lock(dir.path()).expect("brace glob");
+        assert_eq!(got, ["**/{.env,.secret}"]);
+    }
+
+    #[test]
+    fn invalid_brace_glob_is_error() {
+        let dir = TempDir::new().expect("tmp");
+        std::fs::write(dir.path().join(AGENT_LOCK_NAME), "**/{.env,.secret\n").expect("write");
         match load_agent_lock(dir.path()) {
             Err(AgentLockError::Invalid { reason, .. }) => {
                 assert!(
                     reason.contains("brace"),
-                    "brace glob must name brace: {reason}"
+                    "unbalanced brace must name brace: {reason}"
                 );
             }
             other => panic!("expected Invalid, got {other:?}"),

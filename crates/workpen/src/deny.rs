@@ -1696,6 +1696,18 @@ fn parse_deny_glob(glob: &str) -> Result<Vec<Vec<GlobAtom>>, &'static str> {
     Ok(alts)
 }
 
+/// The matcher drops a leading `/`, including a `//?/` prefix.
+/// `foo//bar` stays an empty segment. [`validate_deny_glob`] still rejects
+/// a leading slash, which is the `agent.lock` rule.
+fn parse_glob_for_match(glob: &str) -> Result<Vec<Vec<GlobAtom>>, &'static str> {
+    let trimmed = glob.trim();
+    let stripped = trimmed.trim_start_matches('/');
+    if stripped.is_empty() {
+        return Err("empty dest-deny glob");
+    }
+    parse_deny_glob(stripped)
+}
+
 fn parse_alt_list(
     chars: &[char],
     mut i: usize,
@@ -1954,7 +1966,7 @@ fn case_fold_regex_letters(s: &str) -> String {
 }
 
 pub fn path_matches_deny_glob(pattern: &str, path: &str) -> bool {
-    let Ok(alts) = parse_deny_glob(pattern) else {
+    let Ok(alts) = parse_glob_for_match(pattern) else {
         return false;
     };
     alts.iter().any(|alt| alt_matches_text(alt, path))
@@ -2273,7 +2285,7 @@ pub(crate) fn first_matching_deny_glob_unscoped(globs: &[String], path: &str) ->
 }
 
 fn glob_matches_candidate(glob: &str, full: &str, base: &str, outside: bool) -> bool {
-    let Ok(alts) = parse_deny_glob(glob) else {
+    let Ok(alts) = parse_glob_for_match(glob) else {
         return false;
     };
     alts.iter().any(|alt| {
@@ -3526,7 +3538,19 @@ mod classify_hardlink_tests {
 
 #[cfg(test)]
 mod glob_atom_tests {
-    use super::{atoms_to_segments, dest_deny_occupy_names, match_star, parse_deny_glob};
+    use super::{
+        atoms_to_segments, dest_deny_occupy_names, match_star, parse_deny_glob,
+        path_matches_deny_glob, validate_deny_glob,
+    };
+
+    #[test]
+    fn absolute_glob_matches_and_stays_invalid_for_agent_lock() {
+        assert!(path_matches_deny_glob("/tmp/ws/.env", "/tmp/ws/.env"));
+        assert!(!path_matches_deny_glob("/tmp/ws/.env", "/tmp/other/.env"));
+        assert!(path_matches_deny_glob("//?/C:/ws/.env", r"\\?\C:\ws\.env"));
+        assert!(!path_matches_deny_glob("foo//bar", "foo/bar"));
+        assert!(validate_deny_glob("/tmp/ws/.env").is_err());
+    }
 
     #[test]
     fn literal_backslash_is_a_byte_in_the_segment() {
