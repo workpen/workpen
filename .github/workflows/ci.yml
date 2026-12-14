@@ -109,6 +109,7 @@ jobs:
         shell: bash
         run: |
           cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests
+          cargo test -p workpen --locked --features gc,nono,mxc,docker --lib working_directory_folds_slashes_to_the_grant
           cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
 
   test:

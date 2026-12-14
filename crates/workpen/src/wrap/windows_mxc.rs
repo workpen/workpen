@@ -282,7 +282,9 @@ fn sdk_container_request(
         request.inherit_default_environment = Some(!replaces);
     }
     request.timeout_ms = timeout.and_then(|limit| u32::try_from(limit.as_millis()).ok());
-    request.working_directory = cmd.get_current_dir().map(|dir| dir.display().to_string());
+    request.working_directory = cmd
+        .get_current_dir()
+        .map(|dir| working_directory_for_grant(policy, dir));
     request.filesystem = Some(filesystem_policy(policy, leader)?);
     request.network = sdk_network(policy, allow_user32);
     Ok(request)
@@ -714,6 +716,22 @@ struct MxcNode {
     generated: bool,
     omit: bool,
     lookup: MxcLookup,
+}
+
+/// When `dir` is the same path as a grant, use that grant's display.
+/// The first match wins, so an as-given `C:\ws` is chosen over
+/// `\\?\C:\ws`. An unmatched directory keeps `display()`.
+#[cfg(windows)]
+fn working_directory_for_grant(policy: &super::KernelPolicy, dir: &std::path::Path) -> String {
+    let shown = dir.display().to_string();
+    let key = windows_path_key_text(&shown);
+    for grant in policy.grants() {
+        let grant_text = grant.path.display().to_string();
+        if windows_path_key_text(&grant_text) == key {
+            return grant_text;
+        }
+    }
+    shown
 }
 
 /// Slash fold, strip a `\\?\` prefix, trim one trailing separator, ASCII lowercase.
@@ -2336,6 +2354,65 @@ unsafe extern "system" {
         assert_eq!(
             request.working_directory.as_deref(),
             Some(dir.path().display().to_string()).as_deref()
+        );
+    }
+
+    /// A forward-slash working directory that names a grant uses that
+    /// grant's backslash spelling. The request builder does not start
+    /// a container.
+    #[cfg(windows)]
+    #[test]
+    fn working_directory_folds_slashes_to_the_grant() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy =
+            process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
+        let forward = dir.path().display().to_string().replace('\\', "/");
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.current_dir(std::path::PathBuf::from(&forward));
+        let request = super::sdk_container_request(
+            &policy,
+            &cmd,
+            None,
+            super::process_containment(),
+            cmd.get_program(),
+            None,
+        )
+        .expect("mxc request");
+        let grant = policy
+            .grants()
+            .iter()
+            .find(|grant| {
+                super::windows_path_key_text(&grant.path.display().to_string())
+                    == super::windows_path_key_text(&forward)
+            })
+            .expect("workspace grant");
+        assert_eq!(
+            request.working_directory.as_deref(),
+            Some(grant.path.display().to_string()).as_deref()
+        );
+        assert!(
+            request
+                .working_directory
+                .as_deref()
+                .is_some_and(|text| text.contains('\\')),
+            "working directory must use the grant spelling, got {:?}",
+            request.working_directory
+        );
+        let elsewhere = std::path::PathBuf::from(r"C:/no-such-workpen-grant");
+        let mut other = std::process::Command::new("cmd");
+        other.current_dir(&elsewhere);
+        let unmatched = super::sdk_container_request(
+            &policy,
+            &other,
+            None,
+            super::process_containment(),
+            other.get_program(),
+            None,
+        )
+        .expect("unmatched request");
+        assert_eq!(
+            unmatched.working_directory.as_deref(),
+            Some(elsewhere.display().to_string()).as_deref()
         );
     }
 
