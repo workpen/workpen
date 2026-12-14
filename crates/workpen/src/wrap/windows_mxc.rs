@@ -885,10 +885,12 @@ fn known_dir_contains_unresolved_name(
 }
 
 /// Drops a file directly under the platform temp directory. A directory
-/// there stays, so the workspace grant is unchanged. The returned
-/// directory is added as one stable read so the child can still read
-/// the file. A new file name on every command would otherwise keep
-/// another lowbox number.
+/// there stays, so the workspace grant is unchanged. The caller adds
+/// the returned directory as one read after identity, unless a
+/// read-write, read-only, or denied key equals that directory or
+/// contains it. A key inside the directory does not. This helper still
+/// returns the directory whenever it dropped a file. A new file name
+/// on every command would otherwise keep another lowbox number.
 fn omit_direct_platform_temp_files(paths: &[String]) -> (Vec<String>, Option<String>) {
     #[cfg(windows)]
     {
@@ -974,6 +976,13 @@ type PreparedPaths = (Vec<String>, Vec<String>, Vec<String>);
 /// including a reparse on that name. Two unresolved paths whose keys
 /// are not one object do not cancel the launch. Two unresolved paths
 /// where one key contains the other still do.
+///
+/// A file directly under the platform temp directory is omitted from
+/// the specification. After identity, that directory is added as one
+/// read unless a read-write, read-only, or denied key equals the
+/// directory key or contains it (`readwrite_key_contains(other,
+/// directory)`). A key inside the directory does not. The omitted
+/// file is not put back.
 fn prepare_mxc_filesystem(
     readwrite: &[String],
     readonly: &[String],
@@ -988,10 +997,13 @@ fn prepare_mxc_filesystem(
     // platform temp directory is left out of that specification. The
     // directory is added as one read after the identity pass, so it
     // does not become a known ancestor of an unresolved caller path.
-    // The child can read the file. It is not a write grant. A write
-    // file that is not under that directory, and not inside a
-    // read-write root, stays, so those grants do not share an
-    // environment.
+    // That read is skipped when a read-write, read-only, or denied
+    // key equals the directory or contains it. A key inside the
+    // directory does not. The omitted file stays omitted either way.
+    // The child can read the file when the read is added. It is not a
+    // write grant. A write file that is not under that directory, and
+    // not inside a read-write root, stays, so those grants do not
+    // share an environment.
     let (readwrite, from_write) =
         omit_direct_platform_temp_files(&omit_covered_readwrite(readwrite));
     // A read grant of one file in that directory changes the
@@ -1148,14 +1160,20 @@ fn prepare_mxc_filesystem(
         }
     }
     // After identity. A caller path under this directory must not be
-    // treated as nested under a path the caller did not pass.
+    // treated as nested under a path the caller did not pass. Skip the
+    // read when a read-write, read-only, or denied key equals this
+    // directory or contains it. A key inside the directory does not.
     if let Some(dir) = temp_read {
         let key = windows_path_key_text(&dir);
-        let already = readwrite_out.iter().chain(readonly_out.iter()).any(|path| {
-            let got = windows_path_key_text(path);
-            got == key || readwrite_key_contains(&got, &key)
-        });
-        if !already && seen_ro.insert(key) {
+        let covered = readwrite_out
+            .iter()
+            .chain(readonly_out.iter())
+            .chain(denied_out.iter())
+            .any(|path| {
+                let got = windows_path_key_text(path);
+                got == key || readwrite_key_contains(&got, &key)
+            });
+        if !covered && seen_ro.insert(key) {
             readonly_out.push(dir);
         }
     }
@@ -3360,6 +3378,123 @@ unsafe extern "system" {
             hits, mid_hits,
             "a write file outside the platform temp directory shared an environment"
         );
+    }
+
+    /// A deny of the platform temp directory, or of a path that contains
+    /// it, does not also add that directory as a read.
+    #[cfg(windows)]
+    #[test]
+    fn denied_platform_temp_directory_is_not_also_readable() {
+        let parent = super::super::windows::platform_temp_dir();
+        let parent = std::fs::canonicalize(&parent).unwrap_or(parent);
+        let temp_text = parent.display().to_string();
+        let temp_key = super::windows_path_key_text(&temp_text);
+        let file = parent.join(format!("workpen-deny-temp-dir-{}.txt", std::process::id()));
+        assert!(
+            !file.is_dir(),
+            "a directory would stay in the specification"
+        );
+        let file_text = file.display().to_string();
+        let workspace = r"C:\workpen-not-temp\ws".to_string();
+        let key_of = |path: &str| super::windows_path_key_text(path);
+        let has_temp = |paths: &[String]| paths.iter().any(|path| key_of(path) == temp_key);
+        let has_file = |paths: &[String]| {
+            paths
+                .iter()
+                .any(|path| path.contains("workpen-deny-temp-dir-"))
+        };
+        let prepare = |deny: &str| {
+            super::prepare_mxc_filesystem(
+                &[workspace.clone(), file_text.clone()],
+                &[],
+                &[deny.to_string()],
+                |_| false,
+                |_| panic!("list_children"),
+                |_| super::MxcLookup::Absent,
+            )
+            .expect("prepare")
+        };
+
+        let (readwrite, readonly, denied) = prepare(&temp_text);
+        assert_eq!(readwrite, vec![workspace.clone()], "{readwrite:?}");
+        assert!(!has_file(&readwrite) && !has_file(&readonly) && !has_file(&denied));
+        assert!(!has_temp(&readonly), "{readonly:?}");
+        assert!(has_temp(&denied), "{denied:?}");
+
+        let parent_path = parent.parent().expect("platform temp has a parent");
+        let parent_text = parent_path.display().to_string();
+        let parent_key = key_of(&parent_text);
+        assert!(
+            super::readwrite_key_contains(&parent_key, &temp_key),
+            "parent {parent_key} does not contain {temp_key}"
+        );
+        let (readwrite, readonly, denied) = prepare(&parent_text);
+        assert_eq!(readwrite, vec![workspace.clone()], "{readwrite:?}");
+        assert!(!has_file(&readwrite) && !has_file(&readonly));
+        assert!(!has_temp(&readonly), "{readonly:?}");
+        assert!(
+            denied.iter().any(|path| key_of(path) == parent_key),
+            "{denied:?}"
+        );
+
+        let other = if let Some(stripped) = temp_text.strip_prefix(r"\\?\") {
+            stripped.to_string()
+        } else {
+            format!(r"\\?\{temp_text}")
+        };
+        assert_ne!(key_of(&other), "", "{other}");
+        assert_eq!(key_of(&other), temp_key, "{other}");
+        let (readwrite, readonly, denied) = prepare(&other);
+        assert!(
+            !has_file(&readwrite) && !has_file(&readonly),
+            "{readwrite:?} {readonly:?}"
+        );
+        assert!(!has_temp(&readonly), "{readonly:?}");
+        assert!(has_temp(&denied), "{denied:?}");
+
+        let sibling = format!("{temp_text}-other");
+        let (readwrite, readonly, denied) = prepare(&sibling);
+        assert!(has_temp(&readonly), "{readonly:?}");
+        assert!(
+            !super::readwrite_key_contains(&key_of(&sibling), &temp_key),
+            "{sibling}"
+        );
+        assert_eq!(denied, vec![sibling]);
+        assert!(!has_file(&readwrite));
+
+        let child = parent.join(format!(
+            "workpen-deny-temp-child-{}.pem",
+            std::process::id()
+        ));
+        assert!(!child.is_dir(), "a directory would not be this child deny");
+        let child_text = child.display().to_string();
+        let (readwrite, readonly, denied) = prepare(&child_text);
+        assert!(has_temp(&readonly), "{readonly:?}");
+        assert_eq!(denied, vec![child_text]);
+        assert!(!has_file(&readwrite));
+
+        let alias = r"D:\workpen-temp-alias".to_string();
+        let (readwrite, readonly, denied) = super::prepare_mxc_filesystem(
+            &[workspace.clone(), temp_text.clone()],
+            &[file_text.clone()],
+            &[alias.clone()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path == temp_text || path == alias {
+                    known_dir((9, 9), path)
+                } else if path == workspace {
+                    super::MxcLookup::Absent
+                } else {
+                    panic!("lookup {path}");
+                }
+            },
+        )
+        .expect("prepare");
+        assert_eq!(readwrite, vec![workspace], "{readwrite:?}");
+        assert!(readonly.is_empty(), "{readonly:?}");
+        assert_eq!(denied, vec![temp_text, alias]);
+        assert!(!has_file(&readwrite) && !has_file(&readonly) && !has_file(&denied));
     }
 
     #[cfg(windows)]
