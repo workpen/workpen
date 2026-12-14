@@ -2090,13 +2090,21 @@ impl KernelPolicy {
     /// are refused the same way as a read-write extra root. Dest-deny for
     /// that tree is recorded after the allow.
     ///
-    /// On Windows, a read root that cannot stamp every existing file
-    /// fails before the child starts. The error names the directory.
-    /// System32 and Program Files are not walked.
+    /// On Windows, the stamp preflight runs only when the backend
+    /// selected so far is [`crate::WindowsBackend::Token`]. That walk
+    /// has no entry cap. It still fails before the child starts when a
+    /// directory cannot be listed or the depth passes 64. The error
+    /// names the directory. System32 and Program Files are not walked.
+    /// Other backends do not walk the tree to stamp ACEs. Set `Token`
+    /// before this call when the host wants that preflight. A later
+    /// switch to `Token` does not repeat it. Token spawn still stamps
+    /// and still fails closed when the walk cannot finish.
     pub fn with_read_root(mut self, path: &Path) -> Result<Self, KernelError> {
         add_read_grant(&mut self.grants, path)?;
         #[cfg(windows)]
-        windows::ensure_read_root_stampable(path)?;
+        if self.windows_backend == crate::WindowsBackend::Token {
+            windows::ensure_read_root_stampable(path)?;
+        }
         let mut remaining = DEST_DENY_WALK_LIMIT;
         append_extra_dest_denies(
             path,

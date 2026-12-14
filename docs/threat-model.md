@@ -276,8 +276,11 @@ The parent is trusted. The child is not.
   list, not a whole-disk read. The workspace jail uses that same
   allow list. Profile-secret denies are the extra restriction.
   A directory the host passes as a read
-  root grants the files and subdirectories already in it. The walk
-  is finite and skips System32 and Program Files. A file created in
+  root grants the files and subdirectories already in it. The token
+  jail stamps those existing files, including a tree larger than
+  65536, and still fails when a directory cannot be listed or the
+  depth passes 64. System32 and Program Files stay unwalked. The
+  process container does not walk that tree to stamp ACEs. A file created in
   that directory during the call inherits the read allow. That copy
   is removed when the call returns. The workspace grant, including a read-only
   workspace, still includes files that are already in it.
@@ -341,9 +344,10 @@ The parent is trusted. The child is not.
   back. The allow is removed when the call returns. That allow does not include `FILE_DELETE_CHILD`. It is not
   copied onto files that were already there. An AppContainer child
   cannot read or change those files. That allow is the token jail.
-  The process container does not apply it. A read root that cannot
-  stamp every existing file fails before the child starts. The error
-  names that directory. System32 and Program Files are not walked.
+  The process container does not apply it. The token jail still
+  fails before the child starts when a read-root walk cannot finish.
+  The error names that directory. System32 and Program Files are not
+  walked. The process container does not walk that tree to stamp ACEs.
   A desktop write-restricted
   token cannot change a file that does not already allow the
   restricting SID. If the allow cannot be set, the child is not started and
