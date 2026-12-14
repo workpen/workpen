@@ -196,9 +196,17 @@ The parent is trusted. The child is not.
   environment still does not free its number until reboot.
   A path whose file id cannot be read does not cancel the container
   when its path string cannot be the same object as a path that
-  already has an id. An unresolved file inside a directory whose
-  identity is known does not cancel the launch. Two unresolved paths
-  that are not inside each other still cancel the child.
+  already has an id. An unresolved name inside a directory whose
+  identity is known does not cancel the launch, including a reparse
+  point on that name. Two unresolved paths whose keys are not equal,
+  and where neither key contains the other, do not cancel the launch.
+  Two known paths that do not share an id kind do not cancel the
+  launch when those keys are not one object. Two unresolved paths
+  where one key contains the other still cancel the child. A nested
+  reparse whose id kind does not match the directory still cancels
+  the child. A hard link that shares an object id stays one object.
+  A reparse whose identity is the containing directory stays one
+  object.
   `run_child_timeout` on this backend returns `KernelError::Timeout`
   when the deadline wins, not exit code 1.
   An empty or non-Unicode host

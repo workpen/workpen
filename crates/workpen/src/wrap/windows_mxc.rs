@@ -835,11 +835,14 @@ fn path_keys_can_be_one_object(left: &str, right: &str) -> bool {
     left == right || readwrite_key_contains(left, right) || readwrite_key_contains(right, left)
 }
 
-/// `Ok(false)` when the paths are not one object. An unresolved
-/// non-reparse file inside a known directory is not that directory.
-/// Two unresolved paths can still be one hard link, so that pair stays
-/// a failure. Two known paths that do not share an id kind stay a
-/// failure too.
+/// `Ok(false)` when the paths are not one object.
+///
+/// Equal keys, or one key containing the other, can still be one
+/// object when the identities cannot be compared. Any other pair of
+/// keys is not one object. That includes two unresolved files and two
+/// known paths that do not share an id kind. An unresolved name inside
+/// a known directory is not that directory, including a reparse point
+/// whose target was not read.
 fn same_mxc_object(
     left: &MxcLookup,
     right: &MxcLookup,
@@ -849,27 +852,24 @@ fn same_mxc_object(
     match same_mxc_lookup(left, right) {
         Ok(same) => Ok(same),
         Err(()) => {
-            if known_dir_contains_unresolved_file(left, right, left_key, right_key)
-                || known_dir_contains_unresolved_file(right, left, right_key, left_key)
+            if known_dir_contains_unresolved_name(left, right, left_key, right_key)
+                || known_dir_contains_unresolved_name(right, left, right_key, left_key)
+                || !path_keys_can_be_one_object(left_key, right_key)
             {
-                return Ok(false);
+                Ok(false)
+            } else {
+                Err(())
             }
-            let left_open = matches!(left, MxcLookup::Unresolved { .. });
-            let right_open = matches!(right, MxcLookup::Unresolved { .. });
-            if left_open && right_open {
-                return Err(());
-            }
-            if left_open != right_open && !path_keys_can_be_one_object(left_key, right_key) {
-                return Ok(false);
-            }
-            Err(())
         }
     }
 }
 
-/// A file cannot be the directory that contains it. A reparse on the
-/// nested name can still be that directory, so that pair still cancels.
-fn known_dir_contains_unresolved_file(
+/// A name inside a known directory is not that directory.
+///
+/// The nested lookup has no identity, so this does not know a reparse
+/// target. A reparse whose identity is the directory is compared by
+/// `same_mxc_lookup` before this check.
+fn known_dir_contains_unresolved_name(
     known: &MxcLookup,
     open: &MxcLookup,
     known_key: &str,
@@ -881,8 +881,7 @@ fn known_dir_contains_unresolved_file(
     if dir.is_file {
         return false;
     }
-    matches!(open, MxcLookup::Unresolved { reparse: false })
-        && readwrite_key_contains(known_key, open_key)
+    matches!(open, MxcLookup::Unresolved { .. }) && readwrite_key_contains(known_key, open_key)
 }
 
 /// Drops a file directly under the platform temp directory. A directory
@@ -970,9 +969,11 @@ type PreparedPaths = (Vec<String>, Vec<String>, Vec<String>);
 /// A generated name that is a reparse or the same object as a read-only
 /// or denied path is omitted. A caller path takes the stricter intent.
 /// Hard-link file names that share an object id stay on the intents the
-/// caller set. That is not a kernel fix. An unresolved file inside a
-/// directory whose identity is known does not cancel the launch, and
-/// two unresolved paths that are not inside each other still do.
+/// caller set. That is not a kernel fix. An unresolved name inside a
+/// directory whose identity is known does not cancel the launch,
+/// including a reparse on that name. Two unresolved paths whose keys
+/// are not one object do not cancel the launch. Two unresolved paths
+/// where one key contains the other still do.
 fn prepare_mxc_filesystem(
     readwrite: &[String],
     readonly: &[String],
@@ -2697,8 +2698,8 @@ unsafe extern "system" {
     }
 
     #[test]
-    fn unresolved_pair_stops_launch() {
-        let err = super::prepare_mxc_filesystem(
+    fn two_unresolved_paths_that_are_not_nested_do_not_stop() {
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
             &[r"C:\work".to_string()],
             &[],
             &[r"C:\secret.env".to_string()],
@@ -2706,13 +2707,185 @@ unsafe extern "system" {
             |_| panic!("list_children"),
             |_| super::MxcLookup::Unresolved { reparse: false },
         )
-        .expect_err("two unresolved names can be one hard link");
+        .expect("different path keys are not one object");
+        assert_eq!(readwrite, vec![r"C:\work".to_string()]);
+        assert_eq!(denied, vec![r"C:\secret.env".to_string()]);
+    }
+
+    #[test]
+    fn two_unresolved_certificate_files_do_not_stop() {
+        let lib = r"C:\Users\sebta\AppData\Local\Programs\Python\Python311\Lib";
+        let cacert = r"C:\Users\sebta\AppData\Local\Programs\Python\Python311\Lib\site-packages\certifi\cacert.pem";
+        let allsans =
+            r"C:\Users\sebta\AppData\Local\Programs\Python\Python311\Lib\test\certdata\allsans.pem";
+        let (readwrite, readonly, denied) = super::prepare_mxc_filesystem(
+            &[],
+            &[lib.to_string()],
+            &[cacert.to_string(), allsans.to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("Lib") {
+                    known_dir((3, 3), r"\Device\HarddiskVolume2\Lib")
+                } else {
+                    super::MxcLookup::Unresolved { reparse: false }
+                }
+            },
+        )
+        .expect("two certificate files with no file id");
+        assert!(readwrite.is_empty(), "{readwrite:?}");
+        assert_eq!(readonly, vec![lib.to_string()]);
+        assert_eq!(denied, vec![cacert.to_string(), allsans.to_string()]);
+    }
+
+    #[test]
+    fn known_paths_with_different_id_kinds_do_not_stop() {
+        let one = r"C:\a\one";
+        let two = r"C:\b\two";
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+            &[one.to_string()],
+            &[],
+            &[two.to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("one") {
+                    super::MxcLookup::Known(super::MxcKnown {
+                        object_id: Some((8, 1)),
+                        nt_final: None,
+                        nlink: 1,
+                        is_file: true,
+                        reparse: false,
+                    })
+                } else {
+                    super::MxcLookup::Known(super::MxcKnown {
+                        object_id: None,
+                        nt_final: Some(super::nt_final_key(r"\Device\HarddiskVolume2\two")),
+                        nlink: 1,
+                        is_file: true,
+                        reparse: false,
+                    })
+                }
+            },
+        )
+        .expect("object id and NT final path are different files");
+        assert_eq!(readwrite, vec![one.to_string()]);
+        assert_eq!(denied, vec![two.to_string()]);
+    }
+
+    #[test]
+    fn unresolved_reparse_inside_known_directory_does_not_stop() {
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+            &[r"C:\work".to_string()],
+            &[],
+            &[r"C:\work\link".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("link") {
+                    super::MxcLookup::Unresolved { reparse: true }
+                } else {
+                    known_dir((5, 5), r"\Device\HarddiskVolume2\work")
+                }
+            },
+        )
+        .expect("a link name inside a known directory is not that directory");
+        assert_eq!(readwrite, vec![r"C:\work".to_string()]);
+        assert_eq!(denied, vec![r"C:\work\link".to_string()]);
+    }
+
+    #[test]
+    fn nested_unresolved_paths_still_stop() {
+        let err = super::prepare_mxc_filesystem(
+            &[r"C:\work".to_string()],
+            &[],
+            &[r"C:\work\secret.env".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |_| super::MxcLookup::Unresolved { reparse: false },
+        )
+        .expect_err("a nested unresolved name can be a reparse of its parent");
         let shown = err.to_string();
         assert!(
-            shown.contains("cannot tell these paths apart: C:\\work and C:\\secret.env"),
+            shown.contains("cannot tell these paths apart: C:\\work and C:\\work\\secret.env"),
             "{shown}"
         );
         assert!(shown.contains("child was not started"), "{shown}");
+    }
+
+    #[test]
+    fn same_unresolved_path_still_stops() {
+        let err = super::prepare_mxc_filesystem(
+            &[r"C:\work".to_string()],
+            &[],
+            &[r"\\?\C:\Work".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |_| super::MxcLookup::Unresolved { reparse: false },
+        )
+        .expect_err("one path key is still one object");
+        let shown = err.to_string();
+        assert!(shown.contains("cannot tell these paths apart"), "{shown}");
+        assert!(shown.contains("child was not started"), "{shown}");
+    }
+
+    #[test]
+    fn nested_reparse_with_a_different_id_kind_still_stops() {
+        let err = super::prepare_mxc_filesystem(
+            &[r"C:\work\link".to_string()],
+            &[],
+            &[r"C:\work".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("link") {
+                    super::MxcLookup::Known(super::MxcKnown {
+                        object_id: None,
+                        nt_final: Some(super::nt_final_key(r"\Device\HarddiskVolume2\work")),
+                        nlink: 1,
+                        is_file: false,
+                        reparse: true,
+                    })
+                } else {
+                    super::MxcLookup::Known(super::MxcKnown {
+                        object_id: Some((6, 6)),
+                        nt_final: None,
+                        nlink: 1,
+                        is_file: false,
+                        reparse: false,
+                    })
+                }
+            },
+        )
+        .expect_err("the link may be the directory");
+        let shown = err.to_string();
+        assert!(shown.contains("cannot tell these paths apart"), "{shown}");
+        assert!(shown.contains("child was not started"), "{shown}");
+    }
+
+    #[test]
+    fn reparse_of_its_directory_is_not_a_separate_write() {
+        let id = (4u64, 4u128);
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+            &[r"C:\work\link".to_string()],
+            &[],
+            &[r"C:\work".to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| {
+                if path.ends_with("link") {
+                    known_file(id, r"\Device\HarddiskVolume2\work", 1, true)
+                } else {
+                    known_dir(id, r"\Device\HarddiskVolume2\work")
+                }
+            },
+        )
+        .expect("the link and the directory are one object");
+        assert!(readwrite.is_empty(), "{readwrite:?}");
+        assert_eq!(
+            denied,
+            vec![r"C:\work\link".to_string(), r"C:\work".to_string()]
+        );
     }
 
     #[test]
