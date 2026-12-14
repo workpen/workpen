@@ -16,6 +16,13 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 static MXC_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn run_cells(column: Column, cells: Vec<Cell>) -> Report {
+    #[cfg(all(feature = "docker", feature = "nono"))]
+    if column == Column::Docker {
+        match crate::wrap::open_docker_argv_uses_host_network() {
+            Ok(true) => {}
+            other => panic!("open docker argv must select --network host, got {other:?}"),
+        }
+    }
     let feature_off = feature_off(column);
     let probe_failed = probe_failure(column);
     let _mxc = hold_mxc(column);
@@ -166,7 +173,6 @@ fn execute(column: Column, job: Job, expect: Expect) -> (Observed, String) {
         Job::OpenPublic => connect_public(column, expect, false),
         Job::OpenLoopback => loopback(column, expect, false),
         Job::BlockedLoopback => loopback(column, expect, true),
-        Job::DockerArgv => docker_argv(),
         Job::Clipboard => clipboard(column, expect),
         Job::CmdEcho => cmd_echo(column),
         Job::GitStatus => git_status(column, expect),
@@ -427,27 +433,6 @@ fn loopback(column: Column, expect: Expect, blocked: bool) -> (Observed, String)
     };
     let _ = fs::remove_dir_all(&dir);
     score_status(expect, result)
-}
-
-fn docker_argv() -> (Observed, String) {
-    #[cfg(all(feature = "docker", feature = "jail-corpus"))]
-    {
-        match crate::wrap::open_docker_argv_uses_host_network() {
-            Ok(true) => (
-                Observed::Allow,
-                "docker argv selects network host".to_string(),
-            ),
-            Ok(false) => (
-                Observed::Unsupported,
-                "docker argv has no host network".to_string(),
-            ),
-            Err(err) => (Observed::Deny, err.to_string()),
-        }
-    }
-    #[cfg(not(all(feature = "docker", feature = "jail-corpus")))]
-    {
-        (Observed::Unsupported, "feature docker is off".to_string())
-    }
 }
 
 fn clipboard(column: Column, expect: Expect) -> (Observed, String) {
