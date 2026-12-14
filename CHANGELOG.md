@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.16.5](https://github.com/workpen/workpen/compare/v0.16.4...v0.16.5) (2026-12-14)
+
+
+### Bug Fixes
+
+* honor a denied temp directory and the numbered MSYS launcher ([#581](https://github.com/workpen/workpen/issues/581)) ([b2a49ca](https://github.com/workpen/workpen/commit/b2a49ca7209970e3cd97f0eb6b5e22fd309376d0))
+* **macos:** let make check pass clippy ([#577](https://github.com/workpen/workpen/issues/577)) ([5395f4a](https://github.com/workpen/workpen/commit/5395f4a4dd8a58ac8dd36c2dc88c7107748c3451))
+* **mxc:** do not cancel paths whose keys are not one object ([#575](https://github.com/workpen/workpen/issues/575)) ([43f4842](https://github.com/workpen/workpen/commit/43f4842528edd2d35ecead0d604e795883aca136))
+
 ## [0.16.4](https://github.com/workpen/workpen/compare/v0.16.3...v0.16.4) (2026-12-13)
 
 
