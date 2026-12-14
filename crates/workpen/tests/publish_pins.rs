@@ -219,6 +219,10 @@ fn publish_status_names_the_manifest_and_keeps_the_release_gate() {
         !markdown.contains("launch snapshot"),
         "the nested mkdir launch-snapshot limit is closed"
     );
+    assert!(
+        !rustdoc.contains("launch snapshot"),
+        "threat_model.rs still states the nested mkdir launch-snapshot limit"
+    );
 }
 
 /// `reqwest` and `aws-lc-sys` must stay out of the locked tree.
