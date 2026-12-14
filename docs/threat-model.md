@@ -33,10 +33,12 @@ The parent is trusted. The child is not.
    not create. `with_create_files` lets the child create regular files
    in one directory without a dest-deny walk and without granting
    existing siblings or subdirectories. Linux returns
-   `FileGrantReason::Unsupported` for that directory grant. On macOS
-   a prefix limits the new name. Windows records a prefix and cannot
-   enforce it: the child may create any new file in that directory,
-   and a file that already exists does not receive the ACE.
+   `FileGrantReason::Unsupported` because a Landlock path-beneath
+   rule cannot grant one new name without also granting the files
+   beneath that directory. On macOS a prefix limits the new name. On
+   Windows a prefix returns `FileGrantReason::Unsupported` and does
+   not grant the directory. With no prefix, Windows still allows any
+   new file name and does not open a file that already exists.
    Subdirectories are not granted. Windows adds traverse on the file
    parent and a write ACE on the file.
    Linux adds execute on each ancestor directory in the same Landlock
@@ -87,8 +89,9 @@ The parent is trusted. The child is not.
   `run_child` does. Hosts that spawn themselves can also call
   `dest_deny_command`. Relative dests resolve against
   `Command::current_dir` when set, else the jail workspace.
-  `read_only` still uses that directory. The null device stays
-  writable and is not the root.
+  `read_only` still uses that directory. `read_only` removes
+  create-files entries. The null device stays writable and is not
+  the root.
 - Extra-root `/tmp` remounts every hardlink. `/tmp` is one dest-deny
   name level. A hardlink under a deeper ordinary dir is not remounted.
   `check_dest` still dest-denies hardlink siblings when the host calls

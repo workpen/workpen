@@ -384,13 +384,51 @@ pub enum FileGrantAttempt {
     Failed(KernelError),
 }
 
+/// Landlock path-beneath rules apply to the inode and everything under it.
+///
+/// Creating `auth.json` needs `MakeReg` on the directory, which also
+/// creates a regular file in every existing descendant, so
+/// `sessions/page` succeeds when `sessions` exists. Reading that file
+/// back needs `ReadFile` on the directory, which also reads every
+/// existing file, including `notes.txt`. Omitting `MakeDir` stops
+/// `mkdir`, not a file in a directory that already exists. A name
+/// prefix has no Landlock right.
+#[cfg(target_os = "linux")]
+fn linux_create_files_unsupported(policy: KernelPolicy, dir: &Path) -> FileGrantAttempt {
+    debug_assert!(linux_create_files_limit().contains("Landlock"));
+    FileGrantAttempt::Skipped {
+        policy,
+        path: dir.to_path_buf(),
+        reason: FileGrantReason::Unsupported,
+    }
+}
+
+/// Sentence for a Linux create-files skip. Not [`FileGrantReason`]'s display.
+#[cfg(target_os = "linux")]
+fn linux_create_files_limit() -> &'static str {
+    "Landlock cannot grant a new file name in one directory without also granting the files beneath it"
+}
+
+/// Sentence for a Windows prefixed create-files skip.
+#[cfg(windows)]
+pub(super) fn windows_create_files_prefix_limit() -> &'static str {
+    "a directory ACE cannot limit a new file name, and granting the directory would allow every new name"
+}
+
+#[cfg(not(target_os = "linux"))]
+enum CreateFilesAdd {
+    Added,
+    #[cfg(windows)]
+    PrefixUnsupported,
+}
+
 /// One directory the child may create regular files in.
 ///
 /// Not a read-write root. [`KernelPolicy::grants`] does not list it.
 /// Dest-deny does not walk it. `prefix` limits names on macOS.
-/// Windows allows any new file name in the directory and does not
-/// open files that were already there. Linux returns
-/// [`FileGrantReason::Unsupported`].
+/// On Windows, `None` allows any new file name and does not open
+/// files that were already there. A Windows prefix is not stored.
+/// Linux returns [`FileGrantReason::Unsupported`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateFiles {
     pub directory: PathBuf,
@@ -2025,12 +2063,13 @@ impl KernelPolicy {
 
     /// Downgrade read-write grants to read. The null device stays writable.
     /// Dest-deny still uses the workspace directory, not that device.
+    /// Create-files entries are removed. A later
+    /// [`Self::with_create_files`] is a new grant.
     ///
     /// On Windows this is the read-only jail: no write ACE is added, so
     /// the restricting SID denies creates in the workspace. Network is
     /// unchanged. Call [`Self::with_network`] when the profile should
-    /// also block sockets. This does not remove [`Self::with_create_files`]
-    /// entries. A status check starts a new policy and calls
+    /// also block sockets. A status check starts a new policy and calls
     /// [`Self::with_read_file`].
     #[must_use]
     pub fn read_only(mut self) -> Self {
@@ -2043,6 +2082,7 @@ impl KernelPolicy {
                 grant.access = KernelAccess::Read;
             }
         }
+        self.create_files.clear();
         self
     }
 
@@ -2148,12 +2188,20 @@ impl KernelPolicy {
     /// created and files already inside it are not opened. Existing
     /// siblings such as `notes.txt` are not granted. `prefix` limits
     /// the name on macOS (`auth` allows `auth.json` and not
-    /// `notes.txt`). Windows allows any new file name in that directory
-    /// and still does not open files that were already there. Linux
-    /// returns [`FileGrantReason::Unsupported`].
+    /// `notes.txt`). On Windows, `None` allows any new file name in
+    /// that directory and still does not open files that were already
+    /// there. A Windows prefix returns [`FileGrantReason::Unsupported`]
+    /// and does not grant the directory. The Windows sentence is
+    /// `a directory ACE cannot limit a new file name, and granting the directory would allow every new name`.
+    /// Linux returns [`FileGrantReason::Unsupported`] because a Landlock
+    /// path-beneath rule cannot grant one new name without also granting
+    /// the files beneath that directory. Those sentences are not
+    /// [`FileGrantReason`]'s [`Display`](std::fmt::Display). Hosts match
+    /// the enum.
     ///
-    /// A missing directory is [`FileGrantReason::ParentMissing`]. This
-    /// call does not create it.
+    /// A missing directory is [`FileGrantReason::ParentMissing`] except
+    /// on Linux, where every create-files call is unsupported. This
+    /// call does not create the directory.
     pub fn with_create_files(self, dir: &Path, prefix: Option<&str>) -> Result<Self, KernelError> {
         self.try_create_files(dir, prefix).strict()
     }
@@ -2183,17 +2231,19 @@ impl KernelPolicy {
         #[cfg(target_os = "linux")]
         {
             let _ = prefix;
-            FileGrantAttempt::Skipped {
-                policy: self,
-                path: dir.to_path_buf(),
-                reason: FileGrantReason::Unsupported,
-            }
+            return linux_create_files_unsupported(self, dir);
         }
         #[cfg(not(target_os = "linux"))]
         {
             let mut policy = self;
             match policy.add_create_files(dir, prefix) {
-                Ok(()) => FileGrantAttempt::Granted(policy),
+                Ok(CreateFilesAdd::Added) => FileGrantAttempt::Granted(policy),
+                #[cfg(windows)]
+                Ok(CreateFilesAdd::PrefixUnsupported) => FileGrantAttempt::Skipped {
+                    policy,
+                    path: dir.to_path_buf(),
+                    reason: FileGrantReason::Unsupported,
+                },
                 Err(err) => match err {
                     KernelError::FileGrant {
                         reason: FileGrantReason::ParentMissing,
@@ -2296,7 +2346,11 @@ impl KernelPolicy {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn add_create_files(&mut self, dir: &Path, prefix: Option<&str>) -> Result<(), KernelError> {
+    fn add_create_files(
+        &mut self,
+        dir: &Path,
+        prefix: Option<&str>,
+    ) -> Result<CreateFilesAdd, KernelError> {
         if let Some(prefix) = prefix
             && (prefix.is_empty()
                 || prefix.contains('/')
@@ -2328,13 +2382,22 @@ impl KernelPolicy {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(file_grant(dir, FileGrantReason::ParentNotDirectory));
         }
+        // A Windows prefix cannot be an ACE condition. Returning here,
+        // before traverse and before the stored-prefix check, leaves a
+        // `None` grant in place and does not roll back files this
+        // builder created.
+        #[cfg(windows)]
+        if prefix.is_some() {
+            debug_assert!(windows_create_files_prefix_limit().contains("directory ACE"));
+            return Ok(CreateFilesAdd::PrefixUnsupported);
+        }
         if let Some(existing) = self
             .create_files
             .iter()
             .find(|grant| grant.directory == resolved)
         {
             if existing.prefix.as_deref() == prefix {
-                return Ok(());
+                return Ok(CreateFilesAdd::Added);
             }
             return Err(KernelError::Apply(format!(
                 "create-files prefix does not match the prefix already set for {}",
@@ -2352,7 +2415,7 @@ impl KernelPolicy {
             directory: resolved,
             prefix: prefix.map(str::to_string),
         });
-        Ok(())
+        Ok(CreateFilesAdd::Added)
     }
 
     fn rollback_created(&mut self) {
@@ -6898,6 +6961,7 @@ mod write_file_grant_tests {
         #[cfg(not(target_os = "linux"))]
         assert_eq!(*reason, super::FileGrantReason::ParentMissing);
         assert!(!missing.exists());
+        #[cfg(not(windows))]
         let result = process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
             .with_create_files(&grok, Some("auth"));
@@ -6908,7 +6972,7 @@ mod write_file_grant_tests {
                 super::FileGrantReason::Unsupported
             );
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
             let policy = result.expect("create files");
             let grok_canon = std::fs::canonicalize(&grok).expect("grok");
@@ -6935,6 +6999,105 @@ mod write_file_grant_tests {
                 "{err}"
             );
         }
+        #[cfg(windows)]
+        {
+            let started = process_jail(&workspace, std::iter::empty::<&Path>()).expect("jail");
+            let before = started.traverse_dirs.len();
+            let skipped = started.try_create_files(&grok, Some("auth"));
+            let super::FileGrantAttempt::Skipped {
+                policy,
+                reason,
+                path,
+            } = skipped
+            else {
+                panic!("a Windows prefix is unsupported");
+            };
+            assert_eq!(reason, super::FileGrantReason::Unsupported);
+            assert_eq!(path, grok);
+            assert!(policy.create_files().is_empty());
+            assert_eq!(
+                policy.traverse_dirs.len(),
+                before,
+                "a skipped prefix must not record traverse"
+            );
+            let granted = policy.try_create_files(&grok, None);
+            let super::FileGrantAttempt::Granted(granted) = granted else {
+                panic!("None still grants create-files");
+            };
+            let grok_canon = std::fs::canonicalize(&grok).expect("grok");
+            assert_eq!(granted.create_files().len(), 1);
+            assert_eq!(granted.create_files()[0].directory, grok_canon);
+            assert_eq!(granted.create_files()[0].prefix, None);
+            assert!(
+                granted
+                    .traverse_dirs
+                    .iter()
+                    .any(|(dir, _)| dir.starts_with(&grok_canon)),
+                "a None grant still records traverse"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_drops_create_files() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let grok = root.path().join("grok");
+        std::fs::create_dir_all(&grok).expect("grok");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>()).expect("jail");
+        #[cfg(target_os = "linux")]
+        {
+            let skipped = policy.try_create_files(&grok, None);
+            let super::FileGrantAttempt::Skipped { policy, .. } = skipped else {
+                panic!("linux create-files stays unsupported");
+            };
+            let cleared = policy.read_only();
+            assert!(cleared.create_files().is_empty());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let granted = policy
+                .try_create_files(&grok, None)
+                .strict()
+                .expect("create files");
+            assert_eq!(granted.create_files().len(), 1);
+            let cleared = granted.read_only();
+            assert!(
+                cleared.create_files().is_empty(),
+                "read_only removes create-files entries"
+            );
+            let again = cleared
+                .try_create_files(&grok, None)
+                .strict()
+                .expect("a later create-files call is a new grant");
+            assert_eq!(again.create_files().len(), 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_create_files_grants_a_new_name() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let grok = root.path().join("grok");
+        std::fs::create_dir_all(&grok).expect("grok");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let attempt = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .try_create_files(&grok, Some("auth"));
+        let super::FileGrantAttempt::Skipped { policy, reason, .. } = attempt else {
+            panic!("a prefixed create is not a Landlock ruleset");
+        };
+        // A prefixed create that the child can read back would be the
+        // other outcome. Landlock has no filename right, so this stays
+        // unsupported instead of granting the directory.
+        assert_eq!(reason, super::FileGrantReason::Unsupported);
+        assert!(policy.create_files().is_empty());
+        let sentence = super::linux_create_files_limit();
+        assert!(sentence.contains("Landlock"), "{sentence}");
+        assert!(sentence.contains("beneath"), "{sentence}");
+        assert_ne!(reason.to_string(), sentence);
     }
 
     #[test]

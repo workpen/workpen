@@ -12684,6 +12684,54 @@ mod env_block_tests {
 }
 
 #[cfg(test)]
+mod create_files_prefix_tests {
+    use super::super::windows_create_files_prefix_limit;
+
+    #[test]
+    fn windows_create_files_prefix_limits_the_new_name() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let grok = root.path().join("grok");
+        std::fs::create_dir_all(&grok).expect("grok");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let lock = grok.join("auth.lock");
+        let started =
+            super::super::process_jail(&workspace, std::iter::empty::<&std::path::Path>())
+                .expect("jail")
+                .with_write_file(&lock)
+                .expect("lock");
+        let skipped = started.try_create_files(&grok, Some("auth"));
+        let super::super::FileGrantAttempt::Skipped { policy, reason, .. } = skipped else {
+            panic!("a Windows prefix is unsupported");
+        };
+        assert_eq!(reason, super::super::FileGrantReason::Unsupported);
+        assert!(policy.create_files().is_empty());
+        assert!(lock.exists(), "a prefix skip keeps the lock");
+        let sentence = windows_create_files_prefix_limit();
+        assert!(sentence.contains("directory ACE"), "{sentence}");
+        let kept = policy.try_create_files(&grok, None);
+        let super::super::FileGrantAttempt::Granted(kept) = kept else {
+            panic!("None still grants");
+        };
+        assert_eq!(kept.create_files().len(), 1);
+        assert_eq!(kept.create_files()[0].prefix, None);
+        let later = kept.try_create_files(&grok, Some("auth"));
+        let super::super::FileGrantAttempt::Skipped {
+            policy: later,
+            reason,
+            ..
+        } = later
+        else {
+            panic!("a later prefix must not roll back the None grant");
+        };
+        assert_eq!(reason, super::super::FileGrantReason::Unsupported);
+        assert_eq!(later.create_files().len(), 1);
+        assert_eq!(later.create_files()[0].prefix, None);
+        assert!(lock.exists());
+    }
+}
+
+#[cfg(test)]
 pub(super) mod userspace_timeout_tests {
     use super::{StdioCapture, join_userspace_stdio};
 
