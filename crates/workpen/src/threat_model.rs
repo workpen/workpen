@@ -200,6 +200,8 @@
 //!   directory and the signal pipe into the package namespace and
 //!   maps the DLL at its preferred base. The process container
 //!   leaves Win32k enabled and does not isolate USER handles.
+//!   When the working directory is the same path as a grant, the
+//!   request uses that grant's backslash spelling.
 //!   Clipboard access stays blocked. `usr\bin\printf.exe` and
 //!   `usr\bin\bash.exe` then exit 0. In the MXC container, `echo hi | cat`
 //!   prints `hi` and exits 0. stderr does not contain a `dofork` line.
