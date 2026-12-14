@@ -55,7 +55,10 @@ The parent is trusted. The child is not.
    one-file grant whose ancestors are already covered, do not use this
    ruleset.
 2. Userspace dest-deny refuses secret dests in argv and `check_dest`
-   before spawn.
+   before spawn. Dest-deny globs accept brace alternation and backslash
+   escapes, with the same meaning in the Seatbelt regex and the
+   in-process matcher. `.` and `..` and empty segments stay rejected.
+   `.env` stays denied.
 3. Kernel dest-deny hides dests that exist at spawn: Linux remount
    (then read-only, with the user-namespace capabilities cleared),
    macOS Seatbelt (read, write, map, ioctl, exec, and network-outbound),

@@ -7,8 +7,8 @@ use workpen::{
     AGENT_LOCK_NAME, AgentLockError, CheckDestError, DenyPolicy, DestDeny, DestDenyError,
     DestDenyKind, PathGuard, check_command_argv, check_command_dests, check_dest, classify_dest,
     default_secret_denies, deny_patch_dests, deny_patch_dests_with_display, dest_deny_glob_regex,
-    dest_deny_message, is_env_template_basename, is_path_denied, open_verified_read,
-    path_is_denied_glob, path_is_denied_under_root, path_matches_deny_glob,
+    dest_deny_glob_regexes, dest_deny_message, is_env_template_basename, is_path_denied,
+    open_verified_read, path_is_denied_glob, path_is_denied_under_root, path_matches_deny_glob,
     reject_command_secret_path_tokens, validate_deny_glob, verify_post_open,
 };
 
@@ -1336,11 +1336,136 @@ fn check_command_argv_denies_env_flags_after_unknown_prefix() {
 }
 
 #[test]
+fn deny_glob_brace_alternation_matches_each_branch() {
+    validate_deny_glob("{.env,.env.local}").expect("braces");
+    assert!(path_matches_deny_glob("{.env,.env.local}", ".env"));
+    assert!(path_matches_deny_glob("{.env,.env.local}", ".env.local"));
+    assert!(!path_matches_deny_glob(
+        "{.env,.env.local}",
+        ".env.production"
+    ));
+    let brace_glob = ["{.env,.env.local}".to_string()];
+    assert!(path_is_denied_glob(&brace_glob, "dir/.env"));
+    assert!(path_is_denied_glob(&brace_glob, "dir/.env.local"));
+    assert!(!path_is_denied_glob(&brace_glob, "dir/.env.production"));
+    assert!(!path_matches_deny_glob("{.env, .env.local}", ".env.local"));
+    assert!(path_matches_deny_glob("secret\\.env", "secret.env"));
+    assert!(!path_matches_deny_glob("secret\\.env", "secret/.env"));
+    let list = dest_deny_glob_regexes("/ws", "{.env,.env.local}").expect("two regexes");
+    assert_eq!(list.len(), 2);
+    for name in [".env", ".env.local", ".env.production"] {
+        let userspace = path_matches_deny_glob("{.env,.env.local}", name);
+        let seatbelt = list
+            .iter()
+            .any(|re| regex_full_match(re, &format!("/ws/{name}")));
+        assert_eq!(userspace, seatbelt, "{name}");
+    }
+    let star = dest_deny_glob_regexes("/ws", "\\*").expect("literal star");
+    let wild = dest_deny_glob_regexes("/ws", "*").expect("wildcard");
+    assert!(regex_full_match(&star[0], "/ws/*"));
+    assert!(!regex_full_match(&star[0], "/ws/abc"));
+    assert!(regex_full_match(&wild[0], "/ws/abc"));
+    let brace = dest_deny_glob_regexes("/ws", "\\{").expect("literal brace");
+    assert!(regex_full_match(&brace[0], "/ws/{"));
+    assert!(path_is_denied_glob(&default_secret_denies(), ".env"));
+    assert!(!path_is_denied_glob(
+        &default_secret_denies(),
+        ".env.example"
+    ));
+}
+
+#[test]
+fn deny_glob_escape_glued_star_and_basename_agree() {
+    assert!(!path_matches_deny_glob(r"\\secret", "secret"));
+    assert!(path_matches_deny_glob(r"\\secret", r"\secret"));
+    assert!(!path_matches_deny_glob(r"\\*", "*"));
+    assert!(path_matches_deny_glob(r"\\*", r"\hello"));
+    assert!(!path_matches_deny_glob(r"foo\/bar", "foo/bar"));
+    assert!(!path_matches_deny_glob(r"foo\/bar", "foobar"));
+    assert!(path_matches_deny_glob("foo**", "foobar"));
+    assert!(path_matches_deny_glob("foo**", "foo"));
+    assert!(!path_matches_deny_glob("foo**", "foo/bar"));
+    assert!(path_matches_deny_glob("a**b", "ab"));
+    assert!(path_matches_deny_glob("a**b", "axxb"));
+    assert!(!path_matches_deny_glob("a**b", "a/b"));
+    assert!(path_matches_deny_glob("***", "hello"));
+    assert!(!path_matches_deny_glob("***", "a/b"));
+    for (glob, rel) in [
+        (r"\\secret", "secret"),
+        (r"\\secret", r"\secret"),
+        (r"\\*", "*"),
+        (r"\\*", r"\hello"),
+        (r"foo\/bar", "foo/bar"),
+        (r"foo\/bar", "foobar"),
+        ("foo**", "foobar"),
+        ("foo**", "foo"),
+        ("foo**", "foo/bar"),
+        ("a**b", "ab"),
+        ("a**b", "axxb"),
+        ("a**b", "a/b"),
+        ("src/**/*.pem", "src/x.pem"),
+        ("src/**/*.pem", "src/a/b.pem"),
+        ("**/.env", ".env"),
+        ("**/.env", "sub/.env"),
+    ] {
+        let userspace = path_matches_deny_glob(glob, rel);
+        let list = dest_deny_glob_regexes("/ws", glob).expect(glob);
+        let seatbelt = list
+            .iter()
+            .any(|re| regex_full_match(re, &format!("/ws/{rel}")));
+        assert_eq!(userspace, seatbelt, "{glob} vs {rel}");
+    }
+    assert!(path_is_denied_glob(
+        &["secret\\.env".into()],
+        "sub/secret.env"
+    ));
+    assert!(!path_is_denied_glob(
+        &["secret\\.env".into()],
+        "sub/secret/.env"
+    ));
+    assert!(path_is_denied_glob(
+        &["{*.pem,src/**/*.key}".into()],
+        "dir/a.pem"
+    ));
+    assert!(path_is_denied_glob(
+        &["{*.pem,src/**/*.key}".into()],
+        "src/a/b.key"
+    ));
+    assert!(!path_is_denied_glob(
+        &["{*.pem,src/**/*.key}".into()],
+        "dir/a.key"
+    ));
+    assert!(path_is_denied_glob(&["foo\\bar".into()], "dir/foobar"));
+    assert!(!path_is_denied_glob(&["foo\\bar".into()], "foo/bar"));
+    let root = std::path::Path::new("/ws");
+    assert!(path_is_denied_under_root(
+        &["{*.pem,src/**/*.key}".into()],
+        "/other/a.pem",
+        root
+    ));
+    assert!(!path_is_denied_under_root(
+        &["{*.pem,src/**/*.key}".into()],
+        "/other/a.key",
+        root
+    ));
+    assert!(!path_is_denied_under_root(
+        &["src/**/*.key".into()],
+        "/other/a.key",
+        root
+    ));
+    assert!(path_is_denied_under_root(
+        &["**/*.key".into()],
+        "/other/a.key",
+        root
+    ));
+}
+
+#[test]
 fn validate_deny_glob_rejects_brace_backslash_empty_segment() {
     validate_deny_glob("**/.env").expect("**/.env is a valid deny glob");
     validate_deny_glob("**/.ssh/**").expect("**/.ssh/** is a valid deny glob");
-    assert!(validate_deny_glob("{.env,.secret}").is_err());
-    assert!(validate_deny_glob("foo\\bar").is_err());
+    validate_deny_glob("{.env,.secret}").expect("brace alternation is a valid deny glob");
+    validate_deny_glob("foo\\bar").expect("a backslash escape is a valid deny glob");
     assert!(validate_deny_glob("foo//bar").is_err());
     assert!(validate_deny_glob("foo/./bar").is_err());
     assert!(validate_deny_glob("foo/../bar").is_err());
@@ -1558,6 +1683,9 @@ fn match_seatbelt(pat: &[u8], text: &[u8]) -> bool {
             Some((esc, rest)) => text.first() == Some(esc) && match_seatbelt(rest, &text[1..]),
             None => false,
         },
+        // `$` is the end. A literal slash atom is emitted as `$/` so it
+        // cannot match a directory separator.
+        Some((&b'$', rest)) => text.is_empty() && match_seatbelt(rest, text),
         Some((p, rest)) => text.first() == Some(p) && match_seatbelt(rest, &text[1..]),
     }
 }

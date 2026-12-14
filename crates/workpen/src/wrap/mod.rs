@@ -169,28 +169,11 @@ pub fn reset_windows_appcontainer_creates() {
 pub(super) fn occupy_basenames(globs: &[String]) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     for glob in globs {
-        let rest = glob.strip_prefix("**/").unwrap_or(glob.as_str());
-        if let Some(dir) = rest.strip_suffix("/**") {
-            if !dir.contains('/') && is_occupy_name(dir) {
-                push_occupy_name(&mut out, dir, true);
-            }
-            continue;
-        }
-        if !rest.contains('/') && is_occupy_name(rest) {
-            push_occupy_name(&mut out, rest, false);
+        for (name, is_dir) in crate::deny::dest_deny_occupy_names(glob) {
+            push_occupy_name(&mut out, &name, is_dir);
         }
     }
     out
-}
-
-#[cfg(any(target_os = "linux", feature = "docker"))]
-fn is_occupy_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('*')
-        && !name.contains('?')
-        && !name.contains('[')
 }
 
 #[cfg(any(target_os = "linux", feature = "docker"))]
@@ -4747,8 +4730,8 @@ fn add_macos_post_create_rules(
             if crate::deny::is_default_env_star_glob(glob) {
                 continue;
             }
-            if let Some(re) = crate::dest_deny_glob_regex(&prefix, glob) {
-                regexes.push(re);
+            if let Some(list) = crate::deny::dest_deny_glob_regexes(&prefix, glob) {
+                regexes.extend(list);
             }
         }
         for regex in regexes {
