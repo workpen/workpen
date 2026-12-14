@@ -2231,7 +2231,7 @@ impl KernelPolicy {
         #[cfg(target_os = "linux")]
         {
             let _ = prefix;
-            return linux_create_files_unsupported(self, dir);
+            linux_create_files_unsupported(self, dir)
         }
         #[cfg(not(target_os = "linux"))]
         {
