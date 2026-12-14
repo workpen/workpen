@@ -5826,6 +5826,18 @@ mod long_path_hook_tests {
         assert!(!super::image_leaf_is_msys_launcher("printf.exe"));
         assert!(!super::image_leaf_is_msys_launcher(".wpmsys-.exe"));
         assert!(!super::image_leaf_is_msys_launcher("not-.wpmsys-1-0.exe"));
+        assert!(!super::image_leaf_is_msys_launcher(".wpmsys-evil.exe"));
+        assert!(!super::image_leaf_is_msys_launcher(".wpmsys-1.exe"));
+        assert!(!super::image_leaf_is_msys_launcher(".wpmsys-1-2-3.exe"));
+        assert!(!super::image_leaf_is_msys_launcher(".wpmsys-1-.exe"));
+        assert!(super::image_leaf_is_msys_launcher(".wpmsys-01-00.exe"));
+        assert!(!super::image_leaf_is_msys_launcher(".wpmsys-１-2.exe"));
+        assert!(!super::image_leaf_is_msys_launcher(
+            r".wpmsys-12-0\file.exe"
+        ));
+        assert!(!super::image_leaf_is_msys_launcher(super::path_leaf(
+            r"C:\Temp\.wpmsys-12-0\printf.exe",
+        )));
     }
 }
 
@@ -6230,7 +6242,8 @@ fn remote_image_is_conhost(process: Handle, peb: u64) -> bool {
     path_leaf(image.trim_end_matches('\0')).eq_ignore_ascii_case("conhost.exe")
 }
 
-/// `.wpmsys-*.exe` is the process-container MSYS launcher.
+/// `.wpmsys-<digits>-<digits>.exe` is the process-container MSYS launcher.
+/// ASCII case is ignored. A directory name that contains `.wpmsys-` is not this leaf.
 #[cfg(feature = "mxc")]
 fn remote_image_is_msys_launcher(process: Handle, peb: u64) -> bool {
     let Ok(params) = remote_u64(process, peb + 0x20) else {
@@ -6248,12 +6261,27 @@ fn remote_image_is_msys_launcher(process: Handle, peb: u64) -> bool {
 
 #[cfg(feature = "mxc")]
 fn image_leaf_is_msys_launcher(leaf: &str) -> bool {
-    leaf.len() > ".wpmsys-.exe".len()
-        && leaf
-            .as_bytes()
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".wpmsys-"))
-        && leaf.as_bytes()[leaf.len() - 4..].eq_ignore_ascii_case(b".exe")
+    const PREFIX: &[u8] = b".wpmsys-";
+    const SUFFIX: &[u8] = b".exe";
+    let bytes = leaf.as_bytes();
+    if bytes.len() < PREFIX.len() + SUFFIX.len() {
+        return false;
+    }
+    if !bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        || !bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+    {
+        return false;
+    }
+    let middle = &bytes[PREFIX.len()..bytes.len() - SUFFIX.len()];
+    let Some(hyphen) = middle.iter().position(|byte| *byte == b'-') else {
+        return false;
+    };
+    let pid = &middle[..hyphen];
+    let seq = &middle[hyphen + 1..];
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.iter().all(|byte| byte.is_ascii_digit())
+        && seq.iter().all(|byte| byte.is_ascii_digit())
 }
 
 #[cfg(feature = "mxc")]
