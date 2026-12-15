@@ -1542,6 +1542,29 @@ fn windows_trailing_dot_space_and_data_stream_match_secret_globs() {
 }
 
 #[test]
+fn dest_deny_glob_regex_bare_double_star_matches_files_under_the_prefix() {
+    assert!(path_matches_deny_glob("**", "file"));
+    assert!(path_matches_deny_glob("**", "a/b"));
+    let re = dest_deny_glob_regex("/ws", "**").expect("** must compile");
+    assert!(
+        regex_full_match(&re, "/ws/file"),
+        "Seatbelt regex for ** must match a file: {re}"
+    );
+    assert!(
+        regex_full_match(&re, "/ws/a/b"),
+        "Seatbelt regex for ** must match a nested file: {re}"
+    );
+    assert!(
+        regex_full_match(&re, "/ws"),
+        "Seatbelt regex for ** must match the prefix: {re}"
+    );
+    assert!(
+        !regex_full_match(&re, "/other/file"),
+        "Seatbelt regex for ** must stay under the prefix: {re}"
+    );
+}
+
+#[test]
 fn dest_deny_glob_regex_interior_double_star_matches_nested_and_zero_segments() {
     let glob = "src/**/*.pem";
     assert!(

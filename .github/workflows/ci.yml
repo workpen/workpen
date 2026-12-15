@@ -108,8 +108,16 @@ jobs:
       - name: Compile workpen with mxc-sdk
         shell: bash
         run: |
+          set -euo pipefail
           cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests
-          cargo test -p workpen --locked --features gc,nono,mxc,docker --lib working_directory_folds_slashes_to_the_grant
+          out=$(cargo test -p workpen --locked --features gc,nono,mxc,docker --lib wrap::windows_mxc::tests::working_directory_folds_slashes_to_the_grant -- --exact 2>&1)
+          printf '%s\n' "$out"
+          grep -q "test wrap::windows_mxc::tests::working_directory_folds_slashes_to_the_grant ... ok" <<<"$out"
+          grep -q "running 1 test" <<<"$out"
+          if grep -q "running 0 tests" <<<"$out"; then
+            echo "filter matched nothing"
+            exit 1
+          fi
           cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
 
   test:
