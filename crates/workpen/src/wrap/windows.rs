@@ -1889,8 +1889,6 @@ fn path_is_reparse(path: &Path) -> std::io::Result<bool> {
     Ok(meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
-/// A real reparse is skipped. A stat failure on a strict walk is an
-/// incomplete grant, because that file was not stamped.
 /// A reparse is skipped. A name that disappeared has no ACE to revoke.
 /// Any other stat failure stops the revoke.
 fn skip_revoke_reparse(path: &Path) -> Result<bool, KernelError> {

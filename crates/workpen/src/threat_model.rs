@@ -225,16 +225,15 @@
 //!   file outside that directory, and outside every read-write root,
 //!   stays in the specification and does not share an environment.
 //!   A path whose file id cannot be read does not cancel the container
-//!   when its path string cannot be the same object as a path that
-//!   already has an id. An unresolved name inside a directory whose
-//!   identity is known does not cancel the launch, including a reparse
-//!   point on that name. Two unresolved paths whose keys are not equal,
-//!   and where neither key contains the other, do not cancel the launch.
+//!   when one side already has an id and the path strings cannot be
+//!   the same object. A non-reparse name inside a directory whose
+//!   identity is known does not cancel the launch. Two unresolved
+//!   paths cancel the launch, because they can be one hard link. An
+//!   unresolved reparse inside a known directory cancels the launch.
 //!   Two known paths that do not share an id kind do not cancel the
-//!   launch when those keys are not one object. Two unresolved paths
-//!   where one key contains the other still cancel the child. A nested
-//!   reparse whose id kind does not match the directory still cancels
-//!   the child. A hard link that shares an object id stays one object.
+//!   launch when those keys are not one object. A nested reparse
+//!   whose id kind does not match the directory still cancels the
+//!   child. A hard link that shares an object id stays one object.
 //!   A reparse whose identity is the containing directory stays one
 //!   object. An empty
 //!   or non-Unicode host

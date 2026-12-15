@@ -855,12 +855,12 @@ fn path_keys_can_be_one_object(left: &str, right: &str) -> bool {
 
 /// `Ok(false)` when the paths are not one object.
 ///
-/// Equal keys, or one key containing the other, can still be one
-/// object when the identities cannot be compared. Any other pair of
-/// keys is not one object. That includes two unresolved files and two
-/// known paths that do not share an id kind. An unresolved name inside
-/// a known directory is not that directory, including a reparse point
-/// whose target was not read.
+/// Two unresolved paths can be one hard link, so the launch stops.
+/// An unresolved reparse inside a known directory can be that
+/// directory, so the launch stops. A non-reparse name inside a known
+/// directory is not that directory. Two known paths that do not share
+/// an id kind are not one object when their keys cannot name the same
+/// path.
 fn same_mxc_object(
     left: &MxcLookup,
     right: &MxcLookup,
@@ -870,6 +870,12 @@ fn same_mxc_object(
     match same_mxc_lookup(left, right) {
         Ok(same) => Ok(same),
         Err(()) => {
+            if both_unresolved(left, right)
+                || unresolved_reparse_inside_known_directory(left, right, left_key, right_key)
+                || unresolved_reparse_inside_known_directory(right, left, right_key, left_key)
+            {
+                return Err(());
+            }
             if known_dir_contains_unresolved_name(left, right, left_key, right_key)
                 || known_dir_contains_unresolved_name(right, left, right_key, left_key)
                 || !path_keys_can_be_one_object(left_key, right_key)
@@ -882,11 +888,33 @@ fn same_mxc_object(
     }
 }
 
-/// A name inside a known directory is not that directory.
+fn both_unresolved(left: &MxcLookup, right: &MxcLookup) -> bool {
+    matches!(
+        (left, right),
+        (MxcLookup::Unresolved { .. }, MxcLookup::Unresolved { .. })
+    )
+}
+
+/// An unresolved reparse whose name sits inside a known directory.
 ///
-/// The nested lookup has no identity, so this does not know a reparse
-/// target. A reparse whose identity is the directory is compared by
-/// `same_mxc_lookup` before this check.
+/// The open has no file id, so the reparse can still be that directory.
+fn unresolved_reparse_inside_known_directory(
+    known: &MxcLookup,
+    open: &MxcLookup,
+    known_key: &str,
+    open_key: &str,
+) -> bool {
+    let MxcLookup::Known(dir) = known else {
+        return false;
+    };
+    if dir.is_file {
+        return false;
+    }
+    matches!(open, MxcLookup::Unresolved { reparse: true })
+        && readwrite_key_contains(known_key, open_key)
+}
+
+/// A non-reparse name inside a known directory is not that directory.
 fn known_dir_contains_unresolved_name(
     known: &MxcLookup,
     open: &MxcLookup,
@@ -899,7 +927,8 @@ fn known_dir_contains_unresolved_name(
     if dir.is_file {
         return false;
     }
-    matches!(open, MxcLookup::Unresolved { .. }) && readwrite_key_contains(known_key, open_key)
+    matches!(open, MxcLookup::Unresolved { reparse: false })
+        && readwrite_key_contains(known_key, open_key)
 }
 
 /// Drops a file directly under the platform temp directory. A directory
@@ -989,11 +1018,10 @@ type PreparedPaths = (Vec<String>, Vec<String>, Vec<String>);
 /// A generated name that is a reparse or the same object as a read-only
 /// or denied path is omitted. A caller path takes the stricter intent.
 /// Hard-link file names that share an object id stay on the intents the
-/// caller set. That is not a kernel fix. An unresolved name inside a
-/// directory whose identity is known does not cancel the launch,
-/// including a reparse on that name. Two unresolved paths whose keys
-/// are not one object do not cancel the launch. Two unresolved paths
-/// where one key contains the other still do.
+/// caller set. That is not a kernel fix. Two unresolved paths cancel
+/// the launch, because they can be one hard link. An unresolved
+/// reparse inside a known directory cancels the launch. A non-reparse
+/// name inside a known directory does not.
 ///
 /// A file directly under the platform temp directory is omitted from
 /// the specification. After identity, that directory is added as one
@@ -2793,8 +2821,8 @@ unsafe extern "system" {
     }
 
     #[test]
-    fn two_unresolved_paths_that_are_not_nested_do_not_stop() {
-        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+    fn two_unresolved_paths_that_are_not_nested_still_stop() {
+        let err = super::prepare_mxc_filesystem(
             &[r"C:\work".to_string()],
             &[],
             &[r"C:\secret.env".to_string()],
@@ -2802,18 +2830,21 @@ unsafe extern "system" {
             |_| panic!("list_children"),
             |_| super::MxcLookup::Unresolved { reparse: false },
         )
-        .expect("different path keys are not one object");
-        assert_eq!(readwrite, vec![r"C:\work".to_string()]);
-        assert_eq!(denied, vec![r"C:\secret.env".to_string()]);
+        .expect_err("two unresolved paths can be one hard link");
+        let shown = err.to_string();
+        assert!(shown.contains("cannot tell these paths apart"), "{shown}");
+        assert!(shown.contains(r"C:\work"), "{shown}");
+        assert!(shown.contains(r"C:\secret.env"), "{shown}");
+        assert!(shown.contains("child was not started"), "{shown}");
     }
 
     #[test]
-    fn two_unresolved_certificate_files_do_not_stop() {
+    fn two_unresolved_certificate_files_still_stop() {
         let lib = r"C:\Users\sebta\AppData\Local\Programs\Python\Python311\Lib";
         let cacert = r"C:\Users\sebta\AppData\Local\Programs\Python\Python311\Lib\site-packages\certifi\cacert.pem";
         let allsans =
             r"C:\Users\sebta\AppData\Local\Programs\Python\Python311\Lib\test\certdata\allsans.pem";
-        let (readwrite, readonly, denied) = super::prepare_mxc_filesystem(
+        let err = super::prepare_mxc_filesystem(
             &[],
             &[lib.to_string()],
             &[cacert.to_string(), allsans.to_string()],
@@ -2827,10 +2858,11 @@ unsafe extern "system" {
                 }
             },
         )
-        .expect("two certificate files with no file id");
-        assert!(readwrite.is_empty(), "{readwrite:?}");
-        assert_eq!(readonly, vec![lib.to_string()]);
-        assert_eq!(denied, vec![cacert.to_string(), allsans.to_string()]);
+        .expect_err("two unresolved files can be one hard link");
+        let shown = err.to_string();
+        assert!(shown.contains("cacert.pem"), "{shown}");
+        assert!(shown.contains("allsans.pem"), "{shown}");
+        assert!(shown.contains("child was not started"), "{shown}");
     }
 
     #[test]
@@ -2869,8 +2901,8 @@ unsafe extern "system" {
     }
 
     #[test]
-    fn unresolved_reparse_inside_known_directory_does_not_stop() {
-        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+    fn unresolved_reparse_inside_known_directory_still_stops() {
+        let err = super::prepare_mxc_filesystem(
             &[r"C:\work".to_string()],
             &[],
             &[r"C:\work\link".to_string()],
@@ -2884,9 +2916,11 @@ unsafe extern "system" {
                 }
             },
         )
-        .expect("a link name inside a known directory is not that directory");
-        assert_eq!(readwrite, vec![r"C:\work".to_string()]);
-        assert_eq!(denied, vec![r"C:\work\link".to_string()]);
+        .expect_err("an unresolved reparse can be the directory");
+        let shown = err.to_string();
+        assert!(shown.contains(r"C:\work"), "{shown}");
+        assert!(shown.contains(r"C:\work\link"), "{shown}");
+        assert!(shown.contains("child was not started"), "{shown}");
     }
 
     #[test]

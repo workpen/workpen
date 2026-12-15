@@ -1876,6 +1876,12 @@ fn regex_for_atoms(prefix: &str, atoms: &[GlobAtom]) -> Option<String> {
     if atoms.is_empty() && !trailing_dir {
         return None;
     }
+    // A pattern that is only `**` matches every name under the prefix.
+    // `(.*/)?` matches a trailing slash, so a file would stay outside
+    // the Seatbelt rule.
+    if atoms.len() == 1 && matches!(atoms[0], GlobAtom::Double) {
+        return Some(format!("^{prefix}(/.*)?$"));
+    }
     let mut body = String::new();
     let mut i = 0;
     while i < atoms.len() {
