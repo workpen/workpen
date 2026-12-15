@@ -248,7 +248,10 @@ The parent is trusted. The child is not.
   With `--net`, an open Docker jail uses `docker run --network host`, so the guest
   can dial the host at `127.0.0.1` when the daemon's host network is the host.
   `docker-network: open` means that mode, not the bridge. On Docker Desktop,
-  host networking is the utility VM, not a listener bound on the Windows host.
+  a Windows `127.0.0.1` listener is reachable when host networking is enabled.
+  With that setting off, the host network is the utility VM. WSL mirrored
+  networking installs a seccomp listener, and the guest supervisor cannot
+  install a second one.
   `with_write_file` may
   still set an owner-only DACL. `Drop` restores Token ACLs on a normal
   return. A killed process leaves a journal under

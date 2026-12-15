@@ -984,11 +984,11 @@ fn container_command(program: &str, args: &[&str]) -> Result<Vec<String>, Kernel
         if only_cmd_builtin(&script) {
             return Err(backend("cmd builtin is not run in docker"));
         }
-        return Ok(vec!["bash".to_string(), "-lc".to_string(), script]);
+        return Ok(vec![guest_exec_path("bash"), "-lc".to_string(), script]);
     }
     if is_bash_program(program) {
         let mut out = Vec::with_capacity(1 + args.len());
-        out.push("bash".to_string());
+        out.push(guest_exec_path(program));
         for arg in args {
             if *arg == "-c" {
                 out.push("-lc".to_string());
@@ -1002,9 +1002,23 @@ fn container_command(program: &str, args: &[&str]) -> Result<Vec<String>, Kernel
         return Err(backend("docker child program is a windows path"));
     }
     let mut out = Vec::with_capacity(1 + args.len());
-    out.push(program.to_string());
+    out.push(guest_exec_path(program));
     out.extend(args.iter().map(|arg| (*arg).to_string()));
     Ok(out)
+}
+
+/// The guest supervisor `execve`s this path. `execve` does not search
+/// `PATH`, so a bare `bash` or `sh` exits before the guest runs. A
+/// Windows path whose file name is `bash.exe` is the same program.
+fn guest_exec_path(program: &str) -> String {
+    let base = base_name(program);
+    if base.eq_ignore_ascii_case("bash") || base.eq_ignore_ascii_case("bash.exe") {
+        return "/bin/bash".to_string();
+    }
+    if base.eq_ignore_ascii_case("sh") {
+        return "/bin/sh".to_string();
+    }
+    program.to_string()
 }
 
 fn host_tool_path(program: &str) -> bool {
@@ -1949,6 +1963,63 @@ mod tests {
     }
 
     #[test]
+    fn bare_shell_names_are_absolute_guest_paths() {
+        let none: &[PathBuf] = &[];
+        let bash = run_args(
+            Path::new("/tmp/ws"),
+            none,
+            none,
+            false,
+            None,
+            None,
+            &[],
+            "bash",
+            &["-c", "true"],
+        )
+        .expect("bash");
+        assert!(
+            bash.windows(2)
+                .any(|pair| pair[0] == "--entrypoint" && pair[1] == "/bin/bash"),
+            "{bash:?}"
+        );
+        let sh = run_args(
+            Path::new("/tmp/ws"),
+            none,
+            none,
+            false,
+            None,
+            None,
+            &[],
+            "sh",
+            &["-c", "true"],
+        )
+        .expect("sh");
+        assert!(
+            sh.windows(2)
+                .any(|pair| pair[0] == "--entrypoint" && pair[1] == "/bin/sh"),
+            "{sh:?}"
+        );
+        let windows_bash = run_args(
+            Path::new("/tmp/ws"),
+            none,
+            none,
+            false,
+            None,
+            None,
+            &[],
+            r"C:\Program Files\Git\bin\bash.exe",
+            &["-c", "true"],
+        )
+        .expect("windows bash");
+        assert!(
+            windows_bash
+                .windows(2)
+                .any(|pair| pair[0] == "--entrypoint" && pair[1] == "/bin/bash"),
+            "{windows_bash:?}"
+        );
+    }
+
+    #[test]
     fn drive_root_is_windows_backend_error() {
         for path in [
             Path::new("/"),
@@ -2119,7 +2190,7 @@ mod tests {
                 "-w",
                 "/work",
                 "--entrypoint",
-                "bash",
+                "/bin/bash",
                 "ubuntu:24.04",
                 "-lc",
                 "git status",
