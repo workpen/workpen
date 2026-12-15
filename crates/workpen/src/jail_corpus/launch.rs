@@ -918,7 +918,12 @@ fn windows_bat(dir: &Path, body: &str) -> String {
 }
 
 fn shell(column: Column, dir: &Path, script: &str) -> Command {
-    if unix_shell(column) || column == Column::Docker {
+    if column == Column::Docker {
+        // The supervisor execs this path. A bare `sh` does not resolve.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script).current_dir(dir);
+        cmd
+    } else if unix_shell(column) {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(script).current_dir(dir);
         cmd
