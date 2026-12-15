@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.16.6](https://github.com/workpen/workpen/compare/v0.16.5...v0.16.6) (2026-12-15)
+
+
+### Bug Fixes
+
+* accept brace alternation and backslash escapes in dest-deny globs ([#595](https://github.com/workpen/workpen/issues/595)) ([2caa6a6](https://github.com/workpen/workpen/commit/2caa6a600016e872bfa6fa65e3d79a979145fdab))
+* allow a one-file grant to use proxy-only network ([#597](https://github.com/workpen/workpen/issues/597)) ([8bc91ec](https://github.com/workpen/workpen/commit/8bc91ecf55c8d2fb322e1456762e3c60a17f7df2))
+* drop create-files on read_only and refuse an unenforceable Windows prefix ([#591](https://github.com/workpen/workpen/issues/591)) ([c88c2b6](https://github.com/workpen/workpen/commit/c88c2b6f895db597a08a25cf605a31c542dd6e3c))
+* exec Docker guest shells by absolute path ([#598](https://github.com/workpen/workpen/issues/598)) ([3519df9](https://github.com/workpen/workpen/commit/3519df9006ba8b4f4ec54aa887a1bb8e78812969))
+* send an MXC working directory as the matching grant spelling ([#594](https://github.com/workpen/workpen/issues/594)) ([9a2cc0a](https://github.com/workpen/workpen/commit/9a2cc0a22371a9e5145f09f1070bee4e5813c544))
+* stop an MXC launch when two paths can be one file ([#599](https://github.com/workpen/workpen/issues/599)) ([c856e22](https://github.com/workpen/workpen/commit/c856e229a6299622ca09f8a9c7c22e5c442efa92))
+* use host networking for an open Docker jail ([#596](https://github.com/workpen/workpen/issues/596)) ([ac6d80f](https://github.com/workpen/workpen/commit/ac6d80f29cd1230610ccd05f38900e3a1a94fb92))
+
 ## [0.16.5](https://github.com/workpen/workpen/compare/v0.16.4...v0.16.5) (2026-12-14)
 
 
