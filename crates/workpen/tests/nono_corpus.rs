@@ -4572,7 +4572,7 @@ fn linux_file_grant_keeps_proxy_only_network() {
         .arg("--exact")
         .current_dir(dir.path());
     match policy.run_child_output(cmd) {
-        Err(KernelError::Apply(msg)) if msg.contains("ABI V4") => return,
+        Err(KernelError::Apply(msg)) if msg.contains("ABI V4") => (),
         Err(err) => panic!("file grant plus proxy must start the child: {err}"),
         Ok((applied, output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
