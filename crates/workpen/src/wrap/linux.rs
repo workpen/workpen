@@ -382,10 +382,24 @@ fn lock_namespaces() -> io::Result<()> {
 /// A non-native audit architecture, including a 32-bit compat syscall,
 /// returns `EPERM`.
 pub(super) fn install_blocked_network_seccomp() -> io::Result<()> {
+    install_network_seccomp(blocked_network_filter(), "blocked-network")
+}
+
+/// TCP-only seccomp after a one-file Landlock ruleset that already has the proxy port.
+///
+/// nono `StaticNetworkFilter::TcpOnly` is this program. `apply_seccomp` would
+/// add a second Landlock layer and drop ancestor execute, so the file-grant
+/// path installs the filter itself. The 23-instruction tail is nono 0.83
+/// `build_seccomp_tcp_only_network_filter`. The six-instruction arch guard
+/// is prepended once, the same way [`blocked_network_filter`] inlines its prologue.
+pub(super) fn install_tcp_only_network_seccomp() -> io::Result<()> {
+    install_network_seccomp(tcp_only_network_filter(), "tcp-only network")
+}
+
+fn install_network_seccomp(mut filter: Vec<libc::sock_filter>, label: &str) -> io::Result<()> {
     const SECCOMP_SET_MODE_FILTER: u32 = 1;
     const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
 
-    let mut filter = blocked_network_filter();
     let prog = libc::sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_mut_ptr(),
@@ -406,7 +420,7 @@ pub(super) fn install_blocked_network_seccomp() -> io::Result<()> {
     };
     if rc != 0 {
         return Err(io::Error::other(format!(
-            "blocked-network seccomp failed ({})",
+            "{label} seccomp failed ({})",
             io::Error::last_os_error()
         )));
     }
@@ -499,6 +513,206 @@ fn blocked_network_filter() -> Vec<libc::sock_filter> {
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ALLOW,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 16,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 1,
+            jf: 0,
+            k: libc::AF_UNIX as u32,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ]
+}
+
+/// Six-instruction arch prologue plus the 23-instruction TCP-only tail.
+///
+/// Jump offsets are the nono 0.83 tail. They are relative to the next
+/// instruction, so they stay valid when this prologue is the only one prepended.
+fn tcp_only_network_filter() -> Vec<libc::sock_filter> {
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_JSET: u16 = 0x40;
+    const BPF_ALU: u16 = 0x04;
+    const BPF_AND: u16 = 0x50;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    const SOCK_TYPE_MASK: u32 = 0xf;
+    let eperm = ret_errno(libc::EPERM as u32);
+    let load = BPF_LD | BPF_W | BPF_ABS;
+    let jeq = BPF_JMP | BPF_JEQ | BPF_K;
+    let ret = BPF_RET | BPF_K;
+    vec![
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 4,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 1,
+            jf: 0,
+            k: expected_audit_arch(),
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 4,
+            jf: 0,
+            k: libc::SYS_socket as u32,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 16,
+            jf: 0,
+            k: libc::SYS_socketpair as u32,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 1,
+            jf: 0,
+            k: libc::SYS_io_uring_setup as u32,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 16,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 14,
+            jf: 0,
+            k: libc::AF_UNIX as u32,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 2,
+            jf: 0,
+            k: libc::AF_INET as u32,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 1,
+            jf: 0,
+            k: libc::AF_INET6 as u32,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 24,
+        },
+        libc::sock_filter {
+            code: BPF_ALU | BPF_AND | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SOCK_TYPE_MASK,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 1,
+            jf: 0,
+            k: libc::SOCK_STREAM as u32,
+        },
+        libc::sock_filter {
+            code: ret,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        libc::sock_filter {
+            code: load,
+            jt: 0,
+            jf: 0,
+            k: 32,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 5,
+            jf: 0,
+            k: 0,
+        },
+        libc::sock_filter {
+            code: jeq,
+            jt: 4,
+            jf: 0,
+            k: libc::IPPROTO_TCP as u32,
         },
         libc::sock_filter {
             code: ret,
@@ -1268,6 +1482,29 @@ mod tests {
                 other => panic!("native AUDIT_ARCH not cfg'd for {other}"),
             }
         );
+    }
+
+    #[test]
+    fn tcp_only_network_filter_is_one_guard_plus_the_nono_tail() {
+        const BPF_ALU: u16 = 0x04;
+        const BPF_AND: u16 = 0x50;
+        const BPF_K: u16 = 0x00;
+        let filter = super::tcp_only_network_filter();
+        assert_eq!(
+            filter.len(),
+            29,
+            "six-instruction guard plus 23-instruction tail"
+        );
+        assert_eq!(filter[1].k, super::expected_audit_arch());
+        assert_eq!(filter[7].k, libc::SYS_socket as u32);
+        assert_eq!(filter[7].jt, 4, "socket() reaches the address family");
+        let mask = &filter[18];
+        assert_eq!(mask.code, BPF_ALU | BPF_AND | BPF_K);
+        assert_eq!(mask.k, 0xf, "SOCK_TYPE_MASK keeps SOCK_STREAM|SOCK_CLOEXEC");
+        assert_eq!(filter[22].k, 0, "protocol 0 lets the kernel select TCP");
+        assert_eq!(filter[22].jt, 5, "protocol 0 allows the validated socket");
+        assert_eq!(filter[23].k, libc::IPPROTO_TCP as u32);
+        assert_eq!(filter[23].jt, 4, "TCP allows the validated socket");
     }
 
     #[test]

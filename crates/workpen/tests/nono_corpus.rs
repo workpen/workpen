@@ -4482,6 +4482,139 @@ fn run_child_blocked_network_denies_udp_and_keeps_unix() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_file_grant_keeps_proxy_only_network() {
+    if std::env::var_os("WORKPEN_E2E_CHILD").as_deref() == Some(std::ffi::OsStr::new("file-proxy"))
+    {
+        let note = std::env::var("WORKPEN_E2E_NOTE").unwrap_or_default();
+        let parent = Path::new(&note).parent();
+        let listed = parent.is_some_and(|dir| fs::read_dir(dir).is_ok());
+        let text = fs::read_to_string(&note).unwrap_or_else(|err| format!("err:{err}"));
+        let allowed: u16 = std::env::var("WORKPEN_E2E_PORT")
+            .ok()
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(0);
+        let other: u16 = std::env::var("WORKPEN_E2E_OTHER")
+            .ok()
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(0);
+        let tcp_ok = |port: u16| {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(800)).is_ok()
+        };
+        let socket_ok = |domain, ty| {
+            let fd = unsafe { libc::socket(domain, ty, 0) };
+            if fd < 0 {
+                false
+            } else {
+                unsafe { libc::close(fd) };
+                true
+            }
+        };
+        let udp = socket_ok(libc::AF_INET, libc::SOCK_DGRAM);
+        let unix = socket_ok(libc::AF_UNIX, libc::SOCK_STREAM);
+        let sibling = std::env::var("WORKPEN_E2E_SIBLING").unwrap_or_default();
+        let sib = if sibling.is_empty() {
+            String::from("missing")
+        } else {
+            fs::read_to_string(&sibling).unwrap_or_else(|_| String::from("fail"))
+        };
+        let _ = fs::write(
+            "proxy.out",
+            format!(
+                "note:{text}\nlist:{}\nallow:{}\nother:{}\nudp:{}\nunix:{}\nsib:{sib}\n",
+                if listed { "ok" } else { "fail" },
+                if allowed != 0 && tcp_ok(allowed) {
+                    "ok"
+                } else {
+                    "fail"
+                },
+                if other != 0 && tcp_ok(other) {
+                    "ok"
+                } else {
+                    "fail"
+                },
+                if udp { "ok" } else { "fail" },
+                if unix { "ok" } else { "fail" },
+            ),
+        );
+        std::process::exit(0);
+    }
+    if !require_kernel_or_return() {
+        return;
+    }
+    let dir = workspace();
+    let outside = tempfile::tempdir().expect("outside");
+    let note = outside.path().join("note.txt");
+    fs::write(&note, "NOTE-SECRET\n").expect("note");
+    let sibling = outside.path().join("sibling.txt");
+    fs::write(&sibling, "SIBLING\n").expect("sibling");
+    let allowed = std::net::TcpListener::bind("127.0.0.1:0").expect("allowed");
+    let blocked = std::net::TcpListener::bind("127.0.0.1:0").expect("blocked");
+    let allowed_port = allowed.local_addr().expect("addr").port();
+    let blocked_port = blocked.local_addr().expect("addr").port();
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("policy")
+        .try_read_file(&note)
+        .strict()
+        .expect("one-file grant")
+        .with_network_proxy(allowed_port)
+        .expect("proxy");
+    let child = copy_e2e_child(dir.path(), "e2e-file-proxy");
+    let mut cmd = Command::new(&child);
+    cmd.env("WORKPEN_E2E_CHILD", "file-proxy")
+        .env("WORKPEN_E2E_NOTE", &note)
+        .env("WORKPEN_E2E_PORT", allowed_port.to_string())
+        .env("WORKPEN_E2E_OTHER", blocked_port.to_string())
+        .env("WORKPEN_E2E_SIBLING", &sibling)
+        .arg("linux_file_grant_keeps_proxy_only_network")
+        .arg("--exact")
+        .current_dir(dir.path());
+    match policy.run_child_output(cmd) {
+        Err(KernelError::Apply(msg)) if msg.contains("ABI V4") => (),
+        Err(err) => panic!("file grant plus proxy must start the child: {err}"),
+        Ok((applied, output)) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let body = fs::read_to_string(dir.path().join("proxy.out"))
+                .unwrap_or_else(|err| panic!("proxy probe missing: {err}; stdout={stdout:?}"));
+            assert_eq!(applied, KernelApply::Applied, "{body:?} stdout={stdout:?}");
+            assert!(
+                body.contains("NOTE-SECRET"),
+                "child must read the one file: {body:?}"
+            );
+            assert!(
+                body.lines().any(|line| line.trim() == "list:fail"),
+                "parent directory must stay unlistable: {body:?}"
+            );
+            assert!(
+                body.lines().any(|line| line.trim() == "allow:ok"),
+                "proxy port {allowed_port} must connect: {body:?}"
+            );
+            assert!(
+                body.lines().any(|line| line.trim() == "other:fail"),
+                "other localhost port {blocked_port} must fail: {body:?}"
+            );
+            assert!(
+                body.lines().any(|line| line.trim() == "udp:fail"),
+                "UDP must fail: {body:?}"
+            );
+            assert!(
+                body.lines().any(|line| line.trim() == "unix:ok"),
+                "AF_UNIX must stay available: {body:?}"
+            );
+            assert!(
+                body.lines().any(|line| line.trim() == "sib:fail"),
+                "a sibling must stay unread: {body:?}"
+            );
+            assert!(
+                !body.contains("SIBLING"),
+                "sibling bytes must stay out of the report: {body:?}"
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn run_child_mv_env_does_not_print_secret() {

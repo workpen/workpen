@@ -1889,10 +1889,11 @@ impl KernelPolicy {
     /// Allow outbound TCP only to `localhost:port`.
     ///
     /// macOS uses nono `proxy_only` (`network-outbound` to that TCP port)
-    /// and `block_dns`, so the resolver socket stays closed. Linux uses
-    /// the Landlock port rule from the same helper and does not install
-    /// the blocked-network seccomp filter. A one-file grant on Linux
-    /// cannot carry this mode and fails before the child starts.
+    /// and `block_dns`, so the resolver socket stays closed. Linux applies
+    /// the file and the localhost port on one Landlock ruleset. Ancestor
+    /// execute stays execute-only. The blocked-network seccomp filter is
+    /// not installed. The TCP-only baseline is installed, matching a
+    /// directory grant.
     ///
     /// Port `0` is [`KernelError::Apply`]. Windows returns
     /// [`KernelError::Apply`] and does not start a child.
@@ -2882,15 +2883,6 @@ impl KernelPolicy {
         if self.windows_backend == crate::WindowsBackend::Docker {
             return Ok(UnixStart::Docker(run_unix_docker(self, cmd, timeout, io)?));
         }
-        #[cfg(target_os = "linux")]
-        if self.network_proxy.is_some() {
-            let caps = self.to_capability_set(nono::SignalMode::Isolated)?;
-            if !uncovered_file_ancestors(&caps).is_empty() {
-                return Err(KernelError::Apply(
-                    "file grant does not combine with a proxy-only network".into(),
-                ));
-            }
-        }
         let mut policy = self.clone();
         let temp = attach_private_temp(&mut policy, cmd)?;
         let inodes = DestInodeHide::seatbelt(&policy)?;
@@ -3521,8 +3513,9 @@ impl KernelPolicy {
 /// denies UDP and raw sockets on kernels that already have Landlock TCP.
 /// A one-file grant cannot use that entry point: `apply_seccomp` would add
 /// a second Landlock layer, and a later layer cannot grant the ancestor
-/// execute the file grant needs. That path installs the same block filter
-/// after its own ruleset.
+/// execute the file grant needs. A blocked network installs the same block
+/// filter after its own ruleset. Proxy-only installs the TCP-only baseline
+/// instead. The block filter would deny the proxy port.
 #[cfg(unix)]
 fn apply_kernel_caps(caps: &nono::CapabilitySet) -> Result<(), KernelError> {
     #[cfg(target_os = "linux")]
@@ -3534,9 +3527,12 @@ fn apply_kernel_caps(caps: &nono::CapabilitySet) -> Result<(), KernelError> {
                 .map_err(|err| KernelError::Apply(err.to_string()))
         } else {
             linux_landlock::apply_landlock_with_ancestors(caps, &ancestors)?;
-            if matches!(caps.network_mode(), nono::NetworkMode::Blocked) {
-                linux::install_blocked_network_seccomp()
-                    .map_err(|err| KernelError::Apply(err.to_string()))?;
+            match caps.network_mode() {
+                nono::NetworkMode::Blocked => linux::install_blocked_network_seccomp()
+                    .map_err(|err| KernelError::Apply(err.to_string()))?,
+                nono::NetworkMode::ProxyOnly { .. } => linux::install_tcp_only_network_seccomp()
+                    .map_err(|err| KernelError::Apply(err.to_string()))?,
+                nono::NetworkMode::AllowAll => {}
             }
             Ok(())
         }

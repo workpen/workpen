@@ -15,12 +15,18 @@
 //! ruleset. The caller installs the seccomp block that denies non-Unix
 //! sockets. Kernels that do have `AccessNet` still handle TCP here, and
 //! the caller adds the same seccomp block on top.
+//!
+//! Proxy-only is not that block. An empty `AccessNet` set returns before
+//! `restrict_self`. When the set is present, the proxy port is one
+//! `ConnectTcp` rule on this ruleset. The caller then installs the
+//! TCP-only baseline. That baseline allows the socket. Landlock still
+//! chooses the port.
 
 use std::os::fd::{AsFd, OwnedFd};
 
 use landlock::{
-    Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
-    RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
+    Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath, PathFd,
+    Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
 use super::KernelError;
@@ -35,6 +41,8 @@ pub(super) fn apply_landlock_with_ancestors(
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(abi))
         .map_err(|err| KernelError::Apply(format!("filesystem rights: {err}")))?;
+    let mut connect_port = None;
+    let mut bind_ports = Vec::new();
     match caps.network_mode() {
         nono::NetworkMode::AllowAll => {}
         nono::NetworkMode::Blocked => {
@@ -46,10 +54,23 @@ pub(super) fn apply_landlock_with_ancestors(
                     .map_err(|err| KernelError::Apply(format!("network rights: {err}")))?;
             }
         }
-        nono::NetworkMode::ProxyOnly { .. } => {
-            return Err(KernelError::Apply(
-                "file grant does not combine with a proxy-only network".into(),
-            ));
+        nono::NetworkMode::ProxyOnly {
+            port,
+            bind_ports: binds,
+        } => {
+            let net = AccessNet::from_all(abi);
+            if net.is_empty() {
+                return Err(KernelError::Apply(
+                    "proxy-only on a file grant needs Landlock network rights (ABI V4); child was not started"
+                        .into(),
+                ));
+            }
+            built = built
+                .set_compatibility(CompatLevel::HardRequirement)
+                .handle_access(net)
+                .map_err(|err| KernelError::Apply(format!("network rights: {err}")))?;
+            connect_port = Some(*port);
+            bind_ports = binds.clone();
         }
     }
     let scopes = landlock_scopes(caps, abi)?;
@@ -84,6 +105,16 @@ pub(super) fn apply_landlock_with_ancestors(
         ruleset = ruleset
             .add_rule(PathBeneath::new(fd, traverse))
             .map_err(|err| KernelError::Apply(format!("{}: {err}", dir.display())))?;
+    }
+    if let Some(port) = connect_port {
+        ruleset = ruleset
+            .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
+            .map_err(|err| KernelError::Apply(format!("connect port {port}: {err}")))?;
+        for port in bind_ports {
+            ruleset = ruleset
+                .add_rule(NetPort::new(port, AccessNet::BindTcp))
+                .map_err(|err| KernelError::Apply(format!("bind port {port}: {err}")))?;
+        }
     }
     let status = ruleset
         .restrict_self()

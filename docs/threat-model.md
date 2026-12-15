@@ -415,9 +415,11 @@ The parent is trusted. The child is not.
   `with_network(false)` installs no socket filter.
   `with_network_proxy(port)` allows outbound TCP only to that
   localhost port. macOS uses the Seatbelt rule from nono `proxy_only`
-  and still omits the resolver socket. Linux uses the Landlock port
-  rule and does not install the blocked-network seccomp filter.
-  Windows returns `KernelError::Apply`. Workpen does not listen.
+  and still omits the resolver socket. Linux applies the file and that
+  port on one Landlock ruleset, including a one-file grant. Ancestor
+  execute stays execute-only. The blocked-network seccomp filter is not
+  installed. The TCP-only baseline is installed, matching a directory
+  grant. Windows returns `KernelError::Apply`. Workpen does not listen.
 - `--write-deny` keeps a path inside a read-write root readable and
   refuses writes on macOS, including `file-write-create`. A directory
   is a subpath deny. Any other path, including one that does not exist

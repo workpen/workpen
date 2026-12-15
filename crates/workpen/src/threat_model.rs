@@ -457,6 +457,12 @@
 //! A 32-bit compat syscall returns `EPERM`. macOS omits the
 //! `mDNSResponder` socket, so name lookup is blocked with the network.
 //! `with_network(false)` installs no socket filter.
+//! `with_network_proxy(port)` allows outbound TCP only to that
+//! localhost port. A one-file grant uses the same mode: the file and
+//! the port share one Landlock ruleset, ancestor execute stays
+//! execute-only, and the TCP-only seccomp baseline is installed
+//! instead of the blocked-network filter. Windows returns
+//! [`crate::KernelError::Apply`].
 //!
 //! After a Linux dest-deny remount, the hide mounts are read-only and
 //! the user namespace capabilities are cleared. A hidden file stays
