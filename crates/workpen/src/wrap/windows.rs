@@ -852,7 +852,16 @@ impl AclRestore {
             self.mark_restored();
             return Ok(());
         }
-        apply_saved_dacl(&self.path, self.object_type, self.dacl)?;
+        if let Err(err) = apply_saved_dacl(&self.path, self.object_type, self.dacl) {
+            // The create-files directory was removed before restore.
+            // Nothing remains to put back. A later DACL write that fails
+            // still reports, so a live directory is not left open.
+            if self.object_type == FILE_NO_PROPAGATE && missing_create_files_dir(&err) {
+                self.mark_restored();
+                return Ok(());
+            }
+            return Err(err);
+        }
         if let Some(attributes) = self.restore_attributes.take() {
             let _ = set_file_attributes(&self.path, attributes);
         }
@@ -2443,7 +2452,7 @@ fn open_create_files_dir(wide: &[u16]) -> Result<CloseOnDrop, KernelError> {
 
 #[cfg(test)]
 #[test]
-fn create_files_restore_names_the_path_when_reopen_fails() {
+fn create_files_restore_skips_a_missing_directory() {
     let path = wide_path(Path::new(r"C:\missing-workpen-create-files"));
     let mut restore = AclRestore {
         path,
@@ -2454,16 +2463,25 @@ fn create_files_restore_names_the_path_when_reopen_fails() {
         restore_attributes: None,
         journal: None,
     };
-    let err = restore.restore().expect_err("missing directory");
-    match err {
-        KernelError::Restore(message) => {
-            assert!(
-                message.contains("missing-workpen-create-files"),
-                "{message}"
-            );
-        }
-        other => panic!("reopen failure must be Restore, got {other}"),
-    }
+    restore
+        .restore()
+        .expect("missing directory is already gone");
+    assert!(restore.restored);
+}
+
+#[cfg(test)]
+#[test]
+fn missing_create_files_dir_matches_only_not_found() {
+    let gone = KernelError::Restore("open create-files directory failed (win32 2)".into());
+    let path_gone = KernelError::Restore("open create-files directory failed (win32 3)".into());
+    let sharing = KernelError::Restore("open create-files directory failed (win32 32)".into());
+    let twenty_one = KernelError::Restore("open create-files directory failed (win32 21)".into());
+    let write = KernelError::Apply("SetKernelObjectSecurity failed (win32 2)".into());
+    assert!(missing_create_files_dir(&gone));
+    assert!(missing_create_files_dir(&path_gone));
+    assert!(!missing_create_files_dir(&sharing));
+    assert!(!missing_create_files_dir(&twenty_one));
+    assert!(!missing_create_files_dir(&write));
 }
 
 #[cfg(test)]
@@ -3235,6 +3253,12 @@ pub(super) fn dacl_is_protected(path: &Path) -> Result<bool, KernelError> {
     let control = unsafe { sd.cast::<u8>().add(2).cast::<u16>().read_unaligned() };
     let _sd = LocalMem(sd);
     Ok(!dacl.is_null() && control & 0x1000 != 0)
+}
+
+fn missing_create_files_dir(err: &KernelError) -> bool {
+    let text = err.to_string();
+    text.contains("open create-files directory failed (win32 2)")
+        || text.contains("open create-files directory failed (win32 3)")
 }
 
 fn last_error(op: &str) -> KernelError {

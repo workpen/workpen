@@ -2647,6 +2647,7 @@ fn doctor_live_reports_this_machine() {
     }
     #[cfg(windows)]
     {
+        assert!(!stderr.contains("kernel wrap restore failed"), "{stderr}");
         if stdout.contains("kernel: unsupported") {
             assert_eq!(out.status.code(), Some(1), "{stdout} {stderr}");
         } else {
