@@ -105,6 +105,7 @@ fn probe_private_mount_ns() -> bool {
     waited == pid && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }
 
+#[cfg(test)]
 pub(super) fn apply_dest_deny_remounts(
     paths: &[PathBuf],
     workspace: &Path,

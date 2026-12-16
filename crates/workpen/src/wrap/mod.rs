@@ -2017,13 +2017,13 @@ impl KernelPolicy {
             }
             let mut policy = self;
             policy.push_write_deny(path)?;
-            return Ok(policy);
+            Ok(policy)
         }
         #[cfg(any(target_os = "macos", windows))]
         {
             let mut policy = self;
             policy.push_write_deny(path)?;
-            return Ok(policy);
+            Ok(policy)
         }
         #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
@@ -5639,7 +5639,7 @@ fn deny_path_key(path: &Path) -> PathBuf {
 #[cfg(any(test, target_os = "linux"))]
 fn write_deny_stored_path(path: &Path) -> PathBuf {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(parent) = std::fs::canonicalize(&parent)
+        && let Ok(parent) = std::fs::canonicalize(parent)
     {
         return parent.join(name);
     }
@@ -8049,7 +8049,7 @@ mod write_file_grant_tests {
             super::WriteDenyPlan::SkipMissing
         );
         assert_eq!(
-            super::write_deny_mount_plan(&file, &[file.clone()]),
+            super::write_deny_mount_plan(&file, std::slice::from_ref(&file)),
             super::WriteDenyPlan::AlreadyHidden
         );
         assert_eq!(

@@ -456,6 +456,7 @@ fn powershell_inbox() -> std::path::PathBuf {
         .join("powershell.exe")
 }
 
+#[cfg(test)]
 fn msys_beside(program: &std::path::Path) -> bool {
     program
         .parent()
