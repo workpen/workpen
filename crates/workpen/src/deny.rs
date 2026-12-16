@@ -3441,7 +3441,7 @@ fn win_handle_info(handle: *mut core::ffi::c_void) -> std::io::Result<WinHandleI
 }
 
 /// `(path, volume or dev, file index or inode)` for one tree.
-/// Does not call [`win_path_by_handle`] on ordinary files.
+/// Ordinary files are not opened with `CreateFileW`.
 #[cfg(any(unix, windows))]
 pub(crate) fn unwalked_file_ids(root: &Path) -> Result<Vec<(PathBuf, u64, u64)>, String> {
     let mut out = Vec::new();

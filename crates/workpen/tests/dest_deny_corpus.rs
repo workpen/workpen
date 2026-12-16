@@ -2052,7 +2052,7 @@ fn check_dest_rejects_nul_byte() {
 
 #[cfg(feature = "nono")]
 fn loose_tail(fill: char) -> String {
-    std::iter::repeat(fill).take(38).collect()
+    std::iter::repeat_n(fill, 38).collect()
 }
 
 #[cfg(feature = "nono")]
