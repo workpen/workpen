@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.17.0](https://github.com/workpen/workpen/compare/v0.16.6...v0.17.0) (2026-12-16)
+
+
+### Features
+
+* replace existing files and skip a toolchain open ([#604](https://github.com/workpen/workpen/issues/604)) ([2615263](https://github.com/workpen/workpen/commit/261526383523a73865c09f758e0266cb2bbf4872))
+
+
+### Bug Fixes
+
+* print MXC child output and matched dest-deny paths ([#607](https://github.com/workpen/workpen/issues/607)) ([cdb4b20](https://github.com/workpen/workpen/commit/cdb4b20fd8ae6ff3c99ad7047492cd202ca5f39a))
+* skip a vanished dest-deny directory ([#606](https://github.com/workpen/workpen/issues/606)) ([7e79b65](https://github.com/workpen/workpen/commit/7e79b6572242e1b7bbd7d70693ccae70040b0912))
+* skip restore when the jail temp directory is already gone ([#608](https://github.com/workpen/workpen/issues/608)) ([1f2436e](https://github.com/workpen/workpen/commit/1f2436e4d1b4976d0755312c4eae5fe01200ebb5))
+
 ## [0.16.6](https://github.com/workpen/workpen/compare/v0.16.5...v0.16.6) (2026-12-15)
 
 
