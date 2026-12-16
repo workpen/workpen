@@ -120,14 +120,26 @@ The parent is trusted. The child is not.
   `with_read_root` still opens files.
   Overlapping jails, including two OS processes, keep that deny until
   the last one exits.
-  On Windows, `with_replace_existing` adds read-write paths for regular
-  files that exist in a directory the host lists. A non-recursive call
-  does not enter child directories. `read_only` clears that list.
-  Other platforms leave the policy unchanged. On Windows,
+  On Windows, `with_replace_existing` lets the token jail replace regular
+  files that were already in a directory read-write grant, without a
+  1,024 path list. The process container still uses that directory grant.
+  A non-recursive call does not enter child directories. `read_only`
+  clears the request. `with_write_deny` still keeps one named file
+  unchanged. Other platforms leave the policy unchanged. On Windows,
   `with_write_deny` stays readable and refuses writes on the process
   container and the token jail. A file deny also sets the read-only
   attribute so a parent delete-child grant cannot remove that file.
-  Linux still refuses the flag.
+  The journal stores the previous attributes when this process sets that
+  bit, and a later jail on that path copies the trailer instead of
+  dropping it. `repair_abandoned_acl_journals`, and a restore that could
+  not write the attribute, put those attributes back. A file that was
+  already read-only stays read-only. The last live jail is the one that
+  clears the bit. On Linux, `with_write_deny` bind-mounts the real file
+  or directory read-only inside the child mount namespace, so the
+  existing bytes stay readable and write, truncation, and replace of
+  that path fail. The child is not started when that mount cannot be
+  applied. Landlock does not subtract the write. A missing path is not
+  created. A dest-deny name is still the empty hide.
   In-child open of a planted `/tmp/proj/sub/leaked`
   is the same class as post-create.
 - Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still on.
@@ -210,7 +222,13 @@ The parent is trusted. The child is not.
   uses that grant's backslash spelling.
   Clipboard access stays blocked. `usr\bin\printf.exe` and
   `usr\bin\bash.exe` then exit 0. In the MXC container, `echo hi | cat`
-  prints `hi` and exits 0. stderr does not contain a `dofork` line.
+  prints `hi` and exits 0. A native container root, including `cargo.exe`
+  that does not sit beside `msys-2.0.dll`, is started by that launcher.
+  `NtCreateNamedPipeFile` is replaced with the package descriptor and the
+  pipe name is kept. `CreatePipe` in that process succeeds. File, map,
+  and cygheap hooks stay on images under `\usr\bin\` and on images beside
+  `msys-2.0.dll`. A null broker does not suspend. stderr does not contain
+  a `dofork` line.
   Two overlapping `Mxc` process containers can run Git bash at the
   same time. Both exit 0, and neither stderr contains `dofork`.
   One pooled process container reuses its lowbox number, and a new
@@ -248,8 +266,9 @@ The parent is trusted. The child is not.
   `ls | cat` lists the jail directory and
   exits 0. `echo hi > out.txt && cat out.txt` prints `hi` and
   exits 0. A Git `git.exe` that does not
-  sit beside `msys-2.0.dll` uses that same container without the
-  launcher. `git --version` exits 0.
+  sit beside `msys-2.0.dll` uses that same container through the
+  launcher and the native object hooks, not the MSYS file, map, or
+  cygheap hooks. `git --version` exits 0.
   `none` and `wslc` keep the path the caller named. The token
   jail still refuses PowerShell before the process is created. `wslc` is explicit.
   Docker does not perform the MXC swap. A Windows path, including
@@ -448,10 +467,14 @@ The parent is trusted. The child is not.
   installed. The TCP-only baseline is installed, matching a directory
   grant. Windows returns `KernelError::Apply`. Workpen does not listen.
 - `--write-deny` keeps a path inside a read-write root readable and
-  refuses writes on macOS, including `file-write-create`. A directory
-  is a subpath deny. Any other path, including one that does not exist
-  yet, is a literal deny. Linux and Windows return
-  `FileGrantReason::Unsupported`. It is not a secret deny. `.git`
+  refuses writes on macOS, including `file-write-create`. On macOS, a
+  directory is a subpath deny. Any other path, including one that does
+  not exist yet, is a literal deny. On Linux, a missing path is not
+  created and is skipped at apply, a symlink does not start the child,
+  and a file or directory is a read-only bind of the real path so the
+  existing bytes stay readable. Linux returns `FileGrantReason::Unsupported`
+  without starting the child when a private mount namespace is not
+  available. Windows stores the path. It is not a secret deny. `.git`
   stays out of the default secret list.
 - A macOS jail denies container sockets, those CLIs, Docker Mach
   services, and Docker shared-memory names in every network mode.

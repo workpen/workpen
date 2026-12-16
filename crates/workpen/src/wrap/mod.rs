@@ -217,8 +217,8 @@ pub struct KernelPolicy {
     /// `Some` is localhost TCP to that port. It replaces [`Self::network_blocked`].
     network_proxy: Option<u16>,
     /// Directories kept readable while writes are denied.
-    /// Linux does not store these. The call stays unsupported there.
-    #[cfg(any(target_os = "macos", windows))]
+    /// Other platforms do not store these.
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     write_denies: Vec<PathBuf>,
     /// Directories whose existing files become read-write paths at spawn.
     /// `bool` is recursive. Windows only.
@@ -1435,7 +1435,7 @@ pub fn process_jail_with_policy(
         network_blocked: true,
         windows_backend: default_windows_backend(),
         network_proxy: None,
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         write_denies: Vec::new(),
         #[cfg(windows)]
         replace_existing: Vec::new(),
@@ -1993,38 +1993,52 @@ impl KernelPolicy {
     /// Refuse writes under `path` while leaving reads in place.
     ///
     /// `path` must sit strictly inside a read-write grant. The grant
-    /// root itself is refused. A missing path is not created. A path
-    /// that is still missing at spawn is skipped. A directory is a
-    /// subpath deny. Any other path is a literal deny.
-    /// macOS emits write denies, including `file-write-create`, after
-    /// the workspace allow. Windows stores the path. The process
-    /// container lists it as read-only. The token jail denies write
-    /// on that path. A directory also denies a new name and
-    /// delete-child. A file deny does not override delete-child on
-    /// the parent grant. Linux returns [`FileGrantReason::Unsupported`]
-    /// and does not start the child.
+    /// root itself is refused. A missing path is not created.
+    /// On macOS, a directory is a subpath deny. Any other path, including
+    /// one that does not exist yet, is a literal deny. macOS emits write
+    /// denies, including `file-write-create`, after the workspace allow.
+    /// On Linux, a missing path is skipped at apply, a symlink does not
+    /// start the child, and a file or directory is a read-only bind of
+    /// the real path so the existing bytes stay readable. Linux returns
+    /// [`FileGrantReason::Unsupported`] without starting the child when
+    /// a private mount namespace is not available.
+    /// Windows stores the path. The process container lists it as
+    /// read-only. The token jail denies write on that path. A directory
+    /// also denies a new name and delete-child. A file deny does not
+    /// override delete-child on the parent grant.
     pub fn with_write_deny(self, path: &Path) -> Result<Self, KernelError> {
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(target_os = "linux")]
+        {
+            if !linux::write_deny_namespace_available() {
+                return Err(KernelError::FileGrant {
+                    path: path.to_path_buf(),
+                    reason: FileGrantReason::Unsupported,
+                });
+            }
+            let mut policy = self;
+            policy.push_write_deny(path)?;
+            return Ok(policy);
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let mut policy = self;
+            policy.push_write_deny(path)?;
+            return Ok(policy);
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
             Err(KernelError::FileGrant {
                 path: path.to_path_buf(),
                 reason: FileGrantReason::Unsupported,
             })
         }
-        #[cfg(any(target_os = "macos", windows))]
-        {
-            let mut policy = self;
-            policy.push_write_deny(path)?;
-            Ok(policy)
-        }
     }
 
-    /// On Windows, existing files under `dir` become read-write paths
-    /// when the child starts. Other platforms keep the policy unchanged.
+    /// On Windows, existing files under `dir` become writable when the
+    /// child starts. Other platforms keep the policy unchanged.
     /// `recursive` false lists only the files in `dir`. `recursive` true
     /// stays inside `dir`. The directory must already be a read-write
-    /// grant, or sit inside one. More than 1,024 files that would be
-    /// added refuses the launch. [`Self::read_only`] clears this list.
+    /// grant, or sit inside one. [`Self::read_only`] clears this list.
     pub fn with_replace_existing(self, dir: &Path, recursive: bool) -> Result<Self, KernelError> {
         #[cfg(windows)]
         {
@@ -2073,11 +2087,11 @@ impl KernelPolicy {
     }
 
     /// Files that existed under an opted-in directory. Empty when the
-    /// covering grant is no longer read-write. More than 1,024 files
-    /// is [`KernelError::Apply`].
+    /// covering grant is no longer read-write. Launch does not grant
+    /// from this list.
     #[cfg(windows)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn replace_readwrite_files(&self) -> Result<Vec<PathBuf>, KernelError> {
-        const REPLACE_CAP: usize = 1024;
         let mut out = Vec::new();
         for (dir, recursive) in &self.replace_existing {
             if !self.grants.iter().any(|grant| {
@@ -2092,30 +2106,25 @@ impl KernelPolicy {
                 self.dest_denies(),
                 &mut out,
             )?;
-            if out.len() > REPLACE_CAP {
-                return Err(KernelError::Apply(format!(
-                    "replace existing exceeded {REPLACE_CAP} files under {}",
-                    dir.display()
-                )));
-            }
         }
         Ok(out)
     }
 
-    /// Paths from [`Self::with_write_deny`]. Empty on Linux.
+    /// Paths from [`Self::with_write_deny`]. Empty when this platform
+    /// does not store them.
     #[must_use]
     pub fn write_denies(&self) -> &[PathBuf] {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         {
             &self.write_denies
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
             &[]
         }
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     fn push_write_deny(&mut self, path: &Path) -> Result<(), KernelError> {
         if is_fs_root(path) {
             return Err(KernelError::FsRoot(path.to_path_buf()));
@@ -2794,6 +2803,8 @@ impl KernelPolicy {
             #[cfg(target_os = "linux")]
             let require_remount = remount == KernelApply::Applied;
             #[cfg(target_os = "linux")]
+            let write_denies = self.write_denies.clone();
+            #[cfg(target_os = "linux")]
             let writes: Vec<PathBuf> = self
                 .grants()
                 .iter()
@@ -2824,7 +2835,12 @@ impl KernelPolicy {
                     reaper::cloexec_inherited_fds()?;
                     reaper::supervise_or_continue(report_fd, expected_comm)?;
                     #[cfg(target_os = "linux")]
-                    linux::apply_dest_deny_remounts(&dests, &workspace, require_remount)?;
+                    linux::apply_namespace_mounts(
+                        &dests,
+                        &write_denies,
+                        &workspace,
+                        require_remount,
+                    )?;
                     #[cfg(not(target_os = "linux"))]
                     let _ = (&dests, &workspace);
                     apply_child_hardening()?;
@@ -5513,6 +5529,7 @@ fn windows_reparse(meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn collect_replace_files(
     dir: &Path,
     recursive: bool,
@@ -5530,34 +5547,49 @@ fn collect_replace_files(
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || windows_reparse(&meta) {
-            continue;
-        }
-        if meta.is_dir() {
+        if meta.is_dir() && !replace_file_skipped(&path, &meta, write_denies, dest_denies) {
             if recursive {
                 collect_replace_files(&path, true, write_denies, dest_denies, out)?;
             }
             continue;
         }
-        if !meta.is_file() {
-            continue;
-        }
-        let spelled = win_spell(&path);
-        if dest_denies
-            .iter()
-            .any(|deny| win_spell(&deny.path) == spelled)
-        {
-            continue;
-        }
-        if write_denies.iter().any(|deny| {
-            let deny = win_spell(deny);
-            spelled == deny || spelled.starts_with(&deny)
-        }) {
+        if replace_file_skipped(&path, &meta, write_denies, dest_denies) {
             continue;
         }
         out.push(path);
     }
     Ok(())
+}
+
+/// Skip a symlink, a reparse point, a dest-deny file, or a write-deny
+/// file. A real directory is not skipped, so the caller can descend.
+#[cfg(windows)]
+fn replace_file_skipped(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    write_denies: &[PathBuf],
+    dest_denies: &[DestDeny],
+) -> bool {
+    if meta.file_type().is_symlink() || windows_reparse(meta) {
+        return true;
+    }
+    if meta.is_dir() {
+        return false;
+    }
+    if !meta.is_file() {
+        return true;
+    }
+    let spelled = win_spell(path);
+    if dest_denies
+        .iter()
+        .any(|deny| win_spell(&deny.path) == spelled)
+    {
+        return true;
+    }
+    write_denies.iter().any(|deny| {
+        let deny = win_spell(deny);
+        spelled == deny || spelled.starts_with(&deny)
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -5591,6 +5623,57 @@ fn resolve_write_deny_path(path: &Path) -> PathBuf {
         return parent.join(name);
     }
     win_spell(path)
+}
+
+#[cfg(target_os = "linux")]
+fn deny_path_inside(path: &Path, root: &Path) -> bool {
+    path != root && path.starts_with(root)
+}
+
+#[cfg(target_os = "linux")]
+fn deny_path_key(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Parent resolved, final component kept. A symlink leaf stays a symlink.
+#[cfg(any(test, target_os = "linux"))]
+fn write_deny_stored_path(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(parent) = std::fs::canonicalize(&parent)
+    {
+        return parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_write_deny_path(path: &Path) -> PathBuf {
+    write_deny_stored_path(path)
+}
+
+/// How a stored write deny is applied. `SelfBind` is the real path, not
+/// the empty dest-deny hide.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteDenyPlan {
+    SkipMissing,
+    RefuseSymlink,
+    AlreadyHidden,
+    SelfBind,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn write_deny_mount_plan(path: &Path, dest_denies: &[PathBuf]) -> WriteDenyPlan {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return WriteDenyPlan::SkipMissing;
+    };
+    if meta.file_type().is_symlink() {
+        return WriteDenyPlan::RefuseSymlink;
+    }
+    if dest_denies.iter().any(|deny| deny == path) {
+        return WriteDenyPlan::AlreadyHidden;
+    }
+    WriteDenyPlan::SelfBind
 }
 
 #[cfg(unix)]
@@ -7892,23 +7975,95 @@ mod write_file_grant_tests {
 
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
-    fn write_deny_is_unsupported_off_macos() {
+    fn write_deny_follows_the_mount_probe() {
         let dir = tempfile::tempdir().expect("temp");
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).expect("ws");
-        let err = process_jail(&workspace, std::iter::empty::<&Path>())
+        let missing = workspace.join(".git");
+        #[cfg(target_os = "linux")]
+        let probe = super::linux::write_deny_namespace_available();
+        #[cfg(not(target_os = "linux"))]
+        let probe = false;
+        let got = process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
-            .with_write_deny(&workspace.join(".git"))
-            .expect_err("unsupported");
+            .with_write_deny(&missing);
+        if !probe {
+            let err = got.expect_err("unsupported");
+            assert!(
+                matches!(
+                    err,
+                    super::KernelError::FileGrant {
+                        reason: super::FileGrantReason::Unsupported,
+                        ..
+                    }
+                ),
+                "{err}"
+            );
+            assert!(
+                process_jail(&workspace, std::iter::empty::<&Path>())
+                    .expect("jail")
+                    .write_denies()
+                    .is_empty()
+            );
+            return;
+        }
+        let policy = got.expect("stored");
+        assert_eq!(policy.write_denies().len(), 1);
         assert!(
-            matches!(
-                err,
-                super::KernelError::FileGrant {
-                    reason: super::FileGrantReason::Unsupported,
-                    ..
-                }
-            ),
-            "{err}"
+            !missing.exists(),
+            "a missing write deny must not be created"
+        );
+    }
+
+    #[test]
+    fn write_deny_plan_skips_missing_and_does_not_use_an_empty_hide() {
+        let root = tempfile::tempdir().expect("temp");
+        let parent = root.path().join("parent");
+        std::fs::create_dir(&parent).expect("parent");
+        let file = parent.join("note.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let dir = parent.join("sub");
+        std::fs::create_dir(&dir).expect("sub");
+        let missing = parent.join("missing");
+        let link = parent.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&file, &link).expect("symlink");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&file, &link).expect("symlink");
+        let stored = super::write_deny_stored_path(&link);
+        assert_eq!(stored.file_name(), link.file_name());
+        assert!(
+            std::fs::symlink_metadata(&stored)
+                .expect("stored leaf")
+                .file_type()
+                .is_symlink(),
+            "admission must keep the symlink leaf, not {}",
+            stored.display()
+        );
+        assert_eq!(
+            super::write_deny_mount_plan(&stored, &[]),
+            super::WriteDenyPlan::RefuseSymlink
+        );
+        assert_eq!(
+            super::write_deny_mount_plan(&missing, &[]),
+            super::WriteDenyPlan::SkipMissing
+        );
+        assert_eq!(
+            super::write_deny_mount_plan(&file, &[file.clone()]),
+            super::WriteDenyPlan::AlreadyHidden
+        );
+        assert_eq!(
+            super::write_deny_mount_plan(&file, &[]),
+            super::WriteDenyPlan::SelfBind
+        );
+        assert_eq!(
+            super::write_deny_mount_plan(&dir, &[]),
+            super::WriteDenyPlan::SelfBind
+        );
+        assert_ne!(
+            super::WriteDenyPlan::SelfBind,
+            super::WriteDenyPlan::AlreadyHidden,
+            "a self bind is not the empty dest-deny hide"
         );
     }
 
@@ -8844,19 +8999,25 @@ mod replace_existing_tests {
     }
 
     #[test]
-    fn replace_existing_over_1024_added_files_is_apply() {
+    fn replace_existing_over_1024_files_is_not_apply() {
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join("wide");
         std::fs::create_dir_all(&dir).expect("dir");
         for index in 0..1025 {
             std::fs::write(dir.join(format!("f{index}")), b"x").expect("file");
         }
-        let err = process_jail(&dir, std::iter::empty::<&Path>())
+        let got = process_jail(&dir, std::iter::empty::<&Path>())
             .expect("jail")
             .with_replace_existing(&dir, false)
             .expect("replace")
-            .replace_readwrite_files()
-            .expect_err("cap");
-        assert!(err.to_string().contains("1024"), "{err}");
+            .replace_readwrite_files();
+        if let Err(err) = &got {
+            assert!(
+                !err.to_string().contains("1024"),
+                "the cap must not refuse the snapshot: {err}"
+            );
+        }
+        let files = got.expect("uncapped");
+        assert_eq!(files.len(), 1025);
     }
 }

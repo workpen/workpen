@@ -141,6 +141,13 @@ const TEMP_GRANT: u32 = 0x4E50_4655;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore removes this SID from files
 /// already under the directory. One record, not one journal per file.
 const READ_TREE_REVOKE: u32 = 0x4E50_4656;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore removes only the replace-mask
+/// ACE this process stamped on regular files under the directory.
+const WRITE_TREE_REVOKE: u32 = 0x4E50_4657;
+/// Not a Windows `SE_OBJECT_TYPE`. The descriptor was already restored
+/// by the jail that was still live. This record only puts the read-only
+/// bit back.
+const ATTR_ONLY: u32 = 0x4E50_4658;
 const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_OPENIF: u32 = 0x80;
@@ -818,6 +825,11 @@ impl AclRestore {
             self.mark_restored();
             return Ok(());
         }
+        if self.object_type == WRITE_TREE_REVOKE {
+            revoke_registered_replace(&self.path)?;
+            self.mark_restored();
+            return Ok(());
+        }
         if self.object_type == JAIL_TEMP_REMOVE {
             let units: Vec<u16> = self
                 .path
@@ -848,7 +860,18 @@ impl AclRestore {
             return Ok(());
         }
         if other_live_journal_holder(&self.path, self.journal.as_deref(), None) {
-            // Another process still needs the deny. Forget our record only.
+            // Another process still needs the deny. Delete this record
+            // only when it has no attribute trailer, or another live
+            // record still has one. The only trailer stays on disk.
+            let only_attr = self.restore_attributes.is_some()
+                && !other_live_attr_holder(&self.path, self.journal.as_deref());
+            if only_attr {
+                // The live jail restores the descriptor. Keeping this
+                // record's descriptor would write that ACE back later.
+                self.keep_attr_only()?;
+                self.restored = true;
+                return Ok(());
+            }
             self.mark_restored();
             return Ok(());
         }
@@ -862,10 +885,35 @@ impl AclRestore {
             }
             return Err(err);
         }
-        if let Some(attributes) = self.restore_attributes.take() {
-            let _ = set_file_attributes(&self.path, attributes);
+        if let Some(attributes) = self.restore_attributes {
+            set_file_attributes(&self.path, attributes)?;
+            self.restore_attributes = None;
         }
+        clear_kept_attr_journals(&self.path)?;
         self.mark_restored();
+        Ok(())
+    }
+
+    /// Replace this descriptor journal with an attribute-only record.
+    /// The file on disk no longer carries the descriptor.
+    fn keep_attr_only(&mut self) -> Result<(), KernelError> {
+        let Some(attributes) = self.restore_attributes else {
+            return Ok(());
+        };
+        let kept = acl_journal::write(
+            std::process::id(),
+            acl_journal::next_order(),
+            &self.path,
+            ATTR_ONLY,
+            &[],
+            Some(attributes),
+        )?;
+        if let Some(path) = self.journal.take() {
+            acl_journal::forget(&path);
+        }
+        // `kept` stays for repair after this process exits. Drop must
+        // not delete it.
+        let _ = kept;
         Ok(())
     }
 
@@ -1021,6 +1069,44 @@ fn other_live_journal_holder(path: &[u16], own: Option<&Path>, ignore_pid: Optio
     })
 }
 
+fn other_live_attr_holder(path: &[u16], own: Option<&Path>) -> bool {
+    acl_journal::read_records().into_iter().any(|record| {
+        file_dacl_journal(&record)
+            && same_journal_path(&record.path, path)
+            && record.attributes.is_some()
+            && acl_journal::pid_is_running(record.pid)
+            && own.is_none_or(|own| record.file != own)
+    })
+}
+
+fn apply_saved_attributes(path: &[u16], attributes: Option<u32>) -> Result<bool, KernelError> {
+    let Some(attributes) = attributes else {
+        return Ok(true);
+    };
+    if let Err(err) = set_file_attributes(path, attributes) {
+        let text = err.to_string();
+        if text.contains("(win32 2)") || text.contains("(win32 3)") {
+            return Err(err);
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The last jail to leave clears a bit an earlier jail had kept.
+fn clear_kept_attr_journals(path: &[u16]) -> Result<(), KernelError> {
+    for record in acl_journal::read_records() {
+        if record.object_type != ATTR_ONLY || !same_journal_path(&record.path, path) {
+            continue;
+        }
+        if !apply_saved_attributes(&record.path, record.attributes)? {
+            return Ok(());
+        }
+        acl_journal::forget(&record.file);
+    }
+    Ok(())
+}
+
 #[cfg(any(feature = "mxc", feature = "docker"))]
 fn join_live_world_deny(path: &Path) -> Result<Option<AclRestore>, KernelError> {
     let wide = wide_path(path);
@@ -1045,6 +1131,7 @@ fn join_live_world_deny(path: &Path) -> Result<Option<AclRestore>, KernelError> 
         &wide,
         record.object_type,
         &record.sd,
+        record.attributes,
     )?;
     Ok(Some(AclRestore {
         path: wide,
@@ -1052,7 +1139,7 @@ fn join_live_world_deny(path: &Path) -> Result<Option<AclRestore>, KernelError> 
         _sd: sd,
         dacl,
         restored: false,
-        restore_attributes: None,
+        restore_attributes: record.attributes,
         journal: Some(journal),
     }))
 }
@@ -1074,6 +1161,7 @@ fn journal_saved_dacl(
     path: &[u16],
     object_type: u32,
     sd: Handle,
+    attributes: Option<u32>,
 ) -> Result<Option<PathBuf>, KernelError> {
     if sd.is_null() {
         return Ok(None);
@@ -1085,6 +1173,7 @@ fn journal_saved_dacl(
         path,
         object_type,
         &bytes,
+        attributes,
     )?;
     Ok(Some(record))
 }
@@ -1171,9 +1260,19 @@ fn apply_journal_record(
         revoke_journal_tree(&record.path, &record.sd)?;
         return Ok(true);
     }
+    if record.object_type == WRITE_TREE_REVOKE {
+        revoke_journal_replace(&record.path, &record.sd)?;
+        return Ok(true);
+    }
+    if record.object_type == ATTR_ONLY {
+        if other_live_journal_holder(&record.path, Some(&record.file), ignore_pid) {
+            return Ok(false);
+        }
+        return apply_saved_attributes(&record.path, record.attributes);
+    }
     let dacl = dacl_from_bytes(&record.sd)?;
     apply_saved_dacl(&record.path, record.object_type, dacl)?;
-    Ok(true)
+    apply_saved_attributes(&record.path, record.attributes)
 }
 
 pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
@@ -1682,7 +1781,7 @@ fn set_create_dir_aces(
     }
     let new_acl = LocalMem(new_acl);
     set_kernel_dacl(file.0, new_acl.0)?;
-    let journal = journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0)?;
+    let journal = journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0, None)?;
     if let Err(err) = set_kernel_dacl(file.0, new_acl.0) {
         if let Some(path) = &journal {
             acl_journal::forget(path);
@@ -2011,7 +2110,7 @@ fn set_kernel_read_entries(
     // Child allows stay in this process without a journal file each.
     // One tree record covers a kill. `remember` is the directory itself.
     let journal = if remember {
-        journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0)?
+        journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0, None)?
     } else {
         None
     };
@@ -2067,6 +2166,7 @@ fn tree_revoke_guard(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError>
         &wide,
         READ_TREE_REVOKE,
         &bytes,
+        None,
     )?;
     tree_revokes()
         .lock()
@@ -2119,6 +2219,380 @@ fn revoke_journal_tree(path: &[u16], sid_bytes: &[u8]) -> Result<(), KernelError
     let dir = PathBuf::from(OsString::from_wide(&units));
     let sid = words.as_ptr().cast_mut().cast();
     revoke_sid_children(&dir, sid, None)
+}
+
+struct ReplaceTreeRevoke {
+    dir: Vec<u16>,
+    sid: Vec<u32>,
+    recursive: bool,
+}
+
+fn replace_tree_revokes() -> &'static Mutex<Vec<ReplaceTreeRevoke>> {
+    static REVOKES: OnceLock<Mutex<Vec<ReplaceTreeRevoke>>> = OnceLock::new();
+    REVOKES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn replace_payload(sid: Handle, recursive: bool) -> Result<Vec<u8>, KernelError> {
+    let words = copy_sid_words(sid)?;
+    let sid_bytes = sid_byte_vec(&words)?;
+    let mut payload = Vec::with_capacity(1 + sid_bytes.len());
+    payload.push(u8::from(recursive));
+    payload.extend_from_slice(&sid_bytes);
+    Ok(payload)
+}
+
+fn split_replace_payload(payload: &[u8]) -> Result<(bool, &[u8]), KernelError> {
+    let Some((flag, sid_bytes)) = payload.split_first() else {
+        return Err(KernelError::Apply("replace revoke payload is empty".into()));
+    };
+    if *flag > 1 || sid_bytes.is_empty() {
+        return Err(KernelError::Apply(
+            "replace revoke payload is not usable".into(),
+        ));
+    }
+    Ok((*flag == 1, sid_bytes))
+}
+
+fn write_tree_revoke_guard(
+    dir: &Path,
+    sid: Handle,
+    recursive: bool,
+) -> Result<AclRestore, KernelError> {
+    let words = copy_sid_words(sid)?;
+    let payload = replace_payload(sid, recursive)?;
+    let wide = wide_path(dir);
+    let record = acl_journal::write(
+        std::process::id(),
+        acl_journal::next_order(),
+        &wide,
+        WRITE_TREE_REVOKE,
+        &payload,
+        None,
+    )?;
+    replace_tree_revokes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(ReplaceTreeRevoke {
+            dir: wide.clone(),
+            sid: words,
+            recursive,
+        });
+    Ok(AclRestore {
+        path: wide,
+        object_type: WRITE_TREE_REVOKE,
+        _sd: LocalMem(ptr::null_mut()),
+        dacl: ptr::null_mut(),
+        restored: false,
+        restore_attributes: None,
+        journal: Some(record),
+    })
+}
+
+fn revoke_registered_replace(dir_wide: &[u16]) -> Result<(), KernelError> {
+    let item = {
+        let mut rows = replace_tree_revokes()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(index) = rows.iter().position(|item| item.dir.as_slice() == dir_wide) else {
+            return Ok(());
+        };
+        rows.remove(index)
+    };
+    let result = revoke_replace_tree(&item);
+    if result.is_err() {
+        replace_tree_revokes()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(item);
+    }
+    result
+}
+
+fn revoke_replace_tree(item: &ReplaceTreeRevoke) -> Result<(), KernelError> {
+    let units: Vec<u16> = item
+        .dir
+        .iter()
+        .copied()
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let dir = PathBuf::from(OsString::from_wide(&units));
+    let sid = item.sid.as_ptr().cast_mut().cast();
+    revoke_replace_files(&dir, sid, item.recursive, 0)
+}
+
+fn revoke_journal_replace(path: &[u16], payload: &[u8]) -> Result<(), KernelError> {
+    let (recursive, sid_bytes) = split_replace_payload(payload)?;
+    let words = aligned_sid_words(sid_bytes)?;
+    let units: Vec<u16> = path.iter().copied().take_while(|unit| *unit != 0).collect();
+    let dir = PathBuf::from(OsString::from_wide(&units));
+    let sid = words.as_ptr().cast_mut().cast();
+    revoke_replace_files(&dir, sid, recursive, 0)
+}
+
+fn revoke_replace_files(
+    dir: &Path,
+    sid: Handle,
+    recursive: bool,
+    depth: usize,
+) -> Result<(), KernelError> {
+    if depth >= READ_GRANT_DEPTH_LIMIT {
+        return Err(KernelError::Apply(format!(
+            "replace revoke did not finish in {}: depth limit",
+            dir.display()
+        )));
+    }
+    let entries = std::fs::read_dir(dir).map_err(|err| {
+        KernelError::Apply(format!(
+            "replace revoke did not finish in {}: cannot list ({err})",
+            dir.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            KernelError::Apply(format!(
+                "replace revoke did not finish in {}: cannot list ({err})",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(KernelError::Apply(format!(
+                    "replace revoke did not finish in {}: cannot stat ({err})",
+                    path.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink()
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            continue;
+        }
+        if meta.is_dir() {
+            if recursive {
+                revoke_replace_files(&path, sid, true, depth + 1)?;
+            }
+            continue;
+        }
+        if meta.is_file() {
+            revoke_replace_aces(&path, sid)?;
+        }
+    }
+    Ok(())
+}
+
+fn revoke_replace_aces(path: &Path, sid: Handle) -> Result<(), KernelError> {
+    let wide = wide_path(path);
+    let file = open_create_files_dir(&wide)?;
+    let mut owner = ptr::null_mut();
+    let mut group = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut sacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            &mut sacl,
+            &mut sd,
+        )
+    };
+    if got != 0 {
+        return Err(win32_error("GetSecurityInfo replace revoke", got));
+    }
+    let _sd = LocalMem(sd);
+    if dacl.is_null() {
+        return Ok(());
+    }
+    let owned = copy_sid_words(sid)?;
+    let sid_bytes = sid_byte_vec(&owned)?;
+    let indexes = ace_indexes_for_replace(dacl, &sid_bytes)?;
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    for index in indexes.into_iter().rev() {
+        let deleted = unsafe { DeleteAce(dacl, index) };
+        if deleted == 0 {
+            return Err(last_error("DeleteAce"));
+        }
+    }
+    set_kernel_dacl(file.0, dacl)
+}
+
+fn ace_indexes_for_replace(dacl: Handle, sid: &[u8]) -> Result<Vec<Dword>, KernelError> {
+    let mut info = AclSizeInformation {
+        ace_count: 0,
+        acl_bytes_in_use: 0,
+        acl_bytes_free: 0,
+    };
+    let queried = unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut info).cast(),
+            std::mem::size_of::<AclSizeInformation>() as Dword,
+            ACL_SIZE_INFORMATION,
+        )
+    };
+    if queried == 0 {
+        return Err(last_error("GetAclInformation"));
+    }
+    let size = info.acl_bytes_in_use as usize;
+    if size < 8 || size > 1_048_576 {
+        return Err(KernelError::Apply(
+            "access list length is not usable".into(),
+        ));
+    }
+    let mut bytes = vec![0u8; size];
+    unsafe { ptr::copy_nonoverlapping(dacl.cast::<u8>(), bytes.as_mut_ptr(), size) };
+    let mut indexes = Vec::new();
+    let mut offset = 8usize;
+    for index in 0..info.ace_count {
+        if offset + 4 > bytes.len() {
+            break;
+        }
+        let ace_size = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+        if ace_size < 4 || offset + ace_size > bytes.len() {
+            break;
+        }
+        let ace = &bytes[offset..offset + ace_size];
+        if ace_is_replace_mask(ace, sid) {
+            indexes.push(index);
+        }
+        offset += ace_size;
+    }
+    Ok(indexes)
+}
+
+fn ace_is_replace_mask(ace: &[u8], sid: &[u8]) -> bool {
+    if ace.len() < 12 || ace[1] != 0 || !ace_has_sid(ace, sid) {
+        return false;
+    }
+    let mask = u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]]);
+    mask == GENERIC_ALL || mask == FILE_ALL_ACCESS
+}
+
+fn grant_replace_existing_files(
+    policy: &KernelPolicy,
+    sid: Handle,
+    guards: &mut Vec<AclRestore>,
+) -> Result<(), KernelError> {
+    for (dir, recursive) in &policy.replace_existing {
+        let covered = policy.grants().iter().any(|grant| {
+            grant.access == KernelAccess::ReadWrite && super::replace_dir_covered(dir, &grant.path)
+        });
+        if !covered {
+            continue;
+        }
+        guards.push(write_tree_revoke_guard(dir, sid, *recursive)?);
+        stamp_replace_dir(dir, *recursive, sid, policy)?;
+    }
+    Ok(())
+}
+
+fn stamp_replace_dir(
+    dir: &Path,
+    recursive: bool,
+    sid: Handle,
+    policy: &KernelPolicy,
+) -> Result<(), KernelError> {
+    stamp_replace_level(
+        dir,
+        recursive,
+        sid,
+        policy.write_denies(),
+        policy.dest_denies(),
+        0,
+    )
+}
+
+fn stamp_replace_level(
+    dir: &Path,
+    recursive: bool,
+    sid: Handle,
+    write_denies: &[PathBuf],
+    dest_denies: &[super::DestDeny],
+    depth: usize,
+) -> Result<(), KernelError> {
+    if depth >= READ_GRANT_DEPTH_LIMIT {
+        return Err(KernelError::Apply(format!(
+            "replace existing {}: depth limit",
+            dir.display()
+        )));
+    }
+    let entries = std::fs::read_dir(dir)
+        .map_err(|err| KernelError::Apply(format!("replace existing {}: {err}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            KernelError::Apply(format!("replace existing {}: {err}", dir.display()))
+        })?;
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() && !super::replace_file_skipped(&path, &meta, write_denies, dest_denies) {
+            if recursive {
+                stamp_replace_level(&path, true, sid, write_denies, dest_denies, depth + 1)?;
+            }
+            continue;
+        }
+        if super::replace_file_skipped(&path, &meta, write_denies, dest_denies) {
+            continue;
+        }
+        stamp_replace_file(&path, sid)?;
+    }
+    Ok(())
+}
+
+fn stamp_replace_file(path: &Path, sid: Handle) -> Result<(), KernelError> {
+    let wide = wide_path(path);
+    let file = open_create_files_dir(&wide)?;
+    let mut owner = ptr::null_mut();
+    let mut group = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut sacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            &mut sacl,
+            &mut sd,
+        )
+    };
+    if got != 0 {
+        return Err(win32_error("GetSecurityInfo replace stamp", got));
+    }
+    let _sd = LocalMem(sd);
+    let trustee = TrusteeW {
+        p_multiple_trustee: ptr::null_mut(),
+        multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+        trustee_form: TRUSTEE_IS_SID,
+        trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+        ptstr_name: sid,
+    };
+    let mut entry = ExplicitAccessW {
+        grf_access_permissions: GENERIC_ALL,
+        grf_access_mode: GRANT_ACCESS,
+        grf_inheritance: NO_INHERITANCE,
+        trustee,
+    };
+    let mut new_acl = ptr::null_mut();
+    let set = unsafe { SetEntriesInAclW(1, &mut entry, dacl, &mut new_acl) };
+    if set != 0 {
+        return Err(win32_error("SetEntriesInAclW replace stamp", set));
+    }
+    let new_acl = LocalMem(new_acl);
+    set_kernel_dacl(file.0, new_acl.0)
 }
 
 fn aligned_sid_words(bytes: &[u8]) -> Result<Vec<u32>, KernelError> {
@@ -2667,8 +3141,8 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
     let (dead, _cmd) = dead_cmd_pid();
     let wide = wide_path(dir.path());
     let _lock = hold_acl_journal_test_lock().expect("journal lock");
-    acl_journal::write(dead, 1, &wide, SE_FILE_OBJECT, &original).expect("order 1");
-    acl_journal::write(dead, 2, &wide, SE_FILE_OBJECT, &mid).expect("order 2");
+    acl_journal::write(dead, 1, &wide, SE_FILE_OBJECT, &original, None).expect("order 1");
+    acl_journal::write(dead, 2, &wide, SE_FILE_OBJECT, &mid, None).expect("order 2");
     let prefix = format!("{dead:010}-");
     let dead_record_left = |prefix: &str| {
         std::fs::read_dir(acl_journal_directory().expect("LOCALAPPDATA"))
@@ -2697,6 +3171,505 @@ fn acl_journal_repairs_a_dead_pid_in_reverse_order() {
     );
     assert!(!dead_record_left(&prefix), "dead pid records are deleted");
     drop(guard);
+}
+
+#[cfg(test)]
+fn attribute_mask(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .expect("attributes")
+        .file_attributes()
+}
+
+#[cfg(test)]
+fn live_ping() -> std::process::Child {
+    std::process::Command::new("ping.exe")
+        .args(["127.0.0.1", "-n", "30"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("ping")
+}
+
+#[cfg(test)]
+#[test]
+fn repair_abandoned_journals_clear_readonly_this_process_set() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = tempfile::TempDir::new().expect("temp");
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, b"keep").expect("write");
+    let before = attribute_mask(&file);
+    assert_eq!(before & 1, 0, "the fixture must start writable");
+    let original = file_dacl_bytes(&file).expect("sd");
+    let (dead, _cmd) = dead_cmd_pid();
+    let wide = wide_path(&file);
+    let journal = acl_journal::write(dead, 1, &wide, SE_FILE_OBJECT, &original, Some(before))
+        .expect("journal");
+    set_file_attributes_path(&file, before | 1).expect("readonly");
+    assert_ne!(attribute_mask(&file) & 1, 0);
+    repair_abandoned_acl_journals().expect("repair");
+    assert_eq!(
+        attribute_mask(&file) & 1,
+        0,
+        "repair clears the bit this process set"
+    );
+    assert_eq!(std::fs::read(&file).expect("bytes"), b"keep");
+    assert!(
+        !journal.exists(),
+        "the dead record is deleted after the attribute write"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn repair_keeps_readonly_the_file_already_had() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = tempfile::TempDir::new().expect("temp");
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, b"keep").expect("write");
+    let before = attribute_mask(&file);
+    set_file_attributes_path(&file, before | 1).expect("readonly");
+    let original = file_dacl_bytes(&file).expect("sd");
+    let (dead, _cmd) = dead_cmd_pid();
+    let journal = acl_journal::write(dead, 1, &wide_path(&file), SE_FILE_OBJECT, &original, None)
+        .expect("journal");
+    repair_abandoned_acl_journals().expect("repair");
+    assert_ne!(
+        attribute_mask(&file) & 1,
+        0,
+        "a file that was already read-only stays read-only"
+    );
+    assert_eq!(std::fs::read(&file).expect("bytes"), b"keep");
+    assert!(
+        !journal.exists(),
+        "a record with no trailer is still deleted"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn attribute_restore_failure_keeps_the_journal() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = tempfile::TempDir::new().expect("temp");
+    let live = dir.path().join("live.txt");
+    std::fs::write(&live, b"keep").expect("write");
+    let before_live = attribute_mask(&live);
+    let policy = super::process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&live)
+        .expect("deny");
+    let sid = RestrictedSid::isolated(0x57B2).expect("sid");
+    let mut guards = grant_write_deny_aces(&policy, sid.0).expect("aces");
+    assert_ne!(attribute_mask(&live) & 1, 0);
+    let journal_path = guards[0].journal.clone().expect("journal");
+    let recorded = acl_journal::read_records()
+        .into_iter()
+        .find(|record| record.file == journal_path)
+        .expect("record");
+    assert_eq!(recorded.attributes, Some(before_live));
+    let fail = fail_next_file_attributes(5);
+    let err = guards[0].restore().expect_err("attribute write");
+    assert!(err.to_string().contains("(win32 5)"), "{err}");
+    assert!(
+        !guards[0].restored,
+        "a failed attribute write must not mark restored"
+    );
+    assert!(
+        journal_path.is_file(),
+        "the journal stays when the attribute write fails"
+    );
+    assert_ne!(attribute_mask(&live) & 1, 0);
+    drop(fail);
+    guards[0].restore().expect("retry");
+    assert!(guards[0].restored);
+    assert_eq!(attribute_mask(&live) & 1, 0);
+    drop(guards);
+
+    let kept = dir.path().join("kept.txt");
+    let continued = dir.path().join("continued.txt");
+    std::fs::write(&kept, b"keep").expect("kept");
+    std::fs::write(&continued, b"keep").expect("continued");
+    let kept_before = attribute_mask(&kept);
+    let continued_before = attribute_mask(&continued);
+    let kept_sd = file_dacl_bytes(&kept).expect("kept sd");
+    let continued_sd = file_dacl_bytes(&continued).expect("continued sd");
+    set_file_attributes_path(&kept, kept_before | 1).expect("kept bit");
+    set_file_attributes_path(&continued, continued_before | 1).expect("continued bit");
+    let (dead, _cmd) = dead_cmd_pid();
+    let kept_journal = acl_journal::write(
+        dead,
+        2,
+        &wide_path(&kept),
+        SE_FILE_OBJECT,
+        &kept_sd,
+        Some(kept_before),
+    )
+    .expect("kept journal");
+    let continued_journal = acl_journal::write(
+        dead,
+        1,
+        &wide_path(&continued),
+        SE_FILE_OBJECT,
+        &continued_sd,
+        Some(continued_before),
+    )
+    .expect("continued journal");
+    let fail = fail_next_file_attributes(87);
+    repair_abandoned_acl_journals().expect("replay continues");
+    drop(fail);
+    assert!(
+        kept_journal.is_file(),
+        "a non-2/3 attribute failure keeps the record"
+    );
+    assert_ne!(attribute_mask(&kept) & 1, 0);
+    assert!(!continued_journal.exists(), "later records still run");
+    assert_eq!(attribute_mask(&continued) & 1, 0);
+    repair_abandoned_acl_journals().expect("retry kept");
+    assert!(!kept_journal.exists());
+    assert_eq!(attribute_mask(&kept) & 1, 0);
+
+    let missing = dir.path().join("gone.txt");
+    std::fs::write(&missing, b"keep").expect("gone");
+    let missing_before = attribute_mask(&missing);
+    let missing_sd = file_dacl_bytes(&missing).expect("gone sd");
+    set_file_attributes_path(&missing, missing_before | 1).expect("gone bit");
+    let gone_journal = acl_journal::write(
+        dead,
+        3,
+        &wide_path(&missing),
+        SE_FILE_OBJECT,
+        &missing_sd,
+        Some(missing_before),
+    )
+    .expect("gone journal");
+    let fail = fail_next_file_attributes(2);
+    repair_abandoned_acl_journals().expect("win32 2 is forgotten");
+    drop(fail);
+    assert!(
+        !gone_journal.exists(),
+        "win32 2 deletes the record so replay can continue"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn repair_keeps_the_only_attr_while_another_jail_is_live() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = tempfile::TempDir::new().expect("temp");
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, b"keep").expect("write");
+    let before = attribute_mask(&file);
+    let original = file_dacl_bytes(&file).expect("sd");
+    set_file_attributes_path(&file, before | 1).expect("readonly");
+    let (dead, _cmd) = dead_cmd_pid();
+    let mut live = live_ping();
+    let wide = wide_path(&file);
+    let attr_journal =
+        acl_journal::write(dead, 1, &wide, SE_FILE_OBJECT, &original, Some(before)).expect("attr");
+    let plain_journal =
+        acl_journal::write(live.id(), 2, &wide, SE_FILE_OBJECT, &original, None).expect("plain");
+    repair_abandoned_acl_journals().expect("live holder");
+    assert!(
+        attr_journal.is_file(),
+        "the only ATTR record stays while another jail is live"
+    );
+    assert_ne!(attribute_mask(&file) & 1, 0);
+    live.kill().expect("kill");
+    live.wait().expect("wait");
+    repair_abandoned_acl_journals().expect("last holder");
+    assert_eq!(attribute_mask(&file) & 1, 0);
+    assert!(!attr_journal.exists());
+    assert!(!plain_journal.exists());
+
+    let copied = dir.path().join("copied.txt");
+    std::fs::write(&copied, b"keep").expect("copied");
+    let copied_before = attribute_mask(&copied);
+    let copied_sd = file_dacl_bytes(&copied).expect("copied sd");
+    set_file_attributes_path(&copied, copied_before | 1).expect("copied bit");
+    let mut second = live_ping();
+    let copied_wide = wide_path(&copied);
+    let first = acl_journal::write(
+        std::process::id(),
+        1,
+        &copied_wide,
+        SE_FILE_OBJECT,
+        &copied_sd,
+        Some(copied_before),
+    )
+    .expect("first");
+    let survivor = acl_journal::write(
+        second.id(),
+        2,
+        &copied_wide,
+        SE_FILE_OBJECT,
+        &copied_sd,
+        Some(copied_before),
+    )
+    .expect("survivor");
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetNamedSecurityInfoW(
+            copied_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    assert_eq!(got, 0, "GetNamedSecurityInfoW {got}");
+    let sd = LocalMem(sd);
+    let mut present = 0i32;
+    let mut dacl = ptr::null_mut();
+    let mut defaulted = 0i32;
+    assert_ne!(
+        unsafe { GetSecurityDescriptorDacl(sd.0.cast(), &mut present, &mut dacl, &mut defaulted) },
+        0
+    );
+    let mut guard = AclRestore {
+        path: copied_wide,
+        object_type: SE_FILE_OBJECT,
+        _sd: sd,
+        dacl,
+        restored: false,
+        restore_attributes: Some(copied_before),
+        journal: Some(first.clone()),
+    };
+    guard.restore().expect("overlap");
+    assert!(guard.restored);
+    assert!(
+        !first.exists(),
+        "a copied trailer lets the first journal go"
+    );
+    assert!(survivor.is_file());
+    assert_ne!(
+        attribute_mask(&copied) & 1,
+        0,
+        "the bit stays until the survivor exits"
+    );
+    second.kill().expect("kill survivor");
+    second.wait().expect("wait survivor");
+    repair_abandoned_acl_journals().expect("survivor repair");
+    assert_eq!(attribute_mask(&copied) & 1, 0);
+    assert!(!survivor.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn a_directory_write_deny_journal_has_no_attr() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = tempfile::TempDir::new().expect("temp");
+    let hooks = dir.path().join("hooks");
+    std::fs::create_dir(&hooks).expect("hooks");
+    let before = attribute_mask(&hooks);
+    let policy = super::process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&hooks)
+        .expect("deny");
+    let user = current_user_sid().expect("user");
+    let guards = grant_write_deny_aces(&policy, user_sid_handle(&user)).expect("aces");
+    assert!(!guards.is_empty());
+    for guard in &guards {
+        let path = guard.journal.as_ref().expect("journal");
+        let recorded = acl_journal::read_records()
+            .into_iter()
+            .find(|record| record.file == *path)
+            .expect("record");
+        assert!(
+            recorded.attributes.is_none(),
+            "a directory deny writes no ATTR"
+        );
+    }
+    assert_eq!(attribute_mask(&hooks) & 1, before & 1);
+    drop(guards);
+}
+
+#[cfg(test)]
+#[test]
+fn replace_stamp_revoke_keeps_a_file_read_execute_ace() {
+    let dir = tempfile::tempdir().expect("temp");
+    let file = dir.path().join("f0");
+    std::fs::write(&file, b"old").expect("file");
+    let sid = RestrictedSid::isolated(0x57A1).expect("sid");
+    stamp_replace_file(&file, sid.0).expect("stamp");
+    add_plain_read_ace(&file, sid.0);
+    let words = copy_sid_words(sid.0).expect("words");
+    let sid_bytes = sid_byte_vec(&words).expect("bytes");
+    let before = acl_masks_for_sid(&file_acl_bytes(&file).expect("acl"), &sid_bytes);
+    let stored = before
+        .iter()
+        .copied()
+        .find(|mask| *mask == GENERIC_ALL || *mask == FILE_ALL_ACCESS)
+        .expect("stamped mask");
+    assert!(
+        before.contains(&FILE_READ_EXECUTE),
+        "the read allow must be present before revoke: {before:?}"
+    );
+    revoke_replace_aces(&file, sid.0).expect("revoke");
+    let after = acl_masks_for_sid(&file_acl_bytes(&file).expect("acl"), &sid_bytes);
+    assert!(
+        !after.contains(&stored),
+        "revoke removed {stored:#x}, left {after:?}"
+    );
+    assert!(
+        after.contains(&FILE_READ_EXECUTE),
+        "revoke must leave FILE_READ_EXECUTE: {after:?}"
+    );
+}
+
+#[cfg(test)]
+fn add_plain_read_ace(path: &Path, sid: Handle) {
+    unsafe extern "system" {
+        fn AddAce(acl: *mut u8, revision: u32, index: u32, ace: *const u8, size: u32) -> i32;
+    }
+    let wide = wide_path(path);
+    let file = open_create_files_dir(&wide).expect("open");
+    let mut dacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    assert_eq!(got, 0, "GetSecurityInfo {got}");
+    let _sd = LocalMem(sd);
+    let mut info = AclSizeInformation {
+        ace_count: 0,
+        acl_bytes_in_use: 0,
+        acl_bytes_free: 0,
+    };
+    let queried = unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut info).cast(),
+            std::mem::size_of::<AclSizeInformation>() as Dword,
+            ACL_SIZE_INFORMATION,
+        )
+    };
+    assert_ne!(queried, 0, "GetAclInformation");
+    let size = info.acl_bytes_in_use + 128;
+    let mut bytes = vec![0u8; size as usize];
+    assert_ne!(unsafe { InitializeAcl(bytes.as_mut_ptr(), size, 2) }, 0);
+    for index in 0..info.ace_count {
+        let mut ace = ptr::null_mut();
+        assert_ne!(unsafe { GetAce(dacl, index, &mut ace) }, 0, "GetAce");
+        let hdr = ace.cast::<u8>();
+        let ace_size = unsafe { u16::from_le_bytes([*hdr.add(2), *hdr.add(3)]) } as u32;
+        assert_ne!(
+            unsafe { AddAce(bytes.as_mut_ptr(), 2, u32::MAX, hdr, ace_size) },
+            0,
+            "AddAce"
+        );
+    }
+    assert_ne!(
+        unsafe { AddAccessAllowedAce(bytes.as_mut_ptr(), 2, FILE_READ_EXECUTE, sid) },
+        0,
+        "AddAccessAllowedAce"
+    );
+    set_kernel_dacl(file.0, bytes.as_mut_ptr().cast()).expect("read ace");
+}
+
+#[cfg(test)]
+fn acl_masks_for_sid(acl: &[u8], sid: &[u8]) -> Vec<u32> {
+    if acl.len() < 8 {
+        return Vec::new();
+    }
+    let count = u16::from_le_bytes([acl[4], acl[5]]) as usize;
+    let mut offset = 8usize;
+    let mut masks = Vec::new();
+    for _ in 0..count {
+        if offset + 8 > acl.len() {
+            break;
+        }
+        let ace_size = u16::from_le_bytes([acl[offset + 2], acl[offset + 3]]) as usize;
+        if ace_size < 8 || offset + ace_size > acl.len() {
+            break;
+        }
+        let ace = &acl[offset..offset + ace_size];
+        if ace_has_sid(ace, sid) {
+            masks.push(u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]]));
+        }
+        offset += ace_size;
+    }
+    masks
+}
+
+#[cfg(test)]
+#[test]
+fn launch_uses_native_hooks_for_a_non_msys_root() {
+    let launch_src = include_str!("../../msys_mxc_launch.rs");
+    let start = launch_src.find("fn launch(").expect("fn launch");
+    let body = &launch_src[start..];
+    let end = body.find("\nfn write_layout_page").expect("next fn");
+    let body = &body[..end];
+    let create_at = body.find("CreateProcessW(").expect("CreateProcessW");
+    let before = &body[..create_at];
+    assert!(before.contains("image_keeps_msys_hooks"), "{before}");
+    let predicate = launch_src
+        .find("fn image_keeps_msys_hooks")
+        .expect("predicate");
+    let predicate = &launch_src[predicate..predicate + 180];
+    assert!(predicate.contains("path_is_msys_image"), "{predicate}");
+    assert!(predicate.contains("dll_beside"), "{predicate}");
+    assert!(
+        launch_src.contains("let msys = image_keeps_msys_hooks(&child_path);"),
+        "a brokered child must use the same MSYS predicate"
+    );
+    let mitigation = before
+        .find("let mut mitigation")
+        .expect("mitigation is chosen before CreateProcessW");
+    let chosen = &before[mitigation..];
+    assert!(chosen.contains("HIGH_ENTROPY_ASLR_ALWAYS_OFF"), "{chosen}");
+    assert!(
+        chosen.contains("} else {\n        0\n    };"),
+        "native mitigation must be 0: {chosen}"
+    );
+    let after = &body[create_at..];
+    let msys_at = after.find("if msys {").expect("msys arm");
+    let after_if = &after[msys_at..];
+    let else_at = after_if
+        .find("} else if let Err(err) = install_native_object_hooks(")
+        .expect("native arm");
+    let msys_arm = &after_if[..else_at];
+    let native_arm = &after_if[else_at..];
+    let native_end = native_arm
+        .find("let launcher_in_root")
+        .expect("shared broker");
+    let native_arm = &native_arm[..native_end];
+    assert!(msys_arm.contains("install_hooks"), "{msys_arm}");
+    assert!(msys_arm.contains("arm_map_hook"), "{msys_arm}");
+    assert!(
+        !msys_arm.contains("install_native_object_hooks"),
+        "{msys_arm}"
+    );
+    assert!(
+        native_arm.contains("install_native_object_hooks"),
+        "{native_arm}"
+    );
+    assert!(!native_arm.contains("install_hooks("), "{native_arm}");
+    assert!(!native_arm.contains("arm_map_hook"), "{native_arm}");
+    assert!(
+        after.contains("root_page + DATA_BROKER"),
+        "the root broker must not be zero"
+    );
+    let mxc = include_str!("windows_mxc.rs");
+    let run_at = mxc.find("pub fn run_mxc(").expect("run_mxc");
+    let run = &mxc[run_at..];
+    let run_end = run.find("\npub fn run_wslc(").expect("run_wslc");
+    let run = &run[..run_end];
+    assert!(run.contains("MsysLauncher::install"), "{run}");
+    assert!(
+        !run.contains("if msys_beside"),
+        "the launcher must not be installed only when msys_beside is true: {run}"
+    );
 }
 
 /// A crashed jail can leave a clipboard deny on `WinSta0` with no
@@ -3426,8 +4399,7 @@ fn spawn_write_restricted_io(
 }
 
 fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelError> {
-    let mut rw_paths = rw_grant_paths(policy);
-    rw_paths.extend(policy.replace_readwrite_files()?);
+    let rw_paths = rw_grant_paths(policy);
     if rw_paths.is_empty() && read_grant_paths(policy).is_empty() {
         return Err(KernelError::Apply(
             "write-restricted spawn needs a read or read-write grant".into(),
@@ -3438,6 +4410,7 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     let jail_temp = create_jail_temp()?;
     let mut acl_guards = vec![jail_temp_remove_guard(&jail_temp)];
     acl_guards.extend(grant_write_aces(&rw_paths, sid.0)?);
+    grant_replace_existing_files(policy, sid.0, &mut acl_guards)?;
     acl_guards.extend(grant_write_deny_aces(policy, sid.0)?);
     grant_traverse_dirs(policy, sid.0, &mut acl_guards)?;
     grant_create_dirs(policy, sid.0, &mut acl_guards)?;
@@ -3642,7 +4615,7 @@ fn grant_directory_object(
     }
     let new_acl = LocalMem(new_acl);
     let wide = wide_os(OsStr::new(name));
-    let journal = journal_saved_dacl(&wide, SE_KERNEL_OBJECT, sd.0)?;
+    let journal = journal_saved_dacl(&wide, SE_KERNEL_OBJECT, sd.0, None)?;
     let applied = unsafe {
         SetSecurityInfo(
             dir,
@@ -3780,7 +4753,7 @@ fn null_directory_dacl(
     // DACL_SECURITY_INFORMATION plus a null DACL pointer installs a
     // null DACL. The saved DACL above is restored after the child exits.
     let wide = wide_os(OsStr::new(name));
-    let journal = journal_saved_dacl(&wide, SE_KERNEL_OBJECT, sd.0)?;
+    let journal = journal_saved_dacl(&wide, SE_KERNEL_OBJECT, sd.0, None)?;
     let applied = unsafe {
         SetSecurityInfo(
             dir,
@@ -4140,7 +5113,7 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
     }
     let new_acl = LocalMem(new_acl);
     let wide = wide_os(OsStr::new(r"\Device\NamedPipe"));
-    let journal = journal_saved_dacl(&wide, NPFS_RESTORE, sd.0)?;
+    let journal = journal_saved_dacl(&wide, NPFS_RESTORE, sd.0, None)?;
     let applied = unsafe {
         SetSecurityInfo(
             file,
@@ -10745,7 +11718,41 @@ fn rw_grant_paths(policy: &KernelPolicy) -> Vec<PathBuf> {
     paths
 }
 
+#[cfg(test)]
+static FAIL_NEXT_ATTRIBUTES: Mutex<Option<u32>> = Mutex::new(None);
+
+/// Fails the next [`set_file_attributes`] once with `code`, then disarms.
+/// `Drop` clears a failure that the call never consumed.
+#[cfg(test)]
+struct FailNextFileAttributes;
+
+#[cfg(test)]
+fn fail_next_file_attributes(code: u32) -> FailNextFileAttributes {
+    *FAIL_NEXT_ATTRIBUTES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = Some(code);
+    FailNextFileAttributes
+}
+
+#[cfg(test)]
+impl Drop for FailNextFileAttributes {
+    fn drop(&mut self) {
+        *FAIL_NEXT_ATTRIBUTES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = None;
+    }
+}
+
 fn set_file_attributes(wide: &[u16], attributes: u32) -> Result<(), KernelError> {
+    #[cfg(test)]
+    {
+        let mut slot = FAIL_NEXT_ATTRIBUTES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(code) = slot.take() {
+            return Err(win32_error("SetFileAttributesW", code));
+        }
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32;
@@ -10757,6 +11764,7 @@ fn set_file_attributes(wide: &[u16], attributes: u32) -> Result<(), KernelError>
     Ok(())
 }
 
+#[cfg(test)]
 fn set_file_attributes_path(path: &Path, attributes: u32) -> Result<(), KernelError> {
     use std::os::windows::ffi::OsStrExt;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -10787,10 +11795,44 @@ fn mark_readonly_file(path: &Path) -> Result<Option<u32>, KernelError> {
     Ok(Some(attributes))
 }
 
+fn read_file_attributes(path: &Path) -> Result<u32, KernelError> {
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+    }
+    let wide = wide_path(path);
+    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(last_error("GetFileAttributesW"));
+    }
+    Ok(attributes)
+}
+
+/// Attributes saved by a live journal for `path`, if one has a trailer.
+fn live_journal_attributes(path: &Path) -> Option<u32> {
+    let wide = wide_path(path);
+    let mut records: Vec<_> = acl_journal::read_records()
+        .into_iter()
+        .filter(|record| {
+            file_dacl_journal(record)
+                && same_journal_path(&record.path, &wide)
+                && record.attributes.is_some()
+                && acl_journal::pid_is_running(record.pid)
+        })
+        .collect();
+    records.sort_by_key(|record| record.order);
+    records
+        .into_iter()
+        .next()
+        .and_then(|record| record.attributes)
+}
+
 fn grant_write_deny_aces(
     policy: &super::KernelPolicy,
     sid: Handle,
 ) -> Result<Vec<AclRestore>, KernelError> {
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
     let mut guards = Vec::new();
     for path in policy.write_denies() {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -10802,22 +11844,31 @@ fn grant_write_deny_aces(
         } else {
             FILE_GENERIC_WRITE | DELETE
         };
-        let previous = if directory {
-            None
+        // Journal the previous mask before the bit is set. A directory
+        // deny does not set the bit and writes no trailer.
+        let (journal_attributes, set_bit) = if directory {
+            (None, None)
         } else {
-            Some(mark_readonly_file(path)?)
-        };
-        let mut guard = match set_acl_entry(path, sid, mask, DENY_ACCESS, NO_INHERITANCE) {
-            Ok(guard) => guard,
-            Err(err) => {
-                if let Some(Some(attributes)) = previous {
-                    let _ = set_file_attributes_path(path, attributes);
-                }
-                return Err(err);
+            let attributes = read_file_attributes(path)?;
+            if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+                (live_journal_attributes(path), None)
+            } else {
+                (Some(attributes), Some(attributes))
             }
         };
-        if let Some(Some(attributes)) = previous {
-            guard.restore_attributes = Some(attributes);
+        let mut guard = set_acl_entry_attributes(
+            path,
+            sid,
+            mask,
+            DENY_ACCESS,
+            NO_INHERITANCE,
+            journal_attributes,
+        )?;
+        if let Some(previous) = set_bit {
+            guard.restore_attributes = Some(previous);
+            mark_readonly_file(path)?;
+        } else if let Some(copied) = journal_attributes {
+            guard.restore_attributes = Some(copied);
         }
         guards.push(guard);
         if directory {
@@ -10875,6 +11926,7 @@ fn grant_traverse_dirs(
             sid,
             &[(TRAVERSE_ONLY, GRANT_ACCESS, NO_INHERITANCE)],
             false,
+            None,
         ) {
             Ok(guard) => guards.push(guard),
             Err(err) if !required && acl_is_access_denied(&err) => {}
@@ -10898,6 +11950,26 @@ fn set_acl_entry(
         permissions,
         mode,
         inheritance,
+        None,
+    )
+}
+
+fn set_acl_entry_attributes(
+    path: &Path,
+    sid: Handle,
+    permissions: Dword,
+    mode: u32,
+    inheritance: Dword,
+    attributes: Option<u32>,
+) -> Result<AclRestore, KernelError> {
+    set_named_ace(
+        &wide_path(path),
+        SE_FILE_OBJECT,
+        sid,
+        permissions,
+        mode,
+        inheritance,
+        attributes,
     )
 }
 
@@ -10910,7 +11982,7 @@ fn set_grant_aces(
         .iter()
         .map(|(permissions, inheritance)| (*permissions, GRANT_ACCESS, *inheritance))
         .collect();
-    set_security_aces(&wide_path(path), SE_FILE_OBJECT, sid, &full, true)
+    set_security_aces(&wide_path(path), SE_FILE_OBJECT, sid, &full, true, None)
 }
 
 fn set_named_ace(
@@ -10920,6 +11992,7 @@ fn set_named_ace(
     permissions: Dword,
     mode: u32,
     inheritance: Dword,
+    attributes: Option<u32>,
 ) -> Result<AclRestore, KernelError> {
     set_security_aces(
         wide,
@@ -10927,6 +12000,7 @@ fn set_named_ace(
         sid,
         &[(permissions, mode, inheritance)],
         true,
+        attributes,
     )
 }
 
@@ -10936,6 +12010,7 @@ fn set_security_aces(
     sid: Handle,
     entries: &[(Dword, u32, Dword)],
     propagate: bool,
+    attributes: Option<u32>,
 ) -> Result<AclRestore, KernelError> {
     // Another jail may be editing this DACL. The get then returns 122
     // (`ERROR_INSUFFICIENT_BUFFER`) and the same arguments succeed.
@@ -11004,7 +12079,7 @@ fn set_security_aces(
     } else {
         object_type
     };
-    let journal = journal_saved_dacl(&wide, stored_type, sd.0)?;
+    let journal = journal_saved_dacl(&wide, stored_type, sd.0, attributes)?;
     let forget_journal = |journal: &Option<PathBuf>| {
         if let Some(path) = journal {
             acl_journal::forget(path);
@@ -13087,8 +14162,9 @@ mod finding_fix_tests {
         }
         let pid = child.id();
         let child = Stop(Some(child));
-        let journal = acl_journal::write(pid, 1, &wide_path(&path), SE_FILE_OBJECT, &original)
-            .expect("journal");
+        let journal =
+            acl_journal::write(pid, 1, &wide_path(&path), SE_FILE_OBJECT, &original, None)
+                .expect("journal");
         let hold = hold_world_dest_files(std::slice::from_ref(&path)).expect("deny");
         assert!(
             std::fs::read(&path).is_err(),

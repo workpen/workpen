@@ -76,6 +76,13 @@ pub(super) fn dest_remount_available() -> bool {
     probe_private_mount_ns()
 }
 
+/// One probe per process. Later [`super::KernelPolicy::with_write_deny`]
+/// calls reuse it. Not a field on the policy, and not [`TEST_ENTER`].
+pub(super) fn write_deny_namespace_available() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(dest_remount_available)
+}
+
 /// Fork, try enter, exit. Does not change the parent namespace.
 fn probe_private_mount_ns() -> bool {
     // SAFETY: child only tries enter then `_exit`; parent waitpid reaps it.
@@ -103,38 +110,58 @@ pub(super) fn apply_dest_deny_remounts(
     workspace: &Path,
     require_remount: bool,
 ) -> io::Result<()> {
-    if paths.is_empty() {
+    apply_namespace_mounts(paths, &[], workspace, require_remount)
+}
+
+pub(super) fn apply_namespace_mounts(
+    dests: &[PathBuf],
+    write_denies: &[PathBuf],
+    workspace: &Path,
+    require_remount: bool,
+) -> io::Result<()> {
+    if dests.is_empty() && write_denies.is_empty() {
         return Ok(());
     }
-    let expanded: Vec<PathBuf> = paths
+    let expanded: Vec<PathBuf> = dests
         .iter()
         .flat_map(|p| super::dest_deny_rule_paths(p))
         .collect();
     // Create hide nodes before unshare so a planted shared temp path
-    // cannot make hide_node fail after the namespace exists.
-    let root = unique_hide_root()?;
-    let hide_file = hide_node(&root, false)?;
-    let hide_dir = hide_node(&root, true)?;
-    remount_all(
-        paths,
+    // cannot make hide_node fail after the namespace exists. A write
+    // deny with no dest list does not need an empty hide.
+    let hides = if dests.is_empty() {
+        None
+    } else {
+        let root = unique_hide_root()?;
+        let hide_file = hide_node(&root, false)?;
+        let hide_dir = hide_node(&root, true)?;
+        Some((hide_file, hide_dir))
+    };
+    mount_in_namespace(
+        dests,
         &expanded,
+        write_denies,
         workspace,
-        &hide_file,
-        &hide_dir,
+        hides.as_ref(),
         require_remount,
     )
 }
 
-fn remount_all(
+fn mount_in_namespace(
     original: &[PathBuf],
     paths: &[PathBuf],
+    write_denies: &[PathBuf],
     workspace: &Path,
-    hide_file: &Path,
-    hide_dir: &Path,
+    hides: Option<&(PathBuf, PathBuf)>,
     require_remount: bool,
 ) -> io::Result<()> {
     let real_ns = match enter_private_mount_ns()? {
         NsEnter::Unavailable => {
+            if !write_denies.is_empty() {
+                return Err(io::Error::other(
+                    "write-deny read-only bind unavailable; child was not started",
+                ));
+            }
             if require_remount {
                 return Err(io::Error::other(
                     "dest-deny remount unavailable; child was not started",
@@ -153,15 +180,48 @@ fn remount_all(
         #[cfg(test)]
         NsEnter::Stub => false,
     };
-    for path in paths {
-        let hide = if path.is_dir() { hide_dir } else { hide_file };
-        bind_over(path, hide)?;
+    let mut hidden = original.to_vec();
+    hidden.extend(paths.iter().cloned());
+    let mut dir_binds = Vec::new();
+    let mut file_binds = Vec::new();
+    for path in write_denies {
+        match super::write_deny_mount_plan(path, &hidden) {
+            super::WriteDenyPlan::SkipMissing | super::WriteDenyPlan::AlreadyHidden => {}
+            super::WriteDenyPlan::RefuseSymlink => {
+                return Err(io::Error::other(
+                    "write-deny does not follow a symlink; child was not started",
+                ));
+            }
+            super::WriteDenyPlan::SelfBind => {
+                if path.is_dir() {
+                    dir_binds.push(path.clone());
+                } else {
+                    file_binds.push(path.clone());
+                }
+            }
+        }
     }
-    // Cover only after a real enter. A stub enter must not mount in the
-    // test process, and a skipped unshare must not treat this path as
-    // an extra-root dest.
-    let cover = wsl_interop_cover(real_ns);
-    if let Some(path) = cover
+    // Directory self-binds first, so a dest-deny inside that directory
+    // can be mounted on top. A stub enter must not mount the host.
+    if real_ns {
+        for path in &dir_binds {
+            bind_self(path)?;
+        }
+    }
+    if let Some((hide_file, hide_dir)) = hides {
+        for path in paths {
+            let hide = if path.is_dir() { hide_dir } else { hide_file };
+            bind_over(path, hide)?;
+        }
+    }
+    // Cover only after a real enter whose dest list is non-empty.
+    // A write deny alone does not cover `/run/WSL`.
+    let cover = if original.is_empty() {
+        None
+    } else {
+        wsl_interop_cover(real_ns)
+    };
+    if let (Some(path), Some((_, hide_dir))) = (cover, hides)
         && let Err(err) = mount_bind(path, hide_dir)
         && path.exists()
     {
@@ -169,6 +229,11 @@ fn remount_all(
             "WSL interop cover failed for {}: {err}",
             path.display()
         )));
+    }
+    if real_ns {
+        for path in &file_binds {
+            bind_self(path)?;
+        }
     }
     // `lock_namespaces` EPERMs `mount`, so the read-only remount has to
     // land first. Capability drop is last: Landlock and seccomp do not
@@ -180,10 +245,66 @@ fn remount_all(
             readonly.push(path.to_path_buf());
         }
         remount_binds_readonly(&readonly)?;
+        let mut self_binds = dir_binds;
+        self_binds.extend(file_binds);
+        remount_write_deny_binds(&self_binds)?;
     }
     lock_namespaces()?;
     if real_ns {
         drop_user_namespace_caps()?;
+    }
+    Ok(())
+}
+
+fn bind_self(path: &Path) -> io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let path_c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "write-deny path contains NUL"))?;
+    let rc = unsafe {
+        libc::mount(
+            path_c.as_ptr(),
+            path_c.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::other(format!(
+            "write-deny read-only bind failed for {}: {err}; child was not started",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn remount_write_deny_binds(paths: &[PathBuf]) -> io::Result<()> {
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        let dest_c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "write-deny path contains NUL")
+        })?;
+        let rc = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                dest_c.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err(io::Error::other(format!(
+                "write-deny read-only bind failed for {}: {err}; child was not started",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -1219,6 +1340,28 @@ mod tests {
                     && fields[3].contains("workpen-dest-deny-")
             }),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn write_deny_without_a_mount_namespace_does_not_apply() {
+        let _guard = Override::enter(false);
+        let err = super::apply_namespace_mounts(
+            &[],
+            &[PathBuf::from("/tmp/workpen-write-deny-note.txt")],
+            Path::new("/tmp"),
+            true,
+        )
+        .expect_err("a write deny must not apply without a mount namespace");
+        let text = err.to_string();
+        assert!(
+            text.contains("write-deny read-only bind unavailable"),
+            "{text}"
+        );
+        assert!(text.contains("child was not started"), "{text}");
+        assert!(
+            !text.contains("dest-deny"),
+            "the dest-deny sentence must not win: {text}"
         );
     }
 

@@ -86,12 +86,17 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
         append_quoted(&mut cmdline, arg);
     }
     cmdline.push(0);
-    // High-entropy ASLR is off. The create hook reserves the MSYS heap
-    // window for this launch and the parent releases it before resume.
-    // High-entropy ASLR and force-relocate both move `msys-2.0.dll`
-    // off `0x210040000`. Fork copies that DLL at one address.
-    let mut policy = HIGH_ENTROPY_ASLR_ALWAYS_OFF | FORCE_RELOCATE_IMAGES_ALWAYS_OFF;
-    let mut attrs = match proc_attr_list(&mut policy) {
+    // The mitigation word is chosen before CreateProcessW. An MSYS image
+    // keeps ASLR and force-relocate off so fork can share one DLL base.
+    // A native image, including rustup cargo.exe, keeps the process default.
+    let image = cmd[0].to_string_lossy();
+    let msys = image_keeps_msys_hooks(&image);
+    let mut mitigation = if msys {
+        HIGH_ENTROPY_ASLR_ALWAYS_OFF | FORCE_RELOCATE_IMAGES_ALWAYS_OFF
+    } else {
+        0
+    };
+    let mut attrs = match proc_attr_list(&mut mitigation) {
         Ok(attrs) => attrs,
         Err(err) => {
             unsafe {
@@ -124,6 +129,7 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             return Err(err);
         }
     };
+    plant_dir_needle(unsafe { GetCurrentProcess() }, self_page, &image);
     let self_patch = match arm_create_hook(unsafe { GetCurrentProcess() }, self_page, 0, 0) {
         Ok(patch) => patch,
         Err(err) => {
@@ -170,23 +176,6 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             std::io::Error::last_os_error()
         ));
     }
-    if let Err(err) = release_heap_window(info.process) {
-        eprintln!("workpen: mxc heap window {err}");
-    }
-    let installed = install_hooks(info.process, namespace);
-    if let Err(err) = installed {
-        // The child is still suspended. Leaving it would sit until the
-        // container deadline.
-        unsafe {
-            NtClose(namespace);
-            TerminateProcess(info.process, 1);
-            CloseHandle(info.thread);
-            CloseHandle(info.process);
-            CloseHandle(out_read);
-            CloseHandle(err_read);
-        }
-        return Err(err);
-    }
     let root_page = match write_layout_page(info.process) {
         Ok(page) => page,
         Err(err) => {
@@ -201,7 +190,39 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             return Err(err);
         }
     };
-    if let Err(err) = arm_map_hook(info.process, root_page) {
+    plant_dir_needle(info.process, root_page, &image);
+    if msys {
+        if let Err(err) = release_heap_window(info.process) {
+            eprintln!("workpen: mxc heap window {err}");
+        }
+        // The child is still suspended. Leaving it would sit until the
+        // container deadline.
+        if let Err(err) = install_hooks(info.process, namespace) {
+            free_layout_page(info.process, root_page);
+            unsafe {
+                NtClose(namespace);
+                TerminateProcess(info.process, 1);
+                CloseHandle(info.thread);
+                CloseHandle(info.process);
+                CloseHandle(out_read);
+                CloseHandle(err_read);
+            }
+            return Err(err);
+        }
+        if let Err(err) = arm_map_hook(info.process, root_page) {
+            free_layout_page(info.process, root_page);
+            unsafe {
+                NtClose(namespace);
+                TerminateProcess(info.process, 1);
+                CloseHandle(info.thread);
+                CloseHandle(info.process);
+                CloseHandle(out_read);
+                CloseHandle(err_read);
+            }
+            return Err(err);
+        }
+    } else if let Err(err) = install_native_object_hooks(info.process, info.thread, namespace) {
+        free_layout_page(info.process, root_page);
         unsafe {
             NtClose(namespace);
             TerminateProcess(info.process, 1);
@@ -316,6 +337,9 @@ const DATA_LIST: u64 = 0x100;
 const DATA_BROKER: u64 = 0x400;
 #[cfg(windows)]
 const DATA_MAP: u64 = 0x480;
+/// Wchar count at `DIR_NEEDLE - 4`, then the directory text. Zero
+/// means this image's children are not matched by directory.
+const DIR_NEEDLE: u64 = 0xC00;
 
 #[cfg(windows)]
 struct LayoutWatch {
@@ -516,6 +540,7 @@ fn arm_create_hook(
         needle: data + DATA_NEEDLE,
         broker,
         launcher,
+        dir_needle: data + DIR_NEEDLE,
     });
     patch_export(process, ntdll, b"NtCreateUserProcess\0", &code)
 }
@@ -625,7 +650,7 @@ fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<
     // allocation can occupy the parent's image base, and the remap then
     // fails with STATUS_CONFLICTING_ADDRESSES.
     align_fork_image(parent, child, thread);
-    let msys = path_is_msys_image(&child_path);
+    let msys = image_keeps_msys_hooks(&child_path);
     let hooked = if msys {
         install_hooks(child, namespace as isize)
     } else {
@@ -644,6 +669,7 @@ fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<
             return None;
         }
     };
+    plant_dir_needle(child, data, &child_path);
     if msys && child_path.to_ascii_lowercase().ends_with("bash.exe") {
         if let Some(base) = msys_base(parent) {
             let bytes = base.to_le_bytes();
@@ -1139,6 +1165,44 @@ fn open_package_namespace() -> Result<isize, String> {
 #[cfg(windows)]
 fn path_is_msys_image(path: &str) -> bool {
     path.to_ascii_lowercase().contains(r"\usr\bin\")
+}
+
+#[cfg(windows)]
+fn dll_beside(path: &std::path::Path) -> bool {
+    path.parent()
+        .is_some_and(|dir| dir.join("msys-2.0.dll").is_file())
+}
+
+#[cfg(windows)]
+fn image_keeps_msys_hooks(path: &str) -> bool {
+    path_is_msys_image(path) || dll_beside(std::path::Path::new(path))
+}
+
+/// Children of a dll-beside image that is not under `\usr\bin\` match
+/// that directory. `\usr\bin\` already has its own needle.
+#[cfg(windows)]
+fn plant_dir_needle(process: *mut core::ffi::c_void, page: u64, image: &str) {
+    if path_is_msys_image(image) || !dll_beside(std::path::Path::new(image)) {
+        return;
+    }
+    let Some(dir) = std::path::Path::new(image).parent() else {
+        return;
+    };
+    let mut text = dir.to_string_lossy().replace('/', "\\");
+    if !text.ends_with('\\') {
+        text.push('\\');
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() || units.len() > 200 {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(4 + units.len() * 2);
+    bytes.extend_from_slice(&(units.len() as u32).to_le_bytes());
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let at = (page + DIR_NEEDLE - 4) as *mut core::ffi::c_void;
+    let _ = write_remote(process, at, &bytes);
 }
 
 /// Object hooks for `cargo.exe` and `rustc.exe`.
