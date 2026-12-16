@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.17.1](https://github.com/workpen/workpen/compare/v0.17.0...v0.17.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* depend on nono 0.84 and tell doctor only docker is probed ([#616](https://github.com/workpen/workpen/issues/616)) ([b0151c5](https://github.com/workpen/workpen/commit/b0151c59c490bc5ed924c5b81e769b9deb6ced84))
+* keep write denies readable and let native pipes start ([#615](https://github.com/workpen/workpen/issues/615)) ([1645568](https://github.com/workpen/workpen/commit/16455689bbee19b39962dbab334dee2eb1171330))
+* retarget native Win32 semaphores and mutexes ([#611](https://github.com/workpen/workpen/issues/611)) ([b5eaa45](https://github.com/workpen/workpen/commit/b5eaa4593b6bd8ecb66edd71a75de53c6768c69b))
+
 ## [0.17.0](https://github.com/workpen/workpen/compare/v0.16.6...v0.17.0) (2026-12-16)
 
 
