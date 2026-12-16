@@ -107,6 +107,10 @@ The parent is trusted. The child is not.
   complete, and none matches a deny glob. A short list, a failed
   listing, `notes.txt`, and `.env` stay denied. `check_dest` does
   not use that drop.
+  `with_read_root_unwalked` is a read-only root that lists file ids
+  and does not open each ordinary file. A deny-glob basename, and
+  every other name in that tree with the same file id, stays denied.
+  `with_read_root` still opens files.
   Overlapping jails, including two OS processes, keep that deny until
   the last one exits.
   In-child open of a planted `/tmp/proj/sub/leaked`

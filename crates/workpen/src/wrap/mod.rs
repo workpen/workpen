@@ -2121,6 +2121,28 @@ impl KernelPolicy {
         Ok(self)
     }
 
+    /// Read-only root that does not open each file to probe hardlinks.
+    ///
+    /// Secret basenames stay denied. Another listed name with the same
+    /// file id is denied too. [`Self::with_read_root`] still opens files.
+    pub fn with_read_root_unwalked(mut self, path: &Path) -> Result<Self, KernelError> {
+        add_read_grant(&mut self.grants, path)?;
+        #[cfg(windows)]
+        if self.windows_backend == crate::WindowsBackend::Token {
+            windows::ensure_read_root_stampable(path)?;
+        }
+        let mut remaining = DEST_DENY_WALK_LIMIT;
+        walk_cache_dest_denies(
+            path,
+            &self.deny_policy,
+            &mut self.dest_denies,
+            &mut remaining,
+            DEST_DENY_WALK_LIMIT,
+        )?;
+        append_unwalked_aliases(path, &mut self.dest_denies)?;
+        Ok(self)
+    }
+
     /// Read-write grant for one regular file.
     ///
     /// A missing name whose parent directory already exists is created
@@ -4468,6 +4490,63 @@ fn walk_temp_dest_denies(
 /// Does not canonicalize or hardlink-scan rustc artifacts (`nlink` in
 /// `target/debug/deps` is O(entries^2) and stalls `run --root` on a
 /// populated cargo tree).
+fn append_unwalked_aliases(root: &Path, denies: &mut Vec<DestDeny>) -> Result<(), KernelError> {
+    let listed = crate::deny::unwalked_file_ids(root).map_err(KernelError::Apply)?;
+    let mut ids: Vec<(u64, u64, String)> = Vec::new();
+    for (path, dev, ino) in &listed {
+        if *ino == 0 || denies.iter().all(|deny| &deny.path != path) {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        ids.push((*dev, *ino, name.to_string_lossy().into_owned()));
+    }
+    for deny in denies.iter() {
+        if listed.iter().any(|(path, _, _)| path == &deny.path) {
+            continue;
+        }
+        let Some((dev, ino, _)) = crate::deny::loose_entry_id(&deny.path) else {
+            continue;
+        };
+        if ino == 0
+            || ids
+                .iter()
+                .any(|(seen_dev, seen_ino, _)| *seen_dev == dev && *seen_ino == ino)
+        {
+            continue;
+        }
+        let name = deny
+            .path
+            .file_name()
+            .map(|item| item.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        ids.push((dev, ino, name));
+    }
+    let mut extra = Vec::new();
+    for (path, dev, ino) in listed {
+        if ino == 0 || denies.iter().any(|deny| deny.path == path) {
+            continue;
+        }
+        let Some((_, _, name)) = ids
+            .iter()
+            .find(|(seen_dev, seen_ino, _)| *seen_dev == dev && *seen_ino == ino)
+        else {
+            continue;
+        };
+        extra.push(DestDeny {
+            kind: DestDenyKind::HardlinkSibling,
+            display: path.display().to_string(),
+            path,
+            matched: Some(name.clone()),
+        });
+    }
+    for deny in extra {
+        push_dest_deny(denies, deny);
+    }
+    Ok(())
+}
+
 fn walk_cache_dest_denies(
     dir: &Path,
     policy: &DenyPolicy,
@@ -8054,5 +8133,115 @@ mod windows_backend_tests {
                 .windows_backend(),
             crate::WindowsBackend::Token
         );
+    }
+}
+
+#[cfg(test)]
+mod unwalked_read_root_tests {
+    use super::process_jail;
+    use crate::DestDenyKind;
+    use crate::KernelAccess;
+    use std::path::Path;
+
+    #[test]
+    fn unwalked_read_root_records_env_and_does_not_open_ordinary_files() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("ws");
+        let tool = root.path().join("tool");
+        let lib = tool.join("Lib");
+        let bin = tool.join("bin");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let env = lib.join(".env");
+        let readme = bin.join("README");
+        let plain = bin.join("plain.txt");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        std::fs::write(&plain, b"plain").expect("plain");
+        std::fs::hard_link(&env, &readme).expect("alias");
+        #[cfg(windows)]
+        crate::deny::reset_win_path_by_handle_calls();
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&tool)
+            .expect("unwalked");
+        assert!(
+            policy.dest_denies().iter().any(|deny| {
+                deny.kind == DestDenyKind::DenyGlob && deny.path.file_name() == env.file_name()
+            }),
+            "toolchain .env must stay a deny glob: {:?}",
+            policy.dest_denies()
+        );
+        assert!(
+            policy.dest_denies().iter().any(|deny| {
+                deny.kind == DestDenyKind::HardlinkSibling
+                    && deny.path.file_name() == readme.file_name()
+            }),
+            "README sharing .env file id must be a hardlink sibling: {:?}",
+            policy.dest_denies()
+        );
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .all(|deny| deny.path.file_name() != plain.file_name()),
+            "an ordinary file must not be denied"
+        );
+        assert!(
+            policy.grants().iter().any(|grant| {
+                grant.access == KernelAccess::Read && grant.path.ends_with("tool")
+            })
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(crate::deny::win_path_by_handle_calls(), 0);
+            assert!(!crate::deny::win_path_by_handle_opened(&plain));
+            assert!(!crate::deny::win_path_by_handle_opened(&readme));
+            assert!(!crate::deny::win_path_by_handle_opened(&env));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn with_read_root_still_opens_ordinary_files() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("ws");
+        let tool = root.path().join("tool");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&tool).expect("tool");
+        std::fs::write(tool.join("plain.txt"), b"plain").expect("plain");
+        crate::deny::reset_win_path_by_handle_calls();
+        process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root(&tool)
+            .expect("read root");
+        assert!(crate::deny::win_path_by_handle_calls() > 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_matches_a_workspace_secret_file_id() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("ws");
+        let tool = root.path().join("tool");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&tool).expect("tool");
+        let env = workspace.join(".env");
+        let readme = tool.join("README");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        std::fs::hard_link(&env, &readme).expect("alias");
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>()).expect("jail");
+        crate::deny::reset_win_path_by_handle_calls();
+        let policy = policy.with_read_root_unwalked(&tool).expect("unwalked");
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::HardlinkSibling && deny.path == readme }),
+            "toolchain name of a workspace .env must be denied: {:?}",
+            policy.dest_denies()
+        );
+        assert!(!crate::deny::win_path_by_handle_opened(&readme));
+        assert!(crate::deny::win_path_by_handle_opened(&env));
     }
 }
