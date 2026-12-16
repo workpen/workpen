@@ -2537,6 +2537,8 @@ fn doctor_help_names_the_command() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("workpen doctor"), "{stdout}");
     assert!(stdout.contains("Does not start a command"), "{stdout}");
+    assert!(stdout.contains("[--windows-backend docker]"), "{stdout}");
+    assert!(!stdout.contains("none|mxc"), "{stdout}");
 }
 
 #[test]
@@ -2546,6 +2548,26 @@ fn doctor_rejects_arguments() {
         .output()
         .expect("spawn");
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn doctor_non_docker_backend_is_not_probed() {
+    let out = workpen()
+        .args(["doctor", "--windows-backend", "token"])
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stderr.contains("doctor: --windows-backend token is not probed"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Only --windows-backend docker changes this report."),
+        "{stderr}"
+    );
+    assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");
+    assert!(!stdout.contains("docker:"), "{stdout}");
 }
 
 #[test]
