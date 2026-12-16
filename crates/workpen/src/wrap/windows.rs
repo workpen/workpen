@@ -791,6 +791,9 @@ struct AclRestore {
     _sd: LocalMem,
     dacl: Handle,
     restored: bool,
+    /// Previous file attributes when this guard set the read-only bit
+    /// so a parent delete-child grant cannot remove the file.
+    restore_attributes: Option<u32>,
     /// Journal file for this edit. Deleted after a successful restore.
     journal: Option<PathBuf>,
 }
@@ -850,6 +853,9 @@ impl AclRestore {
             return Ok(());
         }
         apply_saved_dacl(&self.path, self.object_type, self.dacl)?;
+        if let Some(attributes) = self.restore_attributes.take() {
+            let _ = set_file_attributes(&self.path, attributes);
+        }
         self.mark_restored();
         Ok(())
     }
@@ -1037,6 +1043,7 @@ fn join_live_world_deny(path: &Path) -> Result<Option<AclRestore>, KernelError> 
         _sd: sd,
         dacl,
         restored: false,
+        restore_attributes: None,
         journal: Some(journal),
     }))
 }
@@ -1679,6 +1686,7 @@ fn set_create_dir_aces(
         _sd: sd,
         dacl,
         restored: false,
+        restore_attributes: None,
         journal,
     })
 }
@@ -2022,6 +2030,7 @@ fn set_kernel_read_entries(
         _sd: sd,
         dacl,
         restored: false,
+        restore_attributes: None,
         journal,
     }))
 }
@@ -2064,6 +2073,7 @@ fn tree_revoke_guard(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError>
         _sd: LocalMem(ptr::null_mut()),
         dacl: ptr::null_mut(),
         restored: false,
+        restore_attributes: None,
         journal: Some(record),
     })
 }
@@ -2441,6 +2451,7 @@ fn create_files_restore_names_the_path_when_reopen_fails() {
         _sd: LocalMem(ptr::null_mut()),
         dacl: ptr::null_mut(),
         restored: false,
+        restore_attributes: None,
         journal: None,
     };
     let err = restore.restore().expect_err("missing directory");
@@ -3632,6 +3643,7 @@ fn grant_directory_object(
         _sd: sd,
         dacl,
         restored: false,
+        restore_attributes: None,
         journal,
     })
 }
@@ -3769,6 +3781,7 @@ fn null_directory_dacl(
         _sd: sd,
         dacl,
         restored: false,
+        restore_attributes: None,
         journal,
     }))
 }
@@ -4127,6 +4140,7 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
         _sd: sd,
         dacl,
         restored: false,
+        restore_attributes: None,
         journal,
     }))
 }
@@ -8733,6 +8747,7 @@ fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
         _sd: LocalMem(ptr::null_mut()),
         dacl: ptr::null_mut(),
         restored: false,
+        restore_attributes: None,
         journal: None,
     }
 }
@@ -8781,6 +8796,7 @@ fn temp_grant_guard(key: &str) -> AclRestore {
         _sd: LocalMem(ptr::null_mut()),
         dacl: ptr::null_mut(),
         restored: false,
+        restore_attributes: None,
         journal: None,
     }
 }
@@ -10705,6 +10721,48 @@ fn rw_grant_paths(policy: &KernelPolicy) -> Vec<PathBuf> {
     paths
 }
 
+fn set_file_attributes(wide: &[u16], attributes: u32) -> Result<(), KernelError> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32;
+    }
+    let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attributes) };
+    if ok == 0 {
+        return Err(last_error("SetFileAttributesW"));
+    }
+    Ok(())
+}
+
+fn set_file_attributes_path(path: &Path, attributes: u32) -> Result<(), KernelError> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    set_file_attributes(&wide, attributes)
+}
+
+/// Returns the previous attributes when this call set the read-only bit.
+/// A file that was already read-only is left alone so restore does not clear it.
+fn mark_readonly_file(path: &Path) -> Result<Option<u32>, KernelError> {
+    use std::os::windows::ffi::OsStrExt;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(last_error("GetFileAttributesW"));
+    }
+    if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        return Ok(None);
+    }
+    set_file_attributes(&wide, attributes | FILE_ATTRIBUTE_READONLY)?;
+    Ok(Some(attributes))
+}
+
 fn grant_write_deny_aces(
     policy: &super::KernelPolicy,
     sid: Handle,
@@ -10720,7 +10778,24 @@ fn grant_write_deny_aces(
         } else {
             FILE_GENERIC_WRITE | DELETE
         };
-        guards.push(set_acl_entry(path, sid, mask, DENY_ACCESS, NO_INHERITANCE)?);
+        let previous = if directory {
+            None
+        } else {
+            Some(mark_readonly_file(path)?)
+        };
+        let mut guard = match set_acl_entry(path, sid, mask, DENY_ACCESS, NO_INHERITANCE) {
+            Ok(guard) => guard,
+            Err(err) => {
+                if let Some(Some(attributes)) = previous {
+                    let _ = set_file_attributes_path(path, attributes);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(Some(attributes)) = previous {
+            guard.restore_attributes = Some(attributes);
+        }
+        guards.push(guard);
         if directory {
             guards.push(set_acl_entry(
                 path,
@@ -10935,6 +11010,7 @@ fn set_security_aces(
         _sd: sd,
         dacl,
         restored: false,
+        restore_attributes: None,
         journal,
     })
 }

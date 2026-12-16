@@ -3727,6 +3727,14 @@ fn windows_write_deny_blocks_write_and_leaves_the_file_readable() {
             }))
             .expect("write spawn");
         assert_eq!(fs::read(&secret).expect("after write"), b"keep");
+        policy
+            .run_child(com(|command| {
+                command
+                    .current_dir(ws.path())
+                    .args(["/C", "del /f /q nested\\keep.txt"]);
+            }))
+            .expect("delete spawn");
+        assert_eq!(fs::read(&secret).expect("after delete"), b"keep");
     });
 }
 
