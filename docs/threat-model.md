@@ -101,6 +101,12 @@ The parent is trusted. The child is not.
   it. A workspace `run` reads each hardlink directory once, not once
   per name. A hard link created after launch cannot be used to read a
   dest-deny file on Landlock, the process container, Seatbelt, or Docker.
+  The walk drops a hardlink-sibling deny only when every located name
+  is a git loose object (`objects` / two hex digits / 38 or 62 hex
+  digits) under a root the host already passed, the name list is
+  complete, and none matches a deny glob. A short list, a failed
+  listing, `notes.txt`, and `.env` stay denied. `check_dest` does
+  not use that drop.
   Overlapping jails, including two OS processes, keep that deny until
   the last one exits.
   In-child open of a planted `/tmp/proj/sub/leaked`

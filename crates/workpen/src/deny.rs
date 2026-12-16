@@ -305,6 +305,266 @@ pub(crate) fn dest_deny_at_root(
     })
 }
 
+/// Walk-only filter. `hardlink_sibling_hit` is unchanged.
+///
+/// Drops `HardlinkSibling` only when name enumeration succeeded, the
+/// index located every link, every located path is a loose object, and
+/// none matches a deny glob. A short list, a failed listing, and a
+/// deny basename stay.
+pub(crate) fn dest_deny_for_walk(
+    classified: &Path,
+    display: String,
+    policy: &DenyPolicy,
+    root: Option<&Path>,
+    index: &LooseObjectIndex,
+) -> Option<DestDeny> {
+    let deny = dest_deny_at_root(classified, display, policy, root)?;
+    if deny.kind != DestDenyKind::HardlinkSibling || deny.matched.is_some() {
+        return Some(deny);
+    }
+    if index.truncated || loose_name_enum_failed(classified) || !is_loose_object_path(classified) {
+        return Some(deny);
+    }
+    let Some((dev, ino, nlink)) = loose_entry_id(classified) else {
+        return Some(deny);
+    };
+    if nlink <= 1 || ino == 0 {
+        return Some(deny);
+    }
+    let mut paths: Vec<PathBuf> = index
+        .entries
+        .iter()
+        .filter(|entry| entry.dev == dev && entry.ino == ino)
+        .map(|entry| entry.path.clone())
+        .collect();
+    if !paths.iter().any(|path| path == classified) {
+        paths.push(classified.to_path_buf());
+    }
+    if loose_object_union_is_complete(&paths, nlink, policy, root) {
+        None
+    } else {
+        Some(deny)
+    }
+}
+
+fn is_ascii_hex(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// `objects/<two hex>/<38 or 62 hex>`, regular file. No git binary.
+pub(crate) fn is_loose_object_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if (name.len() != 38 && name.len() != 62) || !is_ascii_hex(name) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(shard) = parent.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if shard.len() != 2 || !is_ascii_hex(shard) {
+        return false;
+    }
+    let Some(objects) = parent.parent() else {
+        return false;
+    };
+    let Some(objects_name) = objects.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !objects_name.eq_ignore_ascii_case("objects") {
+        return false;
+    }
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn loose_path_key(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn loose_object_union_is_complete(
+    paths: &[PathBuf],
+    nlink: u64,
+    policy: &DenyPolicy,
+    root: Option<&Path>,
+) -> bool {
+    if nlink <= 1 {
+        return false;
+    }
+    let mut keys = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !is_loose_object_path(path) {
+            return false;
+        }
+        if denied_basename_rank(policy.globs(), path, root).is_some() {
+            return false;
+        }
+        keys.push(loose_path_key(path));
+    }
+    keys.sort();
+    keys.dedup();
+    (keys.len() as u64) >= nlink
+}
+
+fn loose_name_enum_failed(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        match path.parent() {
+            Some(parent) => std::fs::read_dir(parent).is_err(),
+            None => true,
+        }
+    }
+    #[cfg(windows)]
+    {
+        win_path_by_handle(path).is_err() || win_hardlink_names(path).is_err()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+fn loose_entry_id(path: &Path) -> Option<(u64, u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some((meta.dev(), meta.ino(), meta.nlink()))
+    }
+    #[cfg(windows)]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let info = win_path_by_handle(path).ok()?;
+        Some((u64::from(info.volume), info.index, u64::from(info.nlink)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[derive(Clone)]
+struct LooseObjectEntry {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// Same-id names under object shards the host already passed.
+#[derive(Clone)]
+pub(crate) struct LooseObjectIndex {
+    truncated: bool,
+    entries: Vec<LooseObjectEntry>,
+}
+
+pub(crate) fn loose_object_index(roots: &[impl AsRef<Path>], limit: usize) -> LooseObjectIndex {
+    let mut shards = Vec::new();
+    let mut examined = 0usize;
+    let mut truncated = false;
+    for root in roots {
+        if !push_object_shards(root.as_ref(), &mut shards, &mut examined, limit) {
+            truncated = true;
+            break;
+        }
+    }
+    let mut entries = Vec::new();
+    if !truncated {
+        for shard in &shards {
+            let rd = match std::fs::read_dir(shard) {
+                Ok(rd) => rd,
+                Err(_) => continue,
+            };
+            for ent in rd {
+                if examined >= limit {
+                    truncated = true;
+                    break;
+                }
+                examined += 1;
+                let Ok(ent) = ent else {
+                    continue;
+                };
+                let path = ent.path();
+                let Some((dev, ino, _)) = loose_entry_id(&path) else {
+                    continue;
+                };
+                if ino == 0 {
+                    continue;
+                }
+                entries.push(LooseObjectEntry { path, dev, ino });
+            }
+            if truncated {
+                break;
+            }
+        }
+    }
+    LooseObjectIndex { truncated, entries }
+}
+
+fn push_object_shards(
+    root: &Path,
+    out: &mut Vec<PathBuf>,
+    examined: &mut usize,
+    limit: usize,
+) -> bool {
+    if let Some(name) = root.file_name().and_then(|name| name.to_str())
+        && name.len() == 2
+        && is_ascii_hex(name)
+        && root
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("objects"))
+        && !out.iter().any(|seen| seen == root)
+    {
+        out.push(root.to_path_buf());
+    }
+    let mut candidates = vec![root.join("objects"), root.join(".git").join("objects")];
+    if root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("objects"))
+    {
+        candidates.push(root.to_path_buf());
+    }
+    for objects in candidates {
+        if *examined >= limit {
+            return false;
+        }
+        let rd = match std::fs::read_dir(&objects) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for ent in rd {
+            if *examined >= limit {
+                return false;
+            }
+            *examined += 1;
+            let Ok(ent) = ent else {
+                continue;
+            };
+            let text = ent.file_name();
+            let text = text.to_string_lossy();
+            if text.len() == 2 && is_ascii_hex(&text) {
+                let path = ent.path();
+                if !out.iter().any(|seen| seen == &path) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Glob-name dest-deny only. No canonicalize and no hardlink sibling
 /// scan. Cache trees use this so rustc artifacts are not O(n^2)
 /// readdir'd. Plants `**/.env` names, not every `target/debug/deps`
@@ -3538,6 +3798,106 @@ mod classify_hardlink_tests {
                 sibling: Some(name),
             } => assert_eq!(name, ".env"),
             other => panic!("earlier deny glob must win, got {other:?}"),
+        }
+    }
+
+    fn plant_loose(root: &std::path::Path, tail: &str) -> std::path::PathBuf {
+        let path = root.join("objects").join("ab").join(tail);
+        std::fs::create_dir_all(path.parent().expect("shard")).expect("shard");
+        if !path.exists() {
+            std::fs::write(&path, b"blob").expect("object");
+        }
+        path
+    }
+
+    #[test]
+    fn loose_object_path_is_shard_and_hash_tail_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tail = "a".repeat(38);
+        let object = plant_loose(dir.path(), &tail);
+        assert!(is_loose_object_path(&object));
+        let notes = dir.path().join("objects").join("ab").join("notes.txt");
+        std::fs::write(&notes, b"no").expect("notes");
+        assert!(!is_loose_object_path(&notes));
+        let pack = dir
+            .path()
+            .join("objects")
+            .join("pack")
+            .join(format!("pack-{tail}.pack"));
+        std::fs::create_dir_all(pack.parent().expect("pack dir")).expect("pack dir");
+        std::fs::write(&pack, b"pack").expect("pack");
+        assert!(!is_loose_object_path(&pack));
+    }
+
+    #[test]
+    fn short_list_is_not_a_complete_loose_union() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let object = plant_loose(dir.path(), &"b".repeat(38));
+        let policy = DenyPolicy::default();
+        assert!(!loose_object_union_is_complete(&[object], 2, &policy, None));
+    }
+
+    #[test]
+    fn notes_txt_keeps_a_loose_union_incomplete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let object = plant_loose(dir.path(), &"c".repeat(38));
+        let notes = dir.path().join("objects").join("ab").join("notes.txt");
+        std::fs::write(&notes, b"notes").expect("notes");
+        let policy = DenyPolicy::default();
+        assert!(!loose_object_union_is_complete(
+            &[object, notes],
+            2,
+            &policy,
+            None
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_spellings_of_one_loose_object_are_not_two_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let object = plant_loose(dir.path(), &"f".repeat(38));
+        let text = object.display().to_string();
+        let other = if let Some(rest) = text.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(rest)
+        } else {
+            std::path::PathBuf::from(format!(r"\\?\{text}"))
+        };
+        assert!(is_loose_object_path(&object));
+        assert!(is_loose_object_path(&other));
+        let policy = DenyPolicy::default();
+        assert!(
+            !loose_object_union_is_complete(&[object, other], 2, &policy, None),
+            "two spellings of one loose object must not satisfy nlink 2"
+        );
+    }
+
+    #[test]
+    fn two_loose_objects_complete_the_union() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tail = "d".repeat(38);
+        let left = plant_loose(&dir.path().join("repo"), &tail);
+        let right = plant_loose(&dir.path().join("other"), &tail);
+        let policy = DenyPolicy::default();
+        assert!(loose_object_union_is_complete(
+            &[left, right],
+            2,
+            &policy,
+            None
+        ));
+    }
+
+    #[test]
+    fn complete_notes_list_stays_allowed() {
+        let policy = DenyPolicy::default();
+        let tail = "e".repeat(38);
+        let names = [
+            std::ffi::OsString::from(format!(r"C:\ws\objects\ab\{tail}")),
+            std::ffi::OsString::from(r"C:\ws\objects\ab\notes.txt"),
+        ];
+        match hardlink_hit_from_win_names(&names, 2, &policy, None) {
+            HardlinkHit::Allowed => {}
+            other => panic!("complete notes list must stay allowed, got {other:?}"),
         }
     }
 }

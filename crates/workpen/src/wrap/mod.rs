@@ -1394,10 +1394,28 @@ pub fn process_jail_with_policy(
     // One hardlink-directory scan for the workspace and every extra root.
     #[cfg(unix)]
     let _hardlink_scans = crate::deny::HardlinkScanScope::new();
-    let mut dest_denies = collect_workspace_dest_denies(workspace.as_ref(), policy)?;
+    let mut search_roots = vec![workspace.as_ref().to_path_buf()];
+    search_roots.extend(extras.iter().cloned());
+    let loose_objects = crate::deny::loose_object_index(&search_roots, DEST_DENY_WALK_LIMIT);
+    let mut dest_denies = Vec::new();
     let mut remaining = DEST_DENY_WALK_LIMIT;
+    walk_dest_denies(
+        workspace.as_ref(),
+        Some(workspace.as_ref()),
+        policy,
+        &mut dest_denies,
+        &mut remaining,
+        DEST_DENY_WALK_LIMIT,
+        &loose_objects,
+    )?;
     for extra in &extras {
-        append_extra_dest_denies(extra, policy, &mut dest_denies, &mut remaining)?;
+        append_extra_dest_denies(
+            extra,
+            policy,
+            &mut dest_denies,
+            &mut remaining,
+            &loose_objects,
+        )?;
     }
     if let Some(null_dev) = null_device_grant() {
         push_grant(&mut grants, null_dev, KernelAccess::ReadWrite);
@@ -2090,11 +2108,15 @@ impl KernelPolicy {
             windows::ensure_read_root_stampable(path)?;
         }
         let mut remaining = DEST_DENY_WALK_LIMIT;
+        let search_roots: Vec<PathBuf> =
+            self.grants.iter().map(|grant| grant.path.clone()).collect();
+        let loose_objects = crate::deny::loose_object_index(&search_roots, DEST_DENY_WALK_LIMIT);
         append_extra_dest_denies(
             path,
             &self.deny_policy,
             &mut self.dest_denies,
             &mut remaining,
+            &loose_objects,
         )?;
         Ok(self)
     }
@@ -4135,6 +4157,7 @@ pub fn collect_workspace_dest_denies_limited(
     let _hardlink_scans = crate::deny::HardlinkScanScope::new();
     let mut out = Vec::new();
     let mut remaining = limit;
+    let loose_objects = crate::deny::loose_object_index(&[workspace], limit);
     walk_dest_denies(
         workspace,
         Some(workspace),
@@ -4142,6 +4165,7 @@ pub fn collect_workspace_dest_denies_limited(
         &mut out,
         &mut remaining,
         limit,
+        &loose_objects,
     )?;
     Ok(out)
 }
@@ -4225,6 +4249,7 @@ fn walk_dest_denies(
     out: &mut Vec<DestDeny>,
     remaining: &mut usize,
     limit: usize,
+    loose_objects: &crate::deny::LooseObjectIndex,
 ) -> Result<(), KernelError> {
     let rd = std::fs::read_dir(dir).map_err(|e| dest_deny_walk_io(dir, e))?;
     let entries = rd
@@ -4256,11 +4281,24 @@ fn walk_dest_denies(
             {
                 record_dest_deny(dir, out, remaining, limit, deny)?;
             }
-            walk_dest_denies(&path, glob_root, policy, out, remaining, limit)?;
+            walk_dest_denies(
+                &path,
+                glob_root,
+                policy,
+                out,
+                remaining,
+                limit,
+                loose_objects,
+            )?;
             continue;
         }
-        if let Some(deny) = dest_deny_at_root(&path, path.display().to_string(), policy, glob_root)
-        {
+        if let Some(deny) = crate::deny::dest_deny_for_walk(
+            &path,
+            path.display().to_string(),
+            policy,
+            glob_root,
+            loose_objects,
+        ) {
             record_dest_deny(dir, out, remaining, limit, deny)?;
         }
     }
@@ -4995,6 +5033,7 @@ fn append_extra_dest_denies(
     policy: &DenyPolicy,
     dest_denies: &mut Vec<DestDeny>,
     remaining: &mut usize,
+    loose_objects: &crate::deny::LooseObjectIndex,
 ) -> Result<(), KernelError> {
     #[cfg(unix)]
     let _hardlink_scans = crate::deny::HardlinkScanScope::new();
@@ -5022,6 +5061,7 @@ fn append_extra_dest_denies(
         dest_denies,
         remaining,
         DEST_DENY_WALK_LIMIT,
+        loose_objects,
     )
 }
 
