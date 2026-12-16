@@ -3626,10 +3626,11 @@ fn launch_uses_native_hooks_for_a_non_msys_root() {
     let mitigation = before
         .find("let mut mitigation")
         .expect("mitigation is chosen before CreateProcessW");
-    let chosen = &before[mitigation..];
+    let chosen = before[mitigation..].replace("\r\n", "\n");
     assert!(chosen.contains("HIGH_ENTROPY_ASLR_ALWAYS_OFF"), "{chosen}");
+    let flat: String = chosen.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        chosen.contains("} else {\n        0\n    };"),
+        flat.contains("}else{0};"),
         "native mitigation must be 0: {chosen}"
     );
     let after = &body[create_at..];
