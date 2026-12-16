@@ -1813,6 +1813,12 @@ fn policy_prints_jail_without_secret_bytes() {
     assert!(stdout.contains("read-write:"), "{stdout}");
     assert!(stdout.contains("read:"), "{stdout}");
     assert!(stdout.contains("deny: **/.env"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("dest-deny:") && line.ends_with(".env")),
+        "{stdout}"
+    );
     assert!(!stdout.contains("SECRET"));
     let would = workpen()
         .args(["policy", "--root"])

@@ -798,6 +798,9 @@ fn print_policy(jail: &workpen::KernelPolicy, policy: &DenyPolicy) {
     for path in jail.write_denies() {
         println!("write-deny: {}", path.display());
     }
+    for deny in jail.dest_denies() {
+        println!("dest-deny: {}", deny.path.display());
+    }
     for glob in policy.globs() {
         println!("deny: {glob}");
     }
