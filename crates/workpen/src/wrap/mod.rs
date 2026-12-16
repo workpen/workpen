@@ -1410,9 +1410,11 @@ pub fn process_jail_with_policy(
         policy,
         &mut dest_denies,
         &mut remaining,
-        DEST_DENY_WALK_LIMIT,
-        &loose_objects,
-        MissingDir::Fail,
+        DestWalk {
+            limit: DEST_DENY_WALK_LIMIT,
+            loose_objects: &loose_objects,
+            missing: MissingDir::Fail,
+        },
     )?;
     for extra in &extras {
         append_extra_dest_denies(
@@ -4285,9 +4287,11 @@ pub fn collect_workspace_dest_denies_limited(
         policy,
         &mut out,
         &mut remaining,
-        limit,
-        &loose_objects,
-        MissingDir::Fail,
+        DestWalk {
+            limit,
+            loose_objects: &loose_objects,
+            missing: MissingDir::Fail,
+        },
     )?;
     Ok(out)
 }
@@ -4315,6 +4319,14 @@ fn walk_error_is_missing(err: &std::io::Error) -> bool {
 enum MissingDir {
     Fail,
     Skip,
+}
+
+/// Cap, hardlink index, and whether a missing directory fails the walk.
+#[derive(Clone, Copy)]
+struct DestWalk<'a> {
+    limit: usize,
+    loose_objects: &'a crate::deny::LooseObjectIndex,
+    missing: MissingDir,
 }
 
 fn read_dir_for_walk(
@@ -4413,16 +4425,14 @@ fn walk_dest_denies(
     policy: &DenyPolicy,
     out: &mut Vec<DestDeny>,
     remaining: &mut usize,
-    limit: usize,
-    loose_objects: &crate::deny::LooseObjectIndex,
-    missing: MissingDir,
+    walk: DestWalk<'_>,
 ) -> Result<(), KernelError> {
-    let Some(rd) = read_dir_for_walk(dir, missing)? else {
+    let Some(rd) = read_dir_for_walk(dir, walk.missing)? else {
         return Ok(());
     };
     let mut entries = Vec::new();
     for ent in rd {
-        if !take_walk_entry(ent, dir, missing, &mut entries)? {
+        if !take_walk_entry(ent, dir, walk.missing, &mut entries)? {
             break;
         }
     }
@@ -4432,8 +4442,8 @@ fn walk_dest_denies(
         .iter()
         .filter(|ent| !is_git_dir_name(entry_file_name(&ent.path())))
         .count();
-    if visited > limit {
-        return walk_cache_dest_denies(dir, policy, out, remaining, limit, missing);
+    if visited > walk.limit {
+        return walk_cache_dest_denies(dir, policy, out, remaining, walk.limit, walk.missing);
     }
     for ent in entries {
         let path = ent.path();
@@ -4449,21 +4459,21 @@ fn walk_dest_denies(
                 if let Some(deny) =
                     dest_deny_at_root(&path, path.display().to_string(), policy, glob_root)
                 {
-                    record_dest_deny(dir, out, remaining, limit, deny)?;
+                    record_dest_deny(dir, out, remaining, walk.limit, deny)?;
                 }
                 continue;
             }
             Err(err) => return Err(dest_deny_walk_io(&path, err)),
         };
         if is_dest_deny_cache_dir_name(name) && ft.is_dir() && !ft.is_symlink() {
-            walk_cache_dest_denies(&path, policy, out, remaining, limit, MissingDir::Skip)?;
+            walk_cache_dest_denies(&path, policy, out, remaining, walk.limit, MissingDir::Skip)?;
             continue;
         }
         if ft.is_dir() && !ft.is_symlink() {
             if let Some(deny) =
                 dest_deny_at_root(&path, path.display().to_string(), policy, glob_root)
             {
-                record_dest_deny(dir, out, remaining, limit, deny)?;
+                record_dest_deny(dir, out, remaining, walk.limit, deny)?;
             }
             walk_dest_denies(
                 &path,
@@ -4471,9 +4481,10 @@ fn walk_dest_denies(
                 policy,
                 out,
                 remaining,
-                limit,
-                loose_objects,
-                MissingDir::Skip,
+                DestWalk {
+                    missing: MissingDir::Skip,
+                    ..walk
+                },
             )?;
             continue;
         }
@@ -4482,9 +4493,9 @@ fn walk_dest_denies(
             path.display().to_string(),
             policy,
             glob_root,
-            loose_objects,
+            walk.loose_objects,
         ) {
-            record_dest_deny(dir, out, remaining, limit, deny)?;
+            record_dest_deny(dir, out, remaining, walk.limit, deny)?;
         }
     }
     Ok(())
@@ -5341,9 +5352,11 @@ fn append_extra_dest_denies(
         policy,
         dest_denies,
         remaining,
-        DEST_DENY_WALK_LIMIT,
-        loose_objects,
-        MissingDir::Fail,
+        DestWalk {
+            limit: DEST_DENY_WALK_LIMIT,
+            loose_objects,
+            missing: MissingDir::Fail,
+        },
     )
 }
 
@@ -5920,9 +5933,20 @@ mod inode_hide_tests {
 
     use super::DestInodeHide;
 
+    struct ResetHoldDir;
+    impl Drop for ResetHoldDir {
+        fn drop(&mut self) {
+            super::MODE_HOLD_DIR.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
     #[test]
     fn overlapping_hides_restore_after_the_last_drop() {
         let dir = tempfile::tempdir().expect("temp");
+        // A leftover hold file in the shared temp directory can keep
+        // another pid on a reused inode, so this test uses its own.
+        super::MODE_HOLD_DIR.with(|slot| *slot.borrow_mut() = Some(dir.path().join("mode-hold")));
+        let _reset = ResetHoldDir;
         let path = dir.path().join(".env");
         std::fs::write(&path, b"secret").expect("write");
         let mut perms = std::fs::metadata(&path).expect("meta").permissions();
@@ -8445,7 +8469,9 @@ mod windows_backend_tests {
 
 #[cfg(test)]
 mod dest_deny_missing_tests {
-    use super::{DEST_DENY_WALK_LIMIT, MissingDir, walk_dest_denies, walk_error_is_missing};
+    use super::{
+        DEST_DENY_WALK_LIMIT, DestWalk, MissingDir, walk_dest_denies, walk_error_is_missing,
+    };
     use crate::DenyPolicy;
     use crate::deny::loose_object_index;
 
@@ -8474,9 +8500,11 @@ mod dest_deny_missing_tests {
             &policy,
             &mut out,
             &mut remaining,
-            DEST_DENY_WALK_LIMIT,
-            &index,
-            MissingDir::Fail,
+            DestWalk {
+                limit: DEST_DENY_WALK_LIMIT,
+                loose_objects: &index,
+                missing: MissingDir::Fail,
+            },
         )
         .expect("walk");
         assert!(
@@ -8492,9 +8520,11 @@ mod dest_deny_missing_tests {
             &policy,
             &mut skipped,
             &mut remaining,
-            DEST_DENY_WALK_LIMIT,
-            &index,
-            MissingDir::Skip,
+            DestWalk {
+                limit: DEST_DENY_WALK_LIMIT,
+                loose_objects: &index,
+                missing: MissingDir::Skip,
+            },
         )
         .expect("skip missing child");
         assert!(skipped.is_empty(), "{skipped:?}");
@@ -8505,9 +8535,11 @@ mod dest_deny_missing_tests {
             &policy,
             &mut skipped,
             &mut remaining,
-            DEST_DENY_WALK_LIMIT,
-            &index,
-            MissingDir::Fail,
+            DestWalk {
+                limit: DEST_DENY_WALK_LIMIT,
+                loose_objects: &index,
+                missing: MissingDir::Fail,
+            },
         )
         .expect_err("explicit root");
         let text = err.to_string();

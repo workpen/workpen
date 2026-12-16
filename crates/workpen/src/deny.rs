@@ -460,7 +460,7 @@ pub(crate) fn loose_entry_id_extd(path: &Path) -> Option<(u64, u128)> {
         fn GetFileInformationByHandleEx(
             file: Handle,
             class: i32,
-            buffer: *mut u8,
+            buffer: *mut core::ffi::c_void,
             size: u32,
         ) -> i32;
     }
@@ -3631,7 +3631,7 @@ fn unwalked_file_ids_dir(
         fn GetFileInformationByHandleEx(
             file: Handle,
             class: i32,
-            buffer: *mut u8,
+            buffer: *mut core::ffi::c_void,
             size: Dword,
         ) -> i32;
     }
