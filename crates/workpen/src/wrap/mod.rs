@@ -1763,6 +1763,41 @@ fn docker_reexec_detail() -> Option<&'static str> {
 }
 
 #[cfg(windows)]
+fn write_captured_to(
+    output: &std::process::Output,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) {
+    let _ = out.write_all(&output.stdout);
+    let _ = err.write_all(&output.stderr);
+}
+
+#[cfg(windows)]
+fn write_captured_stdio(output: &std::process::Output) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    write_captured_to(output, &mut out, &mut err);
+    let _ = out.flush();
+    let _ = err.flush();
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn write_captured_to_keeps_both_streams() {
+    let output = std::process::Output {
+        status: std::os::windows::process::ExitStatusExt::from_raw(0),
+        stdout: b"hi\n".to_vec(),
+        stderr: b"nope\n".to_vec(),
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    write_captured_to(&output, &mut out, &mut err);
+    assert_eq!(out, b"hi\n");
+    assert_eq!(err, b"nope\n");
+}
+
+#[cfg(windows)]
 fn dispatch_windows_child(
     policy: &KernelPolicy,
     cmd: &mut Command,
@@ -3335,8 +3370,16 @@ impl KernelPolicy {
         #[cfg(windows)]
         {
             let mut cmd = cmd;
-            dispatch_windows_child(self, &mut cmd, None, WindowsChildIo::Forward)
-                .map(|(applied, status, _, _)| (applied, status))
+            dispatch_windows_child(self, &mut cmd, None, WindowsChildIo::Forward).map(
+                |(applied, status, output, _)| {
+                    // MXC and WSLC return the child's bytes. Token and
+                    // Docker forward already copied them and return None.
+                    if let Some(output) = output.as_ref() {
+                        write_captured_stdio(output);
+                    }
+                    (applied, status)
+                },
+            )
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -3391,8 +3434,14 @@ impl KernelPolicy {
         #[cfg(windows)]
         {
             let mut cmd = cmd;
-            dispatch_windows_child(self, &mut cmd, Some(timeout), WindowsChildIo::Forward)
-                .map(|(applied, status, _, timed_out)| (applied, status, timed_out))
+            dispatch_windows_child(self, &mut cmd, Some(timeout), WindowsChildIo::Forward).map(
+                |(applied, status, output, timed_out)| {
+                    if let Some(output) = output.as_ref() {
+                        write_captured_stdio(output);
+                    }
+                    (applied, status, timed_out)
+                },
+            )
         }
         #[cfg(not(any(unix, windows)))]
         {
