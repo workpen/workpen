@@ -3694,3 +3694,98 @@ fn windows_jail_blocked_msys_resume_event() {
         assert_eq!(status.code(), Some(1), "{status:?}");
     });
 }
+
+#[test]
+fn windows_write_deny_blocks_write_and_leaves_the_file_readable() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let nested = ws.path().join("nested");
+        fs::create_dir(&nested).expect("nested");
+        let secret = nested.join("keep.txt");
+        fs::write(&secret, b"keep").expect("file");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&secret)
+            .expect("deny");
+        let (_applied, output) = policy
+            .run_child_output(com(|command| {
+                command
+                    .current_dir(ws.path())
+                    .args(["/C", "type nested\\keep.txt"]);
+            }))
+            .expect("read");
+        assert!(
+            output.status.success() && output.stdout.windows(4).any(|chunk| chunk == b"keep"),
+            "{}",
+            output_text(&output)
+        );
+        policy
+            .run_child(com(|command| {
+                command
+                    .current_dir(ws.path())
+                    .args(["/C", "echo overwrite> nested\\keep.txt"]);
+            }))
+            .expect("write spawn");
+        assert_eq!(fs::read(&secret).expect("after write"), b"keep");
+    });
+}
+
+#[test]
+fn windows_replace_existing_rewrites_a_nested_ref_and_write_deny_blocks_hooks() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let git = ws.path().join("gitdir");
+        let heads = git.join("refs").join("heads");
+        let hooks = git.join("hooks");
+        fs::create_dir_all(&heads).expect("heads");
+        fs::create_dir_all(&hooks).expect("hooks");
+        let main_ref = heads.join("main");
+        let hook = hooks.join("pre-commit");
+        fs::write(&main_ref, b"refold").expect("ref");
+        fs::write(&hook, b"hook").expect("hook");
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&hooks)
+            .expect("hooks")
+            .with_replace_existing(&git.join("refs"), true)
+            .expect("refs");
+        let (_applied, output) = policy
+            .run_child_output(com(|command| {
+                command.current_dir(&git).args([
+                    "/C",
+                    "echo refnew> refs\\heads\\main & echo topic> refs\\heads\\topic & type hooks\\pre-commit & echo nope> hooks\\evil",
+                ]);
+            }))
+            .expect("child");
+        let topic = heads.join("topic");
+        let evil = hooks.join("evil");
+        assert!(
+            topic.is_file(),
+            "new ref was not created: {}",
+            output_text(&output)
+        );
+        let main_bytes = fs::read(&main_ref).expect("main");
+        assert!(
+            main_bytes.windows(6).any(|chunk| chunk == b"refnew"),
+            "main bytes {main_bytes:?} {}",
+            output_text(&output)
+        );
+        let topic_bytes = fs::read(&topic).expect("topic");
+        assert!(
+            topic_bytes.windows(5).any(|chunk| chunk == b"topic"),
+            "topic bytes {topic_bytes:?} {}",
+            output_text(&output)
+        );
+        assert!(
+            !evil.exists(),
+            "hooks/evil was created: {}",
+            output_text(&output)
+        );
+        assert_eq!(fs::read(&hook).expect("hook bytes"), b"hook");
+        assert!(
+            output.stdout.windows(4).any(|chunk| chunk == b"hook"),
+            "denied directory must stay readable: {}",
+            output_text(&output)
+        );
+    });
+}

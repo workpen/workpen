@@ -113,6 +113,12 @@ The parent is trusted. The child is not.
   `with_read_root` still opens files.
   Overlapping jails, including two OS processes, keep that deny until
   the last one exits.
+  On Windows, `with_replace_existing` adds read-write paths for regular
+  files that exist in a directory the host lists. A non-recursive call
+  does not enter child directories. `read_only` clears that list.
+  Other platforms leave the policy unchanged. On Windows,
+  `with_write_deny` stays readable and refuses writes on the process
+  container and the token jail. Linux still refuses the flag.
   In-child open of a planted `/tmp/proj/sub/leaked`
   is the same class as post-create.
 - Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still on.

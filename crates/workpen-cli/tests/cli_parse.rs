@@ -2046,7 +2046,27 @@ fn policy_write_deny_prints_the_path() {
     assert!(stdout.contains(".git"), "{stdout}");
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+#[test]
+fn policy_write_deny_prints_the_path() {
+    let dir = TempDir::new().expect("workspace");
+    let git = dir.path().join(".git");
+    std::fs::create_dir(&git).expect("git");
+    let out = workpen()
+        .args(["policy", "--write-deny"])
+        .arg(&git)
+        .args(["--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains("write-deny:"), "{stdout}");
+    assert!(stdout.contains(".git"), "{stdout}");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn policy_write_deny_is_refused() {
     let dir = TempDir::new().expect("workspace");
