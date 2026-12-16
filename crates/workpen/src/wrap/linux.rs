@@ -511,7 +511,7 @@ pub(super) fn install_blocked_network_seccomp() -> io::Result<()> {
 ///
 /// nono `StaticNetworkFilter::TcpOnly` is this program. `apply_seccomp` would
 /// add a second Landlock layer and drop ancestor execute, so the file-grant
-/// path installs the filter itself. The 23-instruction tail is nono 0.83
+/// path installs the filter itself. The 23-instruction tail is nono 0.84
 /// `build_seccomp_tcp_only_network_filter`. The six-instruction arch guard
 /// is prepended once, the same way [`blocked_network_filter`] inlines its prologue.
 pub(super) fn install_tcp_only_network_seccomp() -> io::Result<()> {
@@ -551,7 +551,7 @@ fn install_network_seccomp(mut filter: Vec<libc::sock_filter>, label: &str) -> i
 
 /// Six-instruction architecture prologue plus the ten-instruction block.
 ///
-/// Jump offsets match nono 0.83 `build_seccomp_block_network_filter`:
+/// Jump offsets match nono 0.84 `build_seccomp_block_network_filter`:
 /// `socket` and `socketpair` land on the address-family check, and only
 /// `AF_UNIX` is allowed. `io_uring_setup` is `EPERM`.
 fn blocked_network_filter() -> Vec<libc::sock_filter> {
@@ -671,7 +671,7 @@ fn blocked_network_filter() -> Vec<libc::sock_filter> {
 
 /// Six-instruction arch prologue plus the 23-instruction TCP-only tail.
 ///
-/// Jump offsets are the nono 0.83 tail. They are relative to the next
+/// Jump offsets are the nono 0.84 tail. They are relative to the next
 /// instruction, so they stay valid when this prologue is the only one prepended.
 fn tcp_only_network_filter() -> Vec<libc::sock_filter> {
     const BPF_LD: u16 = 0x00;
