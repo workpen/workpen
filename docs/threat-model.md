@@ -101,8 +101,24 @@ The parent is trusted. The child is not.
   it. A workspace `run` reads each hardlink directory once, not once
   per name. A hard link created after launch cannot be used to read a
   dest-deny file on Landlock, the process container, Seatbelt, or Docker.
+  The walk drops a hardlink-sibling deny only when every located name
+  is a git loose object (`objects` / two hex digits / 38 or 62 hex
+  digits) under a root the host already passed, the name list is
+  complete, and none matches a deny glob. A short list, a failed
+  listing, `notes.txt`, and `.env` stay denied. `check_dest` does
+  not use that drop.
+  `with_read_root_unwalked` is a read-only root that lists file ids
+  and does not open each ordinary file. A deny-glob basename, and
+  every other name in that tree with the same file id, stays denied.
+  `with_read_root` still opens files.
   Overlapping jails, including two OS processes, keep that deny until
   the last one exits.
+  On Windows, `with_replace_existing` adds read-write paths for regular
+  files that exist in a directory the host lists. A non-recursive call
+  does not enter child directories. `read_only` clears that list.
+  Other platforms leave the policy unchanged. On Windows,
+  `with_write_deny` stays readable and refuses writes on the process
+  container and the token jail. Linux still refuses the flag.
   In-child open of a planted `/tmp/proj/sub/leaked`
   is the same class as post-create.
 - Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still on.

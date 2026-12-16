@@ -636,7 +636,7 @@ fn filesystem_policy(
         .iter()
         .map(|deny| deny.path.display().to_string())
         .collect();
-    let (readwrite_paths, readonly_paths, denied_paths) = prepare_mxc_filesystem(
+    let (mut readwrite_paths, mut readonly_paths, denied_paths) = prepare_mxc_filesystem(
         &readwrite_paths,
         &readonly_paths,
         &denied_paths,
@@ -644,6 +644,20 @@ fn filesystem_policy(
         |path| list_volume_children(std::path::Path::new(path)),
         |path| lookup_mxc_path(std::path::Path::new(path)),
     )?;
+    // After the covered-file omit. A nested try_write_file stays one
+    // directory specification. This list is the explicit replace set.
+    for path in policy.replace_readwrite_files()? {
+        let shown = path.display().to_string();
+        if !readwrite_paths.iter().any(|got| got == &shown) {
+            readwrite_paths.push(shown);
+        }
+    }
+    for path in policy.write_denies() {
+        let shown = path.display().to_string();
+        if !readonly_paths.iter().any(|got| got == &shown) {
+            readonly_paths.push(shown);
+        }
+    }
     Ok(mxc_sdk::v1::FilesystemPolicy {
         readwrite_paths,
         readonly_paths,
@@ -1981,6 +1995,106 @@ unsafe extern "system" {
             "stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
             output.status.code()
         );
+    }
+
+    /// A write root replaces a file that existed at launch and still
+    /// creates a sibling. `hooks` and `config` stay read-only. A new
+    /// file under `objects` is created. A path outside the write root
+    /// is unchanged. The directory grant on this process container
+    /// already replaces an existing object, so that file is not a
+    /// separate deny.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_rename_over_existing_file_inside_replace_root() {
+        if !super::probe_available() {
+            return;
+        }
+        let bash = std::path::Path::new(r"C:\Program Files\Git\usr\bin\bash.exe");
+        if !bash.is_file() || !super::msys_beside(bash) {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let parent = tempfile::tempdir().expect("temp");
+        let outside = parent.path().join("outside.txt");
+        std::fs::write(&outside, b"stay\n").expect("outside");
+        let git = parent.path().join("gitdir");
+        let refs = git.join("refs");
+        let heads = refs.join("heads");
+        let logs = git.join("logs");
+        let hooks = git.join("hooks");
+        let objects = git.join("objects");
+        let shard = objects.join("ab");
+        std::fs::create_dir_all(&heads).expect("heads");
+        std::fs::create_dir_all(&logs).expect("logs");
+        std::fs::create_dir_all(&hooks).expect("hooks");
+        std::fs::create_dir_all(&shard).expect("shard");
+        let head = git.join("HEAD");
+        let config = git.join("config");
+        let main_ref = heads.join("main");
+        let log_head = logs.join("HEAD");
+        let object = shard.join("a".repeat(38));
+        std::fs::write(&head, b"old\n").expect("head");
+        std::fs::write(&config, b"keep\n").expect("config");
+        std::fs::write(&main_ref, b"refold\n").expect("ref");
+        std::fs::write(&log_head, b"logold\n").expect("log");
+        std::fs::write(&object, b"objkeep\n").expect("object");
+        std::fs::write(hooks.join("pre-commit"), b"hook\n").expect("hook");
+        let policy = process_jail(&git, std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc)
+            .with_write_deny(&hooks)
+            .expect("hooks deny")
+            .with_write_deny(&config)
+            .expect("config deny")
+            .with_replace_existing(&git, false)
+            .expect("git replace")
+            .with_replace_existing(&refs, true)
+            .expect("refs replace")
+            .with_replace_existing(&logs, true)
+            .expect("logs replace");
+        let script = "printf 'new\\n' > HEAD.lock && mv -f HEAD.lock HEAD && echo RENAME_OK || echo RENAME_FAIL
+printf 'refnew\\n' > refs/heads/main.lock && mv -f refs/heads/main.lock refs/heads/main && echo REF_OK || echo REF_FAIL
+printf 'lognew\\n' > logs/HEAD.lock && mv -f logs/HEAD.lock logs/HEAD && echo LOG_OK || echo LOG_FAIL
+printf 'created\\n' > objects/fresh && echo OBJECT_CREATE_OK || echo OBJECT_CREATE_FAIL
+printf 'nope\\n' > config && echo CONFIG_WRITE_OK || echo CONFIG_WRITE_DENIED
+cat config
+printf 'nope\\n' > hooks/evil && echo HOOKS_CREATE_OK || echo HOOKS_CREATE_DENIED
+parent=$(dirname \"$PWD\")
+printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DENIED
+";
+        let mut cmd = std::process::Command::new(bash);
+        cmd.args(["--noprofile", "--norc", "-c", script])
+            .current_dir(&git);
+        let (applied, output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(45))
+            .expect("mxc rename");
+        assert_eq!(applied, super::super::KernelApply::Applied);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !timed_out && output.status.success(),
+            "stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
+            output.status.code()
+        );
+        assert!(stdout.contains("RENAME_OK"), "{stdout} {stderr}");
+        assert!(stdout.contains("REF_OK"), "{stdout} {stderr}");
+        assert!(stdout.contains("LOG_OK"), "{stdout} {stderr}");
+        assert!(stdout.contains("OBJECT_CREATE_OK"), "{stdout} {stderr}");
+        assert!(stdout.contains("CONFIG_WRITE_DENIED"), "{stdout} {stderr}");
+        assert!(stdout.contains("keep"), "{stdout} {stderr}");
+        assert!(stdout.contains("HOOKS_CREATE_DENIED"), "{stdout} {stderr}");
+        assert!(stdout.contains("OUTSIDE_DENIED"), "{stdout} {stderr}");
+        assert_eq!(std::fs::read(&head).expect("head bytes"), b"new\n");
+        assert!(!git.join("HEAD.lock").exists(), "HEAD.lock remained");
+        assert_eq!(std::fs::read(&main_ref).expect("ref bytes"), b"refnew\n");
+        assert_eq!(std::fs::read(&log_head).expect("log bytes"), b"lognew\n");
+        assert_eq!(
+            std::fs::read(objects.join("fresh")).expect("fresh"),
+            b"created\n"
+        );
+        assert_eq!(std::fs::read(&config).expect("config bytes"), b"keep\n");
+        assert!(!hooks.join("evil").exists(), "hooks/evil was created");
+        assert_eq!(std::fs::read(&outside).expect("outside bytes"), b"stay\n");
     }
 
     /// `echo hi | cat` must not report a dead fork. One retry used to

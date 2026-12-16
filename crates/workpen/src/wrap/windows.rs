@@ -46,6 +46,9 @@ const SECURITY_WORLD_SID_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 1];
 const SECURITY_RESTRICTED_CODE_RID: Dword = 12;
 const SECURITY_WORLD_RID: Dword = 0;
 const GENERIC_ALL: Dword = 0x1000_0000;
+const FILE_GENERIC_WRITE: Dword = 0x1201_16;
+const DELETE: Dword = 0x0001_0000;
+const FILE_DELETE_CHILD: Dword = 0x0040;
 const FILE_TRAVERSE: Dword = 0x0020;
 const FILE_READ_ATTRIBUTES: Dword = 0x0080;
 const SYNCHRONIZE: Dword = 0x0010_0000;
@@ -3388,7 +3391,8 @@ fn spawn_write_restricted_io(
 }
 
 fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelError> {
-    let rw_paths = rw_grant_paths(policy);
+    let mut rw_paths = rw_grant_paths(policy);
+    rw_paths.extend(policy.replace_readwrite_files()?);
     if rw_paths.is_empty() && read_grant_paths(policy).is_empty() {
         return Err(KernelError::Apply(
             "write-restricted spawn needs a read or read-write grant".into(),
@@ -3399,6 +3403,7 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     let jail_temp = create_jail_temp()?;
     let mut acl_guards = vec![jail_temp_remove_guard(&jail_temp)];
     acl_guards.extend(grant_write_aces(&rw_paths, sid.0)?);
+    acl_guards.extend(grant_write_deny_aces(policy, sid.0)?);
     grant_traverse_dirs(policy, sid.0, &mut acl_guards)?;
     grant_create_dirs(policy, sid.0, &mut acl_guards)?;
     acl_guards.extend(deny_dest_aces(&dest_deny_paths(policy), world.0)?);
@@ -3441,6 +3446,9 @@ fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelErro
     for path in rw_grant_paths(policy) {
         grant_package_root(&path, package_sid, &mut prepared.acl_guards)?;
     }
+    prepared
+        .acl_guards
+        .extend(grant_write_deny_aces(policy, package_sid)?);
     grant_traverse_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     grant_create_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     for path in read_grant_paths(policy) {
@@ -8344,6 +8352,9 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
         grant_package_root(&path, package_sid, &mut prepared.acl_guards)
             .map_err(|err| annotate_path(&path, err))?;
     }
+    prepared
+        .acl_guards
+        .extend(grant_write_deny_aces(policy, package_sid)?);
     grant_traverse_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     grant_create_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     for path in read_grant_paths(policy) {
@@ -10692,6 +10703,35 @@ fn rw_grant_paths(policy: &KernelPolicy) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+fn grant_write_deny_aces(
+    policy: &super::KernelPolicy,
+    sid: Handle,
+) -> Result<Vec<AclRestore>, KernelError> {
+    let mut guards = Vec::new();
+    for path in policy.write_denies() {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        let directory = meta.is_dir();
+        let mask = if directory {
+            FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD
+        } else {
+            FILE_GENERIC_WRITE | DELETE
+        };
+        guards.push(set_acl_entry(path, sid, mask, DENY_ACCESS, NO_INHERITANCE)?);
+        if directory {
+            guards.push(set_acl_entry(
+                path,
+                sid,
+                mask,
+                DENY_ACCESS,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            )?);
+        }
+    }
+    Ok(guards)
 }
 
 fn grant_write_aces(paths: &[PathBuf], sid: Handle) -> Result<Vec<AclRestore>, KernelError> {

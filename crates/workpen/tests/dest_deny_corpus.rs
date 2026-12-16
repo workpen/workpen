@@ -2050,6 +2050,136 @@ fn check_dest_rejects_nul_byte() {
     }
 }
 
+#[cfg(feature = "nono")]
+fn loose_tail(fill: char) -> String {
+    std::iter::repeat_n(fill, 38).collect()
+}
+
+#[cfg(feature = "nono")]
+fn plant_loose_file(root: &Path, tail: &str) -> std::path::PathBuf {
+    let path = root.join("objects").join("ab").join(tail);
+    std::fs::create_dir_all(path.parent().expect("shard")).expect("shard");
+    if !path.exists() {
+        std::fs::write(&path, b"blob").expect("object");
+    }
+    path
+}
+
+#[cfg(feature = "nono")]
+fn deny_names_object(policy: &workpen::KernelPolicy, tail: &str) -> bool {
+    policy.dest_denies().iter().any(|deny| {
+        deny.kind == DestDenyKind::HardlinkSibling
+            && deny.path.file_name().and_then(|name| name.to_str()) == Some(tail)
+    })
+}
+
+#[cfg(feature = "nono")]
+#[test]
+fn loose_object_pair_under_passed_roots_is_not_hardlink_sibling() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let tail = loose_tail('a');
+    let repo = root.path().join("repo");
+    let other = root.path().join("other");
+    let left = plant_loose_file(&repo, &tail);
+    let right = other.join("objects").join("ab").join(&tail);
+    std::fs::create_dir_all(right.parent().expect("shard")).expect("shard");
+    std::fs::hard_link(&left, &right).expect("hardlink");
+    let policy = workpen::process_jail(&repo, [&other]).expect("jail");
+    assert!(
+        !deny_names_object(&policy, &tail),
+        "two loose objects under passed roots must not stay hardlink siblings: {:?}",
+        policy.dest_denies()
+    );
+}
+
+#[cfg(feature = "nono")]
+#[test]
+fn object_path_stays_hardlink_sibling_when_other_shard_name_is_notes() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let tail = loose_tail('b');
+    let repo = root.path().join("repo");
+    let other = root.path().join("other");
+    let left = plant_loose_file(&repo, &tail);
+    let notes = other.join("objects").join("ab").join("notes.txt");
+    std::fs::create_dir_all(notes.parent().expect("shard")).expect("shard");
+    std::fs::hard_link(&left, &notes).expect("hardlink");
+    let policy = workpen::process_jail(&repo, [&other]).expect("jail");
+    let classified = classify_dest(&left, &DenyPolicy::default());
+    let kept = deny_names_object(&policy, &tail);
+    match classified {
+        Some(DestDenyKind::HardlinkSibling) => assert!(
+            kept,
+            "a shard notes.txt must stay a hardlink sibling on the object path"
+        ),
+        None => assert!(
+            !kept,
+            "a complete name list that is already allowed must not gain a walk deny"
+        ),
+        other => panic!("unexpected classify of loose object plus notes.txt: {other:?}"),
+    }
+}
+
+#[cfg(feature = "nono")]
+#[test]
+fn object_path_stays_hardlink_sibling_when_env_is_outside_the_parent() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let tail = loose_tail('c');
+    let repo = root.path().join("repo");
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&other).expect("other");
+    let left = plant_loose_file(&repo, &tail);
+    let env = other.join(".env");
+    std::fs::hard_link(&left, &env).expect("hardlink");
+    let policy = workpen::process_jail(&repo, [&other]).expect("jail");
+    assert!(
+        deny_names_object(&policy, &tail),
+        "a loose object linked to .env outside the shard must stay denied: {:?}",
+        policy.dest_denies()
+    );
+}
+
+#[cfg(feature = "nono")]
+#[test]
+fn short_list_is_not_dropped() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let tail = loose_tail('d');
+    let repo = root.path().join("repo");
+    let left = plant_loose_file(&repo, &tail);
+    let outside = root.path().join("notes.txt");
+    std::fs::hard_link(&left, &outside).expect("hardlink");
+    let policy = workpen::process_jail(&repo, std::iter::empty::<&Path>()).expect("jail");
+    let classified = classify_dest(&left, &DenyPolicy::default());
+    let kept = deny_names_object(&policy, &tail);
+    match classified {
+        Some(DestDenyKind::HardlinkSibling) => {
+            assert!(
+                kept,
+                "a short list with no second object dir must stay denied"
+            )
+        }
+        None => assert!(
+            !kept,
+            "the walk must not invent a deny when the classifier already allowed the names"
+        ),
+        other => panic!("unexpected short-list classify: {other:?}"),
+    }
+}
+
+#[test]
+fn late_hardlink_of_env_is_still_late() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let env = dir.path().join(".env");
+    std::fs::write(&env, b"API_KEY=secret\n").expect("env");
+    let sibling = dir.path().join("notes.txt");
+    std::fs::hard_link(&env, &sibling).expect("hardlink");
+    let fd = std::fs::File::open(&sibling).expect("open");
+    let policy = DenyPolicy::default();
+    match verify_post_open(&sibling, &fd, &policy) {
+        Err(DestDenyError::LateHardlink { .. }) => {}
+        other => panic!("post-create hardlink of .env must stay late, got {other:?}"),
+    }
+}
+
 #[test]
 fn extra_glob_id_rsa_matches_basename() {
     let policy = DenyPolicy::with_extra(["id_rsa".into()]);

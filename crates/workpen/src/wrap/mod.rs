@@ -216,9 +216,14 @@ pub struct KernelPolicy {
     windows_backend: crate::WindowsBackend,
     /// `Some` is localhost TCP to that port. It replaces [`Self::network_blocked`].
     network_proxy: Option<u16>,
-    /// Directories kept readable while writes are denied. macOS only.
-    #[cfg(target_os = "macos")]
+    /// Directories kept readable while writes are denied.
+    /// Linux does not store these. The call stays unsupported there.
+    #[cfg(any(target_os = "macos", windows))]
     write_denies: Vec<PathBuf>,
+    /// Directories whose existing files become read-write paths at spawn.
+    /// `bool` is recursive. Windows only.
+    #[cfg(windows)]
+    replace_existing: Vec<(PathBuf, bool)>,
     /// Ancestors the child may search, without a read or write of the directory.
     #[cfg(target_os = "macos")]
     search_only: Vec<PathBuf>,
@@ -1394,10 +1399,28 @@ pub fn process_jail_with_policy(
     // One hardlink-directory scan for the workspace and every extra root.
     #[cfg(unix)]
     let _hardlink_scans = crate::deny::HardlinkScanScope::new();
-    let mut dest_denies = collect_workspace_dest_denies(workspace.as_ref(), policy)?;
+    let mut search_roots = vec![workspace.as_ref().to_path_buf()];
+    search_roots.extend(extras.iter().cloned());
+    let loose_objects = crate::deny::loose_object_index(&search_roots, DEST_DENY_WALK_LIMIT);
+    let mut dest_denies = Vec::new();
     let mut remaining = DEST_DENY_WALK_LIMIT;
+    walk_dest_denies(
+        workspace.as_ref(),
+        Some(workspace.as_ref()),
+        policy,
+        &mut dest_denies,
+        &mut remaining,
+        DEST_DENY_WALK_LIMIT,
+        &loose_objects,
+    )?;
     for extra in &extras {
-        append_extra_dest_denies(extra, policy, &mut dest_denies, &mut remaining)?;
+        append_extra_dest_denies(
+            extra,
+            policy,
+            &mut dest_denies,
+            &mut remaining,
+            &loose_objects,
+        )?;
     }
     if let Some(null_dev) = null_device_grant() {
         push_grant(&mut grants, null_dev, KernelAccess::ReadWrite);
@@ -1409,8 +1432,10 @@ pub fn process_jail_with_policy(
         network_blocked: true,
         windows_backend: default_windows_backend(),
         network_proxy: None,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         write_denies: Vec::new(),
+        #[cfg(windows)]
+        replace_existing: Vec::new(),
         #[cfg(target_os = "macos")]
         search_only: Vec::new(),
         docker_image: None,
@@ -1930,20 +1955,25 @@ impl KernelPolicy {
     /// Refuse writes under `path` while leaving reads in place.
     ///
     /// `path` must sit strictly inside a read-write grant. The grant
-    /// root itself is refused. A missing path is not created. A
-    /// directory is a subpath deny. Any other path is a literal deny.
+    /// root itself is refused. A missing path is not created. A path
+    /// that is still missing at spawn is skipped. A directory is a
+    /// subpath deny. Any other path is a literal deny.
     /// macOS emits write denies, including `file-write-create`, after
-    /// the workspace allow. Linux and Windows return
-    /// [`FileGrantReason::Unsupported`] and do not start the child.
+    /// the workspace allow. Windows stores the path. The process
+    /// container lists it as read-only. The token jail denies write
+    /// on that path. A directory also denies a new name and
+    /// delete-child. A file deny does not override delete-child on
+    /// the parent grant. Linux returns [`FileGrantReason::Unsupported`]
+    /// and does not start the child.
     pub fn with_write_deny(self, path: &Path) -> Result<Self, KernelError> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             Err(KernelError::FileGrant {
                 path: path.to_path_buf(),
                 reason: FileGrantReason::Unsupported,
             })
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             let mut policy = self;
             policy.push_write_deny(path)?;
@@ -1951,20 +1981,103 @@ impl KernelPolicy {
         }
     }
 
-    /// Paths from [`Self::with_write_deny`]. Empty off macOS.
+    /// On Windows, existing files under `dir` become read-write paths
+    /// when the child starts. Other platforms keep the policy unchanged.
+    /// `recursive` false lists only the files in `dir`. `recursive` true
+    /// stays inside `dir`. The directory must already be a read-write
+    /// grant, or sit inside one. More than 1,024 files that would be
+    /// added refuses the launch. [`Self::read_only`] clears this list.
+    pub fn with_replace_existing(self, dir: &Path, recursive: bool) -> Result<Self, KernelError> {
+        #[cfg(windows)]
+        {
+            let mut policy = self;
+            let resolved = policy.admit_replace_existing(dir)?;
+            policy.replace_existing.push((resolved, recursive));
+            return Ok(policy);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (dir, recursive);
+            Ok(self)
+        }
+    }
+
+    #[cfg(windows)]
+    fn admit_replace_existing(&self, dir: &Path) -> Result<PathBuf, KernelError> {
+        let meta = std::fs::symlink_metadata(dir).map_err(|_| {
+            KernelError::Apply(format!(
+                "replace existing needs a directory: {}",
+                dir.display()
+            ))
+        })?;
+        if !meta.is_dir() || meta.file_type().is_symlink() || windows_reparse(&meta) {
+            return Err(KernelError::Apply(format!(
+                "replace existing needs a real directory: {}",
+                dir.display()
+            )));
+        }
+        let resolved = dunce::canonicalize(dir).map_err(|_| {
+            KernelError::Apply(format!(
+                "replace existing needs a directory: {}",
+                dir.display()
+            ))
+        })?;
+        let covered = self.grants.iter().any(|grant| {
+            grant.access == KernelAccess::ReadWrite && replace_dir_covered(&resolved, &grant.path)
+        });
+        if !covered {
+            return Err(KernelError::Apply(format!(
+                "replace existing must sit in a read-write grant: {}",
+                dir.display()
+            )));
+        }
+        Ok(resolved)
+    }
+
+    /// Files that existed under an opted-in directory. Empty when the
+    /// covering grant is no longer read-write. More than 1,024 files
+    /// is [`KernelError::Apply`].
+    #[cfg(windows)]
+    pub(crate) fn replace_readwrite_files(&self) -> Result<Vec<PathBuf>, KernelError> {
+        const REPLACE_CAP: usize = 1024;
+        let mut out = Vec::new();
+        for (dir, recursive) in &self.replace_existing {
+            if !self.grants.iter().any(|grant| {
+                grant.access == KernelAccess::ReadWrite && replace_dir_covered(dir, &grant.path)
+            }) {
+                continue;
+            }
+            collect_replace_files(
+                dir,
+                *recursive,
+                self.write_denies(),
+                self.dest_denies(),
+                &mut out,
+            )?;
+            if out.len() > REPLACE_CAP {
+                return Err(KernelError::Apply(format!(
+                    "replace existing exceeded {REPLACE_CAP} files under {}",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paths from [`Self::with_write_deny`]. Empty on Linux.
     #[must_use]
     pub fn write_denies(&self) -> &[PathBuf] {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             &self.write_denies
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             &[]
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn push_write_deny(&mut self, path: &Path) -> Result<(), KernelError> {
         if is_fs_root(path) {
             return Err(KernelError::FsRoot(path.to_path_buf()));
@@ -1977,7 +2090,7 @@ impl KernelPolicy {
         }
         let resolved = resolve_write_deny_path(path);
         let inside = self.grants.iter().any(|grant| {
-            grant.access == KernelAccess::ReadWrite && path_strictly_inside(&resolved, &grant.path)
+            grant.access == KernelAccess::ReadWrite && deny_path_inside(&resolved, &grant.path)
         });
         if !inside {
             return Err(KernelError::Apply(format!(
@@ -1988,7 +2101,7 @@ impl KernelPolicy {
         if self
             .write_denies
             .iter()
-            .any(|got| public_spelling(got) == public_spelling(&resolved))
+            .any(|got| deny_path_key(got) == deny_path_key(&resolved))
         {
             return Ok(());
         }
@@ -2067,6 +2180,8 @@ impl KernelPolicy {
             }
         }
         self.create_files.clear();
+        #[cfg(windows)]
+        self.replace_existing.clear();
         self
     }
 
@@ -2090,12 +2205,38 @@ impl KernelPolicy {
             windows::ensure_read_root_stampable(path)?;
         }
         let mut remaining = DEST_DENY_WALK_LIMIT;
+        let search_roots: Vec<PathBuf> =
+            self.grants.iter().map(|grant| grant.path.clone()).collect();
+        let loose_objects = crate::deny::loose_object_index(&search_roots, DEST_DENY_WALK_LIMIT);
         append_extra_dest_denies(
             path,
             &self.deny_policy,
             &mut self.dest_denies,
             &mut remaining,
+            &loose_objects,
         )?;
+        Ok(self)
+    }
+
+    /// Read-only root that does not open each file to probe hardlinks.
+    ///
+    /// Secret basenames stay denied. Another listed name with the same
+    /// file id is denied too. [`Self::with_read_root`] still opens files.
+    pub fn with_read_root_unwalked(mut self, path: &Path) -> Result<Self, KernelError> {
+        add_read_grant(&mut self.grants, path)?;
+        #[cfg(windows)]
+        if self.windows_backend == crate::WindowsBackend::Token {
+            windows::ensure_read_root_stampable(path)?;
+        }
+        let mut remaining = DEST_DENY_WALK_LIMIT;
+        walk_cache_dest_denies(
+            path,
+            &self.deny_policy,
+            &mut self.dest_denies,
+            &mut remaining,
+            DEST_DENY_WALK_LIMIT,
+        )?;
+        append_unwalked_aliases(path, &mut self.dest_denies)?;
         Ok(self)
     }
 
@@ -4135,6 +4276,7 @@ pub fn collect_workspace_dest_denies_limited(
     let _hardlink_scans = crate::deny::HardlinkScanScope::new();
     let mut out = Vec::new();
     let mut remaining = limit;
+    let loose_objects = crate::deny::loose_object_index(&[workspace], limit);
     walk_dest_denies(
         workspace,
         Some(workspace),
@@ -4142,6 +4284,7 @@ pub fn collect_workspace_dest_denies_limited(
         &mut out,
         &mut remaining,
         limit,
+        &loose_objects,
     )?;
     Ok(out)
 }
@@ -4225,6 +4368,7 @@ fn walk_dest_denies(
     out: &mut Vec<DestDeny>,
     remaining: &mut usize,
     limit: usize,
+    loose_objects: &crate::deny::LooseObjectIndex,
 ) -> Result<(), KernelError> {
     let rd = std::fs::read_dir(dir).map_err(|e| dest_deny_walk_io(dir, e))?;
     let entries = rd
@@ -4256,11 +4400,24 @@ fn walk_dest_denies(
             {
                 record_dest_deny(dir, out, remaining, limit, deny)?;
             }
-            walk_dest_denies(&path, glob_root, policy, out, remaining, limit)?;
+            walk_dest_denies(
+                &path,
+                glob_root,
+                policy,
+                out,
+                remaining,
+                limit,
+                loose_objects,
+            )?;
             continue;
         }
-        if let Some(deny) = dest_deny_at_root(&path, path.display().to_string(), policy, glob_root)
-        {
+        if let Some(deny) = crate::deny::dest_deny_for_walk(
+            &path,
+            path.display().to_string(),
+            policy,
+            glob_root,
+            loose_objects,
+        ) {
             record_dest_deny(dir, out, remaining, limit, deny)?;
         }
     }
@@ -4430,6 +4587,63 @@ fn walk_temp_dest_denies(
 /// Does not canonicalize or hardlink-scan rustc artifacts (`nlink` in
 /// `target/debug/deps` is O(entries^2) and stalls `run --root` on a
 /// populated cargo tree).
+fn append_unwalked_aliases(root: &Path, denies: &mut Vec<DestDeny>) -> Result<(), KernelError> {
+    let listed = crate::deny::unwalked_file_ids(root).map_err(KernelError::Apply)?;
+    let mut ids: Vec<(u64, u64, String)> = Vec::new();
+    for (path, dev, ino) in &listed {
+        if *ino == 0 || denies.iter().all(|deny| &deny.path != path) {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        ids.push((*dev, *ino, name.to_string_lossy().into_owned()));
+    }
+    for deny in denies.iter() {
+        if listed.iter().any(|(path, _, _)| path == &deny.path) {
+            continue;
+        }
+        let Some((dev, ino, _)) = crate::deny::loose_entry_id(&deny.path) else {
+            continue;
+        };
+        if ino == 0
+            || ids
+                .iter()
+                .any(|(seen_dev, seen_ino, _)| *seen_dev == dev && *seen_ino == ino)
+        {
+            continue;
+        }
+        let name = deny
+            .path
+            .file_name()
+            .map(|item| item.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        ids.push((dev, ino, name));
+    }
+    let mut extra = Vec::new();
+    for (path, dev, ino) in listed {
+        if ino == 0 || denies.iter().any(|deny| deny.path == path) {
+            continue;
+        }
+        let Some((_, _, name)) = ids
+            .iter()
+            .find(|(seen_dev, seen_ino, _)| *seen_dev == dev && *seen_ino == ino)
+        else {
+            continue;
+        };
+        extra.push(DestDeny {
+            kind: DestDenyKind::HardlinkSibling,
+            display: path.display().to_string(),
+            path,
+            matched: Some(name.clone()),
+        });
+    }
+    for deny in extra {
+        push_dest_deny(denies, deny);
+    }
+    Ok(())
+}
+
 fn walk_cache_dest_denies(
     dir: &Path,
     policy: &DenyPolicy,
@@ -4995,6 +5209,7 @@ fn append_extra_dest_denies(
     policy: &DenyPolicy,
     dest_denies: &mut Vec<DestDeny>,
     remaining: &mut usize,
+    loose_objects: &crate::deny::LooseObjectIndex,
 ) -> Result<(), KernelError> {
     #[cfg(unix)]
     let _hardlink_scans = crate::deny::HardlinkScanScope::new();
@@ -5022,6 +5237,7 @@ fn append_extra_dest_denies(
         dest_denies,
         remaining,
         DEST_DENY_WALK_LIMIT,
+        loose_objects,
     )
 }
 
@@ -5086,6 +5302,97 @@ fn public_spelling(path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
+fn deny_path_key(path: &Path) -> PathBuf {
+    public_spelling(path)
+}
+
+#[cfg(windows)]
+fn deny_path_key(path: &Path) -> PathBuf {
+    dunce::simplified(path).to_path_buf()
+}
+
+/// `\\?\C:\repo` and `C:\repo` are one path. `starts_with` is not.
+#[cfg(windows)]
+fn win_spell(path: &Path) -> PathBuf {
+    dunce::simplified(path).to_path_buf()
+}
+
+/// Canonical path equality or a real child. `..` is resolved first, so
+/// `ws\..\outside` is not inside `ws`.
+#[cfg(windows)]
+fn replace_dir_covered(dir: &Path, grant: &Path) -> bool {
+    let dir = dunce::canonicalize(dir).unwrap_or_else(|_| win_spell(dir));
+    let grant = dunce::canonicalize(grant).unwrap_or_else(|_| win_spell(grant));
+    dir == grant || dir.starts_with(&grant)
+}
+
+#[cfg(target_os = "macos")]
+fn deny_path_inside(path: &Path, root: &Path) -> bool {
+    path_strictly_inside(path, root)
+}
+
+#[cfg(windows)]
+fn deny_path_inside(path: &Path, root: &Path) -> bool {
+    let path = win_spell(path);
+    let root = win_spell(root);
+    path != root && path.starts_with(&root)
+}
+
+#[cfg(windows)]
+fn windows_reparse(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
+}
+
+#[cfg(windows)]
+fn collect_replace_files(
+    dir: &Path,
+    recursive: bool,
+    write_denies: &[PathBuf],
+    dest_denies: &[crate::DestDeny],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), KernelError> {
+    let rd = std::fs::read_dir(dir)
+        .map_err(|err| KernelError::Apply(format!("replace existing {}: {err}", dir.display())))?;
+    for ent in rd {
+        let ent = ent.map_err(|err| {
+            KernelError::Apply(format!("replace existing {}: {err}", dir.display()))
+        })?;
+        let path = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || windows_reparse(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            if recursive {
+                collect_replace_files(&path, true, write_denies, dest_denies, out)?;
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let spelled = win_spell(&path);
+        if dest_denies
+            .iter()
+            .any(|deny| win_spell(&deny.path) == spelled)
+        {
+            continue;
+        }
+        if write_denies.iter().any(|deny| {
+            let deny = win_spell(deny);
+            spelled == deny || spelled.starts_with(&deny)
+        }) {
+            continue;
+        }
+        out.push(path);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn path_strictly_inside(path: &Path, root: &Path) -> bool {
     let path = public_spelling(path);
     let root = public_spelling(root);
@@ -5103,6 +5410,19 @@ fn resolve_write_deny_path(path: &Path) -> PathBuf {
         return parent.join(name);
     }
     path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn resolve_write_deny_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = dunce::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(parent) = dunce::canonicalize(parent)
+    {
+        return parent.join(name);
+    }
+    win_spell(path)
 }
 
 #[cfg(unix)]
@@ -7391,7 +7711,7 @@ mod write_file_grant_tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn write_deny_is_unsupported_off_macos() {
         let dir = tempfile::tempdir().expect("temp");
@@ -8014,5 +8334,244 @@ mod windows_backend_tests {
                 .windows_backend(),
             crate::WindowsBackend::Token
         );
+    }
+}
+
+#[cfg(test)]
+mod unwalked_read_root_tests {
+    use super::process_jail;
+    use crate::DestDenyKind;
+    use crate::KernelAccess;
+    use std::path::Path;
+
+    #[test]
+    fn unwalked_read_root_records_env_and_does_not_open_ordinary_files() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("ws");
+        let tool = root.path().join("tool");
+        let lib = tool.join("Lib");
+        let bin = tool.join("bin");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let env = lib.join(".env");
+        let readme = bin.join("README");
+        let plain = bin.join("plain.txt");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        std::fs::write(&plain, b"plain").expect("plain");
+        std::fs::hard_link(&env, &readme).expect("alias");
+        #[cfg(windows)]
+        crate::deny::reset_win_path_by_handle_calls();
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&tool)
+            .expect("unwalked");
+        assert!(
+            policy.dest_denies().iter().any(|deny| {
+                deny.kind == DestDenyKind::DenyGlob && deny.path.file_name() == env.file_name()
+            }),
+            "toolchain .env must stay a deny glob: {:?}",
+            policy.dest_denies()
+        );
+        assert!(
+            policy.dest_denies().iter().any(|deny| {
+                deny.kind == DestDenyKind::HardlinkSibling
+                    && deny.path.file_name() == readme.file_name()
+            }),
+            "README sharing .env file id must be a hardlink sibling: {:?}",
+            policy.dest_denies()
+        );
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .all(|deny| deny.path.file_name() != plain.file_name()),
+            "an ordinary file must not be denied"
+        );
+        assert!(
+            policy.grants().iter().any(|grant| {
+                grant.access == KernelAccess::Read && grant.path.ends_with("tool")
+            })
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(crate::deny::win_path_by_handle_calls(), 0);
+            assert!(!crate::deny::win_path_by_handle_opened(&plain));
+            assert!(!crate::deny::win_path_by_handle_opened(&readme));
+            assert!(!crate::deny::win_path_by_handle_opened(&env));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn with_read_root_still_opens_ordinary_files() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("ws");
+        let tool = root.path().join("tool");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&tool).expect("tool");
+        std::fs::write(tool.join("plain.txt"), b"plain").expect("plain");
+        crate::deny::reset_win_path_by_handle_calls();
+        process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root(&tool)
+            .expect("read root");
+        assert!(crate::deny::win_path_by_handle_calls() > 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_matches_a_workspace_secret_file_id() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("ws");
+        let tool = root.path().join("tool");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&tool).expect("tool");
+        let env = workspace.join(".env");
+        let readme = tool.join("README");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        std::fs::hard_link(&env, &readme).expect("alias");
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>()).expect("jail");
+        crate::deny::reset_win_path_by_handle_calls();
+        let policy = policy.with_read_root_unwalked(&tool).expect("unwalked");
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::HardlinkSibling && deny.path == readme }),
+            "toolchain name of a workspace .env must be denied: {:?}",
+            policy.dest_denies()
+        );
+        assert!(!crate::deny::win_path_by_handle_opened(&readme));
+        assert!(crate::deny::win_path_by_handle_opened(&env));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod replace_existing_tests {
+    use super::process_jail;
+    use std::path::Path;
+
+    fn git_fixture(root: &Path) -> std::path::PathBuf {
+        let git = root.join("repo");
+        std::fs::create_dir_all(git.join("refs").join("heads")).expect("refs");
+        std::fs::create_dir_all(git.join("objects").join("ab")).expect("objects");
+        std::fs::create_dir_all(git.join("hooks")).expect("hooks");
+        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(git.join("refs").join("heads").join("main"), b"abc\n").expect("main");
+        let tail = "a".repeat(38);
+        std::fs::write(git.join("objects").join("ab").join(&tail), b"blob").expect("object");
+        std::fs::write(git.join("hooks").join("pre-commit"), b"#!/bin/sh\n").expect("hook");
+        std::fs::write(git.join("config"), b"keep\n").expect("config");
+        git
+    }
+
+    #[test]
+    fn replace_existing_paths_keep_launch_files_and_skip_write_denies() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let git = git_fixture(root.path());
+        let policy = process_jail(&git, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_replace_existing(&git, false)
+            .expect("head")
+            .with_replace_existing(&git.join("refs"), true)
+            .expect("refs")
+            .with_write_deny(&git.join("hooks"))
+            .expect("hooks")
+            .with_write_deny(&git.join("config"))
+            .expect("config");
+        let files = policy.replace_readwrite_files().expect("snapshot");
+        assert!(files.iter().any(|path| path.ends_with("HEAD")), "{files:?}");
+        assert!(files.iter().any(|path| path.ends_with("main")), "{files:?}");
+        assert!(
+            files
+                .iter()
+                .all(|path| !path.components().any(|part| part.as_os_str() == "objects")),
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .all(|path| !path.components().any(|part| part.as_os_str() == "hooks")),
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .all(|path| path.file_name().is_none_or(|name| name != "config")),
+            "{files:?}"
+        );
+        assert!(
+            policy
+                .write_denies()
+                .iter()
+                .any(|path| path.ends_with("hooks"))
+        );
+    }
+
+    #[test]
+    fn replace_existing_rejects_a_dotdot_escape() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("ws");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let escaped = workspace.join("..").join("outside");
+        let err = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_replace_existing(&escaped, false)
+            .expect_err("escape");
+        assert!(err.to_string().contains("read-write"), "{err}");
+    }
+
+    #[test]
+    fn replace_existing_refuses_a_read_root() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("ws");
+        let tool = root.path().join("tool");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&tool).expect("tool");
+        let err = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root(&tool)
+            .expect("read")
+            .with_replace_existing(&tool, false)
+            .expect_err("read root");
+        assert!(err.to_string().contains("read-write"), "{err}");
+    }
+
+    #[test]
+    fn read_only_drops_replace_paths() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let git = git_fixture(root.path());
+        let cleared = process_jail(&git, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_replace_existing(&git, false)
+            .expect("replace")
+            .read_only();
+        assert!(cleared.replace_readwrite_files().expect("empty").is_empty());
+        let err = process_jail(&git, std::iter::empty::<&Path>())
+            .expect("jail")
+            .read_only()
+            .with_replace_existing(&git, false)
+            .expect_err("already read");
+        assert!(err.to_string().contains("read-write"), "{err}");
+    }
+
+    #[test]
+    fn replace_existing_over_1024_added_files_is_apply() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("wide");
+        std::fs::create_dir_all(&dir).expect("dir");
+        for index in 0..1025 {
+            std::fs::write(dir.join(format!("f{index}")), b"x").expect("file");
+        }
+        let err = process_jail(&dir, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_replace_existing(&dir, false)
+            .expect("replace")
+            .replace_readwrite_files()
+            .expect_err("cap");
+        assert!(err.to_string().contains("1024"), "{err}");
     }
 }
