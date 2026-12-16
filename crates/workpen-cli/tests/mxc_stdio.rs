@@ -24,11 +24,14 @@ fn mxc_run_forwards_child_stdout() {
         .expect("spawn");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        let text = format!("{stdout}{stderr}");
-        if text.contains("not available") || text.contains("WindowsBackend") {
-            return;
-        }
+    let text = format!("{stdout}{stderr}");
+    // GitHub's Windows runner cannot load the process-container DLL.
+    // The library MXC tests return before spawn in that case.
+    if text.contains("processmodel.dll did not load")
+        || text.contains("not available")
+        || text.contains("WindowsBackend")
+    {
+        return;
     }
     assert!(
         out.status.success() && stdout.contains("hi"),
