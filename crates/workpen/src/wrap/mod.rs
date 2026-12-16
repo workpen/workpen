@@ -1988,15 +1988,16 @@ impl KernelPolicy {
     /// grant, or sit inside one. More than 1,024 files that would be
     /// added refuses the launch. [`Self::read_only`] clears this list.
     pub fn with_replace_existing(
-        mut self,
+        self,
         dir: &Path,
         recursive: bool,
     ) -> Result<Self, KernelError> {
         #[cfg(windows)]
         {
-            let resolved = self.admit_replace_existing(dir)?;
-            self.replace_existing.push((resolved, recursive));
-            Ok(self)
+            let mut policy = self;
+            let resolved = policy.admit_replace_existing(dir)?;
+            policy.replace_existing.push((resolved, recursive));
+            return Ok(policy);
         }
         #[cfg(not(windows))]
         {
