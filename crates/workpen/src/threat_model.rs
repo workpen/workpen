@@ -125,10 +125,17 @@
 //!   complete, and none matches a deny glob. A short list, a failed
 //!   listing, `notes.txt`, and `.env` stay denied. `check_dest` does
 //!   not use that drop.
+//!   A child directory that disappears during the walk is skipped.
+//!   A missing workspace or extra root still fails the jail. A deny
+//!   basename that was already listed is still recorded when the stat
+//!   then returns not found.
 //!   [`KernelPolicy::with_read_root_unwalked`](crate::KernelPolicy::with_read_root_unwalked)
 //!   is a read-only root that lists file ids and does not open each
-//!   ordinary file. A deny-glob basename, and every other name in that
-//!   tree with the same file id, stays denied. [`KernelPolicy::with_read_root`](crate::KernelPolicy::with_read_root)
+//!   ordinary file. Class 37 is tried first. If that class is rejected,
+//!   class 60 lists the 128-bit id, and a workspace secret is opened
+//!   with `FileIdInfo` rather than truncated to 64 bits. A deny-glob
+//!   basename, and every other name in that tree with the same file id,
+//!   stays denied. [`KernelPolicy::with_read_root`](crate::KernelPolicy::with_read_root)
 //!   still opens files.
 //!   Overlapping
 //!   jails, including two OS processes, keep that deny until the last
@@ -140,7 +147,9 @@
 //!   clears that list. Other platforms leave the policy unchanged.
 //!   On Windows, [`KernelPolicy::with_write_deny`](crate::KernelPolicy::with_write_deny)
 //!   stays readable and refuses writes on the process container and the
-//!   token jail. Linux still refuses the flag.
+//!   token jail. A file deny also sets the read-only attribute so a
+//!   parent delete-child grant cannot remove that file. Linux still
+//!   refuses the flag.
 //!   In-child open of a planted `/tmp/proj/sub/leaked` is the same
 //!   class as post-create.
 //! * Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still

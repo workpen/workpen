@@ -427,6 +427,79 @@ fn loose_name_enum_failed(path: &Path) -> bool {
     }
 }
 
+/// 128-bit id from `FileIdInfo`. Used when the directory listing is class 60.
+#[cfg(windows)]
+pub(crate) fn loose_entry_id_extd(path: &Path) -> Option<(u64, u128)> {
+    use std::os::windows::ffi::OsStrExt;
+    type Handle = *mut core::ffi::c_void;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const FILE_SHARE_DELETE: u32 = 0x0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ID_INFO: i32 = 18;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    #[repr(C)]
+    struct FileIdInfo {
+        volume: u64,
+        file_id: [u8; 16],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: Handle,
+            class: i32,
+            buffer: *mut core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            core::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<FileIdInfo>::uninit();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FILE_ID_INFO,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some((info.volume, u128::from_le_bytes(info.file_id)))
+}
+
 pub(crate) fn loose_entry_id(path: &Path) -> Option<(u64, u64, u64)> {
     #[cfg(unix)]
     {
@@ -3440,17 +3513,41 @@ fn win_handle_info(handle: *mut core::ffi::c_void) -> std::io::Result<WinHandleI
     })
 }
 
-/// `(path, volume or dev, file index or inode)` for one tree.
+/// One directory listing. `wide` is class 60 (128-bit file id).
+/// Class 37 and Unix keep `wide` false and store the id in the low 64 bits.
+#[derive(Clone, Debug)]
+pub(crate) struct UnwalkedIds {
+    pub wide: bool,
+    pub entries: Vec<(PathBuf, u64, u128)>,
+}
+
 /// Ordinary files are not opened with `CreateFileW`.
 #[cfg(any(unix, windows))]
-pub(crate) fn unwalked_file_ids(root: &Path) -> Result<Vec<(PathBuf, u64, u64)>, String> {
-    let mut out = Vec::new();
+pub(crate) fn unwalked_file_ids(root: &Path) -> Result<UnwalkedIds, String> {
+    let mut out = UnwalkedIds {
+        wide: false,
+        entries: Vec::new(),
+    };
+    #[cfg(unix)]
     unwalked_file_ids_dir(root, &mut out)?;
+    #[cfg(windows)]
+    unwalked_file_ids_dir(root, &mut out, None)?;
+    Ok(out)
+}
+
+/// List with one information class. Tests use class 60 directly.
+#[cfg(all(windows, test))]
+pub(crate) fn unwalked_file_ids_forced(root: &Path, class: u32) -> Result<UnwalkedIds, String> {
+    let mut out = UnwalkedIds {
+        wide: class == 60,
+        entries: Vec::new(),
+    };
+    unwalked_file_ids_dir(root, &mut out, Some(class))?;
     Ok(out)
 }
 
 #[cfg(unix)]
-fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Result<(), String> {
+fn unwalked_file_ids_dir(dir: &Path, out: &mut UnwalkedIds) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let rd = std::fs::read_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     for ent in rd {
@@ -3472,14 +3569,29 @@ fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Resu
             continue;
         }
         if meta.file_type().is_file() && meta.ino() != 0 {
-            out.push((path, meta.dev(), meta.ino()));
+            out.entries.push((path, meta.dev(), meta.ino() as u128));
         }
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Result<(), String> {
+pub(crate) fn directory_info_class_rejected(status: u32) -> bool {
+    matches!(
+        status,
+        0xC000_0002 | // STATUS_NOT_IMPLEMENTED
+        0xC000_0003 | // STATUS_INVALID_INFO_CLASS
+        0xC000_000D | // STATUS_INVALID_PARAMETER
+        0xC000_00BB // STATUS_NOT_SUPPORTED
+    )
+}
+
+#[cfg(windows)]
+fn unwalked_file_ids_dir(
+    dir: &Path,
+    out: &mut UnwalkedIds,
+    class: Option<u32>,
+) -> Result<(), String> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     type Handle = *mut core::ffi::c_void;
@@ -3493,6 +3605,8 @@ fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Resu
     const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
     const FILE_ATTRIBUTE_DIRECTORY: Dword = 0x10;
     const FILE_ID_BOTH: Dword = 37;
+    const FILE_ID_EXTD: Dword = 60;
+    const FILE_ID_INFO: i32 = 18;
     const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
     const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
 
@@ -3514,6 +3628,12 @@ fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Resu
             template: Handle,
         ) -> Handle;
         fn CloseHandle(handle: Handle) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: Handle,
+            class: i32,
+            buffer: *mut core::ffi::c_void,
+            size: Dword,
+        ) -> i32;
     }
     #[link(name = "ntdll")]
     unsafe extern "system" {
@@ -3564,13 +3684,38 @@ fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Resu
             dir.display()
         ));
     }
+    let directory_volume = |handle: Handle, wide_id: bool| -> u64 {
+        if !wide_id {
+            return win_handle_info(handle)
+                .map(|info| u64::from(info.volume))
+                .unwrap_or(0);
+        }
+        #[repr(C)]
+        struct FileIdInfo {
+            volume: u64,
+            file_id: [u8; 16],
+        }
+        let mut info = std::mem::MaybeUninit::<FileIdInfo>::uninit();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_ID_INFO,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<FileIdInfo>() as Dword,
+            )
+        };
+        if ok == 0 {
+            return 0;
+        }
+        unsafe { info.assume_init().volume }
+    };
     let owned = Owned(handle);
-    let volume = win_handle_info(owned.0)
-        .map(|info| u64::from(info.volume))
-        .unwrap_or(0);
+    let mut class_id = class.unwrap_or(FILE_ID_BOTH);
+    let mut volume = directory_volume(owned.0, class_id == FILE_ID_EXTD);
     let mut raw = vec![0u64; 8192];
     let mut restart = 1u8;
     let mut subdirs = Vec::new();
+    let mut saw_entries = false;
     loop {
         let mut io = IoStatus {
             status: 0,
@@ -3585,18 +3730,29 @@ fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Resu
                 &mut io,
                 raw.as_mut_ptr().cast(),
                 (raw.len() * 8) as Dword,
-                FILE_ID_BOTH,
+                class_id,
                 0,
                 core::ptr::null_mut(),
                 restart,
             )
         };
-        restart = 0;
         let bits = status as u32;
+        if class.is_none()
+            && !saw_entries
+            && restart == 1
+            && class_id == FILE_ID_BOTH
+            && directory_info_class_rejected(bits)
+        {
+            class_id = FILE_ID_EXTD;
+            out.wide = true;
+            volume = directory_volume(owned.0, true);
+            continue;
+        }
+        restart = 0;
         if bits == STATUS_NO_MORE_FILES {
             break;
         }
-        if bits & 0xC000_0000 == 0xC000_0000 {
+        if directory_info_class_rejected(bits) || bits & 0xC000_0000 == 0xC000_0000 {
             return Err(format!(
                 "cannot list {} (status {bits:#x}); child was not started",
                 dir.display()
@@ -3608,21 +3764,38 @@ fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Resu
                 dir.display()
             ));
         }
-        let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len() * 8) };
+        saw_entries = true;
+        let (id_off, id_len, name_off) = if class_id == FILE_ID_EXTD {
+            (72usize, 16usize, 88usize)
+        } else {
+            (96usize, 8usize, 104usize)
+        };
+        let valid = io.information.min(raw.len() * 8);
+        let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), valid) };
         let mut offset = 0usize;
         loop {
-            if offset + 104 > bytes.len() {
+            if offset + name_off > bytes.len() {
                 break;
             }
             let next = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
             let attrs = u32::from_le_bytes(bytes[offset + 56..offset + 60].try_into().unwrap());
             let name_len =
                 u32::from_le_bytes(bytes[offset + 60..offset + 64].try_into().unwrap()) as usize;
-            let file_id = u64::from_le_bytes(bytes[offset + 96..offset + 104].try_into().unwrap());
-            let name_at = offset + 104;
-            if name_at + name_len > bytes.len() || name_len % 2 != 0 {
+            let id_at = offset + id_off;
+            let name_at = offset + name_off;
+            if name_at + name_len > bytes.len() || id_at + id_len > bytes.len() || name_len % 2 != 0
+            {
                 break;
             }
+            let file_id = if id_len == 16 {
+                let mut wide_id = [0u8; 16];
+                wide_id.copy_from_slice(&bytes[id_at..id_at + 16]);
+                u128::from_le_bytes(wide_id)
+            } else {
+                u128::from(u64::from_le_bytes(
+                    bytes[id_at..id_at + 8].try_into().unwrap(),
+                ))
+            };
             let units: Vec<u16> = bytes[name_at..name_at + name_len]
                 .chunks_exact(2)
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
@@ -3634,7 +3807,7 @@ fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Resu
                 if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
                     subdirs.push(path);
                 } else if file_id != 0 {
-                    out.push((path, volume, file_id));
+                    out.entries.push((path, volume, file_id));
                 }
             }
             if next == 0 {
@@ -3645,7 +3818,7 @@ fn unwalked_file_ids_dir(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) -> Resu
     }
     drop(owned);
     for sub in subdirs {
-        unwalked_file_ids_dir(&sub, out)?;
+        unwalked_file_ids_dir(&sub, out, Some(class_id))?;
     }
     Ok(())
 }

@@ -1410,8 +1410,11 @@ pub fn process_jail_with_policy(
         policy,
         &mut dest_denies,
         &mut remaining,
-        DEST_DENY_WALK_LIMIT,
-        &loose_objects,
+        DestWalk {
+            limit: DEST_DENY_WALK_LIMIT,
+            loose_objects: &loose_objects,
+            missing: MissingDir::Fail,
+        },
     )?;
     for extra in &extras {
         append_extra_dest_denies(
@@ -2235,6 +2238,7 @@ impl KernelPolicy {
             &mut self.dest_denies,
             &mut remaining,
             DEST_DENY_WALK_LIMIT,
+            MissingDir::Fail,
         )?;
         append_unwalked_aliases(path, &mut self.dest_denies)?;
         Ok(self)
@@ -4283,8 +4287,11 @@ pub fn collect_workspace_dest_denies_limited(
         policy,
         &mut out,
         &mut remaining,
-        limit,
-        &loose_objects,
+        DestWalk {
+            limit,
+            loose_objects: &loose_objects,
+            missing: MissingDir::Fail,
+        },
     )?;
     Ok(out)
 }
@@ -4298,6 +4305,57 @@ fn dest_deny_walk_cap(dir: &Path, limit: usize) -> KernelError {
 
 fn dest_deny_walk_io(dir: &Path, err: std::io::Error) -> KernelError {
     KernelError::Root(format!("dest-deny walk {}: {err}", dir.display()))
+}
+
+/// `NotFound` is the only walk error that can mean the directory
+/// disappeared. Permission and other I/O errors stay fail-closed.
+fn walk_error_is_missing(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+}
+
+/// A host-passed root still fails when it is missing. A child that
+/// vanishes after its parent was listed does not fail the jail.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingDir {
+    Fail,
+    Skip,
+}
+
+/// Cap, hardlink index, and whether a missing directory fails the walk.
+#[derive(Clone, Copy)]
+struct DestWalk<'a> {
+    limit: usize,
+    loose_objects: &'a crate::deny::LooseObjectIndex,
+    missing: MissingDir,
+}
+
+fn read_dir_for_walk(
+    dir: &Path,
+    missing: MissingDir,
+) -> Result<Option<std::fs::ReadDir>, KernelError> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => Ok(Some(rd)),
+        Err(err) if missing == MissingDir::Skip && walk_error_is_missing(&err) => Ok(None),
+        Err(err) => Err(dest_deny_walk_io(dir, err)),
+    }
+}
+
+/// `Ok(false)` means the directory vanished mid-iteration. Keep the
+/// entries already listed and do not fail the jail.
+fn take_walk_entry(
+    ent: Result<std::fs::DirEntry, std::io::Error>,
+    dir: &Path,
+    missing: MissingDir,
+    out: &mut Vec<std::fs::DirEntry>,
+) -> Result<bool, KernelError> {
+    match ent {
+        Ok(ent) => {
+            out.push(ent);
+            Ok(true)
+        }
+        Err(err) if missing == MissingDir::Skip && walk_error_is_missing(&err) => Ok(false),
+        Err(err) => Err(dest_deny_walk_io(dir, err)),
+    }
 }
 
 fn entry_file_name(path: &Path) -> &str {
@@ -4367,21 +4425,25 @@ fn walk_dest_denies(
     policy: &DenyPolicy,
     out: &mut Vec<DestDeny>,
     remaining: &mut usize,
-    limit: usize,
-    loose_objects: &crate::deny::LooseObjectIndex,
+    walk: DestWalk<'_>,
 ) -> Result<(), KernelError> {
-    let rd = std::fs::read_dir(dir).map_err(|e| dest_deny_walk_io(dir, e))?;
-    let entries = rd
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| dest_deny_walk_io(dir, e))?;
+    let Some(rd) = read_dir_for_walk(dir, walk.missing)? else {
+        return Ok(());
+    };
+    let mut entries = Vec::new();
+    for ent in rd {
+        if !take_walk_entry(ent, dir, walk.missing, &mut entries)? {
+            break;
+        }
+    }
     // One huge ordinary directory must not refuse the jail. Glob names
     // still match. Hardlink siblings in that directory are not scanned.
     let visited = entries
         .iter()
         .filter(|ent| !is_git_dir_name(entry_file_name(&ent.path())))
         .count();
-    if visited > limit {
-        return walk_cache_dest_denies(dir, policy, out, remaining, limit);
+    if visited > walk.limit {
+        return walk_cache_dest_denies(dir, policy, out, remaining, walk.limit, walk.missing);
     }
     for ent in entries {
         let path = ent.path();
@@ -4389,16 +4451,29 @@ fn walk_dest_denies(
         if is_git_dir_name(name) {
             continue;
         }
-        let ft = ent.file_type().map_err(|e| dest_deny_walk_io(&path, e))?;
+        let ft = match ent.file_type() {
+            Ok(ft) => ft,
+            // The name was listed. A deny basename is recorded before
+            // the stat failure, so deleting `.env` cannot drop it.
+            Err(err) if walk_error_is_missing(&err) => {
+                if let Some(deny) =
+                    dest_deny_at_root(&path, path.display().to_string(), policy, glob_root)
+                {
+                    record_dest_deny(dir, out, remaining, walk.limit, deny)?;
+                }
+                continue;
+            }
+            Err(err) => return Err(dest_deny_walk_io(&path, err)),
+        };
         if is_dest_deny_cache_dir_name(name) && ft.is_dir() && !ft.is_symlink() {
-            walk_cache_dest_denies(&path, policy, out, remaining, limit)?;
+            walk_cache_dest_denies(&path, policy, out, remaining, walk.limit, MissingDir::Skip)?;
             continue;
         }
         if ft.is_dir() && !ft.is_symlink() {
             if let Some(deny) =
                 dest_deny_at_root(&path, path.display().to_string(), policy, glob_root)
             {
-                record_dest_deny(dir, out, remaining, limit, deny)?;
+                record_dest_deny(dir, out, remaining, walk.limit, deny)?;
             }
             walk_dest_denies(
                 &path,
@@ -4406,8 +4481,10 @@ fn walk_dest_denies(
                 policy,
                 out,
                 remaining,
-                limit,
-                loose_objects,
+                DestWalk {
+                    missing: MissingDir::Skip,
+                    ..walk
+                },
             )?;
             continue;
         }
@@ -4416,9 +4493,9 @@ fn walk_dest_denies(
             path.display().to_string(),
             policy,
             glob_root,
-            loose_objects,
+            walk.loose_objects,
         ) {
-            record_dest_deny(dir, out, remaining, limit, deny)?;
+            record_dest_deny(dir, out, remaining, walk.limit, deny)?;
         }
     }
     Ok(())
@@ -4589,8 +4666,8 @@ fn walk_temp_dest_denies(
 /// populated cargo tree).
 fn append_unwalked_aliases(root: &Path, denies: &mut Vec<DestDeny>) -> Result<(), KernelError> {
     let listed = crate::deny::unwalked_file_ids(root).map_err(KernelError::Apply)?;
-    let mut ids: Vec<(u64, u64, String)> = Vec::new();
-    for (path, dev, ino) in &listed {
+    let mut ids: Vec<(u64, u128, String)> = Vec::new();
+    for (path, dev, ino) in &listed.entries {
         if *ino == 0 || denies.iter().all(|deny| &deny.path != path) {
             continue;
         }
@@ -4600,10 +4677,22 @@ fn append_unwalked_aliases(root: &Path, denies: &mut Vec<DestDeny>) -> Result<()
         ids.push((*dev, *ino, name.to_string_lossy().into_owned()));
     }
     for deny in denies.iter() {
-        if listed.iter().any(|(path, _, _)| path == &deny.path) {
+        if listed.entries.iter().any(|(path, _, _)| path == &deny.path) {
             continue;
         }
-        let Some((dev, ino, _)) = crate::deny::loose_entry_id(&deny.path) else {
+        let opened = if listed.wide {
+            #[cfg(windows)]
+            {
+                crate::deny::loose_entry_id_extd(&deny.path).map(|(dev, ino)| (dev, ino))
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        } else {
+            crate::deny::loose_entry_id(&deny.path).map(|(dev, ino, _)| (dev, u128::from(ino)))
+        };
+        let Some((dev, ino)) = opened else {
             continue;
         };
         if ino == 0
@@ -4621,7 +4710,7 @@ fn append_unwalked_aliases(root: &Path, denies: &mut Vec<DestDeny>) -> Result<()
         ids.push((dev, ino, name));
     }
     let mut extra = Vec::new();
-    for (path, dev, ino) in listed {
+    for (path, dev, ino) in listed.entries {
         if ino == 0 || denies.iter().any(|deny| deny.path == path) {
             continue;
         }
@@ -4650,18 +4739,38 @@ fn walk_cache_dest_denies(
     out: &mut Vec<DestDeny>,
     remaining: &mut usize,
     limit: usize,
+    missing: MissingDir,
 ) -> Result<(), KernelError> {
-    let rd = std::fs::read_dir(dir).map_err(|e| dest_deny_walk_io(dir, e))?;
+    let Some(rd) = read_dir_for_walk(dir, missing)? else {
+        return Ok(());
+    };
     for ent in rd {
-        let ent = ent.map_err(|e| dest_deny_walk_io(dir, e))?;
+        let ent = match ent {
+            Ok(ent) => ent,
+            Err(err) if missing == MissingDir::Skip && walk_error_is_missing(&err) => break,
+            Err(err) => return Err(dest_deny_walk_io(dir, err)),
+        };
         let path = ent.path();
         let name = entry_file_name(&path);
         if is_git_dir_name(name) {
             continue;
         }
-        let ft = ent.file_type().map_err(|e| dest_deny_walk_io(&path, e))?;
+        let ft = match ent.file_type() {
+            Ok(ft) => ft,
+            Err(err) if walk_error_is_missing(&err) => {
+                if let Some(deny) = dest_deny_glob_only(&path, path.display().to_string(), policy) {
+                    if *remaining == 0 {
+                        return Err(dest_deny_walk_cap(dir, limit));
+                    }
+                    *remaining -= 1;
+                    push_dest_deny(out, deny);
+                }
+                continue;
+            }
+            Err(err) => return Err(dest_deny_walk_io(&path, err)),
+        };
         if dest_deny_if_real_dir(&path, ft, policy, out, None) {
-            walk_cache_dest_denies(&path, policy, out, remaining, limit)?;
+            walk_cache_dest_denies(&path, policy, out, remaining, limit, MissingDir::Skip)?;
             continue;
         }
         if let Some(deny) = dest_deny_glob_only(&path, path.display().to_string(), policy) {
@@ -5227,7 +5336,14 @@ fn append_extra_dest_denies(
         return Ok(());
     }
     if extra_root_is_cache_tree(extra) {
-        walk_cache_dest_denies(extra, policy, dest_denies, remaining, DEST_DENY_WALK_LIMIT)?;
+        walk_cache_dest_denies(
+            extra,
+            policy,
+            dest_denies,
+            remaining,
+            DEST_DENY_WALK_LIMIT,
+            MissingDir::Fail,
+        )?;
         return Ok(());
     }
     walk_dest_denies(
@@ -5236,8 +5352,11 @@ fn append_extra_dest_denies(
         policy,
         dest_denies,
         remaining,
-        DEST_DENY_WALK_LIMIT,
-        loose_objects,
+        DestWalk {
+            limit: DEST_DENY_WALK_LIMIT,
+            loose_objects,
+            missing: MissingDir::Fail,
+        },
     )
 }
 
@@ -5814,9 +5933,20 @@ mod inode_hide_tests {
 
     use super::DestInodeHide;
 
+    struct ResetHoldDir;
+    impl Drop for ResetHoldDir {
+        fn drop(&mut self) {
+            super::MODE_HOLD_DIR.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
     #[test]
     fn overlapping_hides_restore_after_the_last_drop() {
         let dir = tempfile::tempdir().expect("temp");
+        // A leftover hold file in the shared temp directory can keep
+        // another pid on a reused inode, so this test uses its own.
+        super::MODE_HOLD_DIR.with(|slot| *slot.borrow_mut() = Some(dir.path().join("mode-hold")));
+        let _reset = ResetHoldDir;
         let path = dir.path().join(".env");
         std::fs::write(&path, b"secret").expect("write");
         let mut perms = std::fs::metadata(&path).expect("meta").permissions();
@@ -8338,6 +8468,86 @@ mod windows_backend_tests {
 }
 
 #[cfg(test)]
+mod dest_deny_missing_tests {
+    use super::{
+        DEST_DENY_WALK_LIMIT, DestWalk, MissingDir, walk_dest_denies, walk_error_is_missing,
+    };
+    use crate::DenyPolicy;
+    use crate::deny::loose_object_index;
+
+    #[test]
+    fn not_found_is_the_only_skipped_walk_error() {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(walk_error_is_missing(&missing));
+        assert!(!walk_error_is_missing(&denied));
+    }
+
+    #[test]
+    fn vanished_child_directory_does_not_fail_the_walk() {
+        let root = tempfile::tempdir().expect("temp");
+        let child = root.path().join("gone");
+        std::fs::create_dir(&child).expect("child");
+        std::fs::write(root.path().join(".env"), b"secret").expect("env");
+        std::fs::remove_dir(&child).expect("remove");
+        let policy = DenyPolicy::from_workspace(root.path()).expect("policy");
+        let index = loose_object_index(&[root.path()], DEST_DENY_WALK_LIMIT);
+        let mut out = Vec::new();
+        let mut remaining = DEST_DENY_WALK_LIMIT;
+        walk_dest_denies(
+            root.path(),
+            Some(root.path()),
+            &policy,
+            &mut out,
+            &mut remaining,
+            DestWalk {
+                limit: DEST_DENY_WALK_LIMIT,
+                loose_objects: &index,
+                missing: MissingDir::Fail,
+            },
+        )
+        .expect("walk");
+        assert!(
+            out.iter().any(|deny| deny.path.ends_with(".env")),
+            "{out:?}"
+        );
+
+        let mut skipped = Vec::new();
+        let mut remaining = DEST_DENY_WALK_LIMIT;
+        walk_dest_denies(
+            &child,
+            None,
+            &policy,
+            &mut skipped,
+            &mut remaining,
+            DestWalk {
+                limit: DEST_DENY_WALK_LIMIT,
+                loose_objects: &index,
+                missing: MissingDir::Skip,
+            },
+        )
+        .expect("skip missing child");
+        assert!(skipped.is_empty(), "{skipped:?}");
+
+        let err = walk_dest_denies(
+            &child,
+            None,
+            &policy,
+            &mut skipped,
+            &mut remaining,
+            DestWalk {
+                limit: DEST_DENY_WALK_LIMIT,
+                loose_objects: &index,
+                missing: MissingDir::Fail,
+            },
+        )
+        .expect_err("explicit root");
+        let text = err.to_string();
+        assert!(text.contains("dest-deny walk"), "{text}");
+    }
+}
+
+#[cfg(test)]
 mod unwalked_read_root_tests {
     use super::process_jail;
     use crate::DestDenyKind;
@@ -8444,6 +8654,32 @@ mod unwalked_read_root_tests {
         );
         assert!(!crate::deny::win_path_by_handle_opened(&readme));
         assert!(crate::deny::win_path_by_handle_opened(&env));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_class_60_uses_the_full_file_id_when_the_volume_accepts_it() {
+        assert!(crate::deny::directory_info_class_rejected(0xC000_0003));
+        assert!(!crate::deny::directory_info_class_rejected(0));
+        assert!(!crate::deny::directory_info_class_rejected(0x8000_0006));
+        let root = tempfile::tempdir().expect("tempdir");
+        let env = root.path().join(".env");
+        std::fs::write(&env, b"x").expect("env");
+        std::fs::write(root.path().join("README"), b"hi").expect("readme");
+        match crate::deny::unwalked_file_ids_forced(root.path(), 60) {
+            Err(err) => assert!(err.contains("status"), "{err}"),
+            Ok(list) => {
+                assert!(list.wide);
+                let listed = list
+                    .entries
+                    .iter()
+                    .find(|(path, _, _)| path.ends_with(".env"))
+                    .expect("env listed");
+                let opened = crate::deny::loose_entry_id_extd(&env).expect("file id");
+                assert_eq!((listed.1, listed.2), opened);
+                assert_ne!(listed.2, 0);
+            }
+        }
     }
 }
 
