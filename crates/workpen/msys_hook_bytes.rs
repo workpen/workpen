@@ -1286,6 +1286,12 @@ impl HookAsm {
         self.buf.extend_from_slice(&value.to_le_bytes());
     }
 
+    fn lea_rsi_rip(&mut self, name: &str) {
+        self.buf.extend_from_slice(&[0x48, 0x8D, 0x35]);
+        self.rels.push((self.buf.len(), name.to_string()));
+        self.buf.extend_from_slice(&[0, 0, 0, 0]);
+    }
+
     fn finish(mut self) -> Vec<u8> {
         for (at, name) in &self.rels {
             let target = self
@@ -1310,6 +1316,11 @@ fn store_gpr(asm: &mut HookAsm, addr: u64, store: &[u8]) {
 /// `NtCreateUserProcess` for an `\usr\bin\` image reserves the MSYS
 /// heap window and, when `broker` is set, waits until the launcher has
 /// installed the same hooks in the suspended child.
+///
+/// Any other image skips the heap window. When `broker` is set it is
+/// still created suspended, so the launcher can install the pipe,
+/// event, and semaphore descriptors before the first instruction.
+/// The root helper passes `broker == 0` and must not stay suspended.
 pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     let scratch = addrs.scratch;
     let mut asm = HookAsm::new();
@@ -1335,16 +1346,16 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.rax(scratch + 0x50);
     asm.bytes(&[0x4C, 0x8B, 0x18]); // r11 = attribute list
     asm.bytes(&[0x4D, 0x85, 0xDB]);
-    asm.jcc(0x84, "plain");
+    asm.jcc(0x84, "native");
     asm.bytes(&[0x49, 0x8B, 0x03]); // rax = total
     asm.bytes(&[0x48, 0x83, 0xF8, 0x08]);
-    asm.jcc(0x82, "plain");
+    asm.jcc(0x82, "native");
     asm.bytes(&[0x48, 0x3D]);
     asm.bytes(&(8u32 + 16 * 32).to_le_bytes());
-    asm.jcc(0x87, "plain");
+    asm.jcc(0x87, "native");
     asm.bytes(&[0x48, 0x83, 0xE8, 0x08]);
     asm.bytes(&[0xA8, 0x1F]);
-    asm.jcc(0x85, "plain");
+    asm.jcc(0x85, "native");
     asm.bytes(&[0x4D, 0x8D, 0x53, 0x08]); // lea r10, [r11+8]
     asm.rax(scratch + 0x70);
     asm.bytes(&[0x4C, 0x89, 0x18]); // end = list
@@ -1358,7 +1369,7 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.rax(scratch + 0x70);
     asm.bytes(&[0x48, 0x8B, 0x08]);
     asm.bytes(&[0x4C, 0x39, 0xD1]); // cmp rcx, r10
-    asm.jcc(0x86, "plain"); // jbe end <= cursor
+    asm.jcc(0x86, "native"); // jbe end <= cursor
     asm.rax(IMAGE_NAME_ATTRIBUTE);
     asm.bytes(&[0x49, 0x39, 0x02]); // cmp [r10], rax
     asm.jcc(0x84, "found");
@@ -1368,7 +1379,7 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.label("found");
     asm.bytes(&[0x49, 0x8B, 0x52, 0x10]); // rdx = value
     asm.bytes(&[0x48, 0x85, 0xD2]);
-    asm.jcc(0x84, "plain");
+    asm.jcc(0x84, "native");
     asm.bytes(&[0x48, 0x8B, 0x42, 0x08]);
     asm.bytes(&[0x48, 0xC1, 0xE8, 0x30]);
     asm.jcc(0x85, "as_pwstr");
@@ -1402,7 +1413,7 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.label("char");
     asm.bytes(&[0x41, 0x0F, 0xB7, 0x0B]);
     asm.bytes(&[0x85, 0xC9]);
-    asm.jcc(0x84, "plain");
+    asm.jcc(0x84, "native");
     asm.rax(scratch + 0x80);
     asm.bytes(&[0x4C, 0x89, 0x18]);
     asm.rax(addrs.needle);
@@ -1424,7 +1435,7 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.rax(scratch + 0x78);
     asm.bytes(&[0xFF, 0x08]);
     asm.jcc(0x85, "char");
-    asm.jmp("plain");
+    asm.jmp("native");
 
     asm.label("match");
     asm.rax(scratch + 0x5C);
@@ -1599,6 +1610,24 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.bytes(&addrs.resume_syscall.to_le_bytes());
     asm.bytes(&[0x0F, 0x05]);
     asm.jmp("finish");
+
+    // Not an `\usr\bin\` image. Suspend only when a broker will install
+    // object hooks and resume the thread. A null broker falls through.
+    asm.label("native");
+    asm.rax(addrs.broker);
+    asm.bytes(&[0x48, 0x85, 0xC0]);
+    asm.jcc(0x84, "plain");
+    asm.rax(scratch + 0x5C);
+    asm.bytes(&[0xC7, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    asm.rax(scratch + 0x38);
+    asm.bytes(&[0xF7, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    asm.jcc(0x85, "native_flags");
+    asm.rax(scratch + 0x38);
+    asm.bytes(&[0x83, 0x08, 0x01]);
+    asm.rax(scratch + 0x58);
+    asm.bytes(&[0xC7, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    asm.label("native_flags");
+    asm.jmp("invoke");
 
     asm.label("plain");
     asm.jmp("invoke");
@@ -1788,6 +1817,294 @@ fn map_syscall(asm: &mut HookAsm, scratch: u64, syscall: u32) {
     asm.bytes(&[0x4C, 0x8B, 0xD1, 0xB8]);
     asm.bytes(&syscall.to_le_bytes());
     asm.bytes(&[0x0F, 0x05]);
+}
+
+/// `CreateSemaphoreA` / `CreateSemaphoreW` for a native image.
+///
+/// `kernelbase` performs the NT call itself, so a hook on
+/// `ntdll!NtCreateSemaphore` never sees the Win32 name. This stub is
+/// written over those two exports. A null name passes a null object
+/// attributes pointer. Any other name is `\BaseNamedObjects\` plus the
+/// original text, which `directory_retarget_shellcode` moves into the
+/// package directory. Last error is 0 for a new semaphore and 183 when
+/// the status is `STATUS_OBJECT_NAME_EXISTS`.
+pub(crate) fn create_semaphore_win32_shellcode(
+    nt_create: u64,
+    rtl_status: u64,
+    wide: bool,
+) -> Vec<u8> {
+    named_object_shellcode(nt_create, rtl_status, wide, false, false, 0)
+}
+
+/// `CreateMutexA` / `CreateMutexW` for a native image.
+///
+/// A null name and a name with no `\` use the semaphore prefix path and
+/// call `ntdll!NtCreateMutant`. A name that already contains `\` is a
+/// loader object (`Local\` or `Global\`). `passthrough` is the original
+/// function, and that call keeps the caller's registers. Zero means
+/// every name takes the prefix path.
+pub(crate) fn create_mutex_win32_shellcode(
+    nt_create: u64,
+    rtl_status: u64,
+    wide: bool,
+    passthrough: u64,
+) -> Vec<u8> {
+    named_object_shellcode(nt_create, rtl_status, wide, true, false, passthrough)
+}
+
+/// `OpenSemaphoreA` / `OpenSemaphoreW`.
+///
+/// The name is prefixed the same way as `CreateSemaphoreA`, then passed to
+/// the hooked `NtOpenSemaphore`. The caller's access mask is kept. A name
+/// with `\` is not special here: jobserver names are bare.
+pub(crate) fn open_semaphore_win32_shellcode(
+    nt_open: u64,
+    rtl_status: u64,
+    wide: bool,
+) -> Vec<u8> {
+    named_object_shellcode(nt_open, rtl_status, wide, false, true, 0)
+}
+
+fn named_object_shellcode(
+    nt_create: u64,
+    rtl_status: u64,
+    wide: bool,
+    mutex: bool,
+    open: bool,
+    passthrough: u64,
+) -> Vec<u8> {
+    let mut asm = HookAsm::new();
+    if passthrough != 0 {
+        // Save the security attributes. The scan uses ecx.
+        asm.bytes(&[0x49, 0x89, 0xCB]); // mov r11, rcx
+        asm.bytes(&[0x4D, 0x85, 0xC0]); // test r8, r8
+        asm.jcc(0x84, "bare");
+        asm.bytes(&[0x49, 0x8B, 0xC0]); // mov rax, r8
+        asm.bytes(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+        asm.label("scan");
+        asm.bytes(&[0x41, 0x81, 0xFA, 0xC8, 0x00, 0x00, 0x00]); // cmp r10d, 200
+        asm.jcc(0x83, "bare");
+        if wide {
+            asm.bytes(&[0x0F, 0xB7, 0x08]); // movzx ecx, word [rax]
+            asm.bytes(&[0x48, 0x83, 0xC0, 0x02]); // add rax, 2
+        } else {
+            asm.bytes(&[0x0F, 0xB6, 0x08]); // movzx ecx, byte [rax]
+            asm.bytes(&[0x48, 0xFF, 0xC0]); // inc rax
+        }
+        asm.bytes(&[0x83, 0xF9, 0x5C]); // cmp ecx, '\'
+        asm.jcc(0x84, "passthrough");
+        asm.bytes(&[0x85, 0xC9]); // test ecx, ecx
+        asm.jcc(0x84, "bare");
+        asm.bytes(&[0x41, 0x83, 0xC2, 0x01]); // add r10d, 1
+        asm.jmp("scan");
+        asm.label("passthrough");
+        asm.bytes(&[0x4C, 0x89, 0xD9]); // mov rcx, r11
+        asm.rax(passthrough);
+        asm.bytes(&[0xFF, 0xE0]); // jmp rax
+        asm.label("bare");
+    }
+    if mutex || open {
+        // CreateMutex and OpenSemaphore pass the name in r8.
+        // The prefix path reads r9.
+        asm.bytes(&[0x4D, 0x89, 0xC1]); // mov r9, r8
+    }
+    asm.bytes(&[0x55, 0x56, 0x57]); // push rbp, rsi, rdi
+    asm.bytes(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+    asm.bytes(&[0x48, 0x81, 0xEC, 0xC0, 0x02, 0x00, 0x00]); // sub rsp, 0x2C0
+    asm.bytes(&[0xFC]); // cld
+    asm.bytes(&[0x48, 0x89, 0x55, 0xF0]); // mov [rbp-10h], rdx
+    asm.bytes(&[0x4C, 0x89, 0x45, 0xE8]); // mov [rbp-18h], r8
+    asm.bytes(&[0x4C, 0x89, 0x4D, 0xE0]); // mov [rbp-20h], r9
+    if open {
+        // OpenSemaphore's access mask. The copy loop reuses ecx.
+        asm.bytes(&[0x48, 0x89, 0x4D, 0xD8]); // mov [rbp-28h], rcx
+    }
+    asm.bytes(&[0x48, 0xC7, 0x45, 0xF8, 0x00, 0x00, 0x00, 0x00]); // mov qword [rbp-8], 0
+    asm.bytes(&[0x4D, 0x85, 0xC9]); // test r9, r9
+    asm.jcc(0x84, "call_null");
+
+    asm.bytes(&[0x48, 0x8D, 0xBD, 0x98, 0xFD, 0xFF, 0xFF]); // lea rdi, [rbp-268h]
+    asm.lea_rsi_rip("prefix");
+    asm.bytes(&[0xB9, 0x12, 0x00, 0x00, 0x00]); // mov ecx, 18
+    asm.bytes(&[0xF3, 0x66, 0xA5]); // rep movsw
+    asm.bytes(&[0x48, 0x8B, 0x75, 0xE0]); // mov rsi, [rbp-20h]
+    asm.bytes(&[0x31, 0xC9]); // xor ecx, ecx
+    asm.label("copy");
+    asm.bytes(&[0x81, 0xF9, 0xC8, 0x00, 0x00, 0x00]); // cmp ecx, 200
+    asm.jcc(0x83, "too_long");
+    if wide {
+        asm.bytes(&[0x0F, 0xB7, 0x06]); // movzx eax, word [rsi]
+        asm.bytes(&[0x48, 0x83, 0xC6, 0x02]); // add rsi, 2
+    } else {
+        asm.bytes(&[0x0F, 0xB6, 0x06]); // movzx eax, byte [rsi]
+        asm.bytes(&[0x48, 0xFF, 0xC6]); // inc rsi
+    }
+    asm.bytes(&[0x66, 0x89, 0x07]); // mov [rdi], ax
+    asm.bytes(&[0x48, 0x83, 0xC7, 0x02]); // add rdi, 2
+    asm.bytes(&[0xFF, 0xC1]); // inc ecx
+    asm.bytes(&[0x85, 0xC0]); // test eax, eax
+    asm.jcc(0x85, "copy");
+
+    asm.bytes(&[0x8D, 0x41, 0x11]); // lea eax, [rcx+17]
+    asm.bytes(&[0xD1, 0xE0]); // shl eax, 1
+    asm.bytes(&[0x66, 0x89, 0x45, 0x98]); // mov [rbp-68h], ax
+    asm.bytes(&[0x83, 0xC0, 0x02]); // add eax, 2
+    asm.bytes(&[0x66, 0x89, 0x45, 0x9A]); // mov [rbp-66h], ax
+    asm.bytes(&[0x48, 0x8D, 0x85, 0x98, 0xFD, 0xFF, 0xFF]); // lea rax, [rbp-268h]
+    asm.bytes(&[0x48, 0x89, 0x45, 0xA0]); // mov [rbp-60h], rax
+    asm.bytes(&[0xC7, 0x45, 0xA8, 0x30, 0x00, 0x00, 0x00]); // length 0x30
+    asm.bytes(&[0xC7, 0x45, 0xAC, 0x00, 0x00, 0x00, 0x00]);
+    asm.bytes(&[0x48, 0xC7, 0x45, 0xB0, 0x00, 0x00, 0x00, 0x00]); // root
+    asm.bytes(&[0x48, 0x8D, 0x45, 0x98]); // lea rax, [rbp-68h]
+    asm.bytes(&[0x48, 0x89, 0x45, 0xB8]); // object name
+    asm.bytes(&[0xC7, 0x45, 0xC0, 0x40, 0x00, 0x00, 0x00]); // OBJ_CASE_INSENSITIVE
+    asm.bytes(&[0xC7, 0x45, 0xC4, 0x00, 0x00, 0x00, 0x00]);
+    asm.bytes(&[0x48, 0xC7, 0x45, 0xC8, 0x00, 0x00, 0x00, 0x00]); // security
+    asm.bytes(&[0x48, 0xC7, 0x45, 0xD0, 0x00, 0x00, 0x00, 0x00]);
+    asm.bytes(&[0x4C, 0x8D, 0x45, 0xA8]); // lea r8, [rbp-58h]
+    asm.jmp("call_nt");
+
+    asm.label("call_null");
+    asm.bytes(&[0x4D, 0x33, 0xC0]); // xor r8, r8
+    asm.label("call_nt");
+    asm.bytes(&[0x48, 0x8D, 0x4D, 0xF8]); // lea rcx, [rbp-8]
+    if open {
+        asm.bytes(&[0x8B, 0x55, 0xD8]); // mov edx, saved access
+    } else if mutex {
+        asm.bytes(&[0xBA, 0x01, 0x00, 0x1F, 0x00]); // MUTANT_ALL_ACCESS
+        asm.bytes(&[0x44, 0x8B, 0x4D, 0xF0]); // mov r9d, owner
+    } else {
+        asm.bytes(&[0xBA, 0x03, 0x00, 0x1F, 0x00]); // SEMAPHORE_ALL_ACCESS
+        asm.bytes(&[0x44, 0x8B, 0x4D, 0xF0]); // mov r9d, [rbp-10h]
+        asm.bytes(&[0x8B, 0x45, 0xE8]); // mov eax, [rbp-18h]
+        asm.bytes(&[0x89, 0x44, 0x24, 0x20]); // fifth argument, before call
+    }
+    asm.rax(nt_create);
+    asm.bytes(&[0xFF, 0xD0]); // call rax
+    asm.bytes(&[0x85, 0xC0]); // test eax, eax
+    asm.jcc(0x88, "fail");
+    asm.bytes(&[0x3D, 0x00, 0x00, 0x00, 0x40]); // cmp eax, STATUS_OBJECT_NAME_EXISTS
+    asm.jcc(0x84, "exists");
+    asm.bytes(&[
+        0x65, 0xC7, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]); // mov dword gs:[68h], 0
+    asm.jmp("return_handle");
+    asm.label("exists");
+    asm.bytes(&[
+        0x65, 0xC7, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00, 0xB7, 0x00, 0x00, 0x00,
+    ]); // mov dword gs:[68h], 183
+    asm.label("return_handle");
+    asm.bytes(&[0x48, 0x8B, 0x45, 0xF8]); // mov rax, [rbp-8]
+    asm.jmp("epilogue");
+    asm.label("too_long");
+    asm.bytes(&[
+        0x65, 0xC7, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00, 0x57, 0x00, 0x00, 0x00,
+    ]); // ERROR_INVALID_PARAMETER
+    asm.jmp("return_null");
+    asm.label("fail");
+    asm.bytes(&[0x89, 0xC1]); // mov ecx, eax
+    asm.rax(rtl_status);
+    asm.bytes(&[0xFF, 0xD0]); // call RtlNtStatusToDosError
+    asm.bytes(&[0x65, 0x89, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00]); // mov gs:[68h], eax
+    asm.label("return_null");
+    asm.bytes(&[0x31, 0xC0]); // xor eax, eax
+    asm.label("epilogue");
+    asm.bytes(&[0x48, 0x89, 0xEC, 0x5F, 0x5E, 0x5D, 0xC3]);
+    asm.label("prefix");
+    for unit in "\\BaseNamedObjects\\".encode_utf16() {
+        asm.bytes(&unit.to_le_bytes());
+    }
+    let code = asm.finish();
+    assert!(
+        code.len() <= HOOK_CAVE_BYTES,
+        "named object stub {}",
+        code.len()
+    );
+    code
+}
+
+/// Pass-through `NtMapViewOfSection` that stops once, after `kernelbase.dll`
+/// is mapped, until the launcher has patched its semaphore exports.
+///
+/// `page` is zeroed. `+0` is 0 while waiting, 1 while this hook spins, 2
+/// after the patch, and 3 if the launcher gave up. `+8` is the image base.
+pub(crate) fn kernelbase_seen_shellcode(syscall: u32, page: u64) -> Vec<u8> {
+    let mut asm = HookAsm::new();
+    asm.rax(page);
+    asm.bytes(&[0x83, 0x38, 0x00]); // cmp dword [rax], 0
+    asm.jcc(0x85, "passthrough");
+    // Shadow starts at [rsp+8]. [rsp] is the return address.
+    asm.bytes(&[0x4C, 0x89, 0x44, 0x24, 0x08]); // mov [rsp+8], r8
+    asm.bytes(&[0x4C, 0x8B, 0xD1, 0xB8]);
+    asm.bytes(&syscall.to_le_bytes());
+    asm.bytes(&[0x0F, 0x05]);
+    asm.bytes(&[0x48, 0x89, 0x44, 0x24, 0x10]); // mov [rsp+10h], rax
+    asm.bytes(&[0x85, 0xC0]);
+    asm.jcc(0x88, "return_status");
+    asm.bytes(&[0x4C, 0x8B, 0x44, 0x24, 0x08]); // mov r8, [rsp+8]
+    asm.bytes(&[0x4D, 0x8B, 0x18]); // mov r11, [r8]
+    asm.bytes(&[0x4D, 0x85, 0xDB]);
+    asm.jcc(0x84, "return_status");
+    asm.bytes(&[0x66, 0x41, 0x81, 0x3B, 0x4D, 0x5A]); // MZ
+    asm.jcc(0x85, "return_status");
+    asm.bytes(&[0x41, 0x8B, 0x43, 0x3C]); // e_lfanew
+    asm.bytes(&[0x3D, 0x00, 0x04, 0x00, 0x00]);
+    asm.jcc(0x87, "return_status");
+    asm.bytes(&[0x41, 0x81, 0x3C, 0x03, 0x50, 0x45, 0x00, 0x00]);
+    asm.jcc(0x85, "return_status");
+    asm.bytes(&[0x66, 0x41, 0x81, 0x7C, 0x03, 0x18, 0x0B, 0x02]); // PE32+
+    asm.jcc(0x85, "return_status");
+    asm.bytes(&[0x41, 0x8B, 0x8C, 0x03, 0x88, 0x00, 0x00, 0x00]); // export RVA
+    asm.bytes(&[0x85, 0xC9]);
+    asm.jcc(0x84, "return_status");
+    asm.bytes(&[0x81, 0xF9, 0x00, 0x00, 0x00, 0x80]);
+    asm.jcc(0x83, "return_status");
+    asm.bytes(&[0x41, 0x8B, 0x4C, 0x0B, 0x0C]); // name RVA
+    asm.bytes(&[0x81, 0xF9, 0x00, 0x00, 0x00, 0x80]);
+    asm.jcc(0x83, "return_status");
+    asm.bytes(&[0x48, 0x89, 0x74, 0x24, 0x18]); // save rsi
+    asm.bytes(&[0x4C, 0x89, 0x5C, 0x24, 0x20]); // save base
+    asm.bytes(&[0x49, 0x8D, 0x14, 0x0B]); // lea rdx, [r11+rcx]
+    asm.lea_rsi_rip("image_name");
+    asm.bytes(&[0x31, 0xC9]);
+    asm.label("next_char");
+    asm.bytes(&[0x83, 0xF9, 0x0F]); // 15
+    asm.jcc(0x84, "matched");
+    asm.bytes(&[0x0F, 0xB6, 0x04, 0x0A]); // movzx eax, byte [rdx+rcx]
+    asm.bytes(&[0x44, 0x0F, 0xB6, 0x1C, 0x0E]); // movzx r11d, byte [rsi+rcx]
+    asm.bytes(&[0x83, 0xC8, 0x20]); // or eax, 0x20
+    asm.bytes(&[0x41, 0x83, 0xCB, 0x20]); // or r11d, 0x20
+    asm.bytes(&[0x44, 0x39, 0xD8]); // cmp eax, r11d
+    asm.jcc(0x85, "restore");
+    asm.bytes(&[0xFF, 0xC1]);
+    asm.jmp("next_char");
+    asm.label("matched");
+    asm.rax(page);
+    asm.bytes(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, saved base
+    asm.bytes(&[0x48, 0x89, 0x48, 0x08]); // mov [rax+8], rcx
+    asm.bytes(&[0x49, 0x89, 0xC3]); // mov r11, rax
+    asm.bytes(&[0x31, 0xC0]); // xor eax, eax
+    asm.bytes(&[0xBA, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
+    asm.bytes(&[0xF0, 0x41, 0x0F, 0xB1, 0x13]); // lock cmpxchg [r11], edx
+    asm.jcc(0x85, "restore");
+    asm.label("spin");
+    asm.bytes(&[0xF3, 0x90]); // pause
+    asm.bytes(&[0x41, 0x83, 0x3B, 0x01]); // cmp dword [r11], 1
+    asm.jcc(0x84, "spin");
+    asm.label("restore");
+    asm.bytes(&[0x48, 0x8B, 0x74, 0x24, 0x18]); // mov rsi, [rsp+18h]
+    asm.label("return_status");
+    asm.bytes(&[0x48, 0x8B, 0x44, 0x24, 0x10]);
+    asm.bytes(&[0xC3]);
+    asm.label("passthrough");
+    asm.bytes(&[0x4C, 0x8B, 0xD1, 0xB8]);
+    asm.bytes(&syscall.to_le_bytes());
+    asm.bytes(&[0x0F, 0x05, 0xC3]);
+    asm.label("image_name");
+    asm.bytes(b"kernelbase.dll\0");
+    let code = asm.finish();
+    assert!(code.len() <= HOOK_CAVE_BYTES, "kernelbase watch {}", code.len());
+    code
 }
 
 #[cfg(test)]
@@ -2703,9 +3020,129 @@ mod tests {
         }
         let total = unsafe { std::ptr::read_unaligned(list.cast::<u64>()) };
         assert_eq!(total, 0, "a Windows image must not gain the heap reserve");
+        let flags = unsafe { std::ptr::read_unaligned(scratch.add(0x38).cast::<u32>()) };
+        assert_eq!(flags, 0, "a null broker must not suspend the create");
         unsafe {
             VirtualFree(scratch, 0, 0x8000);
             VirtualFree(list, 0, 0x8000);
+            VirtualFree(needle, 0, 0x8000);
+            VirtualFree(image_buf, 0, 0x8000);
+            VirtualFree(exec, 0, 0x8000);
+        }
+    }
+
+    /// Cargo and rustc are native images. The broker has to see them
+    /// suspended, and they must not receive the MSYS heap reserve.
+    #[test]
+    fn layout_create_suspends_a_windows_image_when_a_broker_is_waiting() {
+        let scratch = page(CREATE_SCRATCH_BYTES);
+        let list = page(CREATE_LIST_BYTES);
+        let broker = page(BROKER_BYTES);
+        let image: Vec<u16> = r"\??\C:\Windows\System32\cmd.exe"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let image_buf = page(image.len() * 2);
+        unsafe {
+            std::ptr::copy_nonoverlapping(image.as_ptr().cast(), image_buf, image.len() * 2);
+        }
+        let needle_text: Vec<u16> = "\\usr\\bin\\".encode_utf16().collect();
+        let needle = page(32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                needle_text.as_ptr().cast(),
+                needle,
+                needle_text.len() * 2,
+            );
+        }
+        #[repr(C)]
+        struct NameList {
+            total: u64,
+            attribute: u64,
+            size: u64,
+            value: u64,
+            retlen: u64,
+        }
+        let mut input = NameList {
+            total: 40,
+            attribute: IMAGE_NAME_ATTRIBUTE,
+            size: 8,
+            value: image_buf as u64,
+            retlen: 0,
+        };
+        let addrs = CreateHookAddrs {
+            create_syscall: 0x11,
+            duplicate_syscall: 0x22,
+            resume_syscall: 0x33,
+            scratch: scratch as u64,
+            reserve: 0x1000,
+            list: list as u64,
+            needle: needle as u64,
+            broker: broker as u64,
+            launcher: 0,
+        };
+        let mut code = layout_create_shellcode(&addrs);
+        nop_every_syscall(&mut code);
+        let exec = unsafe { VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40) };
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), exec, code.len()) };
+        let posted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let posted_flag = std::sync::Arc::clone(&posted);
+        let stop_flag = std::sync::Arc::clone(&stop);
+        let broker_addr = broker as usize;
+        let helper = std::thread::spawn(move || {
+            let state = broker_addr as *mut u32;
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if unsafe { state.read_volatile() } == BROKER_POSTED {
+                    posted_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    unsafe { state.write_volatile(BROKER_DONE) };
+                }
+                std::thread::yield_now();
+            }
+        });
+        let func: unsafe extern "system" fn(
+            *mut usize,
+            *mut usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            *mut NameList,
+        ) = unsafe { std::mem::transmute(exec) };
+        let mut process = 0usize;
+        let mut thread = 0usize;
+        unsafe {
+            func(
+                &mut process,
+                &mut thread,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut input,
+            );
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        helper.join().expect("broker helper");
+        let total = unsafe { std::ptr::read_unaligned(list.cast::<u64>()) };
+        let flags = unsafe { std::ptr::read_unaligned(scratch.add(0x38).cast::<u32>()) };
+        let marked = unsafe { std::ptr::read_unaligned(scratch.add(0x5C).cast::<u32>()) };
+        assert!(posted.load(std::sync::atomic::Ordering::Relaxed), "broker was not posted");
+        assert_eq!(total, 0, "a Windows image must not gain the heap reserve");
+        assert_eq!(flags, 1, "the brokered child was not created suspended");
+        assert_eq!(marked, 1, "the brokered child was not marked");
+        unsafe {
+            VirtualFree(scratch, 0, 0x8000);
+            VirtualFree(list, 0, 0x8000);
+            VirtualFree(broker, 0, 0x8000);
             VirtualFree(needle, 0, 0x8000);
             VirtualFree(image_buf, 0, 0x8000);
             VirtualFree(exec, 0, 0x8000);
@@ -2744,6 +3181,471 @@ mod tests {
         assert_eq!(base, 0, "a failed section query must not invent a base");
         unsafe {
             VirtualFree(scratch, 0, 0x8000);
+            VirtualFree(exec, 0, 0x8000);
+        }
+    }
+
+    struct SemRecord {
+        status: i32,
+        access: u32,
+        initial: i32,
+        maximum: i32,
+        null_attrs: bool,
+        name: String,
+    }
+
+    thread_local! {
+        static SEM: std::cell::RefCell<SemRecord> = std::cell::RefCell::new(SemRecord {
+            status: 0,
+            access: 0,
+            initial: 0,
+            maximum: 0,
+            null_attrs: false,
+            name: String::new(),
+        });
+    }
+
+    unsafe extern "system" fn fake_nt_create_semaphore(
+        handle: *mut *mut core::ffi::c_void,
+        access: u32,
+        attrs: *mut TestAttrs,
+        initial: i32,
+        maximum: i32,
+    ) -> i32 {
+        SEM.with(|slot| {
+            let state = slot.borrow();
+            let status = state.status;
+            let record_null = attrs.is_null();
+            let record_name = if record_null {
+                String::new()
+            } else {
+                let attrs = unsafe { &*attrs };
+                if attrs.object_name.is_null() {
+                    String::new()
+                } else {
+                    let unicode = unsafe { &*attrs.object_name };
+                    let count = usize::from(unicode.length) / 2;
+                    let words = unsafe { std::slice::from_raw_parts(unicode.buffer, count.min(300)) };
+                    String::from_utf16_lossy(words)
+                }
+            };
+            drop(state);
+            let mut state = slot.borrow_mut();
+            state.access = access;
+            state.initial = initial;
+            state.maximum = maximum;
+            state.null_attrs = record_null;
+            state.name = record_name;
+            if status >= 0 {
+                unsafe { *handle = 0x42 as *mut core::ffi::c_void };
+            } else {
+                unsafe { *handle = std::ptr::null_mut() };
+            }
+            status
+        })
+    }
+
+    fn rtl_nt_status() -> u64 {
+        unsafe extern "system" {
+            fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+            fn GetProcAddress(
+                module: *mut core::ffi::c_void,
+                name: *const u8,
+            ) -> *mut core::ffi::c_void;
+        }
+        let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain(std::iter::once(0)).collect();
+        let module = unsafe { GetModuleHandleW(ntdll.as_ptr()) };
+        let rtl = unsafe { GetProcAddress(module, c"RtlNtStatusToDosError".as_ptr().cast()) };
+        assert!(!rtl.is_null());
+        rtl as u64
+    }
+
+    fn call_semaphore(
+        wide: bool,
+        name: *const core::ffi::c_void,
+        initial: i32,
+        maximum: i32,
+    ) -> (usize, u32) {
+        unsafe extern "system" {
+            fn GetLastError() -> u32;
+            fn SetLastError(error: u32);
+        }
+        let code = create_semaphore_win32_shellcode(
+            fake_nt_create_semaphore as *const () as usize as u64,
+            rtl_nt_status(),
+            wide,
+        );
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40);
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            SetLastError(0x1111);
+            let handle = if wide {
+                let func: unsafe extern "system" fn(
+                    *mut u8,
+                    i32,
+                    i32,
+                    *const u16,
+                ) -> *mut core::ffi::c_void = std::mem::transmute(page);
+                func(std::ptr::null_mut(), initial, maximum, name.cast())
+            } else {
+                let func: unsafe extern "system" fn(
+                    *mut u8,
+                    i32,
+                    i32,
+                    *const u8,
+                ) -> *mut core::ffi::c_void = std::mem::transmute(page);
+                func(std::ptr::null_mut(), initial, maximum, name.cast())
+            };
+            let err = GetLastError();
+            assert_ne!(VirtualFree(page, 0, 0x8000), 0);
+            (handle as usize, err)
+        }
+    }
+
+    #[test]
+    fn create_semaphore_stub_prefixes_the_name_and_sets_last_error() {
+        SEM.with(|slot| slot.borrow_mut().status = 0);
+        let (handle, err) = call_semaphore(false, std::ptr::null(), 1, 4);
+        let (null_attrs, access, initial, maximum) = SEM.with(|slot| {
+            let state = slot.borrow();
+            (state.null_attrs, state.access, state.initial, state.maximum)
+        });
+        assert!(null_attrs);
+        assert_eq!(access, 0x001F_0003);
+        assert_eq!(initial, 1);
+        assert_eq!(maximum, 4);
+        assert_eq!(handle, 0x42);
+        assert_eq!(err, 0);
+
+        let ansi = b"jobserver\0";
+        let (handle, err) = call_semaphore(false, ansi.as_ptr().cast(), 2, 3);
+        let name = SEM.with(|slot| slot.borrow().name.clone());
+        assert_eq!(name, r"\BaseNamedObjects\jobserver");
+        assert_eq!(handle, 0x42);
+        assert_eq!(err, 0);
+
+        let wide: Vec<u16> = "wide".encode_utf16().chain(std::iter::once(0)).collect();
+        let (handle, err) = call_semaphore(true, wide.as_ptr().cast(), 0, 1);
+        let name = SEM.with(|slot| slot.borrow().name.clone());
+        assert_eq!(name, r"\BaseNamedObjects\wide");
+        assert_eq!(handle, 0x42);
+        assert_eq!(err, 0);
+
+        SEM.with(|slot| slot.borrow_mut().status = 0x4000_0000);
+        let (handle, err) = call_semaphore(false, ansi.as_ptr().cast(), 1, 1);
+        assert_eq!(handle, 0x42);
+        assert_eq!(err, 183);
+
+        SEM.with(|slot| slot.borrow_mut().status = 0xC000_0022u32 as i32);
+        let (handle, err) = call_semaphore(false, ansi.as_ptr().cast(), 1, 1);
+        assert_eq!(handle, 0);
+        assert_eq!(err, 5);
+    }
+
+    #[test]
+    fn open_semaphore_stub_prefixes_the_name_and_keeps_access() {
+        unsafe extern "system" fn fake_nt_open_semaphore(
+            handle: *mut *mut core::ffi::c_void,
+            access: u32,
+            attrs: *mut TestAttrs,
+        ) -> i32 {
+            SEM.with(|slot| {
+                let status = slot.borrow().status;
+                let record_null = attrs.is_null();
+                let record_name = if record_null {
+                    String::new()
+                } else {
+                    let attrs = unsafe { &*attrs };
+                    if attrs.object_name.is_null() {
+                        String::new()
+                    } else {
+                        let unicode = unsafe { &*attrs.object_name };
+                        let count = usize::from(unicode.length) / 2;
+                        let words =
+                            unsafe { std::slice::from_raw_parts(unicode.buffer, count.min(300)) };
+                        String::from_utf16_lossy(words)
+                    }
+                };
+                let mut state = slot.borrow_mut();
+                state.access = access;
+                state.null_attrs = record_null;
+                state.name = record_name;
+                if status >= 0 {
+                    unsafe { *handle = 0x44 as *mut core::ffi::c_void };
+                } else {
+                    unsafe { *handle = std::ptr::null_mut() };
+                }
+                status
+            })
+        }
+        let code = open_semaphore_win32_shellcode(
+            fake_nt_open_semaphore as *const () as usize as u64,
+            rtl_nt_status(),
+            false,
+        );
+        let call = |name: *const u8, access: u32| -> (usize, u32) {
+            unsafe {
+                let page = VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40);
+                assert!(!page.is_null());
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+                let func: unsafe extern "system" fn(
+                    u32,
+                    i32,
+                    *const u8,
+                ) -> *mut core::ffi::c_void = std::mem::transmute(page);
+                SetLastError(0x1111);
+                let handle = func(access, 0, name);
+                let err = GetLastError();
+                assert_ne!(VirtualFree(page, 0, 0x8000), 0);
+                (handle as usize, err)
+            }
+        };
+        unsafe extern "system" {
+            fn GetLastError() -> u32;
+            fn SetLastError(error: u32);
+        }
+        SEM.with(|slot| slot.borrow_mut().status = 0);
+        let (handle, err) = call(std::ptr::null(), 0x0010_0002);
+        let null_attrs = SEM.with(|slot| slot.borrow().null_attrs);
+        assert!(null_attrs);
+        assert_eq!(handle, 0x44);
+        assert_eq!(err, 0);
+        let ansi = b"__rust_jobserver_semaphore_probe\0";
+        let (handle, err) = call(ansi.as_ptr(), 0x0010_0002);
+        let (name, access) = SEM.with(|slot| {
+            let state = slot.borrow();
+            (state.name.clone(), state.access)
+        });
+        assert_eq!(name, r"\BaseNamedObjects\__rust_jobserver_semaphore_probe");
+        assert_eq!(access, 0x0010_0002);
+        assert_eq!(handle, 0x44);
+        assert_eq!(err, 0);
+    }
+
+    struct MutRecord {
+        status: i32,
+        access: u32,
+        owner: i32,
+        null_attrs: bool,
+        name: String,
+    }
+
+    thread_local! {
+        static MUT: std::cell::RefCell<MutRecord> = std::cell::RefCell::new(MutRecord {
+            status: 0,
+            access: 0,
+            owner: 0,
+            null_attrs: false,
+            name: String::new(),
+        });
+    }
+
+    unsafe extern "system" fn fake_nt_create_mutant(
+        handle: *mut *mut core::ffi::c_void,
+        access: u32,
+        attrs: *mut TestAttrs,
+        owner: i32,
+    ) -> i32 {
+        MUT.with(|slot| {
+            let status = slot.borrow().status;
+            let record_null = attrs.is_null();
+            let record_name = if record_null {
+                String::new()
+            } else {
+                let attrs = unsafe { &*attrs };
+                if attrs.object_name.is_null() {
+                    String::new()
+                } else {
+                    let unicode = unsafe { &*attrs.object_name };
+                    let count = usize::from(unicode.length) / 2;
+                    let words =
+                        unsafe { std::slice::from_raw_parts(unicode.buffer, count.min(300)) };
+                    String::from_utf16_lossy(words)
+                }
+            };
+            let mut state = slot.borrow_mut();
+            state.access = access;
+            state.owner = owner;
+            state.null_attrs = record_null;
+            state.name = record_name;
+            if status >= 0 {
+                unsafe { *handle = 0x43 as *mut core::ffi::c_void };
+            } else {
+                unsafe { *handle = std::ptr::null_mut() };
+            }
+            status
+        })
+    }
+
+    #[test]
+    fn create_mutex_stub_prefixes_the_name_and_sets_last_error() {
+        unsafe extern "system" {
+            fn GetLastError() -> u32;
+            fn SetLastError(error: u32);
+        }
+        let code = create_mutex_win32_shellcode(
+            fake_nt_create_mutant as *const () as usize as u64,
+            rtl_nt_status(),
+            false,
+            0,
+        );
+        let call = |name: *const u8, owner: i32| -> (usize, u32) {
+            unsafe {
+                let page = VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40);
+                assert!(!page.is_null());
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+                let func: unsafe extern "system" fn(*mut u8, i32, *const u8) -> *mut core::ffi::c_void =
+                    std::mem::transmute(page);
+                SetLastError(0x1111);
+                let handle = func(std::ptr::null_mut(), owner, name);
+                let err = GetLastError();
+                assert_ne!(VirtualFree(page, 0, 0x8000), 0);
+                (handle as usize, err)
+            }
+        };
+        let (handle, err) = call(std::ptr::null(), 1);
+        let (null_attrs, access, owner) = MUT.with(|slot| {
+            let state = slot.borrow();
+            (state.null_attrs, state.access, state.owner)
+        });
+        assert!(null_attrs);
+        assert_eq!(access, 0x001F_0001);
+        assert_eq!(owner, 1);
+        assert_eq!(handle, 0x43);
+        assert_eq!(err, 0);
+        let ansi = b"rustc_errors\0";
+        let (handle, err) = call(ansi.as_ptr(), 0);
+        let name = MUT.with(|slot| slot.borrow().name.clone());
+        assert_eq!(name, r"\BaseNamedObjects\rustc_errors");
+        assert_eq!(handle, 0x43);
+        assert_eq!(err, 0);
+        MUT.with(|slot| slot.borrow_mut().status = 0x4000_0000);
+        let (handle, err) = call(ansi.as_ptr(), 0);
+        assert_eq!(handle, 0x43);
+        assert_eq!(err, 183);
+    }
+
+    #[test]
+    fn create_mutex_stub_forwards_a_qualified_name() {
+        unsafe extern "system" fn original(
+            _sa: *mut u8,
+            _owner: i32,
+            _name: *const u8,
+        ) -> *mut core::ffi::c_void {
+            0x77 as *mut core::ffi::c_void
+        }
+        let code = create_mutex_win32_shellcode(
+            fake_nt_create_mutant as *const () as usize as u64,
+            rtl_nt_status(),
+            false,
+            original as *const () as usize as u64,
+        );
+        let call = |name: *const u8| -> usize {
+            unsafe {
+                let page = VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40);
+                assert!(!page.is_null());
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+                let func: unsafe extern "system" fn(
+                    *mut u8,
+                    i32,
+                    *const u8,
+                ) -> *mut core::ffi::c_void = std::mem::transmute(page);
+                let handle = func(std::ptr::null_mut(), 0, name);
+                assert_ne!(VirtualFree(page, 0, 0x8000), 0);
+                handle as usize
+            }
+        };
+        MUT.with(|slot| {
+            let mut state = slot.borrow_mut();
+            state.name = "unset".to_string();
+            state.access = 0;
+            state.status = 0;
+        });
+        let qualified = b"Local\\rustc_errors\0";
+        assert_eq!(call(qualified.as_ptr()), 0x77);
+        let untouched = MUT.with(|slot| slot.borrow().name.clone());
+        assert_eq!(untouched, "unset");
+
+        let bare = b"rustc_errors\0";
+        assert_eq!(call(bare.as_ptr()), 0x43);
+        let name = MUT.with(|slot| slot.borrow().name.clone());
+        assert_eq!(name, r"\BaseNamedObjects\rustc_errors");
+    }
+
+    fn image_with_export_name(name: &str) -> Vec<u8> {
+        let mut image = vec![0u8; 0x400];
+        image[0] = b'M';
+        image[1] = b'Z';
+        image[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        image[0x98..0x9A].copy_from_slice(&0x20Bu16.to_le_bytes());
+        image[0x108..0x10C].copy_from_slice(&0x200u32.to_le_bytes());
+        image[0x20C..0x210].copy_from_slice(&0x300u32.to_le_bytes());
+        let bytes = name.as_bytes();
+        image[0x300..0x300 + bytes.len()].copy_from_slice(bytes);
+        image
+    }
+
+    #[test]
+    fn kernelbase_watch_stops_only_for_that_image() {
+        let page = page(0x1000);
+        let code = kernelbase_seen_shellcode(0x11, page as u64);
+        let mut code = code;
+        nop_every_syscall(&mut code);
+        let exec = unsafe { VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40) };
+        assert!(!exec.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), exec, code.len()) };
+        let func: unsafe extern "system" fn(
+            usize,
+            usize,
+            *mut u64,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) -> u32 = unsafe { std::mem::transmute(exec) };
+
+        let other = image_with_export_name("ntdll.dll");
+        let mut base = other.as_ptr() as u64;
+        let status = unsafe { func(0, 0, &mut base, 0, 0, 0, 0, 0, 0, 0) };
+        assert_eq!(status, 0x11);
+        assert_eq!(unsafe { std::ptr::read_volatile(page.cast::<u32>()) }, 0);
+
+        unsafe { std::ptr::write_volatile(page.cast::<u32>(), 2) };
+        let status = unsafe { func(0, 0, &mut base, 0, 0, 0, 0, 0, 0, 0) };
+        assert_eq!(status, 0x11);
+        unsafe { std::ptr::write_volatile(page.cast::<u32>(), 0) };
+
+        let image = image_with_export_name("KERNELBASE.dll");
+        let mut base = image.as_ptr() as u64;
+        let page_addr = page as usize;
+        let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_flag = std::sync::Arc::clone(&saw);
+        let helper = std::thread::spawn(move || {
+            let state = page_addr as *mut u32;
+            let started = std::time::Instant::now();
+            while started.elapsed() < std::time::Duration::from_secs(2) {
+                if unsafe { state.read_volatile() } == 1 {
+                    saw_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    unsafe { state.write_volatile(2) };
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            unsafe { state.write_volatile(3) };
+        });
+        let status = unsafe { func(0, 0, &mut base, 0, 0, 0, 0, 0, 0, 0) };
+        helper.join().expect("watch helper");
+        let stored = unsafe { std::ptr::read_unaligned(page.add(8).cast::<u64>()) };
+        assert!(saw.load(std::sync::atomic::Ordering::Relaxed), "watch did not stop");
+        assert_eq!(stored, image.as_ptr() as u64);
+        assert_eq!(status, 0x11);
+        unsafe {
+            VirtualFree(page, 0, 0x8000);
             VirtualFree(exec, 0, 0x8000);
         }
     }

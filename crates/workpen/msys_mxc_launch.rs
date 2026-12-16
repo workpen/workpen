@@ -6,7 +6,12 @@
 //! pipe needs the same namespace plus a descriptor the package SID can
 //! open. Fork needs the same addresses in the parent and the child, so
 //! an `\usr\bin\` create reserves `[8 GiB, 64 GiB)` and releases it
-//! before the image runs. `NtMapViewOfSection` then asks for the DLL's
+//! before the image runs. A native child such as `cargo.exe` skips
+//! that reserve. It receives the pipe descriptor. Once `kernelbase.dll`
+//! is mapped, `CreateSemaphoreA` and `CreateSemaphoreW` call the hooked
+//! `NtCreateSemaphore`. A bare `CreateMutexA` name calls the hooked
+//! `NtCreateMutant`. A name that already contains `\` keeps the original
+//! mutex function. `NtMapViewOfSection` then asks for the DLL's
 //! preferred base. A fork whose executable differs from the parent is
 //! remapped onto the parent's base from inside the suspended child.
 //! MSYS copies its own memory and performs its own `longjmp`.
@@ -554,7 +559,8 @@ fn serve_layout(
         }
         let posted = {
             let list = watches.lock().unwrap_or_else(|err| err.into_inner());
-            list.iter().find_map(|watch| broker_is_posted(watch).then_some(watch.clone_watch()))
+            list.iter()
+                .find_map(|watch| broker_is_posted(watch).then_some(watch.clone_watch()))
         };
         if let Some(watch) = posted {
             let _ = write_remote(
@@ -619,7 +625,13 @@ fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<
     // allocation can occupy the parent's image base, and the remap then
     // fails with STATUS_CONFLICTING_ADDRESSES.
     align_fork_image(parent, child, thread);
-    if let Err(err) = install_hooks(child, namespace as isize) {
+    let msys = path_is_msys_image(&child_path);
+    let hooked = if msys {
+        install_hooks(child, namespace as isize)
+    } else {
+        install_native_object_hooks(child, thread, namespace as isize)
+    };
+    if let Err(err) = hooked {
         eprintln!("workpen: mxc child hooks {err}");
         close_handle(thread);
         return None;
@@ -632,7 +644,7 @@ fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<
             return None;
         }
     };
-    if child_path.to_ascii_lowercase().ends_with("bash.exe") {
+    if msys && child_path.to_ascii_lowercase().ends_with("bash.exe") {
         if let Some(base) = msys_base(parent) {
             let bytes = base.to_le_bytes();
             let _ = write_remote(
@@ -642,8 +654,10 @@ fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<
             );
         }
     }
-    if let Err(err) = arm_map_hook(child, data) {
-        eprintln!("workpen: mxc child map {err}");
+    if msys {
+        if let Err(err) = arm_map_hook(child, data) {
+            eprintln!("workpen: mxc child map {err}");
+        }
     }
     match duplicate_self(child) {
         Ok(launcher) => {
@@ -712,18 +726,18 @@ fn align_fork_image(
     release_image_hole(child, parent_base, size);
     match map_image_at(&child_path, child, parent_base) {
         Ok(()) => {
-        match image_peb_slot(child) {
-            Ok(slot) => {
-                if let Err(err) = write_remote(
-                    child,
-                    slot as *mut core::ffi::c_void,
-                    &parent_base.to_le_bytes(),
-                ) {
-                    eprintln!("workpen: mxc exe peb {err}");
+            match image_peb_slot(child) {
+                Ok(slot) => {
+                    if let Err(err) = write_remote(
+                        child,
+                        slot as *mut core::ffi::c_void,
+                        &parent_base.to_le_bytes(),
+                    ) {
+                        eprintln!("workpen: mxc exe peb {err}");
+                    }
                 }
+                Err(err) => eprintln!("workpen: mxc exe peb {err}"),
             }
-            Err(err) => eprintln!("workpen: mxc exe peb {err}"),
-        }
             rebase_entry(thread, child_base, size, parent_base);
         }
         Err(err) => eprintln!("workpen: mxc exe map {err}"),
@@ -814,7 +828,8 @@ fn release_image_hole(process: *mut core::ffi::c_void, base: u64, size: u64) {
         if region.state == MEM_RESERVE && region.kind == MEM_PRIVATE && region.alloc == base {
             if let Some(alloc_size) = allocation_bytes(process, region.alloc) {
                 let slack = 0x10000u64;
-                let image_sized = alloc_size.saturating_add(slack) >= size && alloc_size <= size.saturating_add(slack);
+                let image_sized = alloc_size.saturating_add(slack) >= size
+                    && alloc_size <= size.saturating_add(slack);
                 if image_sized {
                     let freed = unsafe {
                         VirtualFreeEx(
@@ -988,10 +1003,7 @@ fn map_image_at(path: &str, child: *mut core::ffi::c_void, base: u64) -> Result<
         if !landed.is_null() {
             unsafe { NtUnmapViewOfSection(child, landed) };
         }
-        return Err(format!(
-            "landed {:#x} status=0x{mapped:08X}",
-            landed as u64
-        ));
+        return Err(format!("landed {:#x} status=0x{mapped:08X}", landed as u64));
     }
     if mapped < 0 {
         unsafe { NtUnmapViewOfSection(child, landed) };
@@ -1122,6 +1134,386 @@ fn open_package_namespace() -> Result<isize, String> {
         return Err(format!("mxc msys namespace {path} status=0x{status:08X}"));
     }
     Ok(handle)
+}
+
+#[cfg(windows)]
+fn path_is_msys_image(path: &str) -> bool {
+    path.to_ascii_lowercase().contains(r"\usr\bin\")
+}
+
+/// Object hooks for `cargo.exe` and `rustc.exe`.
+///
+/// `CreatePipe` reaches `ntdll`. `CreateSemaphoreA` and `CreateMutexA`
+/// do not, so those Win32 exports are replaced after `kernelbase.dll`
+/// is mapped. A mutex name that contains `\` stays on the original
+/// function. The MSYS file, map, and cygheap hooks stay on `\usr\bin\`.
+#[cfg(windows)]
+fn install_native_object_hooks(
+    process: *mut core::ffi::c_void,
+    thread: *mut core::ffi::c_void,
+    namespace: isize,
+) -> Result<(), String> {
+    let mut remote = std::ptr::null_mut();
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            namespace as *mut core::ffi::c_void,
+            process,
+            &mut remote,
+            0,
+            0,
+            2,
+        )
+    };
+    if duplicated == 0 || remote.is_null() {
+        return Err(format!(
+            "mxc native namespace duplicate {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let root = remote as u64;
+    let sd = write_sd(process)?;
+    let ntdll = module("ntdll.dll")?;
+    let pipe = b"NtCreateNamedPipeFile\0";
+    let pipe_syscall = syscall(process, ntdll, pipe)?;
+    // Name retarget is the MSYS signal pipe. `CreatePipe` only needs
+    // this descriptor. The larger pipe rewrite is not required here.
+    let pipe_code = msys_hook::sd_replace_shellcode(sd, pipe_syscall);
+    install_code(process, ntdll, pipe, &pipe_code)?;
+    for export in [
+        b"NtCreateSemaphore\0".as_slice(),
+        b"NtOpenSemaphore\0".as_slice(),
+    ] {
+        if let Ok(number) = syscall(process, ntdll, export) {
+            let code = msys_hook::directory_retarget_shellcode(root, sd, number);
+            install_code(process, ntdll, export, &code)?;
+        }
+    }
+    if let Ok(number) = syscall(process, ntdll, b"NtCreateSemaphoreEx\0") {
+        let _ = number;
+        let code = [0xB8u8, 0x02, 0x00, 0x00, 0xC0, 0xC3];
+        install_code(process, ntdll, b"NtCreateSemaphoreEx\0", &code)?;
+    }
+    if let Err(err) = install_kernelbase_semaphore_stubs(process, thread, root, sd) {
+        eprintln!("workpen: mxc kernelbase semaphore {err}");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn export_rva(module_name: &str, export: &[u8]) -> Option<u64> {
+    let local = module(module_name).ok()?;
+    let proc = unsafe { GetProcAddress(local, export.as_ptr()) }?;
+    Some((proc as *const () as usize as u64).wrapping_sub(local as u64))
+}
+
+#[cfg(windows)]
+fn remote_module_base(process: *mut core::ffi::c_void, file_name: &str) -> Option<u64> {
+    let peb = process_peb(process).ok()?;
+    let mut ldr = [0u8; 8];
+    read_exact(process, peb + 0x18, &mut ldr).ok()?;
+    let ldr = u64::from_le_bytes(ldr);
+    if ldr == 0 {
+        return None;
+    }
+    let head = ldr + 0x10;
+    let mut link = [0u8; 8];
+    read_exact(process, head, &mut link).ok()?;
+    let mut entry = u64::from_le_bytes(link);
+    for _ in 0..96 {
+        if entry == 0 || entry == head {
+            break;
+        }
+        let mut base = [0u8; 8];
+        if read_exact(process, entry + 0x30, &mut base).is_err() {
+            break;
+        }
+        let mut name = [0u8; 16];
+        if read_exact(process, entry + 0x58, &mut name).is_ok() {
+            let len = u16::from_le_bytes([name[0], name[1]]) as usize;
+            let buffer = u64::from_le_bytes(name[8..16].try_into().ok()?);
+            if (2..520).contains(&len) && len % 2 == 0 && buffer != 0 {
+                let mut raw = vec![0u8; len];
+                if read_exact(process, buffer, &mut raw).is_ok() {
+                    let units: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                        .collect();
+                    if String::from_utf16_lossy(&units).eq_ignore_ascii_case(file_name) {
+                        return Some(u64::from_le_bytes(base));
+                    }
+                }
+            }
+        }
+        let mut next = [0u8; 8];
+        read_exact(process, entry, &mut next).ok()?;
+        let next = u64::from_le_bytes(next);
+        if next == entry {
+            break;
+        }
+        entry = next;
+    }
+    None
+}
+
+/// `jmp qword ptr [rip+disp32]`. kernel32's `CreateMutexA` is that thunk.
+/// The full `kernelbase` body is not, and it may be on the stack while
+/// the loader is still inside `DllMain`.
+#[cfg(windows)]
+fn indirect_jmp_target(process: *mut core::ffi::c_void, addr: u64) -> Option<u64> {
+    let mut bytes = [0u8; 6];
+    read_exact(process, addr, &mut bytes).ok()?;
+    if bytes[0] != 0xFF || bytes[1] != 0x25 {
+        return None;
+    }
+    let disp = i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as i64;
+    let slot = (addr as i64).wrapping_add(6).wrapping_add(disp) as u64;
+    let mut target = [0u8; 8];
+    read_exact(process, slot, &mut target).ok()?;
+    let target = u64::from_le_bytes(target);
+    (target != 0).then_some(target)
+}
+
+#[cfg(windows)]
+fn patch_semaphore_exports(process: *mut core::ffi::c_void) -> Result<(), String> {
+    let ntdll = module("ntdll.dll")?;
+    let nt_sem = unsafe { GetProcAddress(ntdll, b"NtCreateSemaphore\0".as_ptr()) }
+        .ok_or("NtCreateSemaphore missing")?;
+    let nt_mut = unsafe { GetProcAddress(ntdll, b"NtCreateMutant\0".as_ptr()) }
+        .ok_or("NtCreateMutant missing")?;
+    let nt_open = unsafe { GetProcAddress(ntdll, b"NtOpenSemaphore\0".as_ptr()) }
+        .ok_or("NtOpenSemaphore missing")?;
+    let rtl = unsafe { GetProcAddress(ntdll, b"RtlNtStatusToDosError\0".as_ptr()) }
+        .ok_or("RtlNtStatusToDosError missing")?;
+    let nt_sem = nt_sem as *const () as usize as u64;
+    let nt_mut = nt_mut as *const () as usize as u64;
+    let nt_open = nt_open as *const () as usize as u64;
+    let rtl = rtl as *const () as usize as u64;
+    let mut patched_sem = false;
+    let mut patched_mutex = false;
+    let mut patched_open = false;
+    for (module_name, export, wide, kind) in [
+        (
+            "kernelbase.dll",
+            b"CreateSemaphoreA\0".as_slice(),
+            false,
+            "create",
+        ),
+        (
+            "kernelbase.dll",
+            b"CreateSemaphoreW\0".as_slice(),
+            true,
+            "create",
+        ),
+        (
+            "kernel32.dll",
+            b"CreateSemaphoreA\0".as_slice(),
+            false,
+            "create",
+        ),
+        (
+            "kernel32.dll",
+            b"CreateSemaphoreW\0".as_slice(),
+            true,
+            "create",
+        ),
+        ("kernel32.dll", b"CreateMutexA\0".as_slice(), false, "mutex"),
+        ("kernel32.dll", b"CreateMutexW\0".as_slice(), true, "mutex"),
+        (
+            "kernelbase.dll",
+            b"OpenSemaphoreA\0".as_slice(),
+            false,
+            "open",
+        ),
+        (
+            "kernelbase.dll",
+            b"OpenSemaphoreW\0".as_slice(),
+            true,
+            "open",
+        ),
+        (
+            "kernel32.dll",
+            b"OpenSemaphoreA\0".as_slice(),
+            false,
+            "open",
+        ),
+        ("kernel32.dll", b"OpenSemaphoreW\0".as_slice(), true, "open"),
+    ] {
+        let Some(base) = remote_module_base(process, module_name) else {
+            continue;
+        };
+        let Some(rva) = export_rva(module_name, export) else {
+            continue;
+        };
+        let at = base.wrapping_add(rva);
+        let code = match kind {
+            "mutex" => {
+                let Some(target) = indirect_jmp_target(process, at) else {
+                    continue;
+                };
+                msys_hook::create_mutex_win32_shellcode(nt_mut, rtl, wide, target)
+            }
+            "open" => msys_hook::open_semaphore_win32_shellcode(nt_open, rtl, wide),
+            _ => msys_hook::create_semaphore_win32_shellcode(nt_sem, rtl, wide),
+        };
+        install_code_at(process, at, &code)?;
+        if wide {
+            continue;
+        }
+        match kind {
+            "mutex" => patched_mutex = true,
+            "open" => patched_open = true,
+            _ => patched_sem = true,
+        }
+    }
+    if patched_sem && patched_mutex && patched_open {
+        Ok(())
+    } else {
+        Err(format!(
+            "semaphore patched={patched_sem} open patched={patched_open} mutex patched={patched_mutex}"
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn exe_entry(process: *mut core::ffi::c_void) -> Result<u64, String> {
+    let base = image_base_of(process)?;
+    let mut dos = [0u8; 0x40];
+    read_exact(process, base, &mut dos)?;
+    if dos[0..2] != *b"MZ" {
+        return Err("entry image is not MZ".into());
+    }
+    let pe = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as u64;
+    let mut rva = [0u8; 4];
+    read_exact(process, base + pe + 40, &mut rva)?;
+    let rva = u32::from_le_bytes(rva) as u64;
+    if rva == 0 {
+        return Err("entry point is zero".into());
+    }
+    Ok(base + rva)
+}
+
+#[cfg(windows)]
+fn thread_rip(thread: *mut core::ffi::c_void) -> Result<u64, String> {
+    #[repr(C, align(16))]
+    struct ThreadCtx {
+        raw: [u8; 0x500],
+    }
+    let mut ctx = ThreadCtx { raw: [0; 0x500] };
+    ctx.raw[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    if unsafe { GetThreadContext(thread, ctx.raw.as_mut_ptr().cast()) } == 0 {
+        return Err(format!(
+            "kernelbase context {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(u64::from_le_bytes([
+        ctx.raw[0xF8],
+        ctx.raw[0xF9],
+        ctx.raw[0xFA],
+        ctx.raw[0xFB],
+        ctx.raw[0xFC],
+        ctx.raw[0xFD],
+        ctx.raw[0xFE],
+        ctx.raw[0xFF],
+    ]))
+}
+
+#[cfg(windows)]
+fn set_thread_rip(thread: *mut core::ffi::c_void, rip: u64) -> Result<(), String> {
+    #[repr(C, align(16))]
+    struct ThreadCtx {
+        raw: [u8; 0x500],
+    }
+    let mut ctx = ThreadCtx { raw: [0; 0x500] };
+    ctx.raw[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    if unsafe { GetThreadContext(thread, ctx.raw.as_mut_ptr().cast()) } == 0 {
+        return Err(format!(
+            "kernelbase context {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    ctx.raw[0xF8..0x100].copy_from_slice(&rip.to_le_bytes());
+    if unsafe { SetThreadContext(thread, ctx.raw.as_ptr().cast()) } == 0 {
+        return Err(format!(
+            "kernelbase context {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Move a bare mutex name into the package directory.
+#[cfg(windows)]
+fn install_mutant_retarget(
+    process: *mut core::ffi::c_void,
+    root: u64,
+    sd: u64,
+) -> Result<(), String> {
+    let ntdll = module("ntdll.dll")?;
+    let mut create_hooked = false;
+    for export in [b"NtCreateMutant\0".as_slice(), b"NtOpenMutant\0".as_slice()] {
+        if let Ok(number) = syscall(process, ntdll, export) {
+            let code = msys_hook::directory_retarget_shellcode(root, sd, number);
+            install_code(process, ntdll, export, &code)?;
+            if export == b"NtCreateMutant\0".as_slice() {
+                create_hooked = true;
+            }
+        }
+    }
+    if create_hooked {
+        Ok(())
+    } else {
+        Err("NtCreateMutant was not retargeted".into())
+    }
+}
+
+/// Let the loader map `kernelbase.dll`, then stop on the entry spin.
+///
+/// The thread's initial instruction pointer is already the image entry,
+/// so a match on that address runs before the loader. Waiting until the
+/// module list contains `kernelbase.dll` is the stop that still returns
+/// from `SuspendThread`.
+#[cfg(windows)]
+fn install_kernelbase_semaphore_stubs(
+    process: *mut core::ffi::c_void,
+    thread: *mut core::ffi::c_void,
+    root: u64,
+    sd: u64,
+) -> Result<(), String> {
+    let entry = exe_entry(process)?;
+    let mut original = [0u8; 2];
+    read_exact(process, entry, &mut original)?;
+    write_remote(process, entry as *mut core::ffi::c_void, &[0xEB, 0xFE])?;
+    if unsafe { ResumeThread(thread) } == u32::MAX {
+        let _ = write_remote(process, entry as *mut core::ffi::c_void, &original);
+        return Err(format!(
+            "resume for kernelbase {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(2) {
+        if remote_module_base(process, "kernelbase.dll").is_some() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    if unsafe { SuspendThread(thread) } == u32::MAX {
+        let _ = write_remote(process, entry as *mut core::ffi::c_void, &original);
+        return Err(format!(
+            "suspend for kernelbase {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if let Ok(rip) = thread_rip(thread) {
+        if rip == entry || rip == entry + 1 {
+            let _ = set_thread_rip(thread, entry);
+        }
+    }
+    write_remote(process, entry as *mut core::ffi::c_void, &original)?;
+    install_mutant_retarget(process, root, sd)?;
+    patch_semaphore_exports(process)
 }
 
 #[cfg(windows)]
@@ -1265,13 +1657,7 @@ fn write_sd(process: *mut core::ffi::c_void) -> Result<u64, String> {
             ) != 0
             && SetSecurityDescriptorDacl(sd.cast(), 1, acl.cast(), 0) != 0
             && InitializeAcl(sacl.cast(), 128, 2) != 0
-            && AddMandatoryAce(
-                sacl.cast(),
-                2,
-                0,
-                1,
-                low.as_ptr() as *mut core::ffi::c_void,
-            ) != 0
+            && AddMandatoryAce(sacl.cast(), 2, 0, 1, low.as_ptr() as *mut core::ffi::c_void) != 0
             && SetSecurityDescriptorSacl(sd.cast(), 1, sacl.cast(), 0) != 0
     };
     if !ready {
@@ -1392,26 +1778,30 @@ fn syscall(
 }
 
 #[cfg(windows)]
+fn install_code_at(process: *mut core::ffi::c_void, stub: u64, code: &[u8]) -> Result<(), String> {
+    if code.len() > msys_hook::HOOK_CAVE_BYTES {
+        return Err(format!("msys hook is {} bytes", code.len()));
+    }
+    let cave = alloc_cave(process, stub).ok_or("msys hook alloc failed")?;
+    write_remote(process, cave, code)?;
+    let rel = i32::try_from((cave as u64).wrapping_sub(stub.wrapping_add(5)) as i64)
+        .map_err(|_| "msys hook cave is out of range".to_string())?;
+    let mut patch = vec![0xE9];
+    patch.extend_from_slice(&rel.to_le_bytes());
+    write_remote(process, stub as *mut core::ffi::c_void, &patch)?;
+    unsafe { FlushInstructionCache(process, stub as *const core::ffi::c_void, patch.len()) };
+    Ok(())
+}
+
+#[cfg(windows)]
 fn install_code(
     process: *mut core::ffi::c_void,
     ntdll: *mut core::ffi::c_void,
     export: &[u8],
     code: &[u8],
 ) -> Result<(), String> {
-    if code.len() > msys_hook::HOOK_CAVE_BYTES {
-        return Err(format!("msys hook is {} bytes", code.len()));
-    }
     let stub = unsafe { GetProcAddress(ntdll, export.as_ptr()) }.ok_or("msys export missing")?;
-    let stub = stub as u64;
-    let cave = alloc_cave(process, stub).ok_or("msys hook alloc failed")?;
-    write_remote(process, cave, code)?;
-    let rel = (cave as u64).wrapping_sub(stub + 5) as i64;
-    let rel = i32::try_from(rel).map_err(|_| "msys hook cave is out of range".to_string())?;
-    let mut patch = vec![0xE9];
-    patch.extend_from_slice(&rel.to_le_bytes());
-    write_remote(process, stub as *mut core::ffi::c_void, &patch)?;
-    unsafe { FlushInstructionCache(process, stub as *const core::ffi::c_void, patch.len()) };
-    Ok(())
+    install_code_at(process, stub as *const () as usize as u64, code)
 }
 
 #[cfg(windows)]
@@ -1713,6 +2103,7 @@ unsafe extern "system" {
     ) -> i32;
     fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
     fn ResumeThread(thread: *mut core::ffi::c_void) -> u32;
+    fn SuspendThread(thread: *mut core::ffi::c_void) -> u32;
     fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
     fn UpdateProcThreadAttribute(
         list: *mut core::ffi::c_void,
