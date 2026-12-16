@@ -32,7 +32,7 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor> ...
   policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]
   gc  [--root DIR] --max-age DUR [--dry-run] [--leftover DIR]
   init [--root DIR]
-  doctor [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME]
+  doctor [--windows-backend docker] [--docker-image NAME]
 
 The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
@@ -71,11 +71,12 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
 const INIT_USAGE: &str = "usage: workpen init [--root DIR]";
 
 const DOCTOR_USAGE: &str = "\
-usage: workpen doctor [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME]
+usage: workpen doctor [--windows-backend docker] [--docker-image NAME]
 Print whether this machine can jail a child. Does not start a command.
 Exit 0 when a child can be jailed, including when Windows WFP is skipped.
 Exit 1 when the kernel jail is unavailable, or on Linux when secret names cannot be hidden.
-On Windows, windows-backend is the automatic jail. token is not that default.
+On Windows, the windows-backend line is the automatic jail.
+none, mxc, wslc, and token are not probed.
 --windows-backend docker prints docker lines and exits 1 when that probe fails.
 It does not start a container. A missing CLI is not exit 2.";
 
@@ -88,6 +89,7 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let mut backend = None;
+    let mut backend_raw = None;
     let mut docker_image = None;
     let mut i = 0;
     while i < args.len() {
@@ -97,6 +99,7 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
                     .get(i + 1)
                     .ok_or_else(|| format!("--windows-backend needs a value ({DOCTOR_USAGE})"))?;
                 backend = Some(parse_windows_backend(raw)?);
+                backend_raw = Some(raw.as_str());
                 i += 2;
             }
             "--docker-image" => {
@@ -115,8 +118,10 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
     if docker_image.is_some() && !docker_effective {
         return Err("docker image is only used with the docker backend".into());
     }
-    if backend.is_some() && !docker_effective && !cfg!(windows) {
-        eprintln!("windows backend is not used on this platform.");
+    if let Some(raw) = backend_raw.filter(|_| !docker_effective) {
+        eprintln!(
+            "doctor: --windows-backend {raw} is not probed. Only --windows-backend docker changes this report."
+        );
     }
     let facts = workpen::collect_doctor_facts();
     println!("os: {}", std::env::consts::OS);

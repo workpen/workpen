@@ -38,9 +38,17 @@ class WorkflowTriggerTests(unittest.TestCase):
     def test_actionlint_is_not_an_install_action_tool(self) -> None:
         # actionlint is a Go binary, not a crates.io crate. install-action
         # falls back to cargo-binstall and fails with "actionlint is not found".
+        # The rhysd action builds that binary in Docker, and anonymous
+        # Docker Hub pulls return 401 and 429.
         text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("tool: actionlint@", text)
-        self.assertIn("rhysd/actionlint@", text)
+        self.assertNotIn("rhysd/actionlint@", text)
+        self.assertIn("rhysd/actionlint/releases/download/", text)
+        self.assertIn("ver=1.7.12", text)
+        self.assertIn(
+            "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+            text,
+        )
 
     def test_gitleaks_is_not_an_install_action_tool(self) -> None:
         # Same class as actionlint: gitleaks is Go, not crates.io.
