@@ -83,7 +83,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+      # The rhysd action builds actionlint in Docker. Anonymous Docker
+      # Hub pulls return 401 and 429. The binary is the GitHub release.
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          ver=1.7.12
+          dest="${HOME}/.local/bin"
+          mkdir -p "$dest"
+          archive="actionlint_${ver}_linux_amd64.tar.gz"
+          curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v${ver}/${archive}" -o "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${archive}" | sha256sum -c
+          tar -xzf "$archive" -C "$dest" actionlint
+          echo "$dest" >> "$GITHUB_PATH"
+          command -v shellcheck
+      - run: actionlint
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: zizmor@1.16.0
