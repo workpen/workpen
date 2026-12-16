@@ -1987,11 +1987,7 @@ impl KernelPolicy {
     /// stays inside `dir`. The directory must already be a read-write
     /// grant, or sit inside one. More than 1,024 files that would be
     /// added refuses the launch. [`Self::read_only`] clears this list.
-    pub fn with_replace_existing(
-        self,
-        dir: &Path,
-        recursive: bool,
-    ) -> Result<Self, KernelError> {
+    pub fn with_replace_existing(self, dir: &Path, recursive: bool) -> Result<Self, KernelError> {
         #[cfg(windows)]
         {
             let mut policy = self;
