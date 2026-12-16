@@ -25,6 +25,9 @@ pub(super) struct Record {
     pub object_type: u32,
     pub path: Vec<u16>,
     pub sd: Vec<u8>,
+    /// Previous file attributes when this record carries an `ATTR` trailer.
+    /// `None` is a record with no trailer, including every 0.17.0 journal.
+    pub attributes: Option<u32>,
     pub file: PathBuf,
 }
 
@@ -48,12 +51,13 @@ pub(super) fn write(
     path: &[u16],
     object_type: u32,
     sd: &[u8],
+    attributes: Option<u32>,
 ) -> Result<PathBuf, KernelError> {
     let dir = super::ensure_acl_journal_dir()?;
     let name = format!("{pid:010}-{order:016x}.wpacl");
     let final_path = dir.join(&name);
     let partial = dir.join(format!("{name}.partial"));
-    let bytes = encode(pid, order, object_type, path, sd);
+    let bytes = encode(pid, order, object_type, path, sd, attributes);
     {
         let mut file = File::create(&partial).map_err(|err| {
             KernelError::Apply(format!("acl journal {}: {err}", partial.display()))
@@ -163,8 +167,15 @@ pub(super) fn set_before_apply_hook(hook: Option<fn(&Path)>) {
     *BEFORE_APPLY.lock().unwrap_or_else(|err| err.into_inner()) = hook;
 }
 
-fn encode(pid: u32, order: u64, object_type: u32, path: &[u16], sd: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + path.len() * 2 + sd.len());
+fn encode(
+    pid: u32,
+    order: u64,
+    object_type: u32,
+    path: &[u16],
+    sd: &[u8],
+    attributes: Option<u32>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + path.len() * 2 + sd.len() + 8);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&pid.to_le_bytes());
@@ -178,6 +189,10 @@ fn encode(pid: u32, order: u64, object_type: u32, path: &[u16], sd: &[u8]) -> Ve
     let sd_len = u32::try_from(sd.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&sd_len.to_le_bytes());
     out.extend_from_slice(&sd[..sd_len as usize]);
+    if let Some(attributes) = attributes {
+        out.extend_from_slice(b"ATTR");
+        out.extend_from_slice(&attributes.to_le_bytes());
+    }
     out
 }
 
@@ -207,14 +222,27 @@ fn decode(bytes: &[u8]) -> Option<Record> {
         return None;
     }
     let sd = bytes[at..at + sd_len].to_vec();
+    at += sd_len;
+    // A short or absent trailer is a DACL-only record. Do not reject it.
+    let attributes = decode_attr_trailer(bytes, at);
     Some(Record {
         pid,
         order,
         object_type,
         path,
         sd,
+        attributes,
         file: PathBuf::new(),
     })
+}
+
+/// `Some` only when eight bytes `ATTR` plus a little-endian mask follow `sd`.
+fn decode_attr_trailer(bytes: &[u8], at: usize) -> Option<u32> {
+    let rest = bytes.get(at..)?;
+    if rest.len() < 8 || &rest[..4] != b"ATTR" {
+        return None;
+    }
+    Some(u32::from_le_bytes(rest[4..8].try_into().ok()?))
 }
 
 fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {

@@ -3797,3 +3797,63 @@ fn windows_replace_existing_rewrites_a_nested_ref_and_write_deny_blocks_hooks() 
         );
     });
 }
+
+#[test]
+fn token_replace_existing_over_1024_files_rewrites_first_and_last() {
+    with_jail_lock(|| {
+        let parent = TempDir::new().expect("parent");
+        let wide = parent.path().join("wide");
+        fs::create_dir(&wide).expect("wide");
+        fs::write(parent.path().join("stay.txt"), b"stay").expect("stay");
+        for index in 0..=1024 {
+            fs::write(wide.join(format!("f{index}")), b"old").expect("file");
+        }
+        let hooks = wide.join("hooks");
+        fs::create_dir(&hooks).expect("hooks");
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, b"hook").expect("hook");
+        let stay = parent.path().join("stay.txt");
+        let policy = token_jail(&wide, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_replace_existing(&wide, false)
+            .expect("replace")
+            .with_write_deny(&hooks)
+            .expect("hooks");
+        let script = format!(
+            "echo new> f0 & echo new> f1024 & echo made> created.txt & echo nope> hooks\\evil & echo nope> hooks\\pre-commit & echo nope> \"{}\"",
+            stay.display()
+        );
+        let (_applied, output) = policy
+            .run_child_output(com(|command| {
+                command.current_dir(&wide).args(["/C", &script]);
+            }))
+            .expect("child");
+        let f0 = fs::read(wide.join("f0")).expect("f0");
+        assert!(
+            f0.windows(3).any(|chunk| chunk == b"new"),
+            "f0 {f0:?} {}",
+            output_text(&output)
+        );
+        let last = fs::read(wide.join("f1024")).expect("f1024");
+        assert!(
+            last.windows(3).any(|chunk| chunk == b"new"),
+            "f1024 {last:?} {}",
+            output_text(&output)
+        );
+        assert!(
+            wide.join("created.txt").is_file(),
+            "{}",
+            output_text(&output)
+        );
+        assert!(
+            !hooks.join("evil").exists(),
+            "hooks\\evil was created: {}",
+            output_text(&output)
+        );
+        assert_eq!(fs::read(&hook).expect("hook"), b"hook");
+        assert_eq!(
+            fs::read(parent.path().join("stay.txt")).expect("stay"),
+            b"stay"
+        );
+    });
+}

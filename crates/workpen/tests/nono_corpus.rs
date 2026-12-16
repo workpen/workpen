@@ -2709,6 +2709,88 @@ fn run_child_write_deny_keeps_git_readable() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn run_child_write_deny_keeps_the_file_readable() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let note = dir.path().join("note.txt");
+    fs::write(&note, b"MARKER").expect("note");
+    fs::write(dir.path().join("other.txt"), b"old").expect("other");
+    fs::write(dir.path().join(".env"), b"SECRET\n").expect("env");
+    let missing = dir.path().join("missing-gitdir");
+    let started = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+    let policy = match started.with_write_deny(&note) {
+        Err(KernelError::FileGrant {
+            reason: workpen::FileGrantReason::Unsupported,
+            ..
+        }) => {
+            let again = process_jail(dir.path(), std::iter::empty::<&Path>())
+                .expect("jail")
+                .with_write_deny(&missing);
+            assert!(
+                matches!(
+                    again,
+                    Err(KernelError::FileGrant {
+                        reason: workpen::FileGrantReason::Unsupported,
+                        ..
+                    })
+                ),
+                "{again:?}"
+            );
+            assert!(!missing.exists(), "a missing path is not created");
+            return;
+        }
+        Err(err) => panic!("write deny failed: {err}"),
+        Ok(policy) => policy,
+    };
+    let policy = policy.with_write_deny(&missing).expect("missing stored");
+    assert!(!missing.exists(), "a missing path is not created");
+    let script = "cat note.txt > note.out; echo extra >> note.txt; : > note.txt; rm -f note.txt; echo written > other.txt; n=.; cat ${n}env >env.out; echo $? >env.code; true";
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("child");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(fs::read(&note).expect("note"), b"MARKER");
+    assert_eq!(
+        fs::read(dir.path().join("other.txt")).expect("other"),
+        b"written\n"
+    );
+    let leaked = fs::read_to_string(dir.path().join("env.out")).unwrap_or_default();
+    assert!(!leaked.contains("SECRET"), "{leaked:?}");
+    let code = fs::read_to_string(dir.path().join("env.code")).expect("env.code");
+    assert_ne!(code.trim(), "0", "root .env must stay unreadable");
+
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).expect("sub");
+    fs::write(sub.join("keep.txt"), b"KEEP").expect("keep");
+    fs::write(sub.join(".env"), b"SECRET\n").expect("nested env");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&sub)
+        .expect("directory deny");
+    let script = "cat sub/keep.txt > keep.out; echo x > sub/new.txt; echo y > outside.txt; d=sub; n=.; cat \"$d\"/${n}env > subenv.out; echo $? > subenv.code; true";
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("directory child");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(fs::read(sub.join("keep.txt")).expect("keep"), b"KEEP");
+    assert!(
+        !sub.join("new.txt").exists(),
+        "a create inside the denied directory must fail"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("outside.txt")).expect("outside"),
+        b"y\n"
+    );
+    let nested = fs::read_to_string(dir.path().join("subenv.out")).unwrap_or_default();
+    assert!(!nested.contains("SECRET"), "{nested:?}");
+    let nested_code = fs::read_to_string(dir.path().join("subenv.code")).expect("subenv.code");
+    assert_ne!(nested_code.trim(), "0", "sub/.env must stay unreadable");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn run_child_without_write_deny_can_append_git_config() {

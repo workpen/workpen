@@ -60,7 +60,10 @@ jobs:
         if: >-
           github.event_name != 'pull_request' ||
           !startsWith(github.head_ref, 'release-please')
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --features gc,nono
+        # -j 1: the workpen library and the workpen binary share
+        # doc/workpen (cargo#6313). Parallel rustdoc deletes that
+        # directory while the other write is still open.
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --features gc,nono -j 1
       - name: Release-please check
         if: >-
           github.event_name == 'pull_request' &&

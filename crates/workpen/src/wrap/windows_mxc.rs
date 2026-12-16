@@ -138,23 +138,21 @@ pub fn run_mxc(
         // `printf.exe` does not load `USER32`. Container isolation
         // also sets `JOB_OBJECT_UILIMIT_HANDLES`. This container
         // leaves Win32k enabled, uses desktop isolation, and keeps
-        // the clipboard block. A Git `git.exe` that does not sit
-        // beside `msys-2.0.dll` uses this container without the
-        // helper. `git --version` exits 0.
-        let helper = if msys_beside(std::path::Path::new(&program)) {
-            let dir = msys_helper_dir(policy, cmd)?;
-            Some(MsysLauncher::install(&dir)?)
-        } else {
-            None
-        };
-        let leader = helper.as_ref().map(|file| file.path().to_path_buf());
+        // the clipboard block. Every container root, including a Git
+        // `git.exe` that does not sit beside `msys-2.0.dll`, is started
+        // by this launcher. That image gets the native object hooks,
+        // not the MSYS file, map, or cygheap hooks. `git --version`
+        // exits 0.
+        let dir = msys_helper_dir(policy, cmd)?;
+        let helper = MsysLauncher::install(&dir)?;
+        let leader = helper.path().to_path_buf();
         let started = run_sdk(
             policy,
             cmd,
             timeout,
             process_containment(),
             &program,
-            leader.as_deref(),
+            Some(leader.as_path()),
         );
         drop(helper);
         started
@@ -458,6 +456,7 @@ fn powershell_inbox() -> std::path::PathBuf {
         .join("powershell.exe")
 }
 
+#[cfg(test)]
 fn msys_beside(program: &std::path::Path) -> bool {
     program
         .parent()
@@ -636,7 +635,7 @@ fn filesystem_policy(
         .iter()
         .map(|deny| deny.path.display().to_string())
         .collect();
-    let (mut readwrite_paths, mut readonly_paths, denied_paths) = prepare_mxc_filesystem(
+    let (readwrite_paths, mut readonly_paths, denied_paths) = prepare_mxc_filesystem(
         &readwrite_paths,
         &readonly_paths,
         &denied_paths,
@@ -644,14 +643,6 @@ fn filesystem_policy(
         |path| list_volume_children(std::path::Path::new(path)),
         |path| lookup_mxc_path(std::path::Path::new(path)),
     )?;
-    // After the covered-file omit. A nested try_write_file stays one
-    // directory specification. This list is the explicit replace set.
-    for path in policy.replace_readwrite_files()? {
-        let shown = path.display().to_string();
-        if !readwrite_paths.iter().any(|got| got == &shown) {
-            readwrite_paths.push(shown);
-        }
-    }
     for path in policy.write_denies() {
         let shown = path.display().to_string();
         if !readonly_paths.iter().any(|got| got == &shown) {
@@ -2349,6 +2340,72 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
                 output.status.code()
             );
         }
+    }
+
+    /// The container root is a native image with no `msys-2.0.dll` beside it.
+    /// `CreatePipe` has to print `PIPE_OK`. This is not `git --version`.
+    #[cfg(windows)]
+    #[test]
+    fn mxc_native_root_createpipe_succeeds() {
+        if !super::probe_available() {
+            return;
+        }
+        let _one = lock_mxc_container();
+        let dir = tempfile::tempdir().expect("temp");
+        let src = dir.path().join("pipe_probe.rs");
+        let exe = dir.path().join("pipe_probe.exe");
+        std::fs::write(
+            &src,
+            r#"fn main() {
+    unsafe extern "system" {
+        fn CreatePipe(
+            read: *mut *mut core::ffi::c_void,
+            write: *mut *mut core::ffi::c_void,
+            attrs: *mut core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let mut read = core::ptr::null_mut();
+    let mut write = core::ptr::null_mut();
+    let ok = unsafe { CreatePipe(&mut read, &mut write, core::ptr::null_mut(), 0) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        println!("PIPE_ERR {code}");
+        std::process::exit(1);
+    }
+    println!("PIPE_OK");
+}
+"#,
+        )
+        .expect("src");
+        let compiled = std::process::Command::new("rustc")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .status()
+            .expect("rustc");
+        assert!(compiled.success(), "rustc pipe_probe");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(dir.path());
+        let (applied, output, timed_out) = policy
+            .run_child_timeout_output(cmd, std::time::Duration::from_secs(60))
+            .expect("mxc pipe");
+        assert_eq!(applied, super::super::KernelApply::Applied);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !timed_out && output.status.success() && stdout.contains("PIPE_OK"),
+            "stdout={stdout} stderr={stderr} code={:?} timeout={timed_out}",
+            output.status.code()
+        );
+        assert!(
+            !stderr.contains("0xC0000409") && !stdout.contains("0xC0000409"),
+            "stdout={stdout} stderr={stderr}"
+        );
     }
 
     /// Win32k stays on for the process container only. Clipboard stays off.

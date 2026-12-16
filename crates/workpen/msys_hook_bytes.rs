@@ -1202,7 +1202,7 @@ pub(crate) const IMAGE_NAME_ATTRIBUTE: u64 = 0x2_0005;
 /// an address the parent does not have.
 pub(crate) const MITIGATION_OPTIONS_ATTRIBUTE: u64 = 0x2_0010;
 pub(crate) const CREATE_LIST_BYTES: usize = 8 + 18 * 32;
-pub(crate) const CREATE_SCRATCH_BYTES: usize = 0x90;
+pub(crate) const CREATE_SCRATCH_BYTES: usize = 0xA0;
 pub(crate) const MAP_SCRATCH_BYTES: usize = 0x100;
 pub(crate) const BROKER_BYTES: usize = 32;
 pub(crate) const BROKER_PROCESS: u64 = 16;
@@ -1237,6 +1237,10 @@ pub(crate) struct CreateHookAddrs {
     /// Zero skips the launcher handshake. The root create uses that.
     pub broker: u64,
     pub launcher: u64,
+    /// Directory needle for an image that sits beside `msys-2.0.dll`
+    /// and is not under `\usr\bin\`. Zero skips that search. The dword
+    /// at `dir_needle - 4` is the wchar count.
+    pub dir_needle: u64,
 }
 
 pub(crate) struct MapHookAddrs {
@@ -1413,7 +1417,7 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.label("char");
     asm.bytes(&[0x41, 0x0F, 0xB7, 0x0B]);
     asm.bytes(&[0x85, 0xC9]);
-    asm.jcc(0x84, "native");
+    asm.jcc(0x84, "try_dir");
     asm.rax(scratch + 0x80);
     asm.bytes(&[0x4C, 0x89, 0x18]);
     asm.rax(addrs.needle);
@@ -1435,7 +1439,7 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.rax(scratch + 0x78);
     asm.bytes(&[0xFF, 0x08]);
     asm.jcc(0x85, "char");
-    asm.jmp("native");
+    asm.jmp("try_dir");
 
     asm.label("match");
     asm.rax(scratch + 0x5C);
@@ -1610,6 +1614,55 @@ pub(crate) fn layout_create_shellcode(addrs: &CreateHookAddrs) -> Vec<u8> {
     asm.bytes(&addrs.resume_syscall.to_le_bytes());
     asm.bytes(&[0x0F, 0x05]);
     asm.jmp("finish");
+
+    // A directory needle covers an image beside `msys-2.0.dll` whose
+    // path does not contain `\usr\bin\`. A zero pointer or a zero
+    // length is the native path.
+    asm.label("try_dir");
+    asm.rax(addrs.dir_needle);
+    asm.bytes(&[0x48, 0x85, 0xC0]);
+    asm.jcc(0x84, "native");
+    asm.bytes(&[0x49, 0x89, 0xC2]);
+    asm.rax(scratch + 0x90);
+    asm.bytes(&[0x4C, 0x89, 0x10]);
+    asm.bytes(&[0x41, 0x8B, 0x42, 0xFC]);
+    asm.bytes(&[0x85, 0xC0]);
+    asm.jcc(0x84, "native");
+    asm.rax(scratch + 0x98);
+    asm.bytes(&[0x89, 0x00]);
+    asm.rax(scratch + 0x88);
+    asm.bytes(&[0x4C, 0x8B, 0x18]);
+    asm.bytes(&[0x4D, 0x85, 0xDB]);
+    asm.jcc(0x84, "native");
+    asm.rax(scratch + 0x78);
+    asm.bytes(&[0xC7, 0x00, 0x90, 0x01, 0x00, 0x00]);
+    asm.label("dchar");
+    asm.bytes(&[0x41, 0x0F, 0xB7, 0x0B]);
+    asm.bytes(&[0x85, 0xC9]);
+    asm.jcc(0x84, "native");
+    asm.rax(scratch + 0x80);
+    asm.bytes(&[0x4C, 0x89, 0x18]);
+    asm.rax(scratch + 0x90);
+    asm.bytes(&[0x4C, 0x8B, 0x10]);
+    asm.rax(scratch + 0x98);
+    asm.bytes(&[0x8B, 0x00]);
+    asm.label("dcmp");
+    asm.bytes(&[0x66, 0x41, 0x8B, 0x12]);
+    asm.bytes(&[0x66, 0x41, 0x3B, 0x13]);
+    asm.jcc(0x85, "dnext");
+    asm.bytes(&[0x49, 0x83, 0xC2, 0x02]);
+    asm.bytes(&[0x49, 0x83, 0xC3, 0x02]);
+    asm.bytes(&[0xFF, 0xC8]);
+    asm.jcc(0x85, "dcmp");
+    asm.jmp("match");
+    asm.label("dnext");
+    asm.rax(scratch + 0x80);
+    asm.bytes(&[0x4C, 0x8B, 0x18]);
+    asm.bytes(&[0x49, 0x83, 0xC3, 0x02]);
+    asm.rax(scratch + 0x78);
+    asm.bytes(&[0xFF, 0x08]);
+    asm.jcc(0x85, "dchar");
+    asm.jmp("native");
 
     // Not an `\usr\bin\` image. Suspend only when a broker will install
     // object hooks and resume the thread. A null broker falls through.
@@ -2670,6 +2723,23 @@ mod tests {
     }
 
     #[test]
+    fn sd_replace_keeps_an_anonymous_pipe_name() {
+        let code = sd_replace_shellcode(SD, 0x55);
+        let (_units, mut unicode) = name_of(r"\??\PIPE\Win32Pipes.1.2");
+        let mut attrs = attrs_for(&mut unicode, 0);
+        let ran = run(&code, &mut attrs);
+        assert_eq!(ran.name.as_deref(), Some(r"\??\PIPE\Win32Pipes.1.2"));
+        assert_eq!(ran.sd, SD);
+        let local = pipe_local_shellcode(LOCAL, SD, 0x55);
+        let (_units, mut renamed) = name_of(r"\??\PIPE\Win32Pipes.1.2");
+        let mut renamed_attrs = attrs_for(&mut renamed, 0);
+        let ran = run(&local, &mut renamed_attrs);
+        assert_ne!(ran.name.as_deref(), Some(r"\??\PIPE\Win32Pipes.1.2"));
+        let ran = run(&code, std::ptr::null_mut());
+        assert_eq!(ran.sd, 0, "a null attributes pointer is not a descriptor");
+    }
+
+    #[test]
     fn pipe_hook_inserts_the_local_namespace() {
         let code = pipe_local_shellcode(LOCAL, SD, 0x55);
         let (_units, mut unicode) = name_of(r"\??\PIPE\msys-key-1-");
@@ -2806,6 +2876,7 @@ mod tests {
             needle: needle as u64,
             broker: 0,
             launcher: 0,
+            dir_needle: 0,
         };
         let mut code = layout_create_shellcode(&addrs);
         nop_every_syscall(&mut code);
@@ -2875,6 +2946,7 @@ mod tests {
             needle: 0x4000,
             broker: 0x5000,
             launcher: 0,
+            dir_needle: 0,
         });
         let root = layout_create_shellcode(&CreateHookAddrs {
             create_syscall: 0x11,
@@ -2886,6 +2958,7 @@ mod tests {
             needle: 0x4000,
             broker: 0,
             launcher: 0,
+            dir_needle: 0,
         });
         let marker = MITIGATION_OPTIONS_ATTRIBUTE.to_le_bytes();
         let policy = (reserve + 16).to_le_bytes();
@@ -2919,6 +2992,7 @@ mod tests {
             needle: 0x4000,
             broker: 0x5000,
             launcher: 0,
+            dir_needle: 0,
         });
         let cap = code
             .windows(3)
@@ -2983,6 +3057,7 @@ mod tests {
             needle: needle as u64,
             broker: 0,
             launcher: 0,
+            dir_needle: 0,
         };
         let mut code = layout_create_shellcode(&addrs);
         nop_every_syscall(&mut code);
@@ -3080,6 +3155,7 @@ mod tests {
             needle: needle as u64,
             broker: broker as u64,
             launcher: 0,
+            dir_needle: 0,
         };
         let mut code = layout_create_shellcode(&addrs);
         nop_every_syscall(&mut code);
