@@ -19,8 +19,9 @@ make check
 ```
 
 That runs fmt, clippy (`-D warnings`), rustdoc, tests with features
-`gc,nono`, the `nono,docker` lib and integration tests plus clippy
-for that feature set, `cargo deny`, and the workflow-trigger lock. CI installs
+`gc,nono`, the `nono,docker` lib and integration tests (including
+`unix_docker`), clippy with `nono,docker,jail-corpus`, the
+`jail_corpus` tests, `cargo deny`, and the workflow-trigger lock. CI installs
 `cargo-deny` 0.20.2. Install that pin before `make check`:
 
 ```bash
