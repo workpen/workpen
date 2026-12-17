@@ -3164,11 +3164,11 @@ impl KernelPolicy {
         let mut policy = self.clone();
         let temp = attach_private_temp(&mut policy, cmd)?;
         let inodes = DestInodeHide::seatbelt(&policy)?;
-        Ok(UnixStart::Seatbelt(UnixHold {
+        Ok(UnixStart::Seatbelt(Box::new(UnixHold {
             policy,
             _temp: temp,
             _inodes: inodes,
-        }))
+        })))
     }
 
     /// Spawn `cmd` under the kernel jail and wait for it.
@@ -5771,7 +5771,7 @@ enum UnixDockerIo {
 #[cfg(unix)]
 enum UnixStart {
     Docker((KernelApply, ExitStatus, Option<std::process::Output>, bool)),
-    Seatbelt(UnixHold),
+    Seatbelt(Box<UnixHold>),
 }
 
 #[cfg(unix)]

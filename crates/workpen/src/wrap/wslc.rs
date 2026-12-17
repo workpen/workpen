@@ -645,10 +645,8 @@ fn scan_node(path: &Path, grant: &Path, seen: &mut u64) -> Result<(), KernelErro
     };
     if is_reparse(&meta) {
         let target = final_target(path)?;
-        if !path_contains(grant, &target) {
-            return Err(KernelError::WindowsBackend(
-                "wslc mount target leaves the grant".into(),
-            ));
+        if !target_inside(grant, &target) {
+            return Err(leave_grant());
         }
         return Ok(());
     }
@@ -695,7 +693,11 @@ fn collapsed_link(current: &Path, linked: &Path) -> PathBuf {
 
 fn strip_nt_prefix(path: &Path) -> PathBuf {
     let text = path.display().to_string();
-    let text = if let Some(rest) = text.strip_prefix(r"\??\UNC\") {
+    let text = if let Some(rest) = text.strip_prefix(r"\\??\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\??\") {
+        rest.to_string()
+    } else if let Some(rest) = text.strip_prefix(r"\??\UNC\") {
         format!(r"\\{rest}")
     } else if let Some(rest) = text.strip_prefix(r"\??\") {
         rest.to_string()
@@ -707,6 +709,25 @@ fn strip_nt_prefix(path: &Path) -> PathBuf {
         text
     };
     PathBuf::from(text)
+}
+
+fn target_inside(grant: &Path, target: &Path) -> bool {
+    let grant = lexical_path(grant);
+    let target = lexical_path(target);
+    if path_contains(&grant, &target) {
+        return true;
+    }
+    let Some(grant_key) = canonical_key(&grant) else {
+        return false;
+    };
+    let Some(target_key) = canonical_key(&target) else {
+        return false;
+    };
+    target_key == grant_key || target_key.starts_with(&format!("{grant_key}\\"))
+}
+
+fn canonical_key(path: &Path) -> Option<String> {
+    std::fs::canonicalize(path).ok().map(|path| path_key(&path))
 }
 
 pub(super) fn lexical_path(path: &Path) -> PathBuf {
@@ -800,7 +821,7 @@ fn project_reparse(
     ids: &HashSet<FileId>,
 ) -> Result<(), KernelError> {
     let target = final_target(path)?;
-    if !path_contains(grant, &target) {
+    if !target_inside(grant, &target) {
         return Err(leave_grant());
     }
     let target_meta = fs::symlink_metadata(&target).map_err(|_| leave_grant())?;
@@ -832,7 +853,7 @@ fn reparse_file_is_denied(
     ids: &HashSet<FileId>,
 ) -> Result<bool, KernelError> {
     let target = final_target(path)?;
-    if !path_contains(grant, &target) {
+    if !target_inside(grant, &target) {
         return Err(leave_grant());
     }
     Ok(name_denied(&target, grant, policy) || file_id_denied(&target, ids))
@@ -906,7 +927,7 @@ fn directory_needs_fill_visit(
         }
         if is_reparse(&meta) {
             let target = final_target(&path)?;
-            if !path_contains(grant, &target) {
+            if !target_inside(grant, &target) {
                 return Err(leave_grant());
             }
             let target_meta = fs::symlink_metadata(&target).map_err(|_| leave_grant())?;
@@ -1364,6 +1385,11 @@ mod tests {
         let joined = collapsed_link(Path::new(r"C:\grant\link"), Path::new(r"..\secret"));
         assert_eq!(path_key(&joined), r"c:\secret");
         assert!(!path_contains(grant, &joined));
+        let prefixed = collapsed_link(
+            Path::new(r"C:\grant\door"),
+            Path::new(r"\\??\C:\grant\vault\"),
+        );
+        assert!(path_contains(grant, &prefixed), "{}", prefixed.display());
     }
 
     #[test]
