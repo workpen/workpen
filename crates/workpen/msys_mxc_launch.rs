@@ -275,6 +275,18 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
     let worker = std::thread::spawn(move || {
         serve_layout(worker_root, worker_namespace, worker_watches, worker_stop);
     });
+    if let Err(err) = finish_native_entry(info.process, info.thread) {
+        let _ = worker.join();
+        unsafe {
+            NtClose(namespace);
+            TerminateProcess(info.process, 1);
+            CloseHandle(info.thread);
+            CloseHandle(info.process);
+            CloseHandle(out_read);
+            CloseHandle(err_read);
+        }
+        return Err(err);
+    }
     let resumed = unsafe { ResumeThread(info.thread) };
     if resumed == u32::MAX {
         unsafe {
@@ -704,6 +716,12 @@ fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<
             }
         }
         Err(err) => eprintln!("workpen: mxc child launcher {err}"),
+    }
+    if let Err(err) = finish_native_entry(child, thread) {
+        eprintln!("workpen: mxc child entry {err}");
+        terminate_posted_child(child);
+        close_handle(thread);
+        return None;
     }
     close_handle(thread);
     Some(LayoutWatch {
@@ -1277,8 +1295,10 @@ fn install_native_object_hooks(
         let code = [0xB8u8, 0x02, 0x00, 0x00, 0xC0, 0xC3];
         install_code(process, ntdll, b"NtCreateSemaphoreEx\0", &code)?;
     }
-    if let Err(err) = install_kernelbase_semaphore_stubs(process, thread, root, sd) {
-        eprintln!("workpen: mxc kernelbase semaphore {err}");
+    match install_kernelbase_semaphore_stubs(process, thread, root, sd) {
+        Err(err) if err == "entry spin deadline before user32" => return Err(err),
+        Err(err) => eprintln!("workpen: mxc kernelbase semaphore {err}"),
+        Ok(()) => {}
     }
     Ok(())
 }
@@ -1551,12 +1571,9 @@ fn install_mutant_retarget(
     }
 }
 
-/// Let the loader map `kernelbase.dll`, then stop on the entry spin.
-///
-/// The thread's initial instruction pointer is already the image entry,
-/// so a match on that address runs before the loader. Waiting until the
-/// module list contains `kernelbase.dll` is the stop that still returns
-/// from `SuspendThread`.
+/// Initial `Rip` is `RtlUserThreadStart`. `kernelbase.dll` can be linked
+/// while `Rip` is still in ntdll. `user32.dll` is patched only after the
+/// entry spin, or skipped when that spin has no `user32`.
 #[cfg(windows)]
 fn install_kernelbase_semaphore_stubs(
     process: *mut core::ffi::c_void,
@@ -1564,39 +1581,321 @@ fn install_kernelbase_semaphore_stubs(
     root: u64,
     sd: u64,
 ) -> Result<(), String> {
+    let base = image_base_of(process)?;
+    let mut dos = [0u8; 0x40];
+    read_exact(process, base, &mut dos)?;
+    if dos[0..2] != *b"MZ" {
+        return Err("entry image is not MZ".into());
+    }
+    let pe = u32::from_le_bytes(dos[0x3C..0x40].try_into().unwrap()) as u64;
+    let mut magic = [0u8; 2];
+    read_exact(process, base + pe + 24, &mut magic)?;
+    if u16::from_le_bytes(magic) != 0x20B {
+        return Ok(());
+    }
     let entry = exe_entry(process)?;
     let mut original = [0u8; 2];
     read_exact(process, entry, &mut original)?;
-    write_remote(process, entry as *mut core::ffi::c_void, &[0xEB, 0xFE])?;
-    if unsafe { ResumeThread(thread) } == u32::MAX {
-        let _ = write_remote(process, entry as *mut core::ffi::c_void, &original);
-        return Err(format!(
-            "resume for kernelbase {}",
-            std::io::Error::last_os_error()
-        ));
+    let initial = thread_rip(thread)?;
+    let mut planted = false;
+    if initial == entry || initial == entry + 1 {
+        if unsafe { ResumeThread(thread) } == u32::MAX {
+            eprintln!(
+                "workpen: resume for kernelbase {}",
+                std::io::Error::last_os_error()
+            );
+            return Ok(());
+        }
+    } else {
+        write_remote(process, entry as *mut core::ffi::c_void, &[0xEB, 0xFE])?;
+        planted = true;
+        if unsafe { ResumeThread(thread) } == u32::MAX {
+            let _ = write_remote(process, entry as *mut core::ffi::c_void, &original);
+            unsafe {
+                FlushInstructionCache(process, entry as *const core::ffi::c_void, original.len());
+            }
+            eprintln!(
+                "workpen: resume for kernelbase {}",
+                std::io::Error::last_os_error()
+            );
+            return Ok(());
+        }
     }
-    let started = std::time::Instant::now();
-    while started.elapsed() < std::time::Duration::from_secs(2) {
+    loop {
         if remote_module_base(process, "kernelbase.dll").is_some() {
             break;
         }
+        if unsafe { WaitForSingleObject(process, 0) } == 0 {
+            return Ok(());
+        }
         std::thread::yield_now();
     }
-    if unsafe { SuspendThread(thread) } == u32::MAX {
-        let _ = write_remote(process, entry as *mut core::ffi::c_void, &original);
-        return Err(format!(
-            "suspend for kernelbase {}",
-            std::io::Error::last_os_error()
-        ));
+    while unsafe { SuspendThread(thread) } == u32::MAX {
+        if unsafe { WaitForSingleObject(process, 0) } == 0 {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    if let Ok(rip) = thread_rip(thread) {
-        if rip == entry || rip == entry + 1 {
-            let _ = set_thread_rip(thread, entry);
+    let mut remembered = String::new();
+    if let Err(err) = install_mutant_retarget(process, root, sd) {
+        remembered = err;
+    }
+    if let Err(err) = patch_semaphore_exports(process) {
+        if remembered.is_empty() {
+            remembered = err;
         }
     }
-    write_remote(process, entry as *mut core::ffi::c_void, &original)?;
-    install_mutant_retarget(process, root, sd)?;
-    patch_semaphore_exports(process)
+    let rip = thread_rip(thread).unwrap_or(0);
+    let at_entry = rip == entry || rip == entry + 1;
+    if at_entry {
+        if remote_module_base(process, "user32.dll").is_some() {
+            patch_clipboard_export(process, "user32.dll", b"OpenClipboard\0");
+        }
+        if remote_module_base(process, "win32u.dll").is_some() {
+            patch_clipboard_export(process, "win32u.dll", b"NtUserOpenClipboard\0");
+        }
+        if planted {
+            let _ = set_thread_rip(thread, entry);
+            write_remote(process, entry as *mut core::ffi::c_void, &original)?;
+            unsafe {
+                FlushInstructionCache(process, entry as *const core::ffi::c_void, original.len());
+            }
+        } else if rip == entry + 1 {
+            let _ = set_thread_rip(thread, entry);
+        }
+    } else if planted {
+        save_entry_bytes(process, original);
+    }
+    if !remembered.is_empty() {
+        eprintln!("workpen: mxc kernelbase semaphore {remembered}");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn saved_entry_slots() -> &'static std::sync::Mutex<Vec<(usize, [u8; 2])>> {
+    static SLOTS: std::sync::OnceLock<std::sync::Mutex<Vec<(usize, [u8; 2])>>> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(windows)]
+fn save_entry_bytes(process: *mut core::ffi::c_void, bytes: [u8; 2]) {
+    let mut slots = saved_entry_slots().lock().unwrap_or_else(|err| err.into_inner());
+    slots.retain(|(proc, _)| *proc != process as usize);
+    slots.push((process as usize, bytes));
+}
+
+#[cfg(windows)]
+fn take_entry_bytes(process: *mut core::ffi::c_void) -> Option<[u8; 2]> {
+    let mut slots = saved_entry_slots().lock().unwrap_or_else(|err| err.into_inner());
+    let id = process as usize;
+    let at = slots.iter().position(|(proc, _)| *proc == id)?;
+    Some(slots.swap_remove(at).1)
+}
+
+/// The create hook is already installed. Reach the entry spin, patch
+/// `OpenClipboard`, and leave the thread suspended.
+#[cfg(windows)]
+fn finish_native_entry(
+    process: *mut core::ffi::c_void,
+    thread: *mut core::ffi::c_void,
+) -> Result<(), String> {
+    let entry = exe_entry(process)?;
+    let mut spinning = [0u8; 2];
+    read_exact(process, entry, &mut spinning)?;
+    if spinning != [0xEB, 0xFE] {
+        return Ok(());
+    }
+    let Some(original) = take_entry_bytes(process) else {
+        return Err("entry spin deadline before user32".into());
+    };
+    let owned = duplicate_self_handle(process)?;
+    let owned_thread = match duplicate_self_handle(thread) {
+        Ok(handle) => handle,
+        Err(err) => {
+            close_handle(owned);
+            return Err(err);
+        }
+    };
+    let owned = owned as usize;
+    let owned_thread = owned_thread as usize;
+    std::thread::spawn(move || {
+        clipboard_entry_waiter(
+            owned as *mut core::ffi::c_void,
+            owned_thread as *mut core::ffi::c_void,
+            entry,
+            original,
+        );
+    });
+    Ok(())
+}
+
+#[cfg(windows)]
+fn duplicate_self_handle(source: *mut core::ffi::c_void) -> Result<*mut core::ffi::c_void, String> {
+    let mut owned = std::ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            source,
+            GetCurrentProcess(),
+            &mut owned,
+            0,
+            0,
+            2,
+        )
+    };
+    if ok == 0 || owned.is_null() {
+        Err(format!(
+            "clipboard waiter {}",
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(owned)
+    }
+}
+
+#[cfg(windows)]
+fn clipboard_entry_waiter(
+    process: *mut core::ffi::c_void,
+    thread: *mut core::ffi::c_void,
+    entry: u64,
+    original: [u8; 2],
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut initial_rip = None;
+    loop {
+        if unsafe { WaitForSingleObject(process, 0) } == 0 {
+            break;
+        }
+        if unsafe { SuspendThread(thread) } == u32::MAX {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        let rip = thread_rip(thread).unwrap_or(0);
+        if initial_rip.is_none() {
+            initial_rip = Some(rip);
+        }
+        let at_entry = rip == entry || rip == entry + 1;
+        let moved = initial_rip != Some(rip);
+        if at_entry || (std::time::Instant::now() >= deadline && moved) {
+            let user32_linked = remote_module_base(process, "user32.dll").is_some();
+            let win32u_linked = remote_module_base(process, "win32u.dll").is_some();
+            if !at_entry && !user32_linked && image_imports_user32(process) {
+                eprintln!("workpen: clipboard hook skipped: entry spin deadline before user32");
+                unsafe { TerminateProcess(process, 1) };
+                break;
+            }
+            if user32_linked {
+                patch_clipboard_export(process, "user32.dll", b"OpenClipboard\0");
+            }
+            if win32u_linked {
+                patch_clipboard_export(process, "win32u.dll", b"NtUserOpenClipboard\0");
+            }
+            if at_entry {
+                let _ = set_thread_rip(thread, entry);
+            }
+            let _ = write_remote(process, entry as *mut core::ffi::c_void, &original);
+            unsafe {
+                FlushInstructionCache(process, entry as *const core::ffi::c_void, original.len());
+            }
+            unsafe { ResumeThread(thread) };
+            break;
+        }
+        unsafe { ResumeThread(thread) };
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    close_handle(thread);
+    close_handle(process);
+}
+
+#[cfg(windows)]
+fn image_imports_user32(process: *mut core::ffi::c_void) -> bool {
+    let Ok(base) = image_base_of(process) else {
+        return false;
+    };
+    let mut dos = [0u8; 0x40];
+    if read_exact(process, base, &mut dos).is_err() || dos[0..2] != *b"MZ" {
+        return false;
+    }
+    let pe = u32::from_le_bytes(dos[0x3C..0x40].try_into().unwrap()) as u64;
+    let mut dir = [0u8; 8];
+    if read_exact(process, base + pe + 24 + 120, &mut dir).is_err() {
+        return false;
+    }
+    let rva = u32::from_le_bytes(dir[0..4].try_into().unwrap()) as u64;
+    if rva == 0 {
+        return false;
+    }
+    let mut at = base + rva;
+    for _ in 0..64 {
+        let mut desc = [0u8; 20];
+        if read_exact(process, at, &mut desc).is_err() {
+            return false;
+        }
+        let name_rva = u32::from_le_bytes(desc[12..16].try_into().unwrap()) as u64;
+        if name_rva == 0 {
+            return false;
+        }
+        let mut name = [0u8; 32];
+        if read_exact(process, base + name_rva, &mut name).is_ok() {
+            let end = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
+            if name[..end].eq_ignore_ascii_case(b"user32.dll") {
+                return true;
+            }
+        }
+        at += 20;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn patch_clipboard_export(process: *mut core::ffi::c_void, module_name: &str, export: &[u8]) {
+    let Some(base) = remote_module_base(process, module_name) else {
+        return;
+    };
+    if module(module_name).is_err() {
+        let wide_name = wide(module_name);
+        if unsafe { LoadLibraryW(wide_name.as_ptr()) }.is_null() {
+            eprintln!("workpen: clipboard export missing");
+            return;
+        }
+    }
+    let Some(rva) = export_rva(module_name, export) else {
+        eprintln!("workpen: clipboard export missing");
+        return;
+    };
+    let remote = base.wrapping_add(rva);
+    let mut head = [0u8; 1];
+    if read_exact(process, remote, &mut head).is_err() || head[0] == 0xE9 {
+        return;
+    }
+    let Some(cave) = alloc_cave(process, remote) else {
+        eprintln!("workpen: clipboard cave alloc failed");
+        return;
+    };
+    let code = [
+        0xB8, 0x05, 0x00, 0x00, 0x00, 0x65, 0x89, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00, 0x31, 0xC0,
+        0xC3,
+    ];
+    if write_remote(process, cave, &code).is_err() {
+        eprintln!("workpen: clipboard stub write failed");
+        return;
+    }
+    let rel = (cave as u64).wrapping_sub(remote.wrapping_add(5));
+    let Ok(rel) = i32::try_from(rel as i64) else {
+        eprintln!("workpen: clipboard cave is out of rel32 range");
+        return;
+    };
+    let mut patch = vec![0xE9];
+    patch.extend_from_slice(&rel.to_le_bytes());
+    if write_remote(process, remote as *mut core::ffi::c_void, &patch).is_err() {
+        eprintln!("workpen: clipboard export write failed");
+        return;
+    }
+    unsafe {
+        FlushInstructionCache(process, remote as *const core::ffi::c_void, patch.len());
+    }
 }
 
 #[cfg(windows)]
@@ -2164,6 +2463,7 @@ unsafe extern "system" {
         bytes: *mut usize,
     ) -> i32;
     fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+    fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
     fn GetProcAddress(
         module: *mut core::ffi::c_void,
         name: *const u8,
