@@ -3703,13 +3703,75 @@ fn launch_uses_native_hooks_for_a_non_msys_root() {
         .find("\nfn align_fork_image")
         .expect("align_fork_image");
     let prep = &prep[..prep_end];
-    assert_eq!(prep.matches("terminate_posted_child(child)").count(), 2);
+    assert_eq!(prep.matches("terminate_posted_child(child)").count(), 3);
     let helper = launch_src
         .find("fn terminate_posted_child")
         .expect("terminate_posted_child");
     let helper = &launch_src[helper..helper + 400];
     assert!(helper.contains("TerminateProcess"), "{helper}");
     assert!(helper.contains("was not terminated"), "{helper}");
+    assert!(
+        !native_fn.contains("install_kernelbase_semaphore_stubs(process, thread, root, sd)?"),
+        "{native_fn}"
+    );
+    let stubs = launch_src
+        .find("fn install_kernelbase_semaphore_stubs")
+        .expect("semaphore stubs");
+    let stubs = &launch_src[stubs..];
+    let stubs_end = stubs[1..].find("\nfn ").map(|at| at + 1).expect("next fn");
+    let stubs = &stubs[..stubs_end];
+    let spin = stubs.find("&[0xEB, 0xFE]").expect("entry spin");
+    let magic = stubs.find("0x20B").expect("pe32+");
+    assert!(magic < spin, "{stubs}");
+    assert!(stubs.contains("save_entry_bytes"), "{stubs}");
+    let waiter = launch_src
+        .find("fn clipboard_entry_waiter")
+        .expect("waiter");
+    let waiter = &launch_src[waiter..];
+    let waiter_end = waiter[1..]
+        .find("\nfn ")
+        .map(|at| at + 1)
+        .expect("after waiter");
+    let waiter = &waiter[..waiter_end];
+    let user32_at = waiter
+        .find("remote_module_base(process, \"user32.dll\")")
+        .expect("user32 lookup");
+    let deadline = waiter
+        .find("entry spin deadline before user32")
+        .expect("deadline");
+    assert!(user32_at < deadline, "{waiter}");
+    let early = &waiter[..user32_at];
+    assert!(
+        early.contains("ResumeThread(thread) } == u32::MAX")
+            || launch_src.contains("ResumeThread(thread) } == u32::MAX"),
+        "failed resume still restores"
+    );
+    assert!(
+        launch_src.contains(
+            "0xB8, 0x05, 0x00, 0x00, 0x00, 0x65, 0x89, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00, 0x31, 0xC0"
+        ),
+        "clipboard deny stub"
+    );
+    let launch_at = launch_src.find("fn launch(").expect("launch");
+    let launch_fn = &launch_src[launch_at..];
+    let launch_end = launch_fn[1..]
+        .find("\nfn ")
+        .map(|at| at + 1)
+        .expect("after launch");
+    let launch_fn = &launch_fn[..launch_end];
+    let arm = launch_fn.find("arm_create_hook").expect("arm");
+    let resume = launch_fn.rfind("ResumeThread").expect("final resume");
+    assert!(arm < resume, "{launch_fn}");
+    assert!(!launch_fn.contains("OpenClipboard"), "{launch_fn}");
+    let hooks = launch_src.find("fn install_hooks(").expect("install_hooks");
+    let hooks = &launch_src[hooks..];
+    let hooks_end = hooks[1..]
+        .find("\nfn ")
+        .map(|at| at + 1)
+        .expect("after hooks");
+    let hooks = &hooks[..hooks_end];
+    assert!(!hooks.contains("OpenClipboard"), "{hooks}");
+    assert!(!hooks.contains("user32.dll"), "{hooks}");
 }
 
 /// A crashed jail can leave a clipboard deny on `WinSta0` with no
