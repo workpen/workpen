@@ -633,6 +633,16 @@ impl LayoutWatch {
 }
 
 #[cfg(windows)]
+fn terminate_posted_child(child: *mut core::ffi::c_void) {
+    if unsafe { TerminateProcess(child, 1) } == 0 {
+        eprintln!(
+            "workpen: mxc child was not terminated {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(windows)]
 fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<LayoutWatch> {
     let parent = parent as *mut core::ffi::c_void;
     let mut handles = [0u8; 16];
@@ -658,6 +668,7 @@ fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<
     };
     if let Err(err) = hooked {
         eprintln!("workpen: mxc child hooks {err}");
+        terminate_posted_child(child);
         close_handle(thread);
         return None;
     }
@@ -665,6 +676,7 @@ fn prepare_posted_child(parent: usize, broker: u64, namespace: usize) -> Option<
         Ok(data) => data,
         Err(err) => {
             eprintln!("workpen: mxc child page {err}");
+            terminate_posted_child(child);
             close_handle(thread);
             return None;
         }
@@ -1210,7 +1222,9 @@ fn plant_dir_needle(process: *mut core::ffi::c_void, page: u64, image: &str) {
 /// `CreatePipe` reaches `ntdll`. `CreateSemaphoreA` and `CreateMutexA`
 /// do not, so those Win32 exports are replaced after `kernelbase.dll`
 /// is mapped. A mutex name that contains `\` stays on the original
-/// function. The MSYS file, map, and cygheap hooks stay on `\usr\bin\`.
+/// function. `NtCreateFile` and `NtOpenFile` deny a new `.env` leaf
+/// and then run the original syscall. The MSYS file, map, and cygheap
+/// hooks stay on `\usr\bin\`.
 #[cfg(windows)]
 fn install_native_object_hooks(
     process: *mut core::ffi::c_void,
@@ -1238,6 +1252,11 @@ fn install_native_object_hooks(
     let root = remote as u64;
     let sd = write_sd(process)?;
     let ntdll = module("ntdll.dll")?;
+    for export in [b"NtCreateFile\0".as_slice(), b"NtOpenFile\0".as_slice()] {
+        let number = syscall(process, ntdll, export)?;
+        let code = nul_hook::dotenv_syscall_hook(number);
+        install_code(process, ntdll, export, &code)?;
+    }
     let pipe = b"NtCreateNamedPipeFile\0";
     let pipe_syscall = syscall(process, ntdll, pipe)?;
     // Name retarget is the MSYS signal pipe. `CreatePipe` only needs

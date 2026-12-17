@@ -3671,6 +3671,45 @@ fn launch_uses_native_hooks_for_a_non_msys_root() {
         !run.contains("if msys_beside"),
         "the launcher must not be installed only when msys_beside is true: {run}"
     );
+    let native_fn = launch_src
+        .find("fn install_native_object_hooks")
+        .expect("native hooks");
+    let native_fn = &launch_src[native_fn..];
+    let native_end = native_fn.find("\nfn export_rva").expect("export_rva");
+    let native_fn = &native_fn[..native_end];
+    assert!(native_fn.contains("dotenv_syscall_hook"), "{native_fn}");
+    assert!(native_fn.contains("NtCreateFile"), "{native_fn}");
+    assert!(native_fn.contains("NtOpenFile"), "{native_fn}");
+    assert!(!native_fn.contains("pipe_open_shellcode"), "{native_fn}");
+    assert!(!native_fn.contains("arm_map_hook"), "{native_fn}");
+    assert!(!native_fn.contains("layout_map_shellcode"), "{native_fn}");
+    assert!(!native_fn.contains("install_hooks("), "{native_fn}");
+    let ntdll_at = native_fn
+        .find("let ntdll = module(\"ntdll.dll\")?;")
+        .expect("ntdll");
+    let cave_at = native_fn.find("dotenv_syscall_hook").expect("cave");
+    let stubs_at = native_fn
+        .find("install_kernelbase_semaphore_stubs")
+        .expect("kernelbase stubs");
+    assert!(
+        ntdll_at < cave_at && cave_at < stubs_at,
+        "the file cave is installed after ntdll is resolved and before the loader resumes"
+    );
+    let prep = launch_src
+        .find("fn prepare_posted_child")
+        .expect("prepare_posted_child");
+    let prep = &launch_src[prep..];
+    let prep_end = prep
+        .find("\nfn align_fork_image")
+        .expect("align_fork_image");
+    let prep = &prep[..prep_end];
+    assert_eq!(prep.matches("terminate_posted_child(child)").count(), 2);
+    let helper = launch_src
+        .find("fn terminate_posted_child")
+        .expect("terminate_posted_child");
+    let helper = &launch_src[helper..helper + 400];
+    assert!(helper.contains("TerminateProcess"), "{helper}");
+    assert!(helper.contains("was not terminated"), "{helper}");
 }
 
 /// A crashed jail can leave a clipboard deny on `WinSta0` with no
