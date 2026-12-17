@@ -2970,10 +2970,7 @@ fn windows_backend_none_does_not_journal_or_reexec() {
                     #[cfg(feature = "mxc")]
                     {
                         if backend == workpen::WindowsBackend::Wslc {
-                            assert_eq!(got, "wslc backend is not compiled");
-                            assert!(!got.contains("Rebuild"), "{got}");
-                            assert!(!got.contains("--features"), "{got}");
-                            assert!(!got.contains("feature wslc"), "{got}");
+                            assert_eq!(got, "wslc child program is a windows path");
                         } else {
                             assert!(
                                 !got.is_empty()

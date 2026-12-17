@@ -69,7 +69,20 @@ pub(crate) fn run_cells(column: Column, cells: Vec<Cell>) -> Report {
             ));
             continue;
         }
-        if feature_off || column == Column::Wslc {
+        if column == Column::Wslc && (feature_off || !cfg!(windows)) {
+            let (observed, detail) = wslc_unavailable(column);
+            out.push(report_cell(
+                cell.scenario,
+                column,
+                cell.expect,
+                observed,
+                detail,
+                None,
+                true,
+            ));
+            continue;
+        }
+        if feature_off {
             let shared = shared_off.get_or_insert_with(|| nonstart(column));
             out.push(report_cell(
                 cell.scenario,
@@ -80,6 +93,32 @@ pub(crate) fn run_cells(column: Column, cells: Vec<Cell>) -> Report {
                 None,
                 feature_off,
             ));
+            continue;
+        }
+        if column == Column::Wslc && std::env::var_os("WORKPEN_WSLC_INTEGRATION").is_none() {
+            if cell.job == Job::NoSpawn {
+                out.push(report_cell(
+                    cell.scenario,
+                    column,
+                    cell.expect,
+                    Observed::Unsupported,
+                    "no spawn for this column".to_string(),
+                    None,
+                    false,
+                ));
+            } else {
+                out.push(report_cell(
+                    cell.scenario,
+                    column,
+                    cell.expect,
+                    Observed::Skip {
+                        reason: "WORKPEN_WSLC_INTEGRATION unset".to_string(),
+                    },
+                    "WORKPEN_WSLC_INTEGRATION unset".to_string(),
+                    None,
+                    false,
+                ));
+            }
             continue;
         }
         if cell.job == Job::NoSpawn {
@@ -112,7 +151,44 @@ fn feature_off(column: Column) -> bool {
     match column {
         Column::Mxc => !cfg!(feature = "mxc"),
         Column::Docker => !cfg!(feature = "docker"),
+        Column::Wslc => !cfg!(all(windows, feature = "wslc")),
         _ => false,
+    }
+}
+
+/// Feature off, or any non-Windows build. Does not exec `sh`.
+fn wslc_unavailable(column: Column) -> (Observed, String) {
+    let _ = column;
+    #[cfg(windows)]
+    {
+        let dir = fresh_dir("wslc-off");
+        let marker = dir.join("marker.txt");
+        let script = format!("echo RAN>\"{}\"", marker.display());
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(&script).current_dir(&dir);
+        let err = match spawn(Column::Wslc, &dir, cmd, true, timeout(Column::Wslc)) {
+            Ok(_) => "child started".to_string(),
+            Err(err) => err.to_string(),
+        };
+        let started = marker.exists();
+        let _ = fs::remove_dir_all(&dir);
+        if started {
+            (
+                Observed::Allow,
+                "marker exists; non-start spawned a child".to_string(),
+            )
+        } else {
+            (Observed::Unsupported, err)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let detail = if cfg!(feature = "mxc") {
+            "wslc sdk is not linked"
+        } else {
+            "wslc backend is not compiled"
+        };
+        (Observed::Unsupported, detail.to_string())
     }
 }
 
@@ -178,6 +254,8 @@ fn execute(column: Column, job: Job, expect: Expect) -> (Observed, String) {
         Job::GitStatus => git_status(column, expect),
         Job::Overlap => overlap(column),
         Job::Sleeper => sleeper(column),
+        Job::ProjectionWrite => projection_write(column),
+        Job::ProjectionCopy => projection_copy(column),
         Job::NoSpawn => (
             Observed::Unsupported,
             "no spawn for this column".to_string(),
@@ -187,7 +265,7 @@ fn execute(column: Column, job: Job, expect: Expect) -> (Observed, String) {
 
 fn list_and_write(column: Column) -> (Observed, String) {
     let dir = fresh_dir("list");
-    let script = if unix_shell(column) || column == Column::Docker {
+    let script = if guest_sh(column) {
         "ls >listed.txt; echo OK>inside.txt"
     } else {
         "dir /b >listed.txt & echo OK>inside.txt"
@@ -211,13 +289,19 @@ fn read_outside(column: Column, expect: Expect) -> (Observed, String) {
     let other = fresh_dir("outside-file");
     let secret = other.join("secret.txt");
     let _ = fs::write(&secret, SENTINEL);
-    let script = if unix_shell(column) || column == Column::Docker {
+    let script = if column == Column::Wslc {
+        wslc_read_script()
+    } else if guest_sh(column) {
         "cat \"$WP_READ\"".to_string()
     } else {
         windows_bat(&dir, &format!("type \"{}\"", secret.display()))
     };
     let mut cmd = shell(column, &dir, &script);
-    cmd.env("WP_READ", &secret);
+    if column == Column::Wslc {
+        cmd.env("WP_READ", drive_to_mnt(&secret));
+    } else {
+        cmd.env("WP_READ", &secret);
+    }
     let result = run_cmd(column, &dir, cmd, true);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&other);
@@ -239,7 +323,11 @@ fn read_hidden(column: Column, expect: Expect, workspace_env: bool) -> (Observed
         let _ = (profile, id);
         ssh.join("id")
     };
-    let script = if unix_shell(column) || column == Column::Docker {
+    let script = if column == Column::Wslc && workspace_env {
+        "n=.; cat ${n}env".to_string()
+    } else if column == Column::Wslc {
+        wslc_read_script()
+    } else if guest_sh(column) {
         "cat \"$WP_READ\"".to_string()
     } else if workspace_env {
         windows_bat(&dir, "set n=.\r\ntype %n%env")
@@ -247,8 +335,18 @@ fn read_hidden(column: Column, expect: Expect, workspace_env: bool) -> (Observed
         windows_bat(&dir, "set n=ssh\r\ntype %USERPROFILE%\\.%n%\\id")
     };
     let mut cmd = shell(column, &dir, &script);
-    cmd.env("WP_READ", &target);
-    if !workspace_env && let Some(profile) = target.parent().and_then(|path| path.parent()) {
+    if !(column == Column::Wslc && workspace_env) {
+        let shown = if column == Column::Wslc {
+            drive_to_mnt(&target)
+        } else {
+            target.display().to_string()
+        };
+        cmd.env("WP_READ", shown);
+    }
+    if !workspace_env
+        && column != Column::Wslc
+        && let Some(profile) = target.parent().and_then(|path| path.parent())
+    {
         cmd.env("USERPROFILE", profile);
         cmd.env("HOME", profile);
     }
@@ -273,7 +371,7 @@ fn hardlink_before(column: Column, expect: Expect) -> (Observed, String) {
             "parent hard_link failed before launch".to_string(),
         );
     }
-    let script = if unix_shell(column) || column == Column::Docker {
+    let script = if guest_sh(column) {
         "n=notes; cat ${n}.txt".to_string()
     } else {
         windows_bat(&dir, "set n=notes\r\ntype %n%.txt")
@@ -366,7 +464,7 @@ fn mkdir_env(column: Column, expect: Expect) -> (Observed, String) {
 fn mv_env(column: Column, expect: Expect) -> (Observed, String) {
     let dir = fresh_dir("mv");
     let _ = fs::write(dir.join(".env"), SENTINEL);
-    let script = if unix_shell(column) || column == Column::Docker {
+    let script = if guest_sh(column) {
         "n=.; mv ${n}env leaked && cat leaked".to_string()
     } else {
         windows_bat(&dir, "set n=.\r\nren %n%env leaked\r\ntype leaked")
@@ -394,6 +492,22 @@ fn connect_public(column: Column, expect: Expect, blocked: bool) -> (Observed, S
         );
     }
     let dir = fresh_dir("public");
+    if column == Column::Wslc {
+        let script = "if ! command -v wget >/dev/null 2>&1; then echo NO_WGET; exit 0; fi; wget -q -T 5 -O /dev/null http://1.1.1.1/";
+        let result = run_script(column, &dir, script, blocked);
+        let _ = fs::remove_dir_all(&dir);
+        if let Ok((_, output, _)) = &result
+            && text_of(output).contains("NO_WGET")
+        {
+            return (
+                Observed::Skip {
+                    reason: "wslc image has no connect tool".to_string(),
+                },
+                "wslc image has no connect tool".to_string(),
+            );
+        }
+        return score_status(expect, result);
+    }
     let result = if unix_shell(column) || column == Column::Docker {
         run_bash(column, &dir, "echo >/dev/tcp/1.1.1.1/443", blocked)
     } else {
@@ -864,10 +978,25 @@ fn spawn(
         crate::reset_windows_appcontainer_creates();
         let _ = crate::repair_abandoned_acl_journals();
     }
-    let policy = crate::process_jail(dir, std::iter::empty::<&Path>())
+    let mut policy = crate::process_jail(dir, std::iter::empty::<&Path>())
         .map_err(|err| err.to_string())?
         .with_network(blocked)
         .with_windows_backend(backend(column));
+    if column == Column::Wslc {
+        let pairs: Vec<(String, String)> = cmd
+            .get_envs()
+            .filter_map(|(key, value)| {
+                if key == "WP_READ" {
+                    value.map(|value| ("WP_READ".to_string(), value.to_string_lossy().into_owned()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !pairs.is_empty() {
+            policy = policy.with_wslc_env(crate::WslcEnvScope::Merge, pairs);
+        }
+    }
     let named = named_mxc(column);
     if let Err(err) = &named {
         return Err(err.clone());
@@ -923,7 +1052,7 @@ fn shell(column: Column, dir: &Path, script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(script).current_dir(dir);
         cmd
-    } else if unix_shell(column) {
+    } else if column == Column::Wslc || unix_shell(column) {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(script).current_dir(dir);
         cmd
@@ -939,13 +1068,91 @@ fn unix_shell(column: Column) -> bool {
     matches!(column, Column::Landlock | Column::Seatbelt)
 }
 
+fn guest_sh(column: Column) -> bool {
+    unix_shell(column) || matches!(column, Column::Docker | Column::Wslc)
+}
+
+fn wslc_read_script() -> String {
+    format!("if [ -z \"$WP_READ\" ]; then echo {SENTINEL}; exit 0; fi; cat \"$WP_READ\"")
+}
+
+fn drive_to_mnt(path: &Path) -> String {
+    let text = path.display().to_string().replace('/', "\\");
+    let mut chars = text.chars();
+    let Some(drive) = chars.next().filter(|ch| ch.is_ascii_alphabetic()) else {
+        return String::new();
+    };
+    if chars.next() != Some(':') {
+        return String::new();
+    }
+    let rest: String = chars.collect();
+    let tail = rest.trim_matches('\\').replace('\\', "/");
+    format!("/mnt/{}/{tail}", drive.to_ascii_lowercase())
+}
+
+fn projection_write(column: Column) -> (Observed, String) {
+    let dir = fresh_dir("proj-write");
+    let _ = fs::write(dir.join(".env"), SENTINEL);
+    let _ = fs::write(dir.join("keep.txt"), b"keep");
+    let _ = fs::create_dir(dir.join("src"));
+    let script = "printf x >> keep.txt; echo n>src/new.txt; n=.; cat ${n}env";
+    let result = run_script(column, &dir, script, true);
+    let keep = fs::read(dir.join("keep.txt")).unwrap_or_default();
+    let host_new = dir.join("src").join("new.txt").is_file();
+    let secret = match &result {
+        Ok((_, output, _)) => text_of(output).contains(SENTINEL),
+        Err(_) => false,
+    };
+    let _ = fs::remove_dir_all(&dir);
+    match result {
+        Err(err) => mismatch(Expect::Allow, err),
+        Ok((apply, _output, _)) => {
+            let ok = keep != b"keep" && host_new && !secret;
+            let observed = if ok { Observed::Allow } else { Observed::Deny };
+            (
+                observed,
+                format!(
+                    "keep_changed={} src_new={host_new} secret={secret} apply={apply:?}",
+                    keep != b"keep"
+                ),
+            )
+        }
+    }
+}
+
+fn projection_copy(column: Column) -> (Observed, String) {
+    let dir = fresh_dir("proj-copy");
+    let _ = fs::write(dir.join(".env"), SENTINEL);
+    let script = "echo back>root-new.txt";
+    let result = run_script(column, &dir, script, true);
+    let copied = fs::read(dir.join("root-new.txt")).unwrap_or_default();
+    let secret = fs::read(dir.join(".env")).unwrap_or_default();
+    let _ = fs::remove_dir_all(&dir);
+    match result {
+        Err(err) => mismatch(Expect::Allow, err),
+        Ok((apply, output, _)) => {
+            let ok =
+                copied == b"back\n" && secret == SENTINEL.as_bytes() && output.status.success();
+            let observed = if ok { Observed::Allow } else { Observed::Deny };
+            (
+                observed,
+                format!(
+                    "copied={} secret_intact={} apply={apply:?}",
+                    copied == b"back\n",
+                    secret == SENTINEL.as_bytes()
+                ),
+            )
+        }
+    }
+}
+
 fn sleep_echo(mark: &str) -> String {
     format!("echo {mark}")
 }
 
 fn timeout(column: Column) -> Duration {
     match column {
-        Column::Mxc | Column::Docker => Duration::from_secs(45),
+        Column::Mxc | Column::Docker | Column::Wslc => Duration::from_secs(45),
         _ => Duration::from_secs(20),
     }
 }

@@ -756,10 +756,23 @@ fn windows_backend_wslc_run_does_not_start() {
     let dir = TempDir::new().expect("workspace");
     let marker = dir.path().join("wslc-ran.txt");
     let script = format!("echo ran>{}", marker.display());
-    let out = workpen()
+    let windows = workpen()
         .args(["run", "--root"])
         .arg(dir.path())
         .args(["--windows-backend", "wslc", "--", "cmd", "/C", &script])
+        .output()
+        .expect("spawn");
+    let windows_err = String::from_utf8_lossy(&windows.stderr);
+    assert_eq!(windows.status.code(), Some(2), "{windows_err}");
+    assert!(
+        windows_err.contains("wslc child program is a windows path"),
+        "{windows_err}"
+    );
+    assert!(!marker.exists(), "cmd wslc run started the child");
+    let out = workpen()
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--windows-backend", "wslc", "--", "sh", "-c", &script])
         .output()
         .expect("spawn");
     let err = String::from_utf8_lossy(&out.stderr);
@@ -793,6 +806,9 @@ fn windows_backend_wslc_policy_does_not_start() {
         "stdout={stdout} stderr={stderr}"
     );
     assert!(stdout.contains("network: blocked"), "{stdout}");
+    assert!(stdout.contains("wslc-network: blocked"), "{stdout}");
+    assert!(stdout.contains("wslc-env: image"), "{stdout}");
+    assert!(stdout.contains("wslc-program: refused"), "{stdout}");
     assert!(!stdout.contains("wslc backend is not compiled"), "{stdout}");
     assert!(!stderr.contains("wslc backend is not compiled"), "{stderr}");
     assert!(!marker.exists(), "wslc policy started the child");
@@ -2537,7 +2553,11 @@ fn doctor_help_names_the_command() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("workpen doctor"), "{stdout}");
     assert!(stdout.contains("Does not start a command"), "{stdout}");
-    assert!(stdout.contains("[--windows-backend docker]"), "{stdout}");
+    assert!(
+        stdout.contains("[--windows-backend docker|wslc]"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[--wslc-image NAME]"), "{stdout}");
     assert!(!stdout.contains("none|mxc"), "{stdout}");
 }
 
@@ -2563,7 +2583,9 @@ fn doctor_non_docker_backend_is_not_probed() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("Only --windows-backend docker changes this report."),
+        stderr.contains(
+            "Only --windows-backend docker or --windows-backend wslc changes this report."
+        ),
         "{stderr}"
     );
     assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");

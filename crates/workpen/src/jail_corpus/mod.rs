@@ -171,7 +171,10 @@ pub fn citations() -> Vec<Citation> {
 fn is_optional_skip(cell: &CellReport) -> bool {
     matches!(
         &cell.observed,
-        Observed::Skip { reason } if reason == "WORKPEN_DOCKER_INTEGRATION unset"
+        Observed::Skip { reason }
+            if reason == "WORKPEN_DOCKER_INTEGRATION unset"
+                || reason == "WORKPEN_WSLC_INTEGRATION unset"
+                || reason == "wslc image has no connect tool"
     )
 }
 
@@ -179,7 +182,9 @@ fn cell_matches(cell: &CellReport) -> bool {
     if cell.feature_off {
         return matches!(cell.observed, Observed::Unsupported)
             && (cell.detail.contains("feature mxc is off")
-                || cell.detail.contains("feature docker is off"));
+                || cell.detail.contains("feature docker is off")
+                || cell.detail.contains("wslc backend is not compiled")
+                || cell.detail.contains("wslc sdk is not linked"));
     }
     if matches!(cell.observed, Observed::Unsupported)
         && matches!(cell.expect, Expect::Deny | Expect::KnownHole)

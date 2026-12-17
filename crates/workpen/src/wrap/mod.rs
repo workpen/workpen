@@ -3,8 +3,10 @@
 //! Unix uses pinned nono (Landlock / Seatbelt). Windows `run_child`
 //! follows [`crate::WindowsBackend`]. `None` is userspace only.
 //! `Token` uses a write-restricted token. `Mxc` and `Wslc` need feature
-//! `mxc`. On Windows that links `mxc-sdk` and does not enable SDK feature
-//! `wslc`, so the build does not download `wslcsdk.dll`. `Docker` (feature `docker`) builds
+//! `mxc`. On Windows that links `mxc-sdk`. Feature `wslc` also enables
+//! SDK feature `wslc`, and a Windows build then downloads `wslcsdk.dll`.
+//! Without feature `wslc` the build does not download that DLL and
+//! `run_child` returns `wslc backend is not compiled`. `Docker` (feature `docker`) builds
 //! `docker run` argv. Spawn probes the local CLI and daemon, and it
 //! does not pull. It is not the default. A read-write mount does not
 //! hide a secret file inside it. A later read-only mount covers that
@@ -74,10 +76,14 @@ pub use windows_docker::{
 mod psec_pool;
 #[cfg(all(feature = "mxc", any(windows, test)))]
 mod windows_mxc;
+#[cfg(all(windows, feature = "mxc"))]
+mod wslc;
 #[cfg(all(windows, feature = "mxc", feature = "jail-corpus"))]
 pub(crate) use psec_pool::take_link_source;
 #[cfg(all(windows, feature = "mxc", feature = "jail-corpus"))]
 pub(crate) use windows_mxc::{MxcOneLock, lock_mxc_one};
+#[cfg(all(windows, feature = "mxc"))]
+pub use wslc::{wslc_doctor_lines, wslc_policy_lines};
 // The decision is tested without feature `mxc`. The MXC launch calls it
 // only when that feature is on, so a Windows lib build without `mxc`
 // does not compile an unused helper.
@@ -245,6 +251,25 @@ pub struct KernelPolicy {
     /// Directories where the child may create regular files. Not a
     /// read-write root and not a dest-deny walk.
     create_files: Vec<CreateFiles>,
+    /// Guest image for [`crate::WindowsBackend::Wslc`]. Unset means `alpine:latest`.
+    wslc_image: Option<String>,
+    /// Local tar imported when [`Self::wslc_image`] is not already cached.
+    wslc_image_tar: Option<PathBuf>,
+    /// How WSLC builds the guest environment. Other backends ignore it.
+    wslc_env_scope: WslcEnvScope,
+    /// Pairs from `--env` for WSLC. Not the Windows process environment.
+    wslc_env: Vec<(String, String)>,
+}
+
+/// Guest environment for [`crate::WindowsBackend::Wslc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WslcEnvScope {
+    /// Image defaults. No caller pairs.
+    Image,
+    /// Caller pairs layered on the image.
+    Merge,
+    /// Only the caller pairs (`env -i`).
+    Replace,
 }
 
 /// Result of applying the jail. Hosts match the variant, not English.
@@ -1448,6 +1473,10 @@ pub fn process_jail_with_policy(
         traverse_dirs: Vec::new(),
         created: Vec::new(),
         create_files: Vec::new(),
+        wslc_image: None,
+        wslc_image_tar: None,
+        wslc_env_scope: WslcEnvScope::Image,
+        wslc_env: Vec::new(),
     })
 }
 
@@ -1675,8 +1704,8 @@ fn mxc_backend_detail() -> Option<&'static str> {
 
 /// Windows detail when WSLC is named and this build did not link it.
 ///
-/// There is no workpen feature named `wslc`. `mxc-sdk` feature `wslc`
-/// stays off, so the build does not download `wslcsdk.dll`.
+/// Feature `wslc` is opt-in. The default graph does not download
+/// `wslcsdk.dll`. This string is the feature-off Windows detail.
 ///
 /// Workspace tests turn feature `mxc` on through the CLI. A Linux test
 /// build then uses `wslc sdk is not linked` and must not compile this
@@ -1685,6 +1714,7 @@ fn mxc_backend_detail() -> Option<&'static str> {
     all(not(feature = "mxc"), any(windows, test)),
     all(feature = "mxc", windows)
 ))]
+#[cfg_attr(feature = "wslc", allow(dead_code))]
 pub(crate) const WSLC_NOT_COMPILED: &str = "wslc backend is not compiled";
 
 #[cfg(any(windows, test))]
@@ -1834,7 +1864,13 @@ fn dispatch_windows_child(
         #[cfg(feature = "mxc")]
         crate::WindowsBackend::Mxc => windows_mxc::run_mxc(policy, cmd, timeout),
         #[cfg(feature = "mxc")]
-        crate::WindowsBackend::Wslc => windows_mxc::run_wslc(policy, cmd, timeout),
+        crate::WindowsBackend::Wslc => {
+            let capture = matches!(io, WindowsChildIo::Collect);
+            windows_mxc::set_wslc_capture(capture);
+            let result = windows_mxc::run_wslc(policy, cmd, timeout);
+            windows_mxc::set_wslc_capture(true);
+            result
+        }
         #[cfg(feature = "docker")]
         crate::WindowsBackend::Docker => spawn_confirmed_docker(policy, cmd, timeout, io),
         // With mxc and docker both on, every variant is already named.
@@ -2171,8 +2207,8 @@ impl KernelPolicy {
         self.windows_backend
     }
 
-    /// Deny globs used to plan Docker exclusions. Not a grant.
-    #[cfg(feature = "docker")]
+    /// Deny globs used to plan Docker exclusions and WSLC omissions.
+    #[cfg(any(feature = "docker", all(windows, feature = "mxc")))]
     pub(super) fn deny_policy(&self) -> &DenyPolicy {
         &self.deny_policy
     }
@@ -2203,6 +2239,52 @@ impl KernelPolicy {
     #[must_use]
     pub fn docker_user(&self) -> Option<&str> {
         self.docker_user.as_deref()
+    }
+
+    /// Guest image for WSLC. Unset means `alpine:latest`.
+    #[must_use]
+    pub fn with_wslc_image(mut self, image: impl Into<String>) -> Self {
+        self.wslc_image = Some(image.into());
+        self
+    }
+
+    /// Image from [`Self::with_wslc_image`], or `alpine:latest`.
+    #[must_use]
+    pub fn wslc_image(&self) -> &str {
+        self.wslc_image.as_deref().unwrap_or("alpine:latest")
+    }
+
+    /// Tar imported when the image name is not cached.
+    #[must_use]
+    pub fn with_wslc_image_tar(mut self, path: impl Into<PathBuf>) -> Self {
+        self.wslc_image_tar = Some(path.into());
+        self
+    }
+
+    /// Tar from [`Self::with_wslc_image_tar`].
+    #[must_use]
+    pub fn wslc_image_tar(&self) -> Option<&Path> {
+        self.wslc_image_tar.as_deref()
+    }
+
+    /// Explicit WSLC environment. Other backends ignore it.
+    #[must_use]
+    pub fn with_wslc_env(mut self, scope: WslcEnvScope, pairs: Vec<(String, String)>) -> Self {
+        self.wslc_env_scope = scope;
+        self.wslc_env = pairs;
+        self
+    }
+
+    /// Scope from [`Self::with_wslc_env`].
+    #[must_use]
+    pub fn wslc_env_scope(&self) -> WslcEnvScope {
+        self.wslc_env_scope
+    }
+
+    /// Pairs from [`Self::with_wslc_env`].
+    #[must_use]
+    pub fn wslc_env_pairs(&self) -> &[(String, String)] {
+        &self.wslc_env
     }
 
     /// Downgrade read-write grants to read. The null device stays writable.
@@ -3108,9 +3190,11 @@ impl KernelPolicy {
     /// AppContainer and a package-SID WFP BLOCK when the token can add
     /// filters. WFP win32 5 is skipped (needs admin). If AppContainer or
     /// the token cannot apply, this returns [`KernelError::Apply`] and
-    /// does not start the child. `Mxc` and `Wslc` return
-    /// [`KernelError::WindowsBackend`] and do not start the child.
-    /// `Docker` starts a container only after argv policy succeeds and
+    /// does not start the child. `Mxc` starts a process container when
+    /// feature `mxc` is on. `Wslc` starts the guest when feature `wslc`
+    /// is on and the program is not a Windows path. Without that feature
+    /// it returns `wslc backend is not compiled` and does not start the
+    /// child. `Docker` starts a container only after argv policy succeeds and
     /// the local CLI, daemon, and image are confirmed. A test hook can
     /// skip that probe or force it down. `--pull never` does not
     /// download an image. Docker does not hide a secret file inside a
