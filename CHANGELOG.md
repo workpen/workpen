@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.18.0](https://github.com/workpen/workpen/compare/v0.17.1...v0.18.0) (2026-12-18)
+
+
+### Features
+
+* add an opt-in WSLC jail backend ([#631](https://github.com/workpen/workpen/issues/631)) ([3ba523e](https://github.com/workpen/workpen/commit/3ba523e46ad422e806cc9e5ff647cfa90a9b16ca))
+
+
+### Bug Fixes
+
+* deny a new .env leaf on the native process container ([#620](https://github.com/workpen/workpen/issues/620)) ([61b6a85](https://github.com/workpen/workpen/commit/61b6a85e4b2a831171a8cfdb6acb24709795333e))
+* fail closed when a WSLC secret file id cannot be read ([#632](https://github.com/workpen/workpen/issues/632)) ([efaf363](https://github.com/workpen/workpen/commit/efaf36309b97d592434251f4c83de88ebd2fc1ec))
+* patch OpenClipboard before the native MXC child entry runs ([#622](https://github.com/workpen/workpen/issues/622)) ([e5ff276](https://github.com/workpen/workpen/commit/e5ff276a38fb038a346d652601e3c7fc64ffd5e4))
+
 ## [0.17.1](https://github.com/workpen/workpen/compare/v0.17.0...v0.17.1) (2026-12-16)
 
 
