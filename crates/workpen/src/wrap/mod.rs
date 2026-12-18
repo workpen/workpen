@@ -6618,7 +6618,7 @@ mod timeout_deadline_tests {
 
     #[test]
     fn one_second_fits() {
-        assert!(timeout_deadline(Duration::from_secs(1)).is_ok());
+        let _ = timeout_deadline(Duration::from_secs(1)).expect("one second fits");
     }
 
     #[test]

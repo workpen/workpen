@@ -2423,7 +2423,7 @@ fn run_child_proxy_allows_one_localhost_port() {
         "proxy port {allowed_port} must accept the child: {status:?}"
     );
     allowed.set_nonblocking(true).expect("allowed nonblocking");
-    assert!(allowed.accept().is_ok(), "proxy handshake");
+    let _ = allowed.accept().expect("proxy handshake");
 
     let script = format!("echo >/dev/tcp/127.0.0.1/{blocked_port}");
     let mut cmd = Command::new("/bin/bash");
@@ -2545,7 +2545,7 @@ fn run_child_open_network_still_reaches_a_workspace_unix_socket() {
         "an open network must still connect a workspace unix socket: {status:?}"
     );
     listener.set_nonblocking(true).expect("unix nonblocking");
-    assert!(listener.accept().is_ok(), "unix handshake");
+    let _ = listener.accept().expect("unix handshake");
 }
 
 #[cfg(target_os = "macos")]
