@@ -402,10 +402,16 @@ fn wslc_sdk_feature_stays_off_manifests() {
         "mxc feature must stay {features}"
     );
     assert!(
+        features.contains("wslc = [\"mxc\", \"mxc-sdk/wslc\"]"),
+        "library wslc feature must enable the sdk feature: {features}"
+    );
+    assert_eq!(
         features
             .lines()
-            .all(|line| !line.trim().starts_with("wslc")),
-        "workpen must not grow a wslc feature: {features}"
+            .filter(|line| line.trim().starts_with("wslc"))
+            .count(),
+        1,
+        "one library wslc feature line: {features}"
     );
     let sdk = manifest
         .lines()
@@ -420,20 +426,36 @@ fn wslc_sdk_feature_stays_off_manifests() {
     assert!(!docs.contains("wslc") && !docs.contains("mxc"), "{docs}");
     let cli = read(&root.join("crates/workpen-cli/Cargo.toml"));
     assert!(cli.contains("features = [\"gc\", \"nono\", \"docker\", \"mxc\"]"));
-    assert!(!cli.contains("wslc"), "cli must not enable wslc");
+    assert!(
+        cli.contains("wslc = [\"workpen/wslc\"]"),
+        "cli feature must forward workpen/wslc"
+    );
+    let dep = cli
+        .lines()
+        .find(|line| line.contains("path = \"../workpen\""))
+        .expect("workpen dependency");
+    assert!(
+        !dep.contains("wslc"),
+        "cli dependency features must stay wslc-free: {dep}"
+    );
     let ci = read(&root.join(".github/workflows/ci.yml"));
     assert!(ci.contains("--features gc,nono,mxc,docker"));
     for line in ci.lines() {
         let trimmed = line.trim();
         if trimmed.contains("cargo check") || trimmed.contains("cargo nextest") {
-            assert!(
-                !trimmed.contains("wslc"),
-                "cargo line must not enable wslc: {trimmed}"
-            );
+            let dedicated =
+                trimmed.contains("--features wslc") && !trimmed.contains("gc,nono,mxc,docker");
+            if !dedicated {
+                assert!(
+                    !trimmed.contains("wslc"),
+                    "cargo line must not enable wslc: {trimmed}"
+                );
+            }
         }
     }
     let sentence_a = "Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child.";
     let sentence_b = "On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`.";
+    let sentence_c = "A build with feature `wslc` on Windows downloads `wslcsdk.dll`. A build without that feature still returns `wslc backend is not compiled`.";
     for path in [
         root.join("README.md"),
         root.join("docs/threat-model.md"),
@@ -448,6 +470,11 @@ fn wslc_sdk_feature_stays_off_manifests() {
         assert!(
             text.contains(sentence_b),
             "{} missing sentence B",
+            path.display()
+        );
+        assert!(
+            text.contains(sentence_c),
+            "{} missing sentence C",
             path.display()
         );
     }

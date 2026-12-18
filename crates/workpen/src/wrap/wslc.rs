@@ -1,0 +1,1677 @@
+//! WSLC mount plan. The process container keeps its own filesystem helper.
+//!
+//! A directory that contains a dest-deny name is not a volume. This module
+//! builds a same-volume projection and omits those names.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use super::{KernelError, KernelPolicy, WslcEnvScope};
+
+const WALK_LIMIT: u64 = 65_536;
+const VOLUME_CAP: usize = 4096;
+const REPARSE: u32 = 0x400;
+
+pub(super) struct WslcVolume {
+    pub host: PathBuf,
+    pub container: String,
+    pub read_write: bool,
+    pub projection_for: Option<PathBuf>,
+    pub omitted: Vec<PathBuf>,
+}
+
+pub(super) fn windows_argv(program: &OsStr) -> bool {
+    let text = program.to_string_lossy();
+    let lower = text.to_ascii_lowercase();
+    if lower.ends_with(".exe")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".cmd")
+        || lower.ends_with(".com")
+    {
+        return true;
+    }
+    if lower.starts_with("\\\\?\\") || lower.starts_with("\\\\.\\") || lower.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        return true;
+    }
+    let name = Path::new(program)
+        .file_name()
+        .unwrap_or(program)
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "cmd" | "powershell" | "pwsh")
+}
+
+pub(super) fn posix_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+pub(super) fn guest_command(
+    program: &OsStr,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    volumes: &[WslcVolume],
+) -> String {
+    let mut parts = vec![posix_quote(&program.to_string_lossy())];
+    for arg in args {
+        let raw = arg.as_ref().to_string_lossy();
+        parts.push(posix_quote(&rewrite_guest_arg(&raw, volumes)));
+    }
+    parts.join(" ")
+}
+
+fn rewrite_guest_arg(arg: &str, volumes: &[WslcVolume]) -> String {
+    if container_path(Path::new(arg)).is_err() {
+        return arg.to_string();
+    }
+    let collapsed = lexical_path(Path::new(arg));
+    for vol in volumes {
+        let Some(real) = &vol.projection_for else {
+            continue;
+        };
+        if !path_contains(real, &collapsed) {
+            continue;
+        }
+        let tail = relative_tail(real, &collapsed);
+        if tail.is_empty() {
+            return vol.container.clone();
+        }
+        return format!("{}/{}", vol.container.trim_end_matches('/'), tail);
+    }
+    container_path(&collapsed).unwrap_or_else(|_| arg.to_string())
+}
+
+pub(super) fn container_path(path: &Path) -> Result<String, KernelError> {
+    let text = path_key(path);
+    let mut chars = text.chars();
+    let drive = chars
+        .next()
+        .filter(|c| c.is_ascii_alphabetic())
+        .ok_or_else(|| KernelError::WindowsBackend("wslc path is not a drive path".into()))?;
+    if chars.next() != Some(':') {
+        return Err(KernelError::WindowsBackend(
+            "wslc path is not a drive path".into(),
+        ));
+    }
+    let rest: String = chars.collect();
+    let tail = rest.trim_matches(['\\', '/']).replace('\\', "/");
+    if tail.is_empty() {
+        return Err(KernelError::WindowsBackend(
+            "wslc mount is a volume root".into(),
+        ));
+    }
+    Ok(format!("/mnt/{drive}/{tail}"))
+}
+
+#[cfg_attr(not(feature = "wslc"), allow(dead_code))]
+pub(super) fn map_sdk_error(message: &str) -> String {
+    if message.starts_with("WSLC backend not compiled") {
+        return "wslc backend is not compiled".into();
+    }
+    if message.contains("egress default is deny") {
+        return "wslc image is not cached".into();
+    }
+    if (message.contains("WslcListSessionImages failed") && message.contains("0x80070020"))
+        || message.contains("WSLc store unavailable")
+        || message.contains("already held by another live session")
+    {
+        return "wslc session is busy".into();
+    }
+    if message.contains("denied path") && message.contains("nested") {
+        return "wslc denied path is nested under a mount".into();
+    }
+    message.to_string()
+}
+
+pub(super) fn refuse_unsupported(policy: &KernelPolicy) -> Result<(), KernelError> {
+    if !policy.write_denies().is_empty() {
+        return Err(KernelError::WindowsBackend(
+            "wslc backend does not grant a write deny".into(),
+        ));
+    }
+    if !policy.create_files().is_empty() {
+        return Err(KernelError::WindowsBackend(
+            "wslc backend does not grant create-files".into(),
+        ));
+    }
+    if !policy.replace_existing.is_empty() {
+        return Err(KernelError::WindowsBackend(
+            "wslc backend does not grant replace-existing".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn network_policy(blocked: bool) -> mxc_sdk::v1::NetworkPolicy {
+    let action = if blocked {
+        mxc_sdk::v1::NetworkAction::Deny
+    } else {
+        mxc_sdk::v1::NetworkAction::Allow
+    };
+    mxc_sdk::v1::NetworkPolicy {
+        egress: Some(mxc_sdk::v1::NetworkEgressPolicy {
+            default: Some(action),
+            allow: None,
+            deny: None,
+        }),
+        ingress: Some(mxc_sdk::v1::NetworkIngressPolicy {
+            default: Some(action),
+            host_loopback: Some(action),
+        }),
+        ..mxc_sdk::v1::NetworkPolicy::default()
+    }
+}
+
+pub(super) fn apply_image(config: &mut mxc_sdk::v1::configs::WslcConfig, policy: &KernelPolicy) {
+    config.image = policy.wslc_image().to_string();
+    config.image_tar_path = policy
+        .wslc_image_tar()
+        .map(|path| path.display().to_string());
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        config.storage_path = Some(
+            PathBuf::from(local)
+                .join("workpen")
+                .join("wslc-store")
+                .display()
+                .to_string(),
+        );
+    }
+}
+
+pub(super) fn apply_env(request: &mut mxc_sdk::v1::ContainerRequest, policy: &KernelPolicy) {
+    match policy.wslc_env_scope() {
+        WslcEnvScope::Image => {
+            request.environment = None;
+            request.inherit_default_environment = None;
+        }
+        WslcEnvScope::Merge => {
+            request.environment = Some(policy.wslc_env_pairs().to_vec());
+            request.inherit_default_environment = Some(true);
+        }
+        WslcEnvScope::Replace => {
+            request.environment = Some(policy.wslc_env_pairs().to_vec());
+            request.inherit_default_environment = Some(false);
+        }
+    }
+}
+
+/// Mount plan. Does not create a projection directory.
+pub(super) fn plan_volumes(policy: &KernelPolicy) -> Result<Vec<WslcVolume>, KernelError> {
+    let mut out = Vec::new();
+    let mut n = 0u64;
+    let mut seen = Vec::new();
+    for grant in policy.grants() {
+        let key = path_key(&grant.path);
+        if seen.iter().any(|prior| prior == &key) {
+            continue;
+        }
+        seen.push(key);
+        if system_or_null(&grant.path) {
+            continue;
+        }
+        if policy
+            .dest_denies()
+            .iter()
+            .any(|deny| path_key(&deny.path) == path_key(&grant.path))
+        {
+            continue;
+        }
+        let _ = container_path(&grant.path)?;
+        scan_outward(&grant.path, &grant.path)?;
+        let dirty = policy
+            .dest_denies()
+            .iter()
+            .any(|deny| path_contains(&grant.path, &deny.path));
+        if !dirty {
+            out.push(WslcVolume {
+                container: container_path(&grant.path)?,
+                host: grant.path.clone(),
+                read_write: matches!(grant.access, super::KernelAccess::ReadWrite),
+                projection_for: None,
+                omitted: Vec::new(),
+            });
+        } else {
+            let proj = projection_path(&grant.path, policy, n)?;
+            n += 1;
+            let omitted = omitted_names(&grant.path, policy)?;
+            out.push(WslcVolume {
+                container: container_path(&proj)?,
+                host: proj,
+                read_write: matches!(grant.access, super::KernelAccess::ReadWrite),
+                projection_for: Some(grant.path.clone()),
+                omitted,
+            });
+        }
+        if out.len() > VOLUME_CAP {
+            return Err(KernelError::WindowsBackend(
+                "wslc mount set is too large".into(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Volumes for a WSLC request. Dirty grants are materialized.
+pub(super) fn volumes(policy: &KernelPolicy) -> Result<Vec<WslcVolume>, KernelError> {
+    let planned = plan_volumes(policy)?;
+    let mut made = Vec::new();
+    for vol in &planned {
+        let Some(real) = &vol.projection_for else {
+            continue;
+        };
+        if let Err(err) = materialize(real, &vol.host, policy) {
+            for host in &made {
+                let _ = fs::remove_dir_all(host);
+            }
+            let _ = fs::remove_dir_all(&vol.host);
+            return Err(err);
+        }
+        made.push(vol.host.clone());
+    }
+    Ok(planned)
+}
+
+pub fn wslc_policy_lines(policy: &KernelPolicy) -> Result<Vec<String>, KernelError> {
+    refuse_unsupported(policy)?;
+    let vols = plan_volumes(policy)?;
+    let mut lines = Vec::new();
+    lines.push(format!("wslc-image: {}", policy.wslc_image()));
+    match policy.wslc_image_tar() {
+        Some(path) => lines.push(format!(
+            "wslc-image-tar: {} (ignored when {} is already cached)",
+            path.display(),
+            policy.wslc_image()
+        )),
+        None => lines.push("wslc-image-tar: none".into()),
+    }
+    let network = if policy.network_blocked() {
+        "blocked"
+    } else {
+        "bridged"
+    };
+    lines.push(format!("wslc-network: {network}"));
+    let env = match policy.wslc_env_scope() {
+        WslcEnvScope::Image => "image",
+        WslcEnvScope::Merge => "merge",
+        WslcEnvScope::Replace => "replace",
+    };
+    lines.push(format!("wslc-env: {env}"));
+    for vol in &vols {
+        let access = if vol.read_write { "rw" } else { "ro" };
+        lines.push(format!(
+            "wslc-mount: {} {access} {}",
+            vol.container,
+            vol.host.display()
+        ));
+        if let Some(real) = &vol.projection_for {
+            lines.push(format!(
+                "wslc-projection: {} for {}",
+                vol.host.display(),
+                real.display()
+            ));
+        }
+        for omit in &vol.omitted {
+            lines.push(format!("wslc-omit: {}", omit.display()));
+        }
+    }
+    Ok(lines)
+}
+
+pub fn wslc_doctor_lines(image: &str) -> (Vec<String>, bool) {
+    #[cfg(not(feature = "wslc"))]
+    {
+        doctor_feature_off(image)
+    }
+    #[cfg(feature = "wslc")]
+    {
+        if !dll_present() {
+            let lines = vec![
+                "wslc-feature: on".into(),
+                "wslc-dll: absent".into(),
+                "wslc-components: unprobed".into(),
+                format!("wslc-image: {image}"),
+                "wslc-pull: never".into(),
+                "wslc-error: wslc sdk dll is absent".into(),
+            ];
+            return (lines, true);
+        }
+        match component_probe() {
+            Ok(()) => {
+                let lines = vec![
+                    "wslc-feature: on".into(),
+                    "wslc-dll: present".into(),
+                    "wslc-components: none".into(),
+                    format!("wslc-image: {image}"),
+                    "wslc-pull: never".into(),
+                ];
+                (lines, false)
+            }
+            Err(detail) if detail == "wslc sdk dll is absent" => {
+                let lines = vec![
+                    "wslc-feature: on".into(),
+                    "wslc-dll: absent".into(),
+                    "wslc-components: unprobed".into(),
+                    format!("wslc-image: {image}"),
+                    "wslc-pull: never".into(),
+                    format!("wslc-error: {detail}"),
+                ];
+                (lines, true)
+            }
+            Err(detail) => {
+                let lines = vec![
+                    "wslc-feature: on".into(),
+                    "wslc-dll: present".into(),
+                    format!("wslc-components: {}", component_label(&detail)),
+                    format!("wslc-image: {image}"),
+                    "wslc-pull: never".into(),
+                    format!("wslc-error: {detail}"),
+                ];
+                (lines, true)
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "wslc"))]
+fn doctor_feature_off(image: &str) -> (Vec<String>, bool) {
+    let lines = vec![
+        "wslc-feature: off".into(),
+        "wslc-dll: unprobed".into(),
+        "wslc-components: unprobed".into(),
+        format!("wslc-image: {image}"),
+        "wslc-pull: never".into(),
+        "wslc-error: wslc backend is not compiled".into(),
+    ];
+    (lines, true)
+}
+
+#[cfg(feature = "wslc")]
+fn component_label(detail: &str) -> String {
+    detail
+        .strip_prefix("wslc components are missing: ")
+        .unwrap_or("unprobed")
+        .to_string()
+}
+
+/// `WslcGetMissingComponents` does not open a session and does not pull.
+#[cfg(feature = "wslc")]
+fn component_probe() -> Result<(), String> {
+    if dll_hook() == Some(true) {
+        return Ok(());
+    }
+    use mxc_sdk::wslc_common::wslc_bindings::{S_OK, WslcSdk};
+    use mxc_sdk::wslc_common::wslcsdk_sys::WslcComponentFlags;
+    let sdk = WslcSdk::load().map_err(|err| {
+        if err.contains("missing") && err.contains("export") {
+            "wslc components are missing: SdkNeedsUpdate".to_string()
+        } else {
+            "wslc sdk dll is absent".to_string()
+        }
+    })?;
+    let mut missing = WslcComponentFlags(0);
+    // The loaded SDK keeps the export for the process lifetime.
+    let hr = unsafe { sdk.WslcGetMissingComponents(&mut missing) };
+    if hr != S_OK {
+        return Err("wslc components are missing: SdkNeedsUpdate".to_string());
+    }
+    if missing.any_missing() {
+        return Err(format!("wslc components are missing: {missing}"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(feature = "wslc"), allow(dead_code))]
+pub(super) fn dll_present() -> bool {
+    if let Some(forced) = dll_hook() {
+        return forced;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("wslcsdk.dll")))
+        .is_some_and(|path| path.is_file())
+}
+
+#[cfg_attr(not(feature = "wslc"), allow(dead_code))]
+fn dll_hook() -> Option<bool> {
+    DLL_HOOK.with(|slot| *slot.borrow())
+}
+
+std::thread_local! {
+    static DLL_HOOK: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_dll_hook(value: Option<bool>) {
+    DLL_HOOK.with(|slot| *slot.borrow_mut() = value);
+}
+
+fn system_or_null(path: &Path) -> bool {
+    if super::system_read_dirs()
+        .iter()
+        .any(|dir| path_key(dir) == path_key(path))
+    {
+        return true;
+    }
+    path_key(path).ends_with("\\nul") || path.file_name().is_some_and(|name| name == "NUL")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn path_eq(left: &Path, right: &Path) -> bool {
+    path_key(left) == path_key(right)
+}
+
+/// Working directory for a path inside a dirty grant, on the projection.
+///
+/// A dotted path that only looks inside a volume is refused.
+pub(super) fn mapped_workdir(
+    volumes: &[WslcVolume],
+    dir: &Path,
+) -> Result<Option<PathBuf>, KernelError> {
+    let collapsed = lexical_path(dir);
+    if let Some(mapped) = map_collapsed(volumes, &collapsed) {
+        return Ok(Some(mapped));
+    }
+    let looked_inside = volumes.iter().any(|vol| {
+        vol.projection_for
+            .as_ref()
+            .is_some_and(|real| path_contains(real, dir))
+            || path_contains(&vol.host, dir)
+    });
+    if looked_inside && path_key(dir) != path_key(&collapsed) {
+        return Err(leave_grant());
+    }
+    Ok(None)
+}
+
+fn map_collapsed(volumes: &[WslcVolume], dir: &Path) -> Option<PathBuf> {
+    for vol in volumes {
+        if let Some(real) = &vol.projection_for
+            && path_contains(real, dir)
+        {
+            return Some(join_tail(&vol.host, &relative_tail(real, dir)));
+        }
+        if path_contains(&vol.host, dir) {
+            return Some(if path_eq(&vol.host, dir) {
+                vol.host.clone()
+            } else {
+                join_tail(&vol.host, &relative_tail(&vol.host, dir))
+            });
+        }
+    }
+    None
+}
+
+fn join_tail(host: &Path, tail: &str) -> PathBuf {
+    let mut out = host.to_path_buf();
+    for part in tail.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            continue;
+        }
+        out.push(part);
+    }
+    out
+}
+
+fn path_key(path: &Path) -> String {
+    let text = path.display().to_string().replace('/', "\\");
+    let text = if let Some(rest) = text
+        .strip_prefix("\\\\?\\UNC\\")
+        .or_else(|| text.strip_prefix("\\\\?\\unc\\"))
+    {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        text
+    };
+    text.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn path_contains(root: &Path, child: &Path) -> bool {
+    let root = path_key(root);
+    let child = path_key(child);
+    child == root || child.starts_with(&format!("{root}\\"))
+}
+
+fn projection_path(grant: &Path, policy: &KernelPolicy, n: u64) -> Result<PathBuf, KernelError> {
+    let drive = path_key(grant);
+    let letter = drive.chars().next().unwrap_or('c');
+    let shown = n + 1;
+    let candidates = [
+        grant
+            .parent()
+            .map(|parent| parent.join(format!("workpen-wslc-{shown}"))),
+        std::env::var("LOCALAPPDATA").ok().map(|local| {
+            PathBuf::from(local)
+                .join("workpen")
+                .join("wslc-proj")
+                .join(format!("{}-{shown}", std::process::id()))
+        }),
+    ];
+    let mut saw_inside = false;
+    for candidate in candidates.into_iter().flatten() {
+        if !path_key(&candidate).starts_with(&format!("{letter}:")) {
+            continue;
+        }
+        if inside_any_grant(&candidate, policy) {
+            saw_inside = true;
+            continue;
+        }
+        return Ok(candidate);
+    }
+    if saw_inside {
+        return Err(KernelError::WindowsBackend(
+            "wslc projection directory is inside the workspace; child was not started".into(),
+        ));
+    }
+    Err(KernelError::WindowsBackend(
+        "wslc projection is not on the grant volume".into(),
+    ))
+}
+
+fn inside_any_grant(dir: &Path, policy: &KernelPolicy) -> bool {
+    policy
+        .grants()
+        .iter()
+        .any(|grant| path_contains(&grant.path, dir))
+}
+
+fn materialize(src: &Path, dest: &Path, policy: &KernelPolicy) -> Result<(), KernelError> {
+    fs::create_dir_all(dest).map_err(junction_err)?;
+    let ids = denied_file_ids(policy);
+    let mut seen = 0u64;
+    fill(src, dest, src, policy, &mut seen, &ids)
+}
+
+fn omitted_names(root: &Path, policy: &KernelPolicy) -> Result<Vec<PathBuf>, KernelError> {
+    let mut omitted = Vec::new();
+    let mut seen = 0u64;
+    let ids = denied_file_ids(policy);
+    collect_omitted(root, root, policy, &ids, &mut omitted, &mut seen)?;
+    Ok(omitted)
+}
+
+fn collect_omitted(
+    dir: &Path,
+    grant: &Path,
+    policy: &KernelPolicy,
+    ids: &HashSet<FileId>,
+    omitted: &mut Vec<PathBuf>,
+    seen: &mut u64,
+) -> Result<(), KernelError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(walk_err)?;
+    for entry in entries {
+        *seen += 1;
+        if *seen > WALK_LIMIT {
+            return Err(walk_limit());
+        }
+        let entry = entry.map_err(walk_err)?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(walk_err)?;
+        if name_denied(&path, grant, policy) || (!meta.is_dir() && file_id_denied(&path, ids)) {
+            omitted.push(path);
+            continue;
+        }
+        if is_reparse(&meta) {
+            if !meta.is_dir() && reparse_file_is_denied(&path, grant, policy, ids)? {
+                omitted.push(path);
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            collect_omitted(&path, grant, policy, ids, omitted, seen)?;
+        }
+    }
+    Ok(())
+}
+
+fn scan_outward(path: &Path, grant: &Path) -> Result<(), KernelError> {
+    let mut seen = 0u64;
+    scan_node(path, grant, &mut seen)
+}
+
+fn scan_node(path: &Path, grant: &Path, seen: &mut u64) -> Result<(), KernelError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(walk_err(err)),
+    };
+    if is_reparse(&meta) {
+        let target = final_target(path)?;
+        if !target_inside(grant, &target) {
+            return Err(leave_grant());
+        }
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(path).map_err(walk_err)?;
+    for entry in entries {
+        *seen += 1;
+        if *seen > WALK_LIMIT {
+            return Err(walk_limit());
+        }
+        let entry = entry.map_err(walk_err)?;
+        scan_node(&entry.path(), grant, seen)?;
+    }
+    Ok(())
+}
+
+fn final_target(path: &Path) -> Result<PathBuf, KernelError> {
+    let mut current = lexical_path(path);
+    for _ in 0..8 {
+        let meta = fs::symlink_metadata(&current).map_err(|_| leave_grant())?;
+        if !is_reparse(&meta) {
+            return Ok(current);
+        }
+        let linked = fs::read_link(&current).map_err(|_| leave_grant())?;
+        current = collapsed_link(&current, &linked);
+    }
+    Err(leave_grant())
+}
+
+fn collapsed_link(current: &Path, linked: &Path) -> PathBuf {
+    let linked = strip_nt_prefix(linked);
+    let joined = if linked.is_absolute() {
+        linked
+    } else {
+        current
+            .parent()
+            .unwrap_or_else(|| Path::new("\\"))
+            .join(linked)
+    };
+    lexical_path(&joined)
+}
+
+fn strip_nt_prefix(path: &Path) -> PathBuf {
+    let text = path.display().to_string();
+    let text = if let Some(rest) = text.strip_prefix(r"\\??\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\??\") {
+        rest.to_string()
+    } else if let Some(rest) = text.strip_prefix(r"\??\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\??\") {
+        rest.to_string()
+    } else if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text
+    };
+    PathBuf::from(text)
+}
+
+fn target_inside(grant: &Path, target: &Path) -> bool {
+    let grant = lexical_path(grant);
+    let target = lexical_path(target);
+    if path_contains(&grant, &target) {
+        return true;
+    }
+    let Some(grant_key) = canonical_key(&grant) else {
+        return false;
+    };
+    let Some(target_key) = canonical_key(&target) else {
+        return false;
+    };
+    target_key == grant_key || target_key.starts_with(&format!("{grant_key}\\"))
+}
+
+fn canonical_key(path: &Path) -> Option<String> {
+    std::fs::canonicalize(path).ok().map(|path| path_key(&path))
+}
+
+pub(super) fn lexical_path(path: &Path) -> PathBuf {
+    let path = strip_nt_prefix(path);
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn leave_grant() -> KernelError {
+    KernelError::WindowsBackend("wslc mount target leaves the grant".into())
+}
+
+fn walk_limit() -> KernelError {
+    KernelError::WindowsBackend("wslc mount walk exceeded; child was not started".into())
+}
+
+fn walk_err(err: std::io::Error) -> KernelError {
+    KernelError::WindowsBackend(format!(
+        "wslc mount walk exceeded; child was not started ({err})"
+    ))
+}
+
+fn relative_tail(root: &Path, child: &Path) -> String {
+    let root = path_key(root);
+    let child = path_key(child);
+    child
+        .strip_prefix(&root)
+        .unwrap_or("")
+        .trim_start_matches('\\')
+        .replace('\\', "/")
+}
+
+fn fill(
+    src: &Path,
+    dest: &Path,
+    grant: &Path,
+    policy: &KernelPolicy,
+    seen: &mut u64,
+    ids: &HashSet<FileId>,
+) -> Result<(), KernelError> {
+    let entries = fs::read_dir(src).map_err(walk_err)?;
+    for entry in entries {
+        *seen += 1;
+        if *seen > WALK_LIMIT {
+            return Err(walk_limit());
+        }
+        let entry = entry.map_err(walk_err)?;
+        let path = entry.path();
+        if name_denied(&path, grant, policy) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).map_err(junction_err)?;
+        let link = dest.join(entry.file_name());
+        if is_reparse(&meta) {
+            project_reparse(&path, &link, grant, policy, seen, ids)?;
+            continue;
+        }
+        if meta.is_dir() {
+            if directory_needs_fill(&path, grant, policy, ids, seen)? {
+                fs::create_dir_all(&link).map_err(junction_err)?;
+                fill(&path, &link, grant, policy, seen, ids)?;
+            } else if junction(&link, &path).is_err() {
+                return Err(junction_failed());
+            }
+        } else if file_id_denied(&path, ids) {
+            continue;
+        } else if fs::hard_link(&path, &link).is_err() {
+            return Err(hardlink_failed());
+        }
+    }
+    Ok(())
+}
+
+fn project_reparse(
+    path: &Path,
+    link: &Path,
+    grant: &Path,
+    policy: &KernelPolicy,
+    seen: &mut u64,
+    ids: &HashSet<FileId>,
+) -> Result<(), KernelError> {
+    let target = final_target(path)?;
+    if !target_inside(grant, &target) {
+        return Err(leave_grant());
+    }
+    let target_meta = fs::symlink_metadata(&target).map_err(|_| leave_grant())?;
+    if target_meta.is_dir() {
+        if directory_needs_fill(&target, grant, policy, ids, seen)? {
+            fs::create_dir_all(link).map_err(junction_err)?;
+            fill(&target, link, grant, policy, seen, ids)?;
+        } else if junction(link, &target).is_err() {
+            return Err(junction_failed());
+        }
+        return Ok(());
+    }
+    if name_denied(&target, grant, policy)
+        || file_id_denied(&target, ids)
+        || file_id_denied(path, ids)
+    {
+        return Ok(());
+    }
+    if fs::hard_link(&target, link).is_err() {
+        return Err(hardlink_failed());
+    }
+    Ok(())
+}
+
+fn reparse_file_is_denied(
+    path: &Path,
+    grant: &Path,
+    policy: &KernelPolicy,
+    ids: &HashSet<FileId>,
+) -> Result<bool, KernelError> {
+    let target = final_target(path)?;
+    if !target_inside(grant, &target) {
+        return Err(leave_grant());
+    }
+    Ok(name_denied(&target, grant, policy) || file_id_denied(&target, ids))
+}
+
+fn junction_failed() -> KernelError {
+    KernelError::WindowsBackend("wslc projection junction failed; child was not started".into())
+}
+
+fn hardlink_failed() -> KernelError {
+    KernelError::WindowsBackend("wslc projection hardlink failed; child was not started".into())
+}
+
+fn junction_err(err: std::io::Error) -> KernelError {
+    KernelError::WindowsBackend(format!(
+        "wslc projection junction failed; child was not started ({err})"
+    ))
+}
+
+fn name_denied(path: &Path, grant: &Path, policy: &KernelPolicy) -> bool {
+    if policy
+        .dest_denies()
+        .iter()
+        .any(|deny| path_key(&deny.path) == path_key(path))
+    {
+        return true;
+    }
+    crate::deny::path_is_denied_under_root(
+        policy.deny_policy().globs(),
+        &path.display().to_string(),
+        grant,
+    )
+}
+
+fn directory_needs_fill(
+    dir: &Path,
+    grant: &Path,
+    policy: &KernelPolicy,
+    ids: &HashSet<FileId>,
+    seen: &mut u64,
+) -> Result<bool, KernelError> {
+    let mut visited = HashSet::new();
+    directory_needs_fill_visit(dir, grant, policy, ids, seen, &mut visited)
+}
+
+fn directory_needs_fill_visit(
+    dir: &Path,
+    grant: &Path,
+    policy: &KernelPolicy,
+    ids: &HashSet<FileId>,
+    seen: &mut u64,
+    visited: &mut HashSet<String>,
+) -> Result<bool, KernelError> {
+    if grant_dir_dirty(dir, policy) {
+        return Ok(true);
+    }
+    if !visited.insert(path_key(dir)) {
+        return Ok(false);
+    }
+    let entries = fs::read_dir(dir).map_err(walk_err)?;
+    for entry in entries {
+        *seen += 1;
+        if *seen > WALK_LIMIT {
+            return Err(walk_limit());
+        }
+        let entry = entry.map_err(walk_err)?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(walk_err)?;
+        if name_denied(&path, grant, policy) || (!meta.is_dir() && file_id_denied(&path, ids)) {
+            return Ok(true);
+        }
+        if is_reparse(&meta) {
+            let target = final_target(&path)?;
+            if !target_inside(grant, &target) {
+                return Err(leave_grant());
+            }
+            let target_meta = fs::symlink_metadata(&target).map_err(|_| leave_grant())?;
+            if target_meta.is_dir() {
+                if directory_needs_fill_visit(&target, grant, policy, ids, seen, visited)? {
+                    return Ok(true);
+                }
+            } else if name_denied(&target, grant, policy)
+                || file_id_denied(&target, ids)
+                || file_id_denied(&path, ids)
+            {
+                return Ok(true);
+            }
+            continue;
+        }
+        if meta.is_dir() && directory_needs_fill_visit(&path, grant, policy, ids, seen, visited)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn grant_dir_dirty(dir: &Path, policy: &KernelPolicy) -> bool {
+    policy
+        .dest_denies()
+        .iter()
+        .any(|deny| path_contains(dir, &deny.path))
+}
+
+fn is_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & REPARSE != 0
+}
+
+fn junction(link: &Path, target: &Path) -> std::io::Result<()> {
+    fs::create_dir(link)?;
+    if let Err(err) = set_mount_point(link, target) {
+        let _ = fs::remove_dir(link);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn set_mount_point(link: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const FILE_SHARE_DELETE: u32 = 0x0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    let dos = directory_target(target);
+    let print = wide_nul(&dos);
+    let substitute = wide_nul(&format!(r"\??\{dos}"));
+    let sub_bytes = utf16_bytes(&substitute)?;
+    let print_bytes = utf16_bytes(&print)?;
+    let print_off = sub_bytes + 2;
+    let data_len = 8 + sub_bytes + 2 + print_bytes + 2;
+    let data_len = u16::try_from(data_len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "wslc reparse path is too long",
+        )
+    })?;
+    let sub_len = u16::try_from(sub_bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "wslc reparse path is too long",
+        )
+    })?;
+    let print_len = u16::try_from(print_bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "wslc reparse path is too long",
+        )
+    })?;
+    let print_at = u16::try_from(print_off).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "wslc reparse path is too long",
+        )
+    })?;
+    let mut buf = vec![0u8; 8 + usize::from(data_len)];
+    buf[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf[4..6].copy_from_slice(&data_len.to_le_bytes());
+    buf[8..10].copy_from_slice(&0u16.to_le_bytes());
+    buf[10..12].copy_from_slice(&sub_len.to_le_bytes());
+    buf[12..14].copy_from_slice(&print_at.to_le_bytes());
+    buf[14..16].copy_from_slice(&print_len.to_le_bytes());
+    write_utf16(&substitute, &mut buf[16..16 + usize::from(sub_len) + 2]);
+    let print_start = 16 + usize::from(print_at);
+    write_utf16(
+        &print,
+        &mut buf[print_start..print_start + usize::from(print_len) + 2],
+    );
+
+    let wide = link
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn DeviceIoControl(
+            device: *mut core::ffi::c_void,
+            code: u32,
+            input: *const u8,
+            input_len: u32,
+            output: *mut u8,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    // SAFETY: `wide` is a NUL-terminated directory path created just above.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            core::ptr::null_mut(),
+        )
+    };
+    if handle as isize == INVALID_HANDLE_VALUE {
+        let err = unsafe { GetLastError() };
+        return Err(std::io::Error::from_raw_os_error(err as i32));
+    }
+    let mut returned = 0u32;
+    // SAFETY: `handle` is the new directory. `buf` is a mount-point reparse buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buf.as_ptr(),
+            u32::try_from(buf.len()).unwrap_or(u32::MAX),
+            core::ptr::null_mut(),
+            0,
+            &mut returned,
+            core::ptr::null_mut(),
+        )
+    };
+    let err = if ok == 0 {
+        Some(unsafe { GetLastError() })
+    } else {
+        None
+    };
+    unsafe { CloseHandle(handle) };
+    if let Some(err) = err {
+        return Err(std::io::Error::from_raw_os_error(err as i32));
+    }
+    Ok(())
+}
+
+fn directory_target(path: &Path) -> String {
+    let text = strip_nt_prefix(path).display().to_string();
+    if text.ends_with('\\') || text.ends_with('/') {
+        text
+    } else {
+        format!("{text}\\")
+    }
+}
+
+fn wide_nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn utf16_bytes(wide: &[u16]) -> std::io::Result<usize> {
+    let chars = wide.len().saturating_sub(1);
+    let bytes = chars.saturating_mul(2);
+    if u16::try_from(bytes).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "wslc reparse path is too long",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write_utf16(wide: &[u16], dest: &mut [u8]) {
+    for (index, unit) in wide.iter().enumerate() {
+        let bytes = unit.to_le_bytes();
+        dest[index * 2] = bytes[0];
+        dest[index * 2 + 1] = bytes[1];
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FileId {
+    volume: u32,
+    index: u64,
+}
+
+fn denied_file_ids(policy: &KernelPolicy) -> HashSet<FileId> {
+    policy
+        .dest_denies()
+        .iter()
+        .filter_map(|deny| file_id(&deny.path))
+        .collect()
+}
+
+fn file_id_denied(path: &Path, ids: &HashSet<FileId>) -> bool {
+    file_id(path).is_some_and(|id| ids.contains(&id))
+}
+
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const FILE_SHARE_DELETE: u32 = 0x0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn GetFileInformationByHandle(
+            file: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation_lo: u32,
+        creation_hi: u32,
+        access_lo: u32,
+        access_hi: u32,
+        write_lo: u32,
+        write_hi: u32,
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: `wide` is a NUL-terminated path.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            core::ptr::null_mut(),
+        )
+    };
+    if handle as isize == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut info = ByHandleFileInformation {
+        attributes: 0,
+        creation_lo: 0,
+        creation_hi: 0,
+        access_lo: 0,
+        access_hi: 0,
+        write_lo: 0,
+        write_hi: 0,
+        volume: 0,
+        size_high: 0,
+        size_low: 0,
+        links: 0,
+        index_high: 0,
+        index_low: 0,
+    };
+    // SAFETY: `handle` is an open file and `info` matches the Win32 layout.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    Some(FileId {
+        volume: info.volume,
+        index: (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+    })
+}
+
+#[cfg_attr(not(feature = "wslc"), allow(dead_code))]
+pub(super) fn copy_back(vol: &WslcVolume, policy: &KernelPolicy) -> Result<(), KernelError> {
+    let Some(real) = &vol.projection_for else {
+        return Ok(());
+    };
+    if !vol.read_write {
+        let _ = fs::remove_dir_all(&vol.host);
+        return Ok(());
+    }
+    copy_new(&vol.host, real, real, policy)?;
+    let _ = fs::remove_dir_all(&vol.host);
+    Ok(())
+}
+
+#[cfg_attr(not(feature = "wslc"), allow(dead_code))]
+fn host_needs_copy(proj_file: &Path, host_file: &Path) -> bool {
+    if !host_file.exists() {
+        return true;
+    }
+    match (file_id(proj_file), file_id(host_file)) {
+        (Some(left), Some(right)) => left != right,
+        _ => true,
+    }
+}
+
+#[cfg_attr(not(feature = "wslc"), allow(dead_code))]
+fn copy_new(
+    proj: &Path,
+    real: &Path,
+    grant: &Path,
+    policy: &KernelPolicy,
+) -> Result<(), KernelError> {
+    let entries = match fs::read_dir(proj) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return Err(KernelError::WindowsBackend(format!(
+                "wslc projection copy back failed {} ({err})",
+                proj.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            KernelError::WindowsBackend(format!("wslc projection copy back failed ({err})"))
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            KernelError::WindowsBackend(format!("wslc projection copy back failed ({err})"))
+        })?;
+        if is_reparse(&meta) {
+            continue;
+        }
+        let dest = real.join(entry.file_name());
+        if name_denied(&dest, grant, policy) {
+            continue;
+        }
+        if meta.is_dir() {
+            if !dest.exists() {
+                fs::create_dir(&dest).map_err(|err| {
+                    KernelError::WindowsBackend(format!(
+                        "wslc projection copy back failed {} ({err})",
+                        proj.display()
+                    ))
+                })?;
+            }
+            copy_new(&path, &dest, grant, policy)?;
+        } else if host_needs_copy(&path, &dest) {
+            fs::copy(&path, &dest).map_err(|err| {
+                KernelError::WindowsBackend(format!(
+                    "wslc projection copy back failed {} ({err})",
+                    dest.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_argv_refuses_cmd_and_keeps_sh() {
+        assert!(windows_argv(OsStr::new("cmd")));
+        assert!(windows_argv(OsStr::new("pwsh.exe")));
+        assert!(windows_argv(OsStr::new(r"C:\Windows\System32\cmd.exe")));
+        assert!(!windows_argv(OsStr::new("sh")));
+        assert!(!windows_argv(OsStr::new("git")));
+    }
+
+    #[test]
+    fn dirty_grant_projects_without_env() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        fs::create_dir(dir.path().join("src")).expect("src");
+        fs::write(dir.path().join("src").join("main.rs"), "fn main() {}").expect("rs");
+        fs::create_dir(dir.path().join("a&b")).expect("odd name");
+        fs::write(dir.path().join("a&b").join("f.txt"), "x").expect("odd file");
+        fs::write(dir.path().join("keep.txt"), "keep").expect("keep");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let vols = volumes(&policy).expect("volumes");
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        assert!(workspace.read_write);
+        assert!(
+            !workspace.host.join(".env").exists(),
+            "secret must be omitted"
+        );
+        assert!(workspace.omitted.iter().any(|path| path.ends_with(".env")));
+        let src = workspace.host.join("src");
+        let meta = fs::symlink_metadata(&src).expect("src meta");
+        assert!(is_reparse(&meta), "src must be a junction");
+        assert!(path_eq(
+            &final_target(&src).expect("src target"),
+            &dir.path().join("src")
+        ));
+        let odd = workspace.host.join("a&b");
+        assert!(
+            is_reparse(&fs::symlink_metadata(&odd).expect("odd meta")),
+            "a directory named a&b must be a junction"
+        );
+        assert!(workspace.host.join("keep.txt").is_file());
+        let _ = fs::remove_dir_all(&workspace.host);
+    }
+
+    #[test]
+    fn dotted_reparse_target_is_not_inside_the_grant() {
+        let grant = Path::new(r"C:\grant");
+        let dotted = Path::new(r"C:\grant\..\secret");
+        assert!(
+            !path_contains(grant, &lexical_path(dotted)),
+            "a dotted prefix must not count as inside the grant"
+        );
+        let joined = collapsed_link(Path::new(r"C:\grant\link"), Path::new(r"..\secret"));
+        assert_eq!(path_key(&joined), r"c:\secret");
+        assert!(!path_contains(grant, &joined));
+        let prefixed = collapsed_link(
+            Path::new(r"C:\grant\door"),
+            Path::new(r"\\??\C:\grant\vault\"),
+        );
+        assert!(path_contains(grant, &prefixed), "{}", prefixed.display());
+    }
+
+    #[test]
+    fn outward_reparse_does_not_project() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        fs::create_dir(&grant).expect("grant");
+        fs::write(grant.join(".env"), "SECRET").expect("env");
+        let secret = root.path().join("secret");
+        fs::create_dir(&secret).expect("secret");
+        let link = grant.join("escape");
+        let dotted = grant.join("..").join("secret");
+        junction(&link, &dotted).expect("dotted junction");
+        let stored = fs::read_link(&link).expect("read link");
+        assert!(
+            stored.display().to_string().contains(".."),
+            "reparse lost the dots: {}",
+            stored.display()
+        );
+        let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
+        match volumes(&policy) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("wslc mount target leaves the grant"),
+                "{err}"
+            ),
+            Ok(_) => panic!("outward target was projected"),
+        }
+        let sibling = root.path().join("workpen-wslc-1");
+        assert!(!sibling.exists(), "projection {}", sibling.display());
+    }
+
+    #[test]
+    fn inward_reparse_with_a_secret_is_copied() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let vault = dir.path().join("vault");
+        fs::create_dir(&vault).expect("vault");
+        fs::write(vault.join(".env"), "NESTED").expect("nested");
+        fs::write(vault.join("ok.txt"), "ok").expect("ok");
+        junction(&dir.path().join("door"), &vault).expect("door");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let vols = volumes(&policy).expect("volumes");
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        let door = workspace.host.join("door");
+        let meta = fs::symlink_metadata(&door).expect("door meta");
+        assert!(!is_reparse(&meta), "door must not open the real vault");
+        assert!(!door.join(".env").exists(), "nested secret must be omitted");
+        assert_eq!(fs::read_to_string(door.join("ok.txt")).expect("ok"), "ok");
+        let _ = fs::remove_dir_all(&workspace.host);
+    }
+
+    #[test]
+    fn hardlink_alias_of_env_is_omitted() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        fs::write(dir.path().join("keep.txt"), "keep").expect("keep");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        fs::hard_link(dir.path().join(".env"), dir.path().join("notes.txt")).expect("alias");
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .all(|deny| !deny.path.ends_with("notes.txt")),
+            "the alias must not already be a dest-deny"
+        );
+        let vols = volumes(&policy).expect("volumes");
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        assert!(!workspace.host.join("notes.txt").exists());
+        assert!(!workspace.host.join(".env").exists());
+        assert!(workspace.host.join("keep.txt").is_file());
+        let _ = fs::remove_dir_all(&workspace.host);
+    }
+
+    #[test]
+    fn copy_back_overwrites_a_replaced_file() {
+        let real = tempfile::tempdir().expect("real");
+        let proj = tempfile::tempdir().expect("proj");
+        fs::write(real.path().join("keep.txt"), "old").expect("old");
+        fs::write(proj.path().join("keep.txt"), "new").expect("new");
+        let policy =
+            super::super::process_jail(real.path(), std::iter::empty::<&Path>()).expect("jail");
+        let vol = WslcVolume {
+            host: proj.path().to_path_buf(),
+            container: "/mnt/c/proj".into(),
+            read_write: true,
+            projection_for: Some(real.path().to_path_buf()),
+            omitted: Vec::new(),
+        };
+        copy_back(&vol, &policy).expect("copy");
+        assert_eq!(
+            fs::read_to_string(real.path().join("keep.txt")).expect("read"),
+            "new"
+        );
+    }
+
+    #[test]
+    fn hardlink_under_a_clean_directory_is_omitted() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).expect("sub");
+        fs::write(sub.join("ok.txt"), "ok").expect("ok");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        fs::hard_link(dir.path().join(".env"), sub.join("notes.txt")).expect("alias");
+        let vols = volumes(&policy).expect("volumes");
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        let projected = workspace.host.join("sub");
+        let meta = fs::symlink_metadata(&projected).expect("sub meta");
+        assert!(!is_reparse(&meta), "sub must not open the real directory");
+        assert!(!projected.join("notes.txt").exists());
+        assert_eq!(
+            fs::read_to_string(projected.join("ok.txt")).expect("ok"),
+            "ok"
+        );
+        let _ = fs::remove_dir_all(&workspace.host);
+    }
+
+    #[test]
+    fn reparse_inside_a_clean_directory_is_copied() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let vault = dir.path().join("vault");
+        fs::create_dir(&vault).expect("vault");
+        fs::write(vault.join(".env"), "NESTED").expect("nested");
+        fs::write(vault.join("ok.txt"), "ok").expect("ok");
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).expect("sub");
+        junction(&sub.join("door"), &vault).expect("door");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let vols = volumes(&policy).expect("volumes");
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        let door = workspace.host.join("sub").join("door");
+        assert!(
+            !is_reparse(&fs::symlink_metadata(workspace.host.join("sub")).expect("sub")),
+            "sub must be a real directory"
+        );
+        assert!(
+            !is_reparse(&fs::symlink_metadata(&door).expect("door")),
+            "door must not open the vault"
+        );
+        assert!(!door.join(".env").exists());
+        assert_eq!(fs::read_to_string(door.join("ok.txt")).expect("ok"), "ok");
+        let _ = fs::remove_dir_all(&workspace.host);
+    }
+
+    #[test]
+    fn dotted_guest_arg_leaves_the_grant_mount() {
+        let vol = WslcVolume {
+            host: PathBuf::from(r"C:\workpen-wslc-1"),
+            container: "/mnt/c/workpen-wslc-1".into(),
+            read_write: true,
+            projection_for: Some(PathBuf::from(r"C:\grant")),
+            omitted: Vec::new(),
+        };
+        let rewritten = rewrite_guest_arg(r"C:\grant\..\secret", &[vol]);
+        assert_eq!(rewritten, "/mnt/c/secret");
+    }
+
+    #[test]
+    fn dotted_workdir_is_refused() {
+        let vol = WslcVolume {
+            host: PathBuf::from(r"C:\workpen-wslc-1"),
+            container: "/mnt/c/workpen-wslc-1".into(),
+            read_write: true,
+            projection_for: Some(PathBuf::from(r"C:\grant")),
+            omitted: Vec::new(),
+        };
+        let err = mapped_workdir(std::slice::from_ref(&vol), Path::new(r"C:\grant\..\secret"))
+            .expect_err("dotted cwd");
+        assert!(
+            err.to_string()
+                .contains("wslc mount target leaves the grant"),
+            "{err}"
+        );
+        let nested = mapped_workdir(std::slice::from_ref(&vol), Path::new(r"C:\grant\src"))
+            .expect("nested")
+            .expect("mapped");
+        assert!(nested.ends_with("src"), "{}", nested.display());
+        assert!(
+            !nested.display().to_string().contains(".."),
+            "{}",
+            nested.display()
+        );
+    }
+
+    #[test]
+    fn policy_lines_do_not_create_a_projection() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let lines = wslc_policy_lines(&policy).expect("policy");
+        let text = lines.join("\n");
+        assert!(text.contains("wslc-network: blocked"), "{text}");
+        assert!(text.contains("wslc-env: image"), "{text}");
+        assert!(text.contains("wslc-omit:"), "{text}");
+        assert!(text.contains("wslc-projection:"), "{text}");
+        let sibling = dir.path().parent().expect("parent").join("workpen-wslc-1");
+        assert!(!sibling.exists(), "policy created {}", sibling.display());
+    }
+
+    #[test]
+    fn clean_grant_uses_the_real_directory() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::create_dir(dir.path().join("src")).expect("src");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let vols = volumes(&policy).expect("volumes");
+        assert!(
+            vols.iter().any(|vol| {
+                path_key(&vol.host) == path_key(dir.path()) && vol.projection_for.is_none()
+            }),
+            "clean workspace should be the real directory"
+        );
+    }
+
+    #[test]
+    fn blocked_and_open_network_triples() {
+        let blocked = network_policy(true);
+        let egress = blocked.egress.as_ref().expect("egress");
+        assert_eq!(egress.default, Some(mxc_sdk::v1::NetworkAction::Deny));
+        assert!(egress.allow.is_none());
+        let ingress = blocked.ingress.expect("ingress");
+        assert_eq!(ingress.default, Some(mxc_sdk::v1::NetworkAction::Deny));
+        assert_eq!(
+            ingress.host_loopback,
+            Some(mxc_sdk::v1::NetworkAction::Deny)
+        );
+        let open = network_policy(false);
+        assert_eq!(
+            open.egress.as_ref().and_then(|egress| egress.default),
+            Some(mxc_sdk::v1::NetworkAction::Allow)
+        );
+        let ingress = open.ingress.expect("ingress");
+        assert_eq!(
+            ingress.host_loopback,
+            Some(mxc_sdk::v1::NetworkAction::Allow)
+        );
+    }
+
+    #[test]
+    fn cold_cache_and_busy_store_map() {
+        assert_eq!(
+            map_sdk_error("WSLC image 'alpine:latest' egress default is deny"),
+            "wslc image is not cached"
+        );
+        assert_eq!(
+            map_sdk_error("WslcListSessionImages failed: HRESULT 0x80070020"),
+            "wslc session is busy"
+        );
+    }
+
+    #[test]
+    fn absent_dll_doctor_line() {
+        set_dll_hook(Some(false));
+        let (lines, failed) = wslc_doctor_lines("alpine:latest");
+        set_dll_hook(None);
+        let text = lines.join("\n");
+        if cfg!(feature = "wslc") {
+            assert!(failed);
+            assert!(text.contains("wslc-dll: absent"), "{text}");
+            assert!(text.contains("wslc sdk dll is absent"), "{text}");
+        } else {
+            assert!(text.contains("wslc-feature: off"), "{text}");
+            assert!(text.contains("wslc backend is not compiled"), "{text}");
+        }
+    }
+}

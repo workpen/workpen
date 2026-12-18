@@ -28,11 +28,11 @@ fn main() -> ExitCode {
 const TOP_USAGE: &str = "\
 usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor> ...
   why [--root DIR] [--extra-root DIR] PATH
-  run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--policy] [--json] [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
-  policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]
+  run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--policy] [--json] [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
+  policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]
   gc  [--root DIR] --max-age DUR [--dry-run] [--leftover DIR]
   init [--root DIR]
-  doctor [--windows-backend docker] [--docker-image NAME]
+  doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
 
 The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
@@ -71,14 +71,16 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
 const INIT_USAGE: &str = "usage: workpen init [--root DIR]";
 
 const DOCTOR_USAGE: &str = "\
-usage: workpen doctor [--windows-backend docker] [--docker-image NAME]
+usage: workpen doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
 Print whether this machine can jail a child. Does not start a command.
 Exit 0 when a child can be jailed, including when Windows WFP is skipped.
 Exit 1 when the kernel jail is unavailable, or on Linux when secret names cannot be hidden.
 On Windows, the windows-backend line is the automatic jail.
-none, mxc, wslc, and token are not probed.
+none, mxc, and token are not probed.
 --windows-backend docker prints docker lines and exits 1 when that probe fails.
-It does not start a container. A missing CLI is not exit 2.";
+It does not start a container. A missing CLI is not exit 2.
+--windows-backend wslc prints the feature, DLL, and component lines.
+It does not open a session and does not pull an image.";
 
 const REMOUNT_UNAVAILABLE: &str =
     "remount: unavailable (unshare, user-namespace id map, or private remount of /)";
@@ -91,6 +93,7 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
     let mut backend = None;
     let mut backend_raw = None;
     let mut docker_image = None;
+    let mut wslc_image = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -109,18 +112,29 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
                 docker_image = Some(raw.clone());
                 i += 2;
             }
+            "--wslc-image" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("--wslc-image needs a value ({DOCTOR_USAGE})"))?;
+                wslc_image = Some(raw.clone());
+                i += 2;
+            }
             _ => {
                 return Err(format!("doctor does not take arguments ({DOCTOR_USAGE})"));
             }
         }
     }
     let docker_effective = backend == Some(workpen::WindowsBackend::Docker);
+    let wslc_effective = backend == Some(workpen::WindowsBackend::Wslc);
     if docker_image.is_some() && !docker_effective {
         return Err("docker image is only used with the docker backend".into());
     }
-    if let Some(raw) = backend_raw.filter(|_| !docker_effective) {
+    if wslc_image.is_some() && !wslc_effective {
+        return Err("wslc image is only used with the wslc backend".into());
+    }
+    if let Some(raw) = backend_raw.filter(|_| !docker_effective && !wslc_effective) {
         eprintln!(
-            "doctor: --windows-backend {raw} is not probed. Only --windows-backend docker changes this report."
+            "doctor: --windows-backend {raw} is not probed. Only --windows-backend docker or --windows-backend wslc changes this report."
         );
     }
     let facts = workpen::collect_doctor_facts();
@@ -168,6 +182,27 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
             return Ok(ExitCode::from(1));
         }
         return Ok(ExitCode::SUCCESS);
+    }
+    if wslc_effective {
+        let image = wslc_image.unwrap_or_else(|| "alpine:latest".to_string());
+        #[cfg(windows)]
+        {
+            let (lines, failed) = workpen::wslc_doctor_lines(&image);
+            for line in lines {
+                println!("{line}");
+            }
+            if failed {
+                return Ok(ExitCode::from(1));
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        #[cfg(not(windows))]
+        {
+            println!("wslc-image: {image}");
+            println!("wslc-pull: never");
+            println!("wslc-error: wslc sdk is not linked");
+            return Ok(ExitCode::from(1));
+        }
     }
     if workpen::doctor_fails(facts) {
         Ok(ExitCode::from(1))
@@ -322,20 +357,20 @@ fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
 
 const RUN_USAGE: &str = "\
 usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] \
-[--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--policy] [--json] \
+[--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...";
 
 const RUN_HELP: &str = "\
 usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] \
-[--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--policy] [--json] \
+[--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
 The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux refuses that flag. Windows accepts it when the path sits inside a read-write root. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 const POLICY_USAGE: &str = "\
-usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]";
+usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]";
 
 const POLICY_HELP: &str = "\
-usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--json] [--] [CMD...]
+usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]
 Prints the jail and does not start the child. A command after -- is checked only. would-deny names an argv the jail would refuse. --json formats a refusal. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
@@ -349,6 +384,8 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
                 "--windows-backend",
                 "--docker-image",
                 "--docker-user",
+                "--wslc-image",
+                "--wslc-image-tar",
             ],
             &["--net", "--json"],
         )
@@ -364,6 +401,8 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
                 "--windows-backend",
                 "--docker-image",
                 "--docker-user",
+                "--wslc-image",
+                "--wslc-image-tar",
             ],
             &["--tty", "--env-clear", "--policy", "--net", "--json"],
         )
@@ -397,6 +436,8 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let windows_backend = flags.windows_backend;
     let docker_image = flags.docker_image;
     let docker_user = flags.docker_user;
+    let wslc_image = flags.wslc_image;
+    let wslc_image_tar = flags.wslc_image_tar;
     let rest = flags.rest;
     let saw_dashdash = rest.first().map(String::as_str) == Some("--");
     let cmd_preview: &[String] = if saw_dashdash { &rest[1..] } else { rest };
@@ -522,6 +563,20 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     if let Some(user) = docker_user {
         jail = jail.with_docker_user(user);
     }
+    let wslc_effective = windows_backend == Some(workpen::WindowsBackend::Wslc);
+    if (wslc_image.is_some() || wslc_image_tar.is_some()) && !wslc_effective {
+        return Err("wslc image is only used with the wslc backend".into());
+    }
+    if let Some(image) = wslc_image {
+        jail = jail.with_wslc_image(image);
+    }
+    if let Some(tar) = wslc_image_tar {
+        jail = jail.with_wslc_image_tar(tar);
+    }
+    if wslc_effective {
+        let (scope, pairs) = wslc_env_record(env_clear, &env_sets);
+        jail = jail.with_wslc_env(scope, pairs);
+    }
     if report {
         print_policy(&jail, &policy);
         if docker_effective {
@@ -532,6 +587,25 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
                     }
                 }
                 Err(err) => println!("docker: {err}"),
+            }
+        }
+        #[cfg(windows)]
+        if wslc_effective {
+            match workpen::wslc_policy_lines(&jail) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(err) => println!("wslc: {err}"),
+            }
+            if !cmd.is_empty() {
+                let program = if wslc_child_is_windows(&cmd[0]) {
+                    "refused"
+                } else {
+                    "guest"
+                };
+                println!("wslc-program: {program}");
             }
         }
         if !cmd.is_empty()
@@ -549,7 +623,7 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
         return check_dest_status(json, 3, &err);
     }
     let program_path;
-    let (program, args) = if docker_effective {
+    let (program, args) = if docker_effective || (wslc_effective && cfg!(windows)) {
         program_path = PathBuf::from(&cmd[0]);
         workpen::with_bash_noprofile(&program_path, &cmd[1..])
     } else {
@@ -565,7 +639,7 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     };
     let mut child = Command::new(program);
     child.args(args).current_dir(guard.canon_root());
-    apply_child_env(&mut child, env_clear, &env_sets);
+    apply_child_env(&mut child, env_clear, &env_sets, !wslc_effective);
     // Copy child pipes to this process as bytes arrive. A Vec of the whole
     // stream would grow without bound (`yes` under --timeout). Inherited
     // child stdout to a file outside --root is a Seatbelt/DACL dest write.
@@ -657,6 +731,8 @@ struct RunFlags<'a> {
     windows_backend: Option<workpen::WindowsBackend>,
     docker_image: Option<String>,
     docker_user: Option<String>,
+    wslc_image: Option<String>,
+    wslc_image_tar: Option<PathBuf>,
     rest: &'a [String],
 }
 
@@ -675,6 +751,8 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
     let mut windows_backend = None;
     let mut docker_image = None;
     let mut docker_user = None;
+    let mut wslc_image = None;
+    let mut wslc_image_tar = None;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -749,6 +827,14 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
                 docker_user = Some(flag_value(rest, i, "--docker-user")?.to_string());
                 i += 2;
             }
+            "--wslc-image" => {
+                wslc_image = Some(flag_value(rest, i, "--wslc-image")?.to_string());
+                i += 2;
+            }
+            "--wslc-image-tar" => {
+                wslc_image_tar = Some(PathBuf::from(flag_value(rest, i, "--wslc-image-tar")?));
+                i += 2;
+            }
             _ => break,
         }
     }
@@ -767,6 +853,8 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
         windows_backend,
         docker_image,
         docker_user,
+        wslc_image,
+        wslc_image_tar,
         rest: &rest[i..],
     })
 }
@@ -826,13 +914,67 @@ fn parse_env_set(raw: &str) -> Result<(String, String), String> {
     Ok((raw.to_string(), value))
 }
 
-fn apply_child_env(child: &mut Command, env_clear: bool, env_sets: &[(String, String)]) {
+fn wslc_env_record(
+    env_clear: bool,
+    env_sets: &[(String, String)],
+) -> (workpen::WslcEnvScope, Vec<(String, String)>) {
+    let scope = if env_clear {
+        workpen::WslcEnvScope::Replace
+    } else if env_sets.is_empty() {
+        workpen::WslcEnvScope::Image
+    } else {
+        workpen::WslcEnvScope::Merge
+    };
+    let pairs = env_sets
+        .iter()
+        .filter(|(name, _)| wslc_keeps_explicit_env(name))
+        .cloned()
+        .collect();
+    (scope, pairs)
+}
+
+fn wslc_keeps_explicit_env(name: &str) -> bool {
+    !workpen::is_denied_child_env(name)
+}
+
+#[cfg(windows)]
+fn wslc_child_is_windows(program: &str) -> bool {
+    let lower = program.to_ascii_lowercase();
+    if lower.ends_with(".exe")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".cmd")
+        || lower.ends_with(".com")
+    {
+        return true;
+    }
+    if lower.starts_with("\\\\?\\") || lower.starts_with("\\\\.\\") || lower.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        return true;
+    }
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "cmd" | "powershell" | "pwsh")
+}
+
+fn apply_child_env(
+    child: &mut Command,
+    env_clear: bool,
+    env_sets: &[(String, String)],
+    keep_windows_loader_env: bool,
+) {
     if env_clear {
         // Unix `env_clear` is enough. On Windows, `env_clear` hides a
         // later `env_remove` from `get_envs`, so each inherited name is
         // removed on its own. The jail also honors `env_clear` itself.
         #[cfg(not(windows))]
         {
+            let _ = keep_windows_loader_env;
             child.env_clear();
             if let Some(path) = std::env::var_os("PATH") {
                 child.env("PATH", path);
@@ -845,11 +987,13 @@ fn apply_child_env(child: &mut Command, env_clear: bool, env_sets: &[(String, St
             for (key, _) in std::env::vars_os() {
                 child.env_remove(&key);
             }
-            if let Some(path) = path {
-                child.env("PATH", path);
-            }
-            if let Some(root) = system_root {
-                child.env("SystemRoot", root);
+            if keep_windows_loader_env {
+                if let Some(path) = path {
+                    child.env("PATH", path);
+                }
+                if let Some(root) = system_root {
+                    child.env("SystemRoot", root);
+                }
             }
         }
     }
@@ -1501,7 +1645,7 @@ mod spawn_failure_tests {
         use std::process::Command;
 
         let mut cmd = Command::new("cmd");
-        super::apply_child_env(&mut cmd, true, &[]);
+        super::apply_child_env(&mut cmd, true, &[], true);
         let mut removed_user = false;
         let mut path_kept = false;
         for (key, value) in cmd.get_envs() {

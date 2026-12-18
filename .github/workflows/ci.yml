@@ -136,6 +136,7 @@ jobs:
             exit 1
           fi
           cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
+          cargo check -p workpen-cli --locked --features wslc --tests
 
   test:
     name: Test (${{ matrix.os }})
@@ -242,6 +243,43 @@ jobs:
               else:
                   if sdk:
                       sys.exit(f"{platform}: mxc-sdk compiled into the Unix feature graph")
+                  print(f"OK: {platform} mxc-sdk absent")
+          PY
+      - name: wslc feature links when requested
+        if: >-
+          runner.os == 'Linux' &&
+          (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-please'))
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess, sys
+
+          windows = "x86_64-pc-windows-msvc"
+          linux = "x86_64-unknown-linux-gnu"
+          for platform, expect_sdk in ((windows, True), (linux, False)):
+              raw = subprocess.check_output(
+                  [
+                      "cargo", "metadata", "--locked", "--format-version", "1",
+                      "--filter-platform", platform,
+                      "--features", "gc,nono,mxc,docker,wslc",
+                  ],
+                  text=True,
+              )
+              data = json.loads(raw)
+              names = {pkg["id"]: pkg["name"] for pkg in data["packages"]}
+              nodes = data["resolve"]["nodes"]
+              sdk = [node for node in nodes if names[node["id"]] == "mxc-sdk"]
+              if expect_sdk:
+                  if len(sdk) != 1:
+                      sys.exit(f"{platform}: expected mxc-sdk")
+                  features = sdk[0]["features"]
+                  if "wslc" not in features or "link-wslcsdk" not in features:
+                      sys.exit(f"{platform}: mxc-sdk features {features}")
+                  print(f"OK: {platform} mxc-sdk features={features}")
+              elif sdk:
+                  sys.exit(f"{platform}: mxc-sdk compiled into the Unix feature graph")
+              else:
                   print(f"OK: {platform} mxc-sdk absent")
           PY
       - name: library-only wslc detail

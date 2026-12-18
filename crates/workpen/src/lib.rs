@@ -57,7 +57,7 @@ pub use windows_backend::WindowsBackend;
 #[cfg(feature = "nono")]
 pub use wrap::{
     CreateFiles, DoctorFacts, FileGrantAttempt, FileGrantReason, KernelAccess, KernelApply,
-    KernelError, KernelGrant, KernelPolicy, PreExecReport, child_env_deny_names,
+    KernelError, KernelGrant, KernelPolicy, PreExecReport, WslcEnvScope, child_env_deny_names,
     collect_doctor_facts, collect_workspace_dest_denies, collect_workspace_dest_denies_limited,
     default_windows_backend, doctor_fails, is_denied_child_env, kernel_supported, process_jail,
     process_jail_with_policy, reexec_profile_creates, repair_abandoned_acl_journals,
@@ -74,6 +74,8 @@ pub use wrap::{
     WindowsClipboardStationLock, acl_journal_directory, lock_windows_clipboard_station,
     reset_windows_appcontainer_creates, windows_appcontainer_creates,
 };
+#[cfg(all(feature = "nono", feature = "mxc", windows))]
+pub use wrap::{wslc_doctor_lines, wslc_policy_lines};
 
 /// Crate version from Cargo.toml.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

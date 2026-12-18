@@ -174,35 +174,137 @@ pub fn run_wslc(
 ) -> ChildRun {
     #[cfg(windows)]
     {
-        // WSLC does not rewrite a Windows PowerShell path. The
-        // packaged-image swap and the MSYS launcher are the process
-        // container only.
-        let program = cmd.get_program().to_os_string();
-        let request = sdk_container_request(
-            policy,
-            cmd,
-            timeout,
-            mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
-            &program,
-            None,
-        )?;
-        finish_sdk_run(
-            mxc_sdk::v1::run(request, mxc_sdk::v1::RunOptions::default()).map_err(|err| {
-                if err.code == mxc_sdk::v1::ErrorCode::UnsupportedContainment
-                    && err.message.starts_with("WSLC backend not compiled")
-                {
-                    super::KernelError::WindowsBackend(super::WSLC_NOT_COMPILED.into())
-                } else {
-                    super::KernelError::WindowsBackend(err.to_string())
+        if super::wslc::windows_argv(cmd.get_program()) {
+            return Err(super::KernelError::WindowsBackend(
+                "wslc child program is a windows path".into(),
+            ));
+        }
+        super::wslc::refuse_unsupported(policy)?;
+        #[cfg(not(feature = "wslc"))]
+        {
+            let _ = timeout;
+            Err(super::KernelError::WindowsBackend(
+                super::WSLC_NOT_COMPILED.into(),
+            ))
+        }
+        #[cfg(feature = "wslc")]
+        {
+            if !super::wslc::dll_present() {
+                return Err(super::KernelError::WindowsBackend(
+                    "wslc sdk dll is absent".into(),
+                ));
+            }
+            let (request, volumes) = prepare_wslc(policy, cmd, timeout)?;
+            let started = spawn_wslc(request);
+            if started.is_ok() {
+                let mut copy_err = None;
+                for volume in &volumes {
+                    if let Err(err) = super::wslc::copy_back(volume, policy)
+                        && copy_err.is_none()
+                    {
+                        copy_err = Some(err);
+                    }
                 }
-            }),
-        )
+                if let Some(err) = copy_err {
+                    return Err(err);
+                }
+            } else {
+                for volume in &volumes {
+                    if volume.projection_for.is_some() {
+                        let _ = std::fs::remove_dir_all(&volume.host);
+                    }
+                }
+            }
+            started
+        }
     }
     #[cfg(not(windows))]
     {
         let _ = (policy, cmd, timeout);
         Err(super::KernelError::WindowsBackend(WSLC_SDK_MISSING.into()))
     }
+}
+
+#[cfg(all(windows, feature = "wslc"))]
+fn spawn_wslc(request: mxc_sdk::v1::ContainerRequest) -> ChildRun {
+    let mut process =
+        mxc_sdk::v1::spawn(request, mxc_sdk::v1::SpawnOptions::default()).map_err(|err| {
+            super::KernelError::WindowsBackend(super::wslc::map_sdk_error(&err.to_string()))
+        })?;
+    let capture = wslc_capture();
+    let stdout = process.take_stdout();
+    let stderr = process.take_stderr();
+    let out_thread = std::thread::spawn(move || copy_wslc_pipe(stdout, capture, true));
+    let err_thread = std::thread::spawn(move || copy_wslc_pipe(stderr, capture, false));
+    let stdin_thread = process.take_stdin().and_then(|mut stdin| {
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            drop(stdin);
+            None
+        } else {
+            Some(std::thread::spawn(move || {
+                let _ = std::io::copy(&mut std::io::stdin(), &mut stdin);
+            }))
+        }
+    });
+    let waited = process.wait().map_err(|err| {
+        super::KernelError::WindowsBackend(super::wslc::map_sdk_error(&err.to_string()))
+    })?;
+    let (code, timed_out) = match waited {
+        mxc_sdk::v1::WaitResult::Exited(code) => (code, false),
+        mxc_sdk::v1::WaitResult::TimedOut => {
+            let _ = process.kill_for_timeout();
+            (1, true)
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if let Some(thread) = stdin_thread {
+        let _ = thread.join();
+    }
+    let status = std::os::windows::process::ExitStatusExt::from_raw(code as u32);
+    let output = if capture {
+        Some(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    } else {
+        None
+    };
+    Ok((super::KernelApply::Applied, status, output, timed_out))
+}
+
+#[cfg(all(windows, feature = "wslc"))]
+fn copy_wslc_pipe(pipe: Option<impl std::io::Read + Send>, capture: bool, stdout: bool) -> Vec<u8> {
+    let Some(mut pipe) = pipe else {
+        return Vec::new();
+    };
+    if capture {
+        let mut buf = Vec::new();
+        let _ = std::io::copy(&mut pipe, &mut buf);
+        return buf;
+    }
+    if stdout {
+        let _ = std::io::copy(&mut pipe, &mut std::io::stdout());
+    } else {
+        let _ = std::io::copy(&mut pipe, &mut std::io::stderr());
+    }
+    Vec::new()
+}
+
+#[cfg(windows)]
+std::thread_local! {
+    static WSLC_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(windows)]
+pub(super) fn set_wslc_capture(capture: bool) {
+    WSLC_CAPTURE.with(|slot| slot.set(capture));
+}
+
+#[cfg(all(windows, feature = "wslc"))]
+fn wslc_capture() -> bool {
+    WSLC_CAPTURE.with(|slot| slot.get())
 }
 
 /// Process container that can load `USER32`.
@@ -247,6 +349,69 @@ fn run_sdk(
 }
 
 #[cfg(windows)]
+#[cfg_attr(not(feature = "wslc"), allow(dead_code))]
+fn prepare_wslc(
+    policy: &super::KernelPolicy,
+    cmd: &std::process::Command,
+    timeout: Option<std::time::Duration>,
+) -> Result<(mxc_sdk::v1::ContainerRequest, Vec<super::wslc::WslcVolume>), super::KernelError> {
+    wslc_request(policy, cmd, timeout, true)
+}
+
+#[cfg(windows)]
+fn wslc_request(
+    policy: &super::KernelPolicy,
+    cmd: &std::process::Command,
+    timeout: Option<std::time::Duration>,
+    materialize: bool,
+) -> Result<(mxc_sdk::v1::ContainerRequest, Vec<super::wslc::WslcVolume>), super::KernelError> {
+    super::wslc::refuse_unsupported(policy)?;
+    let volumes = if materialize {
+        super::wslc::volumes(policy)?
+    } else {
+        super::wslc::plan_volumes(policy)?
+    };
+    let command = super::wslc::guest_command(cmd.get_program(), cmd.get_args(), &volumes);
+    let mut request = mxc_sdk::v1::ContainerRequest::new(command);
+    let mut config = mxc_sdk::v1::configs::WslcConfig::default();
+    super::wslc::apply_image(&mut config, policy);
+    request.containment = mxc_sdk::v1::Containment::Wslc(config);
+    request.ui = None;
+    super::wslc::apply_env(&mut request, policy);
+    if let Some(limit) = timeout {
+        request.timeout_ms =
+            Some(u32::try_from(limit.as_millis()).map_err(|_| {
+                super::KernelError::WindowsBackend("wslc timeout does not fit".into())
+            })?);
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        let host = match super::wslc::mapped_workdir(&volumes, dir)? {
+            Some(path) => path.display().to_string(),
+            None => working_directory_for_grant(policy, &super::wslc::lexical_path(dir)),
+        };
+        request.working_directory = Some(host);
+    }
+    let mut readwrite_paths = Vec::new();
+    let mut readonly_paths = Vec::new();
+    for vol in &volumes {
+        let shown = vol.host.display().to_string();
+        if vol.read_write {
+            readwrite_paths.push(shown);
+        } else {
+            readonly_paths.push(shown);
+        }
+    }
+    request.filesystem = Some(mxc_sdk::v1::FilesystemPolicy {
+        readwrite_paths,
+        readonly_paths,
+        denied_paths: Vec::new(),
+        clear_policy_on_exit: Some(true),
+    });
+    request.network = Some(super::wslc::network_policy(policy.network_blocked()));
+    Ok((request, volumes))
+}
+
+#[cfg(windows)]
 fn sdk_container_request(
     policy: &super::KernelPolicy,
     cmd: &std::process::Command,
@@ -255,6 +420,10 @@ fn sdk_container_request(
     program: &std::ffi::OsStr,
     leader: Option<&std::path::Path>,
 ) -> Result<mxc_sdk::v1::ContainerRequest, super::KernelError> {
+    let is_wslc = matches!(containment, mxc_sdk::v1::Containment::Wslc(_));
+    if is_wslc {
+        return Ok(wslc_request(policy, cmd, timeout, false)?.0);
+    }
     let line = match leader {
         Some(helper) => helper_command_line(helper, program, cmd),
         None => command_line(program, cmd),
@@ -1514,9 +1683,7 @@ fn wslc_request_parts(
         matched: Some("secret".into()),
     }];
     policy.network_blocked = blocked;
-    let program = std::ffi::OsStr::new(
-        r"C:\Program Files\WindowsApps\Microsoft.PowerShell_9.9.9.9_x64__8wekyb3d8bbwe\pwsh.exe",
-    );
+    let program = std::ffi::OsStr::new("sh");
     let mut cmd = std::process::Command::new(program);
     cmd.current_dir(workspace);
     let request = sdk_container_request(
@@ -2516,10 +2683,7 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         let dir = tempfile::tempdir().expect("temp");
         let (request, rw, ro, denied) = super::wslc_request_parts(dir.path(), true);
         let line = request.command.clone();
-        assert!(
-            line.contains("WindowsApps"),
-            "caller path must stay, got {line}"
-        );
+        assert!(line.contains("sh"), "guest argv must stay, got {line}");
         assert!(
             !line.to_ascii_lowercase().contains(r"powershell\7\pwsh.exe"),
             "wslc must not rewrite PowerShell, got {line}"
@@ -2531,12 +2695,28 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         let files = request.filesystem.expect("filesystem");
         assert_eq!(files.readwrite_paths, vec![rw.display().to_string()]);
         assert_eq!(files.readonly_paths, vec![ro.display().to_string()]);
-        assert_eq!(files.denied_paths, vec![denied.display().to_string()]);
+        assert!(
+            files.denied_paths.is_empty(),
+            "nested denies are not sent: {:?}",
+            files.denied_paths
+        );
+        assert!(
+            !files
+                .readwrite_paths
+                .iter()
+                .any(|path| path.contains("secret.env"))
+        );
+        let _ = denied;
         assert_eq!(files.clear_policy_on_exit, Some(true));
         let network = request.network.expect("blocked network");
-        assert!(network.ingress.is_none());
+        let egress = network.egress.as_ref().expect("egress");
+        assert_eq!(egress.default, Some(mxc_sdk::v1::NetworkAction::Deny));
+        assert!(egress.allow.is_none());
+        assert!(egress.deny.is_none());
+        let ingress = network.ingress.expect("ingress");
+        assert_eq!(ingress.default, Some(mxc_sdk::v1::NetworkAction::Deny));
         assert_eq!(
-            network.egress.and_then(|egress| egress.default),
+            ingress.host_loopback,
             Some(mxc_sdk::v1::NetworkAction::Deny)
         );
         match request.containment {
@@ -2553,6 +2733,67 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         assert_eq!(
             request.working_directory.as_deref(),
             Some(dir.path().display().to_string()).as_deref()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wslc_nested_cwd_maps_into_the_projection() {
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::create_dir(dir.path().join("src")).expect("src");
+        std::fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let policy =
+            process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
+        let nested = dir.path().join("src");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.current_dir(&nested);
+        let request = super::sdk_container_request(
+            &policy,
+            &cmd,
+            None,
+            mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
+            cmd.get_program(),
+            None,
+        )
+        .expect("wslc request");
+        let wd = request.working_directory.expect("cwd");
+        let folded = wd.replace('/', "\\").to_ascii_lowercase();
+        assert!(folded.contains("workpen-wslc-"), "{wd}");
+        assert!(folded.ends_with("\\src"), "{wd}");
+        let real = nested
+            .display()
+            .to_string()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        assert_ne!(
+            folded.trim_start_matches(r"\\?\"),
+            real.trim_start_matches(r"\\?\")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wslc_dotted_cwd_does_not_leave_the_grant() {
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let policy =
+            process_jail(dir.path(), std::iter::empty::<&std::path::Path>()).expect("jail");
+        let dotted = dir.path().join("..").join("secret");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.current_dir(&dotted);
+        let err = super::sdk_container_request(
+            &policy,
+            &cmd,
+            None,
+            mxc_sdk::v1::Containment::Wslc(mxc_sdk::v1::configs::WslcConfig::default()),
+            cmd.get_program(),
+            None,
+        )
+        .expect_err("dotted cwd");
+        assert!(
+            err.to_string()
+                .contains("wslc mount target leaves the grant"),
+            "{err}"
         );
     }
 
@@ -2617,10 +2858,20 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
 
     #[cfg(windows)]
     #[test]
-    fn wslc_open_network_sets_no_policy() {
+    fn wslc_open_network_sets_bridged_policy() {
         let dir = tempfile::tempdir().expect("temp");
         let (request, _, _, _) = super::wslc_request_parts(dir.path(), false);
-        assert!(request.network.is_none());
+        let network = request.network.expect("bridged network");
+        assert_eq!(
+            network.egress.and_then(|egress| egress.default),
+            Some(mxc_sdk::v1::NetworkAction::Allow)
+        );
+        let ingress = network.ingress.expect("ingress");
+        assert_eq!(ingress.default, Some(mxc_sdk::v1::NetworkAction::Allow));
+        assert_eq!(
+            ingress.host_loopback,
+            Some(mxc_sdk::v1::NetworkAction::Allow)
+        );
     }
 
     /// An open process container allows egress and host loopback.
@@ -2655,7 +2906,12 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
     fn assert_wslc_not_compiled(err: super::super::KernelError) {
         match err {
             super::super::KernelError::WindowsBackend(detail) => {
-                assert_eq!(detail, "wslc backend is not compiled");
+                let expected = if cfg!(feature = "wslc") {
+                    "wslc sdk dll is absent"
+                } else {
+                    "wslc backend is not compiled"
+                };
+                assert_eq!(detail, expected);
                 assert!(!detail.contains("Rebuild"), "{detail}");
                 assert!(!detail.contains("--features"), "{detail}");
                 assert!(!detail.contains("feature wslc"), "{detail}");
@@ -2673,18 +2929,47 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Wslc);
         let script = format!("echo ran>{}", marker.display());
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", &script]).current_dir(dir.path());
-        assert_wslc_not_compiled(
-            super::run_wslc(&policy, &mut cmd, Some(std::time::Duration::from_secs(1)))
-                .expect_err("run_wslc"),
-        );
+        #[cfg(feature = "wslc")]
+        super::super::wslc::set_dll_hook(Some(false));
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(&script).current_dir(dir.path());
+        let missed = super::run_wslc(&policy, &mut cmd, Some(std::time::Duration::from_secs(1)))
+            .expect_err("run_wslc");
+        match missed {
+            super::super::KernelError::WindowsBackend(detail) => {
+                let expected = if cfg!(feature = "wslc") {
+                    "wslc sdk dll is absent"
+                } else {
+                    "wslc backend is not compiled"
+                };
+                assert_eq!(detail, expected);
+                assert!(!detail.contains("Rebuild"), "{detail}");
+                assert!(!detail.contains("--features"), "{detail}");
+            }
+            other => panic!("expected WindowsBackend, got {other}"),
+        }
         assert!(!marker.exists(), "run_wslc started the child");
+        let windows = super::run_wslc(
+            &policy,
+            &mut {
+                let mut command = std::process::Command::new("cmd");
+                command.args(["/C", &script]).current_dir(dir.path());
+                command
+            },
+            None,
+        )
+        .expect_err("cmd");
+        match windows {
+            super::super::KernelError::WindowsBackend(detail) => {
+                assert_eq!(detail, "wslc child program is a windows path");
+            }
+            other => panic!("expected windows path, got {other}"),
+        }
         assert_wslc_not_compiled(
             policy
                 .run_child({
-                    let mut command = std::process::Command::new("cmd");
-                    command.args(["/C", &script]).current_dir(dir.path());
+                    let mut command = std::process::Command::new("sh");
+                    command.arg("-c").arg(&script).current_dir(dir.path());
                     command
                 })
                 .expect_err("run_child"),
@@ -2692,8 +2977,8 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         assert_wslc_not_compiled(
             policy
                 .run_child_output({
-                    let mut command = std::process::Command::new("cmd");
-                    command.args(["/C", &script]).current_dir(dir.path());
+                    let mut command = std::process::Command::new("sh");
+                    command.arg("-c").arg(&script).current_dir(dir.path());
                     command
                 })
                 .expect_err("run_child_output"),
@@ -2701,12 +2986,14 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         assert_wslc_not_compiled(
             policy
                 .run_child_forward({
-                    let mut command = std::process::Command::new("cmd");
-                    command.args(["/C", &script]).current_dir(dir.path());
+                    let mut command = std::process::Command::new("sh");
+                    command.arg("-c").arg(&script).current_dir(dir.path());
                     command
                 })
                 .expect_err("run_child_forward"),
         );
+        #[cfg(feature = "wslc")]
+        super::super::wslc::set_dll_hook(None);
         assert!(!marker.exists(), "a wslc entry started the child");
     }
 

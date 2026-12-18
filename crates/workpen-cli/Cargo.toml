@@ -23,6 +23,9 @@ pkg-url = "{ repo }/releases/download/v{ version }/workpen-cli-{ target }.tar.gz
 pkg-fmt = "tgz"
 bin-dir = "workpen{ binary-ext }"
 
+[features]
+wslc = ["workpen/wslc"]
+
 [dependencies]
 workpen = { version = "0.17.1", path = "../workpen", features = ["gc", "nono", "docker", "mxc"] }
 

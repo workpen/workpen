@@ -308,6 +308,12 @@
 //!   This build does not download `wslcsdk.dll`. That run does not start a child.
 //!   On Windows the error is `wslc backend is not compiled`. A non-Windows
 //!   build with feature `mxc` reports `wslc sdk is not linked`.
+//!   A build with feature `wslc` on Windows downloads `wslcsdk.dll`. A build
+//!   without that feature still returns `wslc backend is not compiled`.
+//!   A directory that contains a secret name is not mounted. Workpen builds
+//!   a same-volume projection and omits those names. A closed network does
+//!   not pull. `doctor` does not open a session. `sign-release.yml` does
+//!   not ship a Windows binary.
 //!   Docker does not hide a secret file
 //!   inside a read-write mount, and it is not the default backend.
 //!   An existing secret name inside a mount is covered by a separate

@@ -117,11 +117,20 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 | --- | --- |
 | `none` | No OS jail. Argv dest-deny and child-env scrub, then the child starts. |
 | `mxc` | Feature `mxc`. A process container when the host probe succeeds. Otherwise the child does not start. |
-| `wslc` | Feature `mxc`. A WSL container through the same SDK. Not the automatic choice. This build does not download `wslcsdk.dll`, so the child does not start. |
+| `wslc` | Opt-in feature `wslc`. A WSL container through the same SDK. Not the automatic choice. The default build does not download `wslcsdk.dll`. A build with feature `wslc` on Windows does. The child does not start when that feature is off. |
 | `docker` | Feature `docker`. Not the default. On macOS and Linux this is the only `--windows-backend` name that changes the jail: the child is the guest, not a host binary. The child starts only after the local CLI and daemon are confirmed and `ubuntu:24.04` is already present (`--pull never`). |
 | `token` | Write-restricted token, AppContainer, and WFP. |
 
-`token` mutates DACLs and restores them from a journal. Auto is `mxc` when the process-container probe succeeds, and `none` otherwise. `token` is used only when `--windows-backend token` is passed. Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child. On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`.
+`token` mutates DACLs and restores them from a journal. Auto is `mxc` when the process-container probe succeeds, and `none` otherwise. `token` is used only when `--windows-backend token` is passed. Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child. On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`. A build with feature `wslc` on Windows downloads `wslcsdk.dll`. A build without that feature still returns `wslc backend is not compiled`.
+
+A closed network does not pull an image. The error is `wslc image is not cached`. `--net` is bridged. `policy` prints `wslc-network: blocked` or `wslc-network: bridged`, plus `wslc-mount`, `wslc-omit`, and `wslc-projection` when a grant contains a secret name. `doctor --windows-backend wslc` prints `wslc-feature`, `wslc-dll`, and `wslc-components`. It does not open a session and does not pull. `sign-release.yml` does not ship a Windows archive, so a Windows build that wants this backend passes `--features wslc` and keeps `wslcsdk.dll` beside `workpen.exe`.
+
+```text
+workpen run --windows-backend wslc --root <workspace> --wslc-image <image> -- -- <argv>
+workpen run --windows-backend mxc --root <workspace> -- -- <argv>
+```
+
+The first line is for a Linux program such as `sh`. `cmd`, `powershell`, `pwsh`, and a Windows program path stay on `mxc`. Do not start an unsandboxed child when the WSLC command exits 2.
 
 When `mxc` is asked to start `pwsh` or `powershell` and the program, or the file it resolves to, is under a `WindowsApps` directory, it starts `Program Files\PowerShell\7\pwsh.exe` when that file exists, and otherwise `System32\WindowsPowerShell\v1.0\powershell.exe`. `none` and `wslc` keep the path the caller named. The token jail still refuses PowerShell before the process is created. Docker does not perform that swap. A Windows program path, including `pwsh` and `powershell.exe`, is refused before the daemon probe.
 

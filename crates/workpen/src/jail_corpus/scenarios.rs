@@ -36,6 +36,8 @@ pub(crate) enum Job {
     GitStatus,
     Overlap,
     Sleeper,
+    ProjectionWrite,
+    ProjectionCopy,
     NoSpawn,
 }
 
