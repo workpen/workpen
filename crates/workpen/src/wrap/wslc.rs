@@ -3,6 +3,8 @@
 //! A directory that contains a dest-deny name is not a volume. This module
 //! builds a same-volume projection and omits those names.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -582,7 +584,7 @@ fn inside_any_grant(dir: &Path, policy: &KernelPolicy) -> bool {
 
 fn materialize(src: &Path, dest: &Path, policy: &KernelPolicy) -> Result<(), KernelError> {
     fs::create_dir_all(dest).map_err(junction_err)?;
-    let ids = denied_file_ids(policy);
+    let ids = denied_file_ids(policy)?;
     let mut seen = 0u64;
     fill(src, dest, src, policy, &mut seen, &ids)
 }
@@ -590,7 +592,7 @@ fn materialize(src: &Path, dest: &Path, policy: &KernelPolicy) -> Result<(), Ker
 fn omitted_names(root: &Path, policy: &KernelPolicy) -> Result<Vec<PathBuf>, KernelError> {
     let mut omitted = Vec::new();
     let mut seen = 0u64;
-    let ids = denied_file_ids(policy);
+    let ids = denied_file_ids(policy)?;
     collect_omitted(root, root, policy, &ids, &mut omitted, &mut seen)?;
     Ok(omitted)
 }
@@ -1134,25 +1136,67 @@ fn write_utf16(wide: &[u16], dest: &mut [u8]) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILE_ID_FAIL: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+struct FileIdFailGuard;
+
+#[cfg(test)]
+impl Drop for FileIdFailGuard {
+    fn drop(&mut self) {
+        FILE_ID_FAIL.with(|fail| fail.set(false));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct FileId {
     volume: u32,
     index: u64,
 }
 
-fn denied_file_ids(policy: &KernelPolicy) -> HashSet<FileId> {
-    policy
-        .dest_denies()
-        .iter()
-        .filter_map(|deny| file_id(&deny.path))
-        .collect()
+fn denied_file_ids(policy: &KernelPolicy) -> Result<HashSet<FileId>, KernelError> {
+    let mut ids = HashSet::new();
+    for deny in policy.dest_denies() {
+        if let Some(id) = file_id(&deny.path) {
+            ids.insert(id);
+            continue;
+        }
+        match fs::symlink_metadata(&deny.path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(_) => {
+                return Err(KernelError::WindowsBackend(
+                    "wslc projection file id failed; child was not started".into(),
+                ));
+            }
+            Err(err) => return Err(walk_err(err)),
+        }
+    }
+    Ok(ids)
 }
 
 fn file_id_denied(path: &Path, ids: &HashSet<FileId>) -> bool {
-    file_id(path).is_some_and(|id| ids.contains(&id))
+    classify_file_id(file_id(path), ids)
+}
+
+fn classify_file_id(id: Option<FileId>, ids: &HashSet<FileId>) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    match id {
+        Some(id) => ids.contains(&id),
+        None => true,
+    }
 }
 
 fn file_id(path: &Path) -> Option<FileId> {
+    #[cfg(test)]
+    if FILE_ID_FAIL.with(|fail| fail.get()) {
+        return None;
+    }
     use std::os::windows::ffi::OsStrExt;
 
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
@@ -1673,5 +1717,120 @@ mod tests {
             assert!(text.contains("wslc-feature: off"), "{text}");
             assert!(text.contains("wslc backend is not compiled"), "{text}");
         }
+    }
+
+    #[test]
+    fn container_path_rejects_a_volume_root_and_a_non_drive_path() {
+        for path in [Path::new(r"C:\"), Path::new("C:")] {
+            let err = container_path(path).expect_err("volume root");
+            assert!(
+                err.to_string().contains("wslc mount is a volume root"),
+                "{path:?}: {err}"
+            );
+        }
+        for path in [Path::new(r"relative\path"), Path::new(r"\\server\share")] {
+            let err = container_path(path).expect_err("not a drive path");
+            assert!(
+                err.to_string().contains("wslc path is not a drive path"),
+                "{path:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuse_unsupported_rejects_write_deny_create_files_and_replace_existing() {
+        let dir = tempfile::tempdir().expect("temp");
+        let notes = dir.path().join("notes");
+        fs::create_dir(&notes).expect("notes");
+        let locked = dir.path().join("locked.txt");
+        fs::write(&locked, "x").expect("locked");
+
+        let denied = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&locked)
+            .expect("write deny");
+        let err = refuse_unsupported(&denied).expect_err("write deny");
+        assert_eq!(err.to_string(), "wslc backend does not grant a write deny");
+
+        let created = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_create_files(&notes, None)
+            .expect("create-files");
+        let err = refuse_unsupported(&created).expect_err("create-files");
+        assert_eq!(err.to_string(), "wslc backend does not grant create-files");
+
+        let replaced = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_replace_existing(&notes, false)
+            .expect("replace-existing");
+        let err = refuse_unsupported(&replaced).expect_err("replace-existing");
+        assert_eq!(
+            err.to_string(),
+            "wslc backend does not grant replace-existing"
+        );
+    }
+
+    struct ClearDllHook;
+
+    impl Drop for ClearDllHook {
+        fn drop(&mut self) {
+            set_dll_hook(None);
+        }
+    }
+
+    #[test]
+    fn unknown_file_id_is_denied_when_a_secret_has_an_id() {
+        let empty = HashSet::new();
+        assert!(!classify_file_id(None, &empty));
+        let mut ids = HashSet::new();
+        ids.insert(FileId {
+            volume: 1,
+            index: 2,
+        });
+        assert!(classify_file_id(None, &ids));
+        assert!(!classify_file_id(
+            Some(FileId {
+                volume: 1,
+                index: 9
+            }),
+            &ids
+        ));
+        assert!(classify_file_id(
+            Some(FileId {
+                volume: 1,
+                index: 2
+            }),
+            &ids
+        ));
+    }
+
+    #[test]
+    fn file_id_failure_does_not_project_a_hardlink_alias() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        fs::hard_link(dir.path().join(".env"), dir.path().join("notes.txt")).expect("alias");
+        FILE_ID_FAIL.with(|fail| fail.set(true));
+        let _guard = FileIdFailGuard;
+        match volumes(&policy) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("wslc projection file id failed; child was not started"),
+                "{err}"
+            ),
+            Ok(_) => panic!("file id failure projected a grant"),
+        }
+        let sibling = dir.path().parent().expect("parent").join("workpen-wslc-1");
+        assert!(!sibling.exists(), "projection {}", sibling.display());
+    }
+
+    #[test]
+    fn dll_present_follows_the_test_hook() {
+        let _clear = ClearDllHook;
+        set_dll_hook(Some(true));
+        assert!(dll_present());
+        set_dll_hook(Some(false));
+        assert!(!dll_present());
     }
 }

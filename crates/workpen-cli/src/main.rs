@@ -79,7 +79,8 @@ On Windows, the windows-backend line is the automatic jail.
 none, mxc, and token are not probed.
 --windows-backend docker prints docker lines and exits 1 when that probe fails.
 It does not start a container. A missing CLI is not exit 2.
---windows-backend wslc prints the feature, DLL, and component lines.
+--windows-backend wslc on Windows prints the feature, DLL, and component lines.
+On other platforms it prints wslc-error: wslc sdk is not linked and exits 1.
 It does not open a session and does not pull an image.";
 
 const REMOUNT_UNAVAILABLE: &str =

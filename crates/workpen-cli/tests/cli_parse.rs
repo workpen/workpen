@@ -2558,6 +2558,7 @@ fn doctor_help_names_the_command() {
         "{stdout}"
     );
     assert!(stdout.contains("[--wslc-image NAME]"), "{stdout}");
+    assert!(stdout.contains("wslc sdk is not linked"), "{stdout}");
     assert!(!stdout.contains("none|mxc"), "{stdout}");
 }
 
