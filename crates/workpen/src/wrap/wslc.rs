@@ -1674,4 +1674,72 @@ mod tests {
             assert!(text.contains("wslc backend is not compiled"), "{text}");
         }
     }
+
+    #[test]
+    fn container_path_rejects_a_volume_root_and_a_non_drive_path() {
+        for path in [Path::new(r"C:\"), Path::new("C:")] {
+            let err = container_path(path).expect_err("volume root");
+            assert!(
+                err.to_string().contains("wslc mount is a volume root"),
+                "{path:?}: {err}"
+            );
+        }
+        for path in [Path::new(r"relative\path"), Path::new(r"\\server\share")] {
+            let err = container_path(path).expect_err("not a drive path");
+            assert!(
+                err.to_string().contains("wslc path is not a drive path"),
+                "{path:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuse_unsupported_rejects_write_deny_create_files_and_replace_existing() {
+        let dir = tempfile::tempdir().expect("temp");
+        let notes = dir.path().join("notes");
+        fs::create_dir(&notes).expect("notes");
+        let locked = dir.path().join("locked.txt");
+        fs::write(&locked, "x").expect("locked");
+
+        let denied = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&locked)
+            .expect("write deny");
+        let err = refuse_unsupported(&denied).expect_err("write deny");
+        assert_eq!(err.to_string(), "wslc backend does not grant a write deny");
+
+        let created = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_create_files(&notes, None)
+            .expect("create-files");
+        let err = refuse_unsupported(&created).expect_err("create-files");
+        assert_eq!(err.to_string(), "wslc backend does not grant create-files");
+
+        let replaced = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_replace_existing(&notes, false)
+            .expect("replace-existing");
+        let err = refuse_unsupported(&replaced).expect_err("replace-existing");
+        assert_eq!(
+            err.to_string(),
+            "wslc backend does not grant replace-existing"
+        );
+    }
+
+    struct ClearDllHook;
+
+    impl Drop for ClearDllHook {
+        fn drop(&mut self) {
+            set_dll_hook(None);
+        }
+    }
+
+    #[test]
+    fn dll_present_follows_the_test_hook() {
+        let _clear = ClearDllHook;
+        set_dll_hook(Some(true));
+        assert!(dll_present());
+        set_dll_hook(Some(false));
+        assert!(!dll_present());
+    }
 }
