@@ -138,6 +138,59 @@ jobs:
           cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
           cargo check -p workpen-cli --locked --features wslc --tests
 
+  mxc-jail-windows:
+    name: MXC jail (windows-11-arm)
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: target/ci-mxc-jail
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.95"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Run the process-container jail proofs
+        if: >-
+          github.event_name != 'pull_request' ||
+          !startsWith(github.head_ref, 'release-please')
+        shell: bash
+        env:
+          WORKPEN_MXC_CI: "1"
+        run: |
+          set -euo pipefail
+          node --version
+          set +e
+          # Native ARM64. An x64 child inside this container exits with
+          # STATUS_ILLEGAL_INSTRUCTION.
+          jail=$(cargo test -p workpen --locked --features gc,nono,mxc,docker --test windows_jail windows_mxc_ -- --test-threads=1 2>&1)
+          status=$?
+          set -e
+          printf '%s\n' "$jail"
+          if [ "$status" -ne 0 ]; then
+            echo "mxc jail tests failed"
+            exit "$status"
+          fi
+          grep -q "windows_mxc_node_check_exits_zero ... ok" <<<"$jail"
+          grep -q "windows_mxc_native_image_seeds_bcrypt ... ok" <<<"$jail"
+          grep -q "windows_mxc_open_network_reaches_loopback ... ok" <<<"$jail"
+          if grep -q "running 0 tests" <<<"$jail"; then
+            echo "mxc jail filter matched nothing"
+            exit 1
+          fi
+
   test:
     name: Test (${{ matrix.os }})
     strategy:
@@ -319,7 +372,7 @@ jobs:
 
   test-gate:
     name: Test
-    needs: test
+    needs: [test, mxc-jail-windows]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -333,6 +386,7 @@ jobs:
       - name: All OS tests passed
         env:
           TEST_RESULT: ${{ needs.test.result }}
+          JAIL_RESULT: ${{ needs.mxc-jail-windows.result }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -343,6 +397,7 @@ jobs:
             fi
           }
           report "matrix result: ${TEST_RESULT}"
+          report "mxc jail result: ${JAIL_RESULT}"
           if jobs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
             --jq '.jobs[] | select(.name | startswith("Test (")) | "\(.name) conclusion=\(.conclusion // .status) runner=\(.runner_name // "") steps=\((.steps // []) | length)"')
           then
@@ -353,3 +408,4 @@ jobs:
             report "could not list Test jobs"
           fi
           test "$TEST_RESULT" = "success"
+          test "$JAIL_RESULT" = "success"

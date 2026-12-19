@@ -165,18 +165,24 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
         }
     };
     plant_dir_needle(unsafe { GetCurrentProcess() }, self_page, &image);
-    let self_patch = match arm_create_hook(unsafe { GetCurrentProcess() }, self_page, 0, 0) {
-        Ok(patch) => patch,
-        Err(err) => {
-            free_layout_page(unsafe { GetCurrentProcess() }, self_page);
-            unsafe {
-                NtClose(namespace);
-                CloseHandle(out_write);
-                CloseHandle(err_write);
-                CloseHandle(out_read);
-                CloseHandle(err_read);
+    // The create hook patches the x64 `ntdll` syscall stub. ARM64 stubs
+    // are `svc` plus `ret`. A native image does not need that hook.
+    let self_patch = if cfg!(target_arch = "aarch64") && !msys {
+        None
+    } else {
+        match arm_create_hook(unsafe { GetCurrentProcess() }, self_page, 0, 0) {
+            Ok(patch) => Some(patch),
+            Err(err) => {
+                free_layout_page(unsafe { GetCurrentProcess() }, self_page);
+                unsafe {
+                    NtClose(namespace);
+                    CloseHandle(out_write);
+                    CloseHandle(err_write);
+                    CloseHandle(out_read);
+                    CloseHandle(err_read);
+                }
+                return Err(err);
             }
-            return Err(err);
         }
     };
     let mut child_env = child_environment_block();
@@ -194,7 +200,9 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             &mut info,
         )
     };
-    restore_patch(&self_patch);
+    if let Some(patch) = &self_patch {
+        restore_patch(patch);
+    }
     free_layout_page(unsafe { GetCurrentProcess() }, self_page);
     unsafe {
         CloseHandle(out_write);
@@ -257,6 +265,9 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             }
             return Err(err);
         }
+    } else if cfg!(target_arch = "aarch64") {
+        // Those hooks patch x64 `ntdll` stubs. ARM64 stubs are `svc`
+        // plus `ret`, so a native image runs without them.
     } else if let Err(err) = install_native_object_hooks(info.process, info.thread, namespace) {
         free_layout_page(info.process, root_page);
         unsafe {
@@ -283,21 +294,23 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             return Err(err);
         }
     };
-    if let Err(err) = arm_create_hook(
-        info.process,
-        root_page,
-        root_page + DATA_BROKER,
-        launcher_in_root,
-    ) {
-        unsafe {
-            NtClose(namespace);
-            TerminateProcess(info.process, 1);
-            CloseHandle(info.thread);
-            CloseHandle(info.process);
-            CloseHandle(out_read);
-            CloseHandle(err_read);
+    if !(cfg!(target_arch = "aarch64") && !msys) {
+        if let Err(err) = arm_create_hook(
+            info.process,
+            root_page,
+            root_page + DATA_BROKER,
+            launcher_in_root,
+        ) {
+            unsafe {
+                NtClose(namespace);
+                TerminateProcess(info.process, 1);
+                CloseHandle(info.thread);
+                CloseHandle(info.process);
+                CloseHandle(out_read);
+                CloseHandle(err_read);
+            }
+            return Err(err);
         }
-        return Err(err);
     }
     let watches = std::sync::Arc::new(std::sync::Mutex::new(vec![LayoutWatch {
         process: info.process as usize,
@@ -1725,14 +1738,18 @@ fn saved_entry_slots() -> &'static std::sync::Mutex<Vec<(usize, [u8; 2])>> {
 
 #[cfg(windows)]
 fn save_entry_bytes(process: *mut core::ffi::c_void, bytes: [u8; 2]) {
-    let mut slots = saved_entry_slots().lock().unwrap_or_else(|err| err.into_inner());
+    let mut slots = saved_entry_slots()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     slots.retain(|(proc, _)| *proc != process as usize);
     slots.push((process as usize, bytes));
 }
 
 #[cfg(windows)]
 fn take_entry_bytes(process: *mut core::ffi::c_void) -> Option<[u8; 2]> {
-    let mut slots = saved_entry_slots().lock().unwrap_or_else(|err| err.into_inner());
+    let mut slots = saved_entry_slots()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let id = process as usize;
     let at = slots.iter().position(|(proc, _)| *proc == id)?;
     Some(slots.swap_remove(at).1)
@@ -1883,7 +1900,10 @@ fn image_imports_user32(process: *mut core::ffi::c_void) -> bool {
         }
         let mut name = [0u8; 32];
         if read_exact(process, base + name_rva, &mut name).is_ok() {
-            let end = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
+            let end = name
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(name.len());
             if name[..end].eq_ignore_ascii_case(b"user32.dll") {
                 return true;
             }

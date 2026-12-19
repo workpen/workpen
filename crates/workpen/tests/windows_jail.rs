@@ -90,6 +90,16 @@ fn type_hidden(path: &Path) -> Command {
     })
 }
 
+fn rustc_for_host_child() -> Command {
+    let mut cmd = Command::new("rustc");
+    if let Ok(target) = std::env::var("WORKPEN_MXC_RUSTC_TARGET") {
+        if !target.is_empty() {
+            cmd.arg("--target").arg(target);
+        }
+    }
+    cmd
+}
+
 fn output_text(output: &std::process::Output) -> String {
     format!(
         "{}{}",
@@ -537,9 +547,45 @@ fn windows_network_jail_outbound_connect_fails() {
     });
 }
 
+fn mxc_jail_available() -> bool {
+    if workpen::default_windows_backend() == workpen::WindowsBackend::Mxc {
+        return true;
+    }
+    // windows-latest is Windows Server and has no PSEC API, so the
+    // workspace Test job skips. The Windows 11 job sets this variable
+    // and must start a container.
+    if std::env::var_os("WORKPEN_MXC_CI").is_some() {
+        panic!("WORKPEN_MXC_CI is set but the process container probe did not select Mxc");
+    }
+    false
+}
+
+fn node_for_mxc_check() -> Option<PathBuf> {
+    let absent = || {
+        if std::env::var_os("WORKPEN_MXC_CI").is_some() {
+            panic!("node.exe is required for windows_mxc_node_check_exits_zero");
+        }
+    };
+    match Command::new("where.exe").arg("node").output() {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let path = text.lines().next().unwrap_or("").trim();
+            if path.is_empty() {
+                absent();
+                return None;
+            }
+            Some(PathBuf::from(path))
+        }
+        _ => {
+            absent();
+            None
+        }
+    }
+}
+
 #[test]
 fn windows_mxc_open_network_reaches_loopback() {
-    if workpen::default_windows_backend() != workpen::WindowsBackend::Mxc {
+    if !mxc_jail_available() {
         return;
     }
     with_jail_lock(|| {
@@ -580,7 +626,8 @@ fn windows_mxc_open_network_reaches_loopback() {
         assert!(!timed_out, "open container hit the deadline");
         assert!(
             output.status.success(),
-            "open container must reach 127.0.0.1 ({applied:?}): {}",
+            "open container must reach 127.0.0.1 ({applied:?}, {:?}): {}",
+            output.status,
             output_text(&output)
         );
         let start = Instant::now();
@@ -597,7 +644,7 @@ fn windows_mxc_open_network_reaches_loopback() {
 
 #[test]
 fn windows_mxc_native_image_seeds_bcrypt() {
-    if workpen::default_windows_backend() != workpen::WindowsBackend::Mxc {
+    if !mxc_jail_available() {
         return;
     }
     with_jail_lock(|| {
@@ -612,7 +659,8 @@ fn windows_mxc_native_image_seeds_bcrypt() {
         let text = output_text(&output);
         assert!(
             output.status.success(),
-            "BCryptGenRandom must return 0 ({applied:?}): {text}"
+            "BCryptGenRandom must return 0 ({applied:?}, {:?}): {text}",
+            output.status
         );
         assert!(
             text.contains("device-env-clear"),
@@ -627,39 +675,36 @@ fn windows_mxc_native_image_seeds_bcrypt() {
 
 #[test]
 fn windows_mxc_node_check_exits_zero() {
-    if workpen::default_windows_backend() != workpen::WindowsBackend::Mxc {
+    if !mxc_jail_available() {
         return;
     }
-    let node = match Command::new("where.exe").arg("node").output() {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let path = text.lines().next().unwrap_or("").trim();
-            if path.is_empty() {
-                return;
-            }
-            PathBuf::from(path)
-        }
-        _ => return,
+    let Some(node) = node_for_mxc_check() else {
+        return;
     };
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         fs::write(ws.path().join("hello.js"), "console.log(1)\n").expect("script");
+        // The container can start an image inside the grant. A copy keeps
+        // `node.exe` off the host install path.
+        let node_in_grant = ws.path().join("node.exe");
+        fs::copy(&node, &node_in_grant).expect("copy node");
         let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(workpen::WindowsBackend::Mxc);
-        let mut version = Command::new(&node);
+        let mut version = Command::new(&node_in_grant);
         version.arg("--version").current_dir(ws.path());
         let (applied, output) = policy.run_child_output(version).expect("node version");
         let text = output_text(&output);
         assert!(
             output.status.success(),
-            "node --version must exit 0 ({applied:?}): {text}"
+            "node --version must exit 0 ({applied:?}, {:?}): {text}",
+            output.status
         );
         assert!(
             text.contains("v"),
             "node --version did not print a version ({applied:?}): {text}"
         );
-        let mut check = Command::new(&node);
+        let mut check = Command::new(&node_in_grant);
         check.args(["--check", "hello.js"]).current_dir(ws.path());
         let (applied, output) = policy.run_child_output(check).expect("node check");
         let text = output_text(&output);
@@ -697,7 +742,7 @@ fn compile_bcrypt_seeder(dir: &Path) -> PathBuf {
 "#,
     )
     .expect("src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -764,7 +809,7 @@ fn compile_public_connector(dir: &Path) -> PathBuf {
 "#,
     )
     .expect("src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -796,7 +841,7 @@ fn compile_blocked_connector(dir: &Path, port: u16) -> PathBuf {
         ),
     )
     .expect("src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -834,7 +879,7 @@ fn compile_marker_sleeper(dir: &Path) -> PathBuf {
         "fn main() {\n    let mut out = std::io::stdout();\n    let _ = std::io::Write::write_all(&mut out, b\"MARKER\\n\");\n    let _ = std::io::Write::flush(&mut out);\n    std::thread::sleep(std::time::Duration::from_secs(30));\n}\n",
     )
     .expect("marker src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -854,7 +899,7 @@ fn compile_ready_sleeper(dir: &Path, seconds: u64) -> PathBuf {
         ),
     )
     .expect("ready sleeper src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -872,7 +917,7 @@ fn compile_sleeper(dir: &Path) -> PathBuf {
         "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
     )
     .expect("sleeper src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -1201,7 +1246,7 @@ fn compile_ui_probe(dir: &Path) -> PathBuf {
     let src = dir.join("ui_probe.rs");
     let exe = dir.join("ui_probe.exe");
     fs::write(&src, UI_PROBE).expect("probe src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg("-l")
@@ -2957,7 +3002,7 @@ fn compile_hide_probe(dir: &Path) -> PathBuf {
 "#,
     )
     .expect("hide probe src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)

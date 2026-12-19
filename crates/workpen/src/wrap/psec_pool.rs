@@ -11,9 +11,19 @@ use std::sync::{Mutex, OnceLock};
 
 use super::KernelError;
 
-const CREATE_PREFIX: &[u8] = &[
-    0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x20, 0x03, 0x00, 0x00,
+/// Prologues of `CreateProcessSecurityEnvironment` the pool can replace
+/// with a 5-byte jump. Each slice ends on an instruction boundary.
+const CREATE_PROLOGUES: &[&[u8]] = &[
+    // push rbx; push rsi; push rdi; sub rsp, 0x320
+    &[
+        0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x20, 0x03, 0x00, 0x00,
+    ],
+    // mov rax, rsp; mov [rax+20h], rbx
+    // Windows 11 25H2 uses this before the rest of the frame.
+    FRAME_RBX,
 ];
+/// `mov rax, rsp; mov [rax+20h], rbx` on Windows 11 25H2.
+const FRAME_RBX: &[u8] = &[0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20];
 const CLOSE_PREFIX: &[u8] = &[0x48, 0x85, 0xC9, 0x74, 0x60];
 const PROCESS_PREFIX: &[u8] = &[0x4C, 0x8B, 0xDC, 0x48, 0x83, 0xEC, 0x58];
 
@@ -329,33 +339,35 @@ fn install() -> Result<(), KernelError> {
     if HOOKS.get().is_some() {
         return Ok(());
     }
+    // The pool patches x64 exports. An ARM64 process container cannot
+    // run an x64 child (the image exits with STATUS_ILLEGAL_INSTRUCTION),
+    // and these x64 patches do not match the ARM64 exports. The SDK
+    // still creates the container.
+    if cfg!(target_arch = "aarch64") {
+        return Ok(());
+    }
     let create = proc_addr("processmodel.dll", c"CreateProcessSecurityEnvironment")?;
     let close = proc_addr("processmodel.dll", c"CloseProcessSecurityEnvironment")?;
     let create_process = proc_addr("kernel32.dll", c"CreateProcessW")?;
-    expect_prefix(create, CREATE_PREFIX, "CreateProcessSecurityEnvironment")?;
-    expect_prefix(close, CLOSE_PREFIX, "CloseProcessSecurityEnvironment")?;
-    expect_prefix(create_process, PROCESS_PREFIX, "CreateProcessW")?;
-    let create_prep = prepare_export(
-        create,
-        CREATE_PREFIX.len(),
-        hooked_create as *const () as usize,
-    )?;
-    let close_tramp = prepare_close(close)?;
+    let stolen = create_prologue_len(create)?;
+    let close_hook = prepare_close_hook(close)?;
+    let process_stolen = process_prologue_len(create_process)?;
+    let create_prep = prepare_export(create, stolen, hooked_create as *const () as usize)?;
     let process_prep = prepare_export(
         create_process,
-        PROCESS_PREFIX.len(),
+        process_stolen,
         hooked_create_process as *const () as usize,
     )?;
     let hooks = Hooks {
         create: unsafe { std::mem::transmute::<usize, CreateFn>(create_prep.trampoline) },
-        close: unsafe { std::mem::transmute::<usize, CloseFn>(close_tramp) },
+        close: unsafe { std::mem::transmute::<usize, CloseFn>(close_hook.trampoline) },
         create_process: unsafe {
             std::mem::transmute::<usize, CreateProcessFn>(process_prep.trampoline)
         },
     };
     // Patch first. A failed commit must not stick as a successful install.
     commit_export(&create_prep)?;
-    commit_close(close, close_tramp)?;
+    commit_close_hook(close, &close_hook)?;
     commit_export(&process_prep)?;
     PROCESS_HOOK_TARGET.store(process_prep.rust_hook, std::sync::atomic::Ordering::Relaxed);
     let _ = HOOKS.set(hooks);
@@ -379,7 +391,28 @@ pub(super) fn prologue_bytes_allow_descendant_hook(
     bytes: &[u8],
     pool_target: usize,
 ) -> bool {
-    bytes == PROCESS_PREFIX || (pool_target != 0 && pool_jump_lands(export, bytes, pool_target))
+    bytes == PROCESS_PREFIX
+        || bytes == FRAME_RBX
+        || (pool_target != 0 && pool_jump_lands(export, bytes, pool_target))
+}
+
+fn process_prologue_len_bytes(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(PROCESS_PREFIX) {
+        return Some(PROCESS_PREFIX.len());
+    }
+    if bytes.starts_with(FRAME_RBX) {
+        return Some(FRAME_RBX.len());
+    }
+    None
+}
+
+fn process_prologue_len(addr: *const u8) -> Result<usize, KernelError> {
+    let got = unsafe { std::slice::from_raw_parts(addr, 16) };
+    process_prologue_len_bytes(got).ok_or_else(|| {
+        KernelError::Apply(format!(
+            "CreateProcessW prologue changed; lowbox pool was not installed; got {got:02x?}"
+        ))
+    })
 }
 
 fn pool_jump_lands(export: usize, bytes: &[u8], target: usize) -> bool {
@@ -394,14 +427,69 @@ fn pool_jump_lands(export: usize, bytes: &[u8], target: usize) -> bool {
     export.wrapping_add(5).wrapping_add(rel as isize as usize) == target
 }
 
-fn expect_prefix(addr: *const u8, prefix: &[u8], name: &str) -> Result<(), KernelError> {
-    let got = unsafe { std::slice::from_raw_parts(addr, prefix.len()) };
-    if got == prefix {
-        Ok(())
+fn create_prologue_len_bytes(bytes: &[u8]) -> Option<usize> {
+    CREATE_PROLOGUES
+        .iter()
+        .find(|prefix| bytes.starts_with(prefix))
+        .map(|prefix| prefix.len())
+}
+
+fn create_prologue_len(addr: *const u8) -> Result<usize, KernelError> {
+    let widest = CREATE_PROLOGUES
+        .iter()
+        .map(|prefix| prefix.len())
+        .max()
+        .unwrap_or(0);
+    let got = unsafe { std::slice::from_raw_parts(addr, widest) };
+    create_prologue_len_bytes(got).ok_or_else(|| {
+        KernelError::Apply(format!(
+            "CreateProcessSecurityEnvironment prologue changed; lowbox pool was not installed; got {got:02x?}"
+        ))
+    })
+}
+
+struct CloseHook {
+    trampoline: usize,
+    /// Set when the export uses the 25H2 frame prologue. The legacy
+    /// null-check export keeps `prepare_close` instead.
+    generic: Option<Prepared>,
+}
+
+fn close_hook_bytes(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(CLOSE_PREFIX) {
+        return Some(CLOSE_PREFIX.len());
+    }
+    if bytes.starts_with(FRAME_RBX) {
+        return Some(FRAME_RBX.len());
+    }
+    None
+}
+
+fn prepare_close_hook(addr: *const u8) -> Result<CloseHook, KernelError> {
+    let got = unsafe { std::slice::from_raw_parts(addr, 16) };
+    match close_hook_bytes(got) {
+        Some(len) if len == CLOSE_PREFIX.len() => Ok(CloseHook {
+            trampoline: prepare_close(addr)?,
+            generic: None,
+        }),
+        Some(len) => {
+            let prepared = prepare_export(addr, len, hooked_close as *const () as usize)?;
+            Ok(CloseHook {
+                trampoline: prepared.trampoline,
+                generic: Some(prepared),
+            })
+        }
+        None => Err(KernelError::Apply(format!(
+            "CloseProcessSecurityEnvironment prologue changed; lowbox pool was not installed; got {got:02x?}"
+        ))),
+    }
+}
+
+fn commit_close_hook(addr: *const u8, hook: &CloseHook) -> Result<(), KernelError> {
+    if let Some(prepared) = &hook.generic {
+        commit_export(prepared)
     } else {
-        Err(KernelError::Apply(format!(
-            "{name} prologue changed; lowbox pool was not installed"
-        )))
+        commit_close(addr, hook.trampoline)
     }
 }
 
@@ -772,6 +860,34 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn close_security_environment_accepts_the_null_check_and_the_frame() {
+        let legacy = [0x48, 0x85, 0xC9, 0x74, 0x60, 0x90];
+        let frame = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0xC3];
+        assert_eq!(super::close_hook_bytes(&legacy), Some(5));
+        assert_eq!(super::close_hook_bytes(&frame), Some(7));
+        assert_eq!(
+            super::close_hook_bytes(&[0x90, 0x90, 0x90, 0x90, 0x90]),
+            None
+        );
+    }
+
+    #[test]
+    fn create_security_environment_accepts_both_x64_prologues() {
+        let old = [
+            0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x20, 0x03, 0x00, 0x00, 0x90,
+        ];
+        let win11_25h2 = [
+            0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5D, 0xE9, 0xD2,
+        ];
+        assert_eq!(super::create_prologue_len_bytes(&old), Some(11));
+        assert_eq!(super::create_prologue_len_bytes(&win11_25h2), Some(7));
+        assert_eq!(
+            super::create_prologue_len_bytes(&[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+            None
+        );
+    }
+
+    #[test]
     fn pool_jump_is_not_a_foreign_create_process_prologue() {
         let export = 0x1800_0100usize;
         let target = 0x1800_2000usize;
@@ -787,6 +903,15 @@ mod tests {
             super::PROCESS_PREFIX,
             0
         ));
+        assert!(super::prologue_bytes_allow_descendant_hook(
+            export,
+            super::FRAME_RBX,
+            0
+        ));
+        assert_eq!(
+            super::process_prologue_len_bytes(&[0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55]),
+            Some(7)
+        );
         let mut foreign = patched.clone();
         foreign[1] ^= 0xFF;
         assert!(!super::prologue_bytes_allow_descendant_hook(
