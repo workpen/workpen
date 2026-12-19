@@ -684,10 +684,14 @@ fn windows_mxc_node_check_exits_zero() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         fs::write(ws.path().join("hello.js"), "console.log(1)\n").expect("script");
+        // The container can start an image inside the grant. A copy keeps
+        // `node.exe` off the host install path.
+        let node_in_grant = ws.path().join("node.exe");
+        fs::copy(&node, &node_in_grant).expect("copy node");
         let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(workpen::WindowsBackend::Mxc);
-        let mut version = Command::new(&node);
+        let mut version = Command::new(&node_in_grant);
         version.arg("--version").current_dir(ws.path());
         let (applied, output) = policy.run_child_output(version).expect("node version");
         let text = output_text(&output);
@@ -700,7 +704,7 @@ fn windows_mxc_node_check_exits_zero() {
             text.contains("v"),
             "node --version did not print a version ({applied:?}): {text}"
         );
-        let mut check = Command::new(&node);
+        let mut check = Command::new(&node_in_grant);
         check.args(["--check", "hello.js"]).current_dir(ws.path());
         let (applied, output) = policy.run_child_output(check).expect("node check");
         let text = output_text(&output);

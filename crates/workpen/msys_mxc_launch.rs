@@ -265,6 +265,9 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             }
             return Err(err);
         }
+    } else if cfg!(target_arch = "aarch64") {
+        // Those hooks patch x64 `ntdll` stubs. ARM64 stubs are `svc`
+        // plus `ret`, so a native image runs without them.
     } else if let Err(err) = install_native_object_hooks(info.process, info.thread, namespace) {
         free_layout_page(info.process, root_page);
         unsafe {
