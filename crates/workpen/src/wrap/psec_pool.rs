@@ -11,8 +11,16 @@ use std::sync::{Mutex, OnceLock};
 
 use super::KernelError;
 
-const CREATE_PREFIX: &[u8] = &[
-    0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x20, 0x03, 0x00, 0x00,
+/// Prologues of `CreateProcessSecurityEnvironment` the pool can replace
+/// with a 5-byte jump. Each slice ends on an instruction boundary.
+const CREATE_PROLOGUES: &[&[u8]] = &[
+    // push rbx; push rsi; push rdi; sub rsp, 0x320
+    &[
+        0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x20, 0x03, 0x00, 0x00,
+    ],
+    // mov rax, rsp; mov [rax+20h], rbx
+    // Windows 11 25H2 uses this before the rest of the frame.
+    &[0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20],
 ];
 const CLOSE_PREFIX: &[u8] = &[0x48, 0x85, 0xC9, 0x74, 0x60];
 const PROCESS_PREFIX: &[u8] = &[0x4C, 0x8B, 0xDC, 0x48, 0x83, 0xEC, 0x58];
@@ -332,14 +340,10 @@ fn install() -> Result<(), KernelError> {
     let create = proc_addr("processmodel.dll", c"CreateProcessSecurityEnvironment")?;
     let close = proc_addr("processmodel.dll", c"CloseProcessSecurityEnvironment")?;
     let create_process = proc_addr("kernel32.dll", c"CreateProcessW")?;
-    expect_prefix(create, CREATE_PREFIX, "CreateProcessSecurityEnvironment")?;
+    let stolen = create_prologue_len(create)?;
     expect_prefix(close, CLOSE_PREFIX, "CloseProcessSecurityEnvironment")?;
     expect_prefix(create_process, PROCESS_PREFIX, "CreateProcessW")?;
-    let create_prep = prepare_export(
-        create,
-        CREATE_PREFIX.len(),
-        hooked_create as *const () as usize,
-    )?;
+    let create_prep = prepare_export(create, stolen, hooked_create as *const () as usize)?;
     let close_tramp = prepare_close(close)?;
     let process_prep = prepare_export(
         create_process,
@@ -392,6 +396,27 @@ fn pool_jump_lands(export: usize, bytes: &[u8], target: usize) -> bool {
     }
     let rel = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
     export.wrapping_add(5).wrapping_add(rel as isize as usize) == target
+}
+
+fn create_prologue_len_bytes(bytes: &[u8]) -> Option<usize> {
+    CREATE_PROLOGUES
+        .iter()
+        .find(|prefix| bytes.starts_with(prefix))
+        .map(|prefix| prefix.len())
+}
+
+fn create_prologue_len(addr: *const u8) -> Result<usize, KernelError> {
+    let widest = CREATE_PROLOGUES
+        .iter()
+        .map(|prefix| prefix.len())
+        .max()
+        .unwrap_or(0);
+    let got = unsafe { std::slice::from_raw_parts(addr, widest) };
+    create_prologue_len_bytes(got).ok_or_else(|| {
+        KernelError::Apply(format!(
+            "CreateProcessSecurityEnvironment prologue changed; lowbox pool was not installed; got {got:02x?}"
+        ))
+    })
 }
 
 fn expect_prefix(addr: *const u8, prefix: &[u8], name: &str) -> Result<(), KernelError> {
@@ -770,6 +795,22 @@ mod tests {
     use super::super::KernelError;
     use super::{DEST_FRAMES, MXC_DEPTH, finish_enter};
     use std::cell::Cell;
+
+    #[test]
+    fn create_security_environment_accepts_both_x64_prologues() {
+        let old = [
+            0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x20, 0x03, 0x00, 0x00, 0x90,
+        ];
+        let win11_25h2 = [
+            0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5D, 0xE9, 0xD2,
+        ];
+        assert_eq!(super::create_prologue_len_bytes(&old), Some(11));
+        assert_eq!(super::create_prologue_len_bytes(&win11_25h2), Some(7));
+        assert_eq!(
+            super::create_prologue_len_bytes(&[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+            None
+        );
+    }
 
     #[test]
     fn pool_jump_is_not_a_foreign_create_process_prologue() {
