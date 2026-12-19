@@ -625,6 +625,51 @@ fn windows_mxc_native_image_seeds_bcrypt() {
     });
 }
 
+#[test]
+fn windows_mxc_node_check_exits_zero() {
+    if workpen::default_windows_backend() != workpen::WindowsBackend::Mxc {
+        return;
+    }
+    let node = match Command::new("where.exe").arg("node").output() {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let path = text.lines().next().unwrap_or("").trim();
+            if path.is_empty() {
+                return;
+            }
+            PathBuf::from(path)
+        }
+        _ => return,
+    };
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        fs::write(ws.path().join("hello.js"), "console.log(1)\n").expect("script");
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(workpen::WindowsBackend::Mxc);
+        let mut version = Command::new(&node);
+        version.arg("--version").current_dir(ws.path());
+        let (applied, output) = policy.run_child_output(version).expect("node version");
+        let text = output_text(&output);
+        assert!(
+            output.status.success(),
+            "node --version must exit 0 ({applied:?}): {text}"
+        );
+        assert!(
+            text.contains("v"),
+            "node --version did not print a version ({applied:?}): {text}"
+        );
+        let mut check = Command::new(&node);
+        check.args(["--check", "hello.js"]).current_dir(ws.path());
+        let (applied, output) = policy.run_child_output(check).expect("node check");
+        let text = output_text(&output);
+        assert!(
+            output.status.success(),
+            "node --check must exit 0 ({applied:?}): {text}"
+        );
+    });
+}
+
 fn compile_bcrypt_seeder(dir: &Path) -> PathBuf {
     let src = dir.join("bcrypt_seed.rs");
     let exe = dir.join("bcrypt_seed.exe");
