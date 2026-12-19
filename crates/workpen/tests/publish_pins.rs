@@ -456,6 +456,10 @@ fn wslc_sdk_feature_stays_off_manifests() {
         ci.contains("--test windows_jail windows_mxc_"),
         "the Windows 11 job must run the process-container jail tests"
     );
+    assert!(
+        ci.contains("--target x86_64-pc-windows-msvc"),
+        "the lowbox pool matches the x64 prologue, so the Windows 11 ARM runner must execute an x64 test"
+    );
     for line in ci.lines() {
         let trimmed = line.trim();
         if trimmed.contains("cargo check") || trimmed.contains("cargo nextest") {

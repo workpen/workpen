@@ -400,7 +400,7 @@ fn expect_prefix(addr: *const u8, prefix: &[u8], name: &str) -> Result<(), Kerne
         Ok(())
     } else {
         Err(KernelError::Apply(format!(
-            "{name} prologue changed; lowbox pool was not installed"
+            "{name} prologue changed; lowbox pool was not installed; got {got:02x?}"
         )))
     }
 }

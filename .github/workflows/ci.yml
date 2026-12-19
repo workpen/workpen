@@ -156,6 +156,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.95"
+          targets: x86_64-pc-windows-msvc
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -172,8 +173,27 @@ jobs:
         run: |
           set -euo pipefail
           node --version
+          rustup target add x86_64-pc-windows-msvc
+          vsdev=""
+          for candidate in \
+            "C:/Program Files/Microsoft Visual Studio/18/Enterprise/Common7/Tools/VsDevCmd.bat" \
+            "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/Common7/Tools/VsDevCmd.bat"
+          do
+            if [ -f "$candidate" ]; then
+              vsdev=$candidate
+              break
+            fi
+          done
+          if [ -z "$vsdev" ]; then
+            echo "VsDevCmd.bat was not found"
+            exit 1
+          fi
+          echo "using $vsdev"
+          win_vsdev=${vsdev//\//\\}
           set +e
-          jail=$(cargo test -p workpen --locked --features gc,nono,mxc,docker --test windows_jail windows_mxc_ -- --test-threads=1 2>&1)
+          # The lowbox pool compares an x64 prologue. This runner is ARM64
+          # Windows 11, so the test binary is x64 and runs under emulation.
+          jail=$(cmd.exe //c "call \"$win_vsdev\" -arch=amd64 -host_arch=arm64 && cargo test -p workpen --locked --features gc,nono,mxc,docker --target x86_64-pc-windows-msvc --test windows_jail windows_mxc_ -- --test-threads=1" 2>&1)
           status=$?
           set -e
           printf '%s\n' "$jail"
