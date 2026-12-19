@@ -549,7 +549,7 @@ fn path_contains(root: &Path, child: &Path) -> bool {
 }
 
 fn spell_key(path: &Path) -> String {
-    path_key(&full_path(path))
+    path_key(&long_path(path))
 }
 
 fn spell_contains(root: &Path, child: &Path) -> bool {
@@ -564,34 +564,36 @@ fn projection_label(n: u64) -> String {
     format!("workpen-wslc-{}-{seq}-{}", std::process::id(), n + 1)
 }
 
-/// `GetFullPathNameW` expands an 8.3 temp path to the long path. It does
-/// not follow a junction, which a canonical path would.
-fn full_path(path: &Path) -> PathBuf {
+/// `GetLongPathNameW` expands an 8.3 name such as `RUNNER~1`. It does not
+/// follow a junction. A missing final component keeps that component and
+/// expands the parent, which is what a write-deny of a file that does not
+/// exist needs.
+fn long_path(path: &Path) -> PathBuf {
+    if let Some(got) = get_long_path(path) {
+        return got;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Some(parent) = get_long_path(parent)
+    {
+        return parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn get_long_path(path: &Path) -> Option<PathBuf> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
     let mut buf = vec![0u16; 32768];
-    let n = unsafe {
-        GetFullPathNameW(
-            wide.as_ptr(),
-            buf.len() as u32,
-            buf.as_mut_ptr(),
-            std::ptr::null_mut(),
-        )
-    };
+    let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
     if n == 0 || n as usize >= buf.len() {
-        return path.to_path_buf();
+        return None;
     }
-    PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]))
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetFullPathNameW(
-        name: *const u16,
-        buflen: u32,
-        buf: *mut u16,
-        file_part: *mut *mut u16,
-    ) -> u32;
+    fn GetLongPathNameW(name: *const u16, buf: *mut u16, buflen: u32) -> u32;
 }
 
 fn projection_path(grant: &Path, policy: &KernelPolicy, n: u64) -> Result<PathBuf, KernelError> {
@@ -1029,10 +1031,10 @@ fn junction_err(err: std::io::Error) -> KernelError {
 
 fn write_path_denied(path: &Path, policy: &KernelPolicy) -> bool {
     let path = spell_key(path);
-    policy
-        .write_denies()
-        .iter()
-        .any(|deny| spell_key(deny) == path)
+    policy.write_denies().iter().any(|deny| {
+        let deny = spell_key(deny);
+        path == deny || path.starts_with(&format!("{deny}\\"))
+    })
 }
 
 fn name_denied(path: &Path, grant: &Path, policy: &KernelPolicy) -> bool {
@@ -2309,6 +2311,30 @@ mod tests {
     #[test]
     fn walk_limit_constant_is_65536() {
         assert_eq!(WALK_LIMIT, 65_536);
+    }
+
+    #[test]
+    fn short_name_matches_the_long_write_deny_path() {
+        use std::os::windows::ffi::OsStrExt;
+        let dir = tempfile::tempdir().expect("temp");
+        let file = dir.path().join("locked.txt");
+        fs::write(&file, "x").expect("file");
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(name: *const u16, buf: *mut u16, buflen: u32) -> u32;
+        }
+        let mut wide: Vec<u16> = file.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 || n as usize >= buf.len() {
+            return;
+        }
+        let short = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+        if path_key(&short) == path_key(&file) {
+            return;
+        }
+        assert_eq!(spell_key(&short), spell_key(&file));
     }
 
     #[test]
