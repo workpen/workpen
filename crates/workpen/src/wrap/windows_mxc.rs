@@ -151,6 +151,7 @@ pub fn run_mxc(
             eprintln!("workpen: ksec device open failed");
         }
         let _ksec_slot = super::psec_pool::MxcKsecSlot::arm(super::windows::ksec_raw(&ksec));
+        let mut write_deny = super::windows::UserWriteDenySession::arm(policy)?;
         let started = run_sdk(
             policy,
             cmd,
@@ -159,6 +160,9 @@ pub fn run_mxc(
             &program,
             Some(leader.as_path()),
         );
+        if started.is_ok() {
+            write_deny.finish()?;
+        }
         drop(helper);
         started
     }

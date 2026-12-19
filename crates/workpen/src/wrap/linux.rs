@@ -111,12 +111,13 @@ pub(super) fn apply_dest_deny_remounts(
     workspace: &Path,
     require_remount: bool,
 ) -> io::Result<()> {
-    apply_namespace_mounts(paths, &[], workspace, require_remount)
+    apply_namespace_mounts(paths, &[], &[], workspace, require_remount)
 }
 
 pub(super) fn apply_namespace_mounts(
     dests: &[PathBuf],
     write_denies: &[PathBuf],
+    grants: &[PathBuf],
     workspace: &Path,
     require_remount: bool,
 ) -> io::Result<()> {
@@ -142,6 +143,7 @@ pub(super) fn apply_namespace_mounts(
         dests,
         &expanded,
         write_denies,
+        grants,
         workspace,
         hides.as_ref(),
         require_remount,
@@ -152,6 +154,7 @@ fn mount_in_namespace(
     original: &[PathBuf],
     paths: &[PathBuf],
     write_denies: &[PathBuf],
+    grants: &[PathBuf],
     workspace: &Path,
     hides: Option<&(PathBuf, PathBuf)>,
     require_remount: bool,
@@ -186,18 +189,16 @@ fn mount_in_namespace(
     let mut dir_binds = Vec::new();
     let mut file_binds = Vec::new();
     for path in write_denies {
-        match super::write_deny_mount_plan(path, &hidden) {
+        match super::write_deny_mount_plan(path, grants, &hidden)? {
             super::WriteDenyPlan::SkipMissing | super::WriteDenyPlan::AlreadyHidden => {}
-            super::WriteDenyPlan::RefuseSymlink => {
-                return Err(io::Error::other(
-                    "write-deny does not follow a symlink; child was not started",
-                ));
-            }
-            super::WriteDenyPlan::SelfBind => {
-                if path.is_dir() {
-                    dir_binds.push(path.clone());
+            super::WriteDenyPlan::SelfBind(bind_path) => {
+                let directory = std::fs::symlink_metadata(&bind_path)
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(false);
+                if directory {
+                    dir_binds.push(bind_path);
                 } else {
-                    file_binds.push(path.clone());
+                    file_binds.push(bind_path);
                 }
             }
         }
@@ -1350,6 +1351,7 @@ mod tests {
         let err = super::apply_namespace_mounts(
             &[],
             &[PathBuf::from("/tmp/workpen-write-deny-note.txt")],
+            &[],
             Path::new("/tmp"),
             true,
         )

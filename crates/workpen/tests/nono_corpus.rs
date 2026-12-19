@@ -2791,6 +2791,168 @@ fn run_child_write_deny_keeps_the_file_readable() {
     assert_ne!(nested_code.trim(), "0", "sub/.env must stay unreadable");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_symlink_write_deny_keeps_the_target_read_only() {
+    if !kernel_supported() {
+        return;
+    }
+    let dir = workspace();
+    let missing = dir.path().join("missing-write-deny");
+    let note = dir.path().join("note.txt");
+    fs::write(&note, b"MARKER").expect("note");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&note, &link).expect("link");
+    let started = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+    let policy = match started.with_write_deny(&link) {
+        Err(KernelError::FileGrant {
+            reason: workpen::FileGrantReason::Unsupported,
+            ..
+        }) => {
+            assert!(!missing.exists(), "a missing write deny is not created");
+            let again = process_jail(dir.path(), std::iter::empty::<&Path>())
+                .expect("jail")
+                .with_write_deny(&missing);
+            assert!(
+                matches!(
+                    again,
+                    Err(KernelError::FileGrant {
+                        reason: workpen::FileGrantReason::Unsupported,
+                        ..
+                    })
+                ),
+                "{again:?}"
+            );
+            assert!(
+                !missing.exists(),
+                "unsupported write deny must not create the path"
+            );
+            return;
+        }
+        Err(err) => panic!("write deny failed: {err}"),
+        Ok(policy) => policy,
+    };
+
+    let script = "cat link > link.out; echo extra >> link; true";
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script]).current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("one hop");
+    assert!(status.success(), "{status:?}");
+    let read = fs::read_to_string(dir.path().join("link.out")).expect("link.out");
+    assert!(read.contains("MARKER"), "{read:?}");
+    assert_eq!(fs::read(&note).expect("note bytes"), b"MARKER");
+
+    let refuse = |path: &Path| {
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(path)
+            .unwrap_or_else(|err| panic!("store {}: {err}", path.display()));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "true"]).current_dir(dir.path());
+        let err = policy.run_child(cmd).expect_err("child was not started");
+        assert!(
+            err.to_string().contains("child was not started"),
+            "{path:?}: {err}"
+        );
+    };
+
+    let loop_path = dir.path().join("loop");
+    std::os::unix::fs::symlink(&loop_path, &loop_path).expect("loop");
+    refuse(&loop_path);
+
+    let mid = dir.path().join("mid");
+    std::os::unix::fs::symlink(&note, &mid).expect("mid");
+    let outer = dir.path().join("outer");
+    std::os::unix::fs::symlink(&mid, &outer).expect("outer");
+    refuse(&outer);
+
+    let outside = workspace();
+    let outside_file = outside.path().join("ext.txt");
+    fs::write(&outside_file, b"OUT").expect("outside");
+    let out_link = dir.path().join("out-link");
+    std::os::unix::fs::symlink(&outside_file, &out_link).expect("out-link");
+    refuse(&out_link);
+
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(outside.path(), &alias).expect("alias");
+    let via = dir.path().join("via");
+    std::os::unix::fs::symlink(dir.path().join("alias").join("ext.txt"), &via).expect("via");
+    refuse(&via);
+
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&missing)
+        .expect("missing stored");
+    assert!(
+        !missing.exists(),
+        "with_write_deny must not create a missing path"
+    );
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "true"]).current_dir(dir.path());
+    policy
+        .run_child(cmd)
+        .expect("missing path still starts the child");
+    assert!(
+        !missing.exists(),
+        "the child must not create the missing path"
+    );
+
+    let plain = dir.path().join("plain.txt");
+    fs::write(&plain, b"PLAIN").expect("plain");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&plain)
+        .expect("plain deny");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "cat plain.txt > plain.out; echo extra >> plain.txt; true",
+    ])
+    .current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("plain child");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(fs::read(&plain).expect("plain bytes"), b"PLAIN");
+    assert!(
+        fs::read_to_string(dir.path().join("plain.out"))
+            .expect("plain.out")
+            .contains("PLAIN")
+    );
+
+    fs::write(dir.path().join(".env"), b"SECRET\n").expect("env");
+    let env_link = dir.path().join("env-link");
+    std::os::unix::fs::symlink(dir.path().join(".env"), &env_link).expect("env-link");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&env_link)
+        .expect("env link deny");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "n=.; cat ${n}env >env.out; echo $? >env.code; true"])
+        .current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("hidden target");
+    assert!(status.success(), "{status:?}");
+    let leaked = fs::read_to_string(dir.path().join("env.out")).unwrap_or_default();
+    assert!(!leaked.contains("SECRET"), "{leaked:?}");
+
+    fs::remove_file(dir.path().join(".env")).expect("remove env file");
+    let notes = dir.path().join("notes.txt");
+    fs::write(&notes, b"SECRET\n").expect("notes");
+    std::os::unix::fs::symlink(&notes, dir.path().join(".env")).expect("env symlink");
+    let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(dir.path().join(".env"))
+        .expect("dest-deny symlink");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "n=.; cat ${n}env >env-link.out; echo $? >env-link.code; true",
+    ])
+    .current_dir(dir.path());
+    let (_applied, status) = policy.run_child(cmd).expect("hidden symlink");
+    assert!(status.success(), "{status:?}");
+    let leaked = fs::read_to_string(dir.path().join("env-link.out")).unwrap_or_default();
+    assert!(!leaked.contains("SECRET"), "{leaked:?}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn run_child_without_write_deny_can_append_git_config() {

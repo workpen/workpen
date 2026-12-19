@@ -12126,6 +12126,31 @@ fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, Ke
             DENY_ACCESS,
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
         )?);
+        // DELETE on an existing file is enough to remove it. The directory
+        // FILE_DELETE_CHILD deny does not override that allow. The file
+        // deny's read-only bit is what stops the delete.
+        let entries = std::fs::read_dir(path)
+            .map_err(|err| KernelError::Apply(format!("write deny {}: {err}", path.display())))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                KernelError::Apply(format!("write deny {}: {err}", path.display()))
+            })?;
+            let child = entry.path();
+            let meta = match std::fs::symlink_metadata(&child) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(KernelError::Apply(format!(
+                        "write deny {}: {err}",
+                        child.display()
+                    )));
+                }
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            guards.extend(grant_write_deny_path(&child, sid)?);
+        }
     }
     Ok(guards)
 }
@@ -12145,6 +12170,48 @@ fn grant_write_deny_aces(
         }
     }
     Ok(guards)
+}
+
+/// Host write-deny ACEs for one process-container run.
+/// The read-only bit is what blocks a parent delete-child grant.
+#[cfg(feature = "mxc")]
+pub(super) struct UserWriteDenySession {
+    guards: Vec<AclRestore>,
+    finished: bool,
+}
+
+#[cfg(feature = "mxc")]
+impl UserWriteDenySession {
+    pub(super) fn arm(policy: &super::KernelPolicy) -> Result<Self, KernelError> {
+        let sid = current_user_sid()?;
+        let handle = user_sid_handle(&sid);
+        let guards = grant_write_deny_aces(policy, handle)?;
+        Ok(Self {
+            guards,
+            finished: false,
+        })
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), KernelError> {
+        if self.finished {
+            return Ok(());
+        }
+        restore_guards(&mut self.guards)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "mxc")]
+impl Drop for UserWriteDenySession {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Err(err) = self.finish() {
+            eprintln!("workpen: write-deny restore failed: {err}");
+        }
+    }
 }
 
 #[cfg(all(feature = "mxc", any(test, feature = "wslc")))]

@@ -2033,15 +2033,22 @@ impl KernelPolicy {
     /// On macOS, a directory is a subpath deny. Any other path, including
     /// one that does not exist yet, is a literal deny. macOS emits write
     /// denies, including `file-write-create`, after the workspace allow.
-    /// On Linux, a missing path is skipped at apply, a symlink does not
-    /// start the child, and a file or directory is a read-only bind of
-    /// the real path so the existing bytes stay readable. Linux returns
-    /// [`FileGrantReason::Unsupported`] without starting the child when
-    /// a private mount namespace is not available.
-    /// Windows stores the path. The process container lists it as
-    /// read-only. The token jail denies write on that path. A directory
-    /// also denies a new name and delete-child. A file deny does not
-    /// override delete-child on the parent grant.
+    /// On Linux, one symlink hop is followed when the target is a regular
+    /// file or directory inside a read-write grant, and that target is
+    /// bind-mounted read-only. A loop, a second symlink, a symlink
+    /// ancestor, a missing target, or a target outside the grant does not
+    /// start the child. A lexical inside check is not a containment proof.
+    /// A missing write-deny path is skipped and is not created. No private
+    /// mount namespace returns [`FileGrantReason::Unsupported`] and does
+    /// not start the child. A dest-deny path, including the symlink path
+    /// itself, stays the empty hide. Landlock does not subtract the write.
+    /// On Windows, the read-only attribute is set on a file before the
+    /// write deny, so a parent delete-child grant cannot remove that file.
+    /// The journal restores the previous attributes when the last jail
+    /// exits. A file that was already read-only stays read-only. A
+    /// directory deny does not set the attribute. It denies a new name and
+    /// delete-child. The process container also lists the path read-only.
+    /// The token jail denies write on that path.
     pub fn with_write_deny(self, path: &Path) -> Result<Self, KernelError> {
         #[cfg(target_os = "linux")]
         {
@@ -2944,6 +2951,7 @@ impl KernelPolicy {
                     linux::apply_namespace_mounts(
                         &dests,
                         &write_denies,
+                        &writes,
                         &workspace,
                         require_remount,
                     )?;
@@ -5759,29 +5767,129 @@ fn resolve_write_deny_path(path: &Path) -> PathBuf {
     write_deny_stored_path(path)
 }
 
-/// How a stored write deny is applied. `SelfBind` is the real path, not
-/// the empty dest-deny hide.
+/// How a stored write deny is applied. `SelfBind` is the path mounted
+/// read-only. For a symlink that is one hop, that path is the target.
 #[cfg(any(test, target_os = "linux"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum WriteDenyPlan {
     SkipMissing,
-    RefuseSymlink,
     AlreadyHidden,
-    SelfBind,
+    SelfBind(PathBuf),
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn write_deny_mount_plan(path: &Path, dest_denies: &[PathBuf]) -> WriteDenyPlan {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return WriteDenyPlan::SkipMissing;
+fn refuse_symlink_hop() -> std::io::Error {
+    std::io::Error::other(
+        "write-deny symlink is not one hop inside a read-write grant; child was not started",
+    )
+}
+
+/// One `read_link`. `canonicalize` would follow every later hop.
+#[cfg(any(test, target_os = "linux"))]
+fn normalize_one_link(link: &Path, raw: &Path) -> PathBuf {
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        match link.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(raw),
+            _ => raw.to_path_buf(),
+        }
     };
-    if meta.file_type().is_symlink() {
-        return WriteDenyPlan::RefuseSymlink;
+    lexical_normalize(&joined)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match out.components().next_back() {
+                Some(std::path::Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(std::path::Component::ParentDir) | None => out.push(".."),
+                _ => {}
+            },
+            other => out.push(other.as_os_str()),
+        }
     }
-    if dest_denies.iter().any(|deny| deny == path) {
-        return WriteDenyPlan::AlreadyHidden;
+    out
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn hidden_contains(path: &Path, hidden: &[PathBuf]) -> bool {
+    let key = lexical_normalize(path);
+    hidden
+        .iter()
+        .any(|deny| deny == path || lexical_normalize(deny) == key)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn symlink_ancestor(path: &Path) -> std::io::Result<bool> {
+    let mut current = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => return Ok(false),
+    };
+    loop {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        match current.parent() {
+            Some(parent) if parent != current && !parent.as_os_str().is_empty() => {
+                current = parent.to_path_buf();
+            }
+            _ => return Ok(false),
+        }
     }
-    WriteDenyPlan::SelfBind
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn write_deny_mount_plan(
+    path: &Path,
+    grants: &[PathBuf],
+    hidden: &[PathBuf],
+) -> std::io::Result<WriteDenyPlan> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(WriteDenyPlan::SkipMissing);
+    };
+    if !meta.file_type().is_symlink() {
+        if hidden_contains(path, hidden) {
+            return Ok(WriteDenyPlan::AlreadyHidden);
+        }
+        return Ok(WriteDenyPlan::SelfBind(path.to_path_buf()));
+    }
+    if hidden_contains(path, hidden) {
+        return Ok(WriteDenyPlan::AlreadyHidden);
+    }
+    let raw = std::fs::read_link(path).map_err(|_| refuse_symlink_hop())?;
+    let target = normalize_one_link(path, &raw);
+    if lexical_normalize(path) == target {
+        return Err(refuse_symlink_hop());
+    }
+    // An ancestor symlink is resolved by a later stat of the full path.
+    // Refuse before that stat. The lexical grant check is not a proof.
+    if symlink_ancestor(&target).map_err(|_| refuse_symlink_hop())? {
+        return Err(refuse_symlink_hop());
+    }
+    let target_meta = match std::fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(_) => return Err(refuse_symlink_hop()),
+    };
+    if target_meta.file_type().is_symlink() || (!target_meta.is_file() && !target_meta.is_dir()) {
+        return Err(refuse_symlink_hop());
+    }
+    let inside = grants.iter().any(|grant| deny_path_inside(&target, grant));
+    if !inside {
+        return Err(refuse_symlink_hop());
+    }
+    if hidden_contains(&target, hidden) {
+        return Ok(WriteDenyPlan::AlreadyHidden);
+    }
+    Ok(WriteDenyPlan::SelfBind(target))
 }
 
 #[cfg(unix)]
@@ -8202,28 +8310,38 @@ mod write_file_grant_tests {
             "admission must keep the symlink leaf, not {}",
             stored.display()
         );
+        let grants = [parent.clone()];
         assert_eq!(
-            super::write_deny_mount_plan(&stored, &[]),
-            super::WriteDenyPlan::RefuseSymlink
+            super::write_deny_mount_plan(&stored, &grants, &[]).expect("one hop"),
+            super::WriteDenyPlan::SelfBind(file.clone())
         );
+        let loop_path = parent.join("loop");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("loop", &loop_path).expect("loop");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("loop", &loop_path).expect("loop");
+        let err = super::write_deny_mount_plan(&loop_path, &grants, &[])
+            .expect_err("a symlink loop must not start the child");
+        assert!(err.to_string().contains("child was not started"), "{err}");
         assert_eq!(
-            super::write_deny_mount_plan(&missing, &[]),
+            super::write_deny_mount_plan(&missing, &grants, &[]).expect("missing"),
             super::WriteDenyPlan::SkipMissing
         );
         assert_eq!(
-            super::write_deny_mount_plan(&file, std::slice::from_ref(&file)),
+            super::write_deny_mount_plan(&file, &grants, std::slice::from_ref(&file))
+                .expect("hidden"),
             super::WriteDenyPlan::AlreadyHidden
         );
         assert_eq!(
-            super::write_deny_mount_plan(&file, &[]),
-            super::WriteDenyPlan::SelfBind
+            super::write_deny_mount_plan(&file, &grants, &[]).expect("file"),
+            super::WriteDenyPlan::SelfBind(file.clone())
         );
         assert_eq!(
-            super::write_deny_mount_plan(&dir, &[]),
-            super::WriteDenyPlan::SelfBind
+            super::write_deny_mount_plan(&dir, &grants, &[]).expect("dir"),
+            super::WriteDenyPlan::SelfBind(dir.clone())
         );
         assert_ne!(
-            super::WriteDenyPlan::SelfBind,
+            super::WriteDenyPlan::SelfBind(file.clone()),
             super::WriteDenyPlan::AlreadyHidden,
             "a self bind is not the empty dest-deny hide"
         );

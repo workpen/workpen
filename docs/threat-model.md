@@ -58,7 +58,11 @@ The parent is trusted. The child is not.
    before spawn. Dest-deny globs accept brace alternation and backslash
    escapes, with the same meaning in the Seatbelt regex and the
    in-process matcher. `.` and `..` and empty segments stay rejected.
-   `.env` stays denied.
+   `.env` stays denied. On Windows, argv does not treat a token of one
+   drive letter, a colon, and no `\` or `/` as a dest, so `type C:foo`
+   and `type C:.env` can name the current directory of that drive when
+   it is not the workspace. The same shape as a set value
+   (`set D=C:.env`) is the same residual.
 3. Kernel dest-deny hides dests that exist at spawn: Linux remount
    (then read-only, with the user-namespace capabilities cleared),
    macOS Seatbelt (read, write, map, ioctl, exec, and network-outbound),
@@ -126,20 +130,25 @@ The parent is trusted. The child is not.
   A non-recursive call does not enter child directories. `read_only`
   clears the request. `with_write_deny` still keeps one named file
   unchanged. Other platforms leave the policy unchanged. On Windows,
-  `with_write_deny` stays readable and refuses writes on the process
-  container and the token jail. A file deny also sets the read-only
-  attribute so a parent delete-child grant cannot remove that file.
+  `with_write_deny` sets the read-only attribute on a file before the
+  write deny, so a parent delete-child grant cannot remove that file.
+  The journal restores the previous attributes when the last jail exits.
   The journal stores the previous attributes when this process sets that
   bit, and a later jail on that path copies the trailer instead of
   dropping it. `repair_abandoned_acl_journals`, and a restore that could
   not write the attribute, put those attributes back. A file that was
-  already read-only stays read-only. The last live jail is the one that
-  clears the bit. On Linux, `with_write_deny` bind-mounts the real file
-  or directory read-only inside the child mount namespace, so the
-  existing bytes stay readable and write, truncation, and replace of
-  that path fail. The child is not started when that mount cannot be
-  applied. Landlock does not subtract the write. A missing path is not
-  created. A dest-deny name is still the empty hide.
+  already read-only stays read-only. A directory deny does not set the
+  attribute. It denies a new name and delete-child. The process
+  container also lists the path read-only. The token jail denies write
+  on that path. On Linux, `with_write_deny` follows one symlink hop when
+  the target is a regular file or directory inside a read-write grant,
+  and bind-mounts that target read-only. A loop, a second symlink, a
+  symlink ancestor, a missing target, or a target outside the grant does
+  not start the child. A lexical inside check is not a containment
+  proof. A missing write-deny path is skipped and is not created. No
+  private mount namespace returns `FileGrantReason::Unsupported` and
+  does not start the child. A dest-deny path, including the symlink path
+  itself, stays the empty hide. Landlock does not subtract the write.
   In-child open of a planted `/tmp/proj/sub/leaked`
   is the same class as post-create.
 - Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still on.
@@ -475,12 +484,23 @@ The parent is trusted. The child is not.
 - `--write-deny` keeps a path inside a read-write root readable and
   refuses writes on macOS, including `file-write-create`. On macOS, a
   directory is a subpath deny. Any other path, including one that does
-  not exist yet, is a literal deny. On Linux, a missing path is not
-  created and is skipped at apply, a symlink does not start the child,
-  and a file or directory is a read-only bind of the real path so the
-  existing bytes stay readable. Linux returns `FileGrantReason::Unsupported`
-  without starting the child when a private mount namespace is not
-  available. Windows stores the path. It is not a secret deny. `.git`
+  not exist yet, is a literal deny. On Linux, `with_write_deny` follows
+  one symlink hop when the target is a regular file or directory inside
+  a read-write grant, and bind-mounts that target read-only. A loop, a
+  second symlink, a symlink ancestor, a missing target, or a target
+  outside the grant does not start the child. A lexical inside check is
+  not a containment proof. A missing write-deny path is skipped and is
+  not created. No private mount namespace returns
+  `FileGrantReason::Unsupported` and does not start the child. A
+  dest-deny path, including the symlink path itself, stays the empty
+  hide. Landlock does not subtract the write. On Windows,
+  `with_write_deny` sets the read-only attribute on a file before the
+  write deny, so a parent delete-child grant cannot remove that file.
+  The journal restores the previous attributes when the last jail exits.
+  A file that was already read-only stays read-only. A directory deny
+  does not set the attribute. It denies a new name and delete-child.
+  The process container also lists the path read-only. The token jail
+  denies write on that path. It is not a secret deny. `.git`
   stays out of the default secret list.
 - A macOS jail denies container sockets, those CLIs, Docker Mach
   services, and Docker shared-memory names in every network mode.
