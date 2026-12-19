@@ -1236,8 +1236,13 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// `NAME[subscript]`, or `NAME[subscript]+`. A comparison (`==`, `!=`,
 /// `<=`, `>=`) stays allowed inside `cmd /c` and `/k`, including when
 /// the value is `.env`, `e:`, or `id_rsa`. `echo` of that comparison
-/// stays allowed. `set` is still an assignment, including a bang or a
-/// caret in the name and including `set D!=e:`. A `cmd` `/c` or `/k`
+/// stays allowed. A comparison value that contains `\` or `/` is still
+/// a dest, and the colon suffix of a comparison is not pushed. An
+/// assignment classifies only the value, so
+/// `FOO=https://example.com/.env` stays allowed and
+/// `FOO=C:\outside\.env` stays denied. `set` is still an assignment,
+/// including a bang or a caret in the name and including `set D!=e:`.
+/// A `cmd` `/c` or `/k`
 /// body removes carets the way cmd does, including a caret in the name
 /// or the value, and drops a `!` that is not the last character of a
 /// `set` name, before that same check. `F^OO=.env`, `^^.env`, and
@@ -1291,26 +1296,33 @@ fn check_argv_token(
         return Ok(());
     }
     if let Some(value) = attached_flag_dest(token) {
-        if is_filesystem_dest(value) {
+        return check_filesystem_dest(value, root, policy, guard);
+    }
+    if token.starts_with('-') {
+        return Ok(());
+    }
+    // A comparison is not joined. A value with a slash is still a dest.
+    // `r!=.env` and `r!=e:` stay allowed. `r!=C:\outside\.env` does not.
+    if is_comparison(token) {
+        if let Some(value) = comparison_rhs(token)
+            && comparison_value_is_dest(value)
+        {
             check_filesystem_dest(value, root, policy, guard)?;
         }
         return Ok(());
     }
-    if token.starts_with('-') || is_comparison(token) {
-        return Ok(());
+    // `FOO=https://example.com/.env` is not a dest. `FOO=.env` is.
+    // The whole token is not joined, so a colon suffix is not a path.
+    if let Some(value) = assignment_dest_value(token) {
+        return check_filesystem_dest(value, root, policy, guard);
     }
-    if is_filesystem_dest(token) {
-        check_filesystem_dest(token, root, policy, guard)?;
-    } else if windows_reserved_argv_token(token) {
-        // `CON::` is not a drive dest. The device check still runs.
-        check_filesystem_dest(token, root, policy, guard)?;
-    }
-    if let Some(value) = assignment_dest_value(token)
-        && is_filesystem_dest(value)
-    {
-        check_filesystem_dest(value, root, policy, guard)?;
-    }
-    Ok(())
+    check_filesystem_dest(token, root, policy, guard)
+}
+
+/// A comparison of a bare name or a bare drive stays allowed.
+/// A value with `\` or `/`, or an absolute value, is a dest.
+fn comparison_value_is_dest(value: &str) -> bool {
+    is_filesystem_dest(value) && (value.contains(['\\', '/']) || Path::new(value).is_absolute())
 }
 
 fn check_filesystem_dest(
@@ -1319,6 +1331,9 @@ fn check_filesystem_dest(
     policy: &DenyPolicy,
     guard: Option<&PathGuard>,
 ) -> Result<(), CheckDestError> {
+    if !is_filesystem_dest(token) && !windows_reserved_argv_token(token) {
+        return Ok(());
+    }
     let dest = dest_under_root(root, token);
     check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
     refuse_relative_symlink(guard, token)
@@ -1845,9 +1860,7 @@ fn check_cmd_powershell_remaining_dests(
                 powershell_file_dest(token.as_ref(), rest.get(j + 1).map(|s| s.as_ref()))
             {
                 refuse_powershell_stdin_dash(path)?;
-                let dest = dest_under_root(root, path);
-                check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
-                return refuse_relative_symlink(workspace_guard(root).as_ref(), path);
+                return check_filesystem_dest(path, root, policy, workspace_guard(root).as_ref());
             }
             if let Some(body) =
                 powershell_command_body(token.as_ref(), rest.get(j + 1).map(|s| s.as_ref()))
@@ -2055,22 +2068,19 @@ fn shell_assign_name_end(bytes: &[u8]) -> Option<usize> {
 
 /// `NAME`, then `==` / `!=` / `<=` / `>=`, then a non-empty value.
 /// Not an assignment. `split_once('=')` would turn `r==.env` into `=.env`.
-fn is_comparison(token: &str) -> bool {
-    let Some(name_end) = shell_assign_name_end(token.as_bytes()) else {
-        return false;
-    };
-    let Some(rest) = token.get(name_end..) else {
-        return false;
-    };
-    let Some(value) = rest
+fn comparison_rhs(token: &str) -> Option<&str> {
+    let name_end = shell_assign_name_end(token.as_bytes())?;
+    let rest = token.get(name_end..)?;
+    let value = rest
         .strip_prefix("==")
         .or_else(|| rest.strip_prefix("!="))
         .or_else(|| rest.strip_prefix("<="))
-        .or_else(|| rest.strip_prefix(">="))
-    else {
-        return false;
-    };
-    !value.is_empty()
+        .or_else(|| rest.strip_prefix(">="))?;
+    if value.is_empty() { None } else { Some(value) }
+}
+
+fn is_comparison(token: &str) -> bool {
+    comparison_rhs(token).is_some()
 }
 
 #[cfg(test)]
@@ -2343,9 +2353,7 @@ fn check_env_named_operand(
 }
 
 fn check_env_file_dest(path: &str, root: &Path, policy: &DenyPolicy) -> Result<(), CheckDestError> {
-    let dest = dest_under_root(root, path);
-    check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
-    refuse_relative_symlink(workspace_guard(root).as_ref(), path)
+    check_filesystem_dest(path, root, policy, workspace_guard(root).as_ref())
 }
 
 fn workspace_guard(root: &Path) -> Option<PathGuard> {
@@ -4320,17 +4328,30 @@ fn peel_shell_parts(s: &str) -> impl Iterator<Item = &str> {
 
 fn candidate_is_denied(candidate: &str, policy: &DenyPolicy) -> bool {
     for peeled in peel_shell_parts(candidate) {
-        if peeled.starts_with('-') {
+        if peeled.starts_with('-') || is_http_url(peeled) {
+            continue;
+        }
+        // `r!=https://example.com/.env` is not a path. A slash value is.
+        if is_comparison(peeled) {
+            if let Some(value) = comparison_rhs(peeled)
+                && comparison_value_is_dest(value)
+                && is_path_denied(Path::new(value), policy)
+            {
+                return true;
+            }
+            continue;
+        }
+        // Classify the value only. Do not colon-split `FOO=https://...`.
+        if let Some(value) = assignment_dest_value(peeled) {
+            if !is_http_url(value) && is_path_denied(Path::new(value), policy) {
+                return true;
+            }
             continue;
         }
         if is_path_denied(Path::new(peeled), policy) {
             return true;
         }
-        if let Some(value) = assignment_dest_value(peeled)
-            && is_path_denied(Path::new(value), policy)
-        {
-            return true;
-        }
+        // `HEAD:.env` and `file://` still split. An https URL does not.
         if let Some((_, after)) = peeled.rsplit_once(':') {
             let after = peel_shell_meta(after);
             if !after.is_empty()
@@ -4448,7 +4469,12 @@ fn collect_quoted_and_words(s: &str, out: &mut Vec<(String, String)>) {
         out.push((raw.to_string(), peeled.to_string()));
         // Flag values are classified on their own. The suffix of
         // `--file=https://example.com/.env` is `//example.com/.env`.
+        // A comparison or an assignment does not push that suffix.
+        // `check_argv_token` classifies the value.
         let suffix_from = attached_flag_dest(peeled).unwrap_or(peeled);
+        if is_comparison(suffix_from) || assignment_dest_value(suffix_from).is_some() {
+            continue;
+        }
         if let Some((_, after)) = suffix_from.rsplit_once(':')
             && is_filesystem_dest(suffix_from)
             && is_filesystem_dest(after)

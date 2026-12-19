@@ -61,11 +61,12 @@
 //!   [`crate::check_dest`] before spawn. Dest-deny globs accept brace
 //!   alternation and backslash escapes, with the same meaning in the
 //!   Seatbelt regex and the in-process matcher. `.` and `..` and empty
-//!   segments stay rejected. `.env` stays denied. On Windows, argv does
-//!   not treat a token of one drive letter, a colon, and no `\` or `/`
-//!   as a dest, so `type C:foo` and `type C:.env` can name the current
-//!   directory of that drive when it is not the workspace. The same
-//!   shape as a set value (`set D=C:.env`) is the same residual.
+//!   segments stay rejected. `.env` stays denied. On Windows, `C:foo`
+//!   and `C:.env` are not dests, so `type C:foo` and `type C:.env` can
+//!   name the current directory of that drive when it is not the
+//!   workspace. The same shape as a set value (`set D=C:.env`) is the
+//!   same residual. Bare `X:` and any token that contains `\` or `/`
+//!   still escape.
 //! * **Kernel dest-deny** hides existing dests after spawn: Linux
 //!   remount bind-over (then read-only, with the user-namespace
 //!   capabilities cleared), macOS Seatbelt last-match (read, write,
@@ -75,9 +76,12 @@
 //!   macOS, a directory is a subpath deny. Any other path, including
 //!   one that does not exist yet, is a literal deny. On Linux,
 //!   `with_write_deny` follows one symlink hop when the target is a
-//!   regular file or directory inside a read-write grant, and
-//!   bind-mounts that target read-only. A loop, a second symlink, a
-//!   symlink ancestor, a missing target, or a target outside the grant
+//!   regular file or directory inside a read-write grant, bind-mounts
+//!   that target read-only, and bind-mounts that same target onto the
+//!   symlink path so the denied name cannot be unlinked or replaced. A
+//!   symlink component in the link text is refused before `..` is
+//!   popped. A loop, a second symlink, a symlink ancestor, a missing
+//!   target, or a target outside the grant
 //!   does not start the child. A lexical inside check is not a
 //!   containment proof. A missing write-deny path is skipped and is not
 //!   created. No private mount namespace returns
@@ -181,8 +185,11 @@
 //!   process container also lists the path read-only. The token jail
 //!   denies write on that path. On Linux, `with_write_deny` follows one
 //!   symlink hop when the target is a regular file or directory inside a
-//!   read-write grant, and bind-mounts that target read-only. A loop, a
-//!   second symlink, a symlink ancestor, a missing target, or a target
+//!   read-write grant, bind-mounts that target read-only, and bind-mounts
+//!   that same target onto the symlink path so the denied name cannot be
+//!   unlinked or replaced. A symlink component in the link text is
+//!   refused before `..` is popped. A loop, a second symlink, a symlink
+//!   ancestor, a missing target, or a target
 //!   outside the grant does not start the child. A lexical inside check
 //!   is not a containment proof. A missing write-deny path is skipped
 //!   and is not created. No private mount namespace returns

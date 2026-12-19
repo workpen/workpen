@@ -3295,6 +3295,118 @@ fn corpus_rows() -> Vec<CorpusRow> {
             WIN_ESCAPE,
             true,
         ),
+        same_body(
+            "set FOO=https://example.com/.env",
+            "comparison",
+            &["set", "FOO=https://example.com/.env"],
+            "set FOO=https://example.com/.env",
+            OK,
+            true,
+        ),
+        same_body(
+            "if r!=https://example.com/.env",
+            "comparison",
+            &["if", "r!=https://example.com/.env"],
+            "if r!=https://example.com/.env",
+            OK,
+            true,
+        ),
+        same_body(
+            "FOO=https://example.com/.env",
+            "comparison",
+            &["FOO=https://example.com/.env"],
+            "FOO=https://example.com/.env",
+            OK,
+            true,
+        ),
+        same_body(
+            r"FOO=C:\outside\.env",
+            "comparison",
+            &[r"FOO=C:\outside\.env"],
+            r"FOO=C:\outside\.env",
+            ENV_GLOB,
+            true,
+        ),
+        same_body(
+            r"if r!=C:\outside\.env",
+            "comparison",
+            &["if", r"r!=C:\outside\.env"],
+            r"if r!=C:\outside\.env",
+            ENV_GLOB,
+            true,
+        ),
+        same_body(
+            "pwsh -File https://example.com/.env",
+            "url",
+            &["pwsh", "-File", "https://example.com/.env"],
+            "pwsh -File https://example.com/.env",
+            OK,
+            false,
+        ),
+        same_body(
+            "pwsh -File .env",
+            "url",
+            &["pwsh", "-File", ".env"],
+            "pwsh -File .env",
+            ENV_GLOB,
+            false,
+        ),
+        same_body(
+            "pwsh -File e:",
+            "url",
+            &["pwsh", "-File", "e:"],
+            "pwsh -File e:",
+            WIN_ESCAPE,
+            false,
+        ),
+        same_body(
+            "env --file=https://example.com/.env",
+            "url",
+            &["env", "--file=https://example.com/.env"],
+            "env --file=https://example.com/.env",
+            OK,
+            false,
+        ),
+        same_body(
+            "env -f https://example.com/.env",
+            "url",
+            &["env", "-f", "https://example.com/.env"],
+            "env -f https://example.com/.env",
+            OK,
+            false,
+        ),
+        same_body(
+            "env --file=.env",
+            "url",
+            &["env", "--file=.env"],
+            "env --file=.env",
+            ENV_GLOB,
+            false,
+        ),
+        same_body(
+            "env --file=e:",
+            "url",
+            &["env", "--file=e:"],
+            "env --file=e:",
+            WIN_ESCAPE,
+            false,
+        ),
+        same_body(
+            "env -S --file=https://example.com/.env",
+            "url",
+            &["env", "-S", "--file=https://example.com/.env"],
+            "env -S --file=https://example.com/.env",
+            OK,
+            false,
+        ),
+        same_body(
+            "env -S --file=.env",
+            "url",
+            &["env", "-S", "--file=.env"],
+            "env -S --file=.env",
+            ENV_GLOB,
+            false,
+        ),
     ]
 }
 
@@ -3407,4 +3519,13 @@ fn a_pattern_colon_is_not_a_drive() {
 #[test]
 fn a_url_is_not_a_workspace_secret() {
     run_corpus_tag("url");
+    let policy = DenyPolicy::default();
+    reject_command_secret_path_tokens("curl https://example.com/.env", &policy)
+        .expect("https url is not a command secret");
+    let err = reject_command_secret_path_tokens("git show HEAD:.env", &policy)
+        .expect_err("HEAD:.env stays denied");
+    assert!(
+        err.to_string().contains(".env"),
+        "HEAD:.env must still be the command-token deny, got {err}"
+    );
 }

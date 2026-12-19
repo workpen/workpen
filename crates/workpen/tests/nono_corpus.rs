@@ -2833,7 +2833,7 @@ fn a_linux_symlink_write_deny_keeps_the_target_read_only() {
         Ok(policy) => policy,
     };
 
-    let script = "cat link > link.out; echo extra >> link; true";
+    let script = "cat link > link.out; echo extra >> link; rm link 2>unlink.err; echo planted > link 2>create.err; true";
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", script]).current_dir(dir.path());
     let (_applied, status) = policy.run_child(cmd).expect("one hop");
@@ -2841,6 +2841,32 @@ fn a_linux_symlink_write_deny_keeps_the_target_read_only() {
     let read = fs::read_to_string(dir.path().join("link.out")).expect("link.out");
     assert!(read.contains("MARKER"), "{read:?}");
     assert_eq!(fs::read(&note).expect("note bytes"), b"MARKER");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("link metadata")
+            .file_type()
+            .is_symlink(),
+        "the denied name must still be the symlink"
+    );
+    let unlink_err = fs::read_to_string(dir.path().join("unlink.err")).unwrap_or_default();
+    let create_err = fs::read_to_string(dir.path().join("create.err")).unwrap_or_default();
+    let unlink_l = unlink_err.to_ascii_lowercase();
+    let create_l = create_err.to_ascii_lowercase();
+    assert!(
+        unlink_l.contains("permission")
+            || unlink_l.contains("read-only")
+            || unlink_l.contains("busy")
+            || unlink_l.contains("operation not permitted"),
+        "{unlink_err}"
+    );
+    assert!(
+        create_l.contains("permission")
+            || create_l.contains("read-only")
+            || create_l.contains("busy")
+            || create_l.contains("operation not permitted")
+            || create_l.contains("file exists"),
+        "{create_err}"
+    );
 
     let refuse = |path: &Path| {
         let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
@@ -2878,6 +2904,14 @@ fn a_linux_symlink_write_deny_keeps_the_target_read_only() {
     let via = dir.path().join("via");
     std::os::unix::fs::symlink(dir.path().join("alias").join("ext.txt"), &via).expect("via");
     refuse(&via);
+
+    let secret = dir.path().join("secret.txt");
+    fs::write(&secret, b"SECRET").expect("secret");
+    let jump = dir.path().join("jump");
+    std::os::unix::fs::symlink(&secret, &jump).expect("jump");
+    let hop = dir.path().join("hop");
+    std::os::unix::fs::symlink("jump/../secret.txt", &hop).expect("hop");
+    refuse(&hop);
 
     let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
         .expect("jail")

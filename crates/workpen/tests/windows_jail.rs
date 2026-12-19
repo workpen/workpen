@@ -4035,6 +4035,25 @@ fn file_write_deny_survives_delete_child(jail: impl Fn(&Path) -> workpen::Kernel
         "a directory deny must not change the attribute bit"
     );
 
+    let deep = nested.join("deep");
+    let deep_sub = deep.join("sub");
+    fs::create_dir_all(&deep_sub).expect("deep sub");
+    let deep_file = deep_sub.join("keep.txt");
+    fs::write(&deep_file, b"deep").expect("deep file");
+    let policy = jail(ws.path()).with_write_deny(&deep).expect("deep deny");
+    policy
+        .run_child(com(|command| {
+            command
+                .current_dir(ws.path())
+                .args(["/C", "del /f /q nested\\deep\\sub\\keep.txt"]);
+        }))
+        .expect("deep child");
+    assert_eq!(
+        fs::read(&deep_file).expect("nested file bytes"),
+        b"deep",
+        "a nested file under a directory write deny cannot be deleted"
+    );
+
     let missing = ws.path().join("missing-write-deny");
     assert!(!missing.exists());
     let policy = jail(ws.path())

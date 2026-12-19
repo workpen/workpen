@@ -1,5 +1,7 @@
 //! Write-restricted token spawn. Not a dest-parent-copy of Bline.
 
+#[cfg(test)]
+use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
@@ -1144,7 +1146,6 @@ fn join_live_world_deny(path: &Path) -> Result<Option<AclRestore>, KernelError> 
     }))
 }
 
-#[cfg(any(feature = "mxc", feature = "docker"))]
 fn sd_local(bytes: &[u8]) -> Result<LocalMem, KernelError> {
     unsafe extern "system" {
         fn LocalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
@@ -1155,6 +1156,34 @@ fn sd_local(bytes: &[u8]) -> Result<LocalMem, KernelError> {
     }
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), mem.cast(), bytes.len()) };
     Ok(LocalMem(mem))
+}
+
+fn dacl_from_mem(mem: &LocalMem) -> Result<Handle, KernelError> {
+    let len = unsafe { GetSecurityDescriptorLength(mem.0) } as usize;
+    if len == 0 || len > 1_048_576 {
+        return Err(KernelError::Apply(
+            "security descriptor length is not usable".into(),
+        ));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(mem.0.cast::<u8>(), len) };
+    dacl_from_bytes(bytes)
+}
+
+/// The earliest live journal for `path` saved the DACL from before any
+/// overlapping deny. A later jail restores that snapshot, so a deny
+/// whose journal is already gone is not written back.
+fn earliest_live_saved_sd(path: &[u16]) -> Option<Vec<u8>> {
+    let mut records: Vec<_> = acl_journal::read_records()
+        .into_iter()
+        .filter(|record| {
+            file_dacl_journal(record)
+                && same_journal_path(&record.path, path)
+                && !record.sd.is_empty()
+                && acl_journal::pid_is_running(record.pid)
+        })
+        .collect();
+    records.sort_by_key(|record| record.order);
+    records.into_iter().next().map(|record| record.sd)
 }
 
 fn journal_saved_dacl(
@@ -3487,6 +3516,167 @@ fn a_directory_write_deny_journal_has_no_attr() {
 
 #[cfg(test)]
 #[test]
+fn write_deny_mid_walk_restores_the_directory_and_the_first_file() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let _stop = fail_write_deny_file("b.txt");
+    let root = tempfile::tempdir().expect("temp");
+    let denied = root.path().join("denied");
+    std::fs::create_dir(&denied).expect("denied");
+    let first = denied.join("a.txt");
+    let second = denied.join("b.txt");
+    std::fs::write(&first, b"a").expect("a");
+    std::fs::write(&second, b"b").expect("b");
+    let sid = RestrictedSid::isolated(0x6441).expect("sid");
+    let bytes = sid_byte_vec(&copy_sid_words(sid.0).expect("words")).expect("bytes");
+    let before_denies = deny_aces_for_sid(&file_acl_bytes(&denied).expect("dir acl"), &bytes);
+    let policy = super::process_jail(root.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&denied)
+        .expect("deny");
+    let err = match grant_write_deny_aces(&policy, sid.0) {
+        Err(err) => err,
+        Ok(_) => panic!("second file must fail the grant"),
+    };
+    assert!(err.to_string().contains("child was not started"), "{err}");
+    assert_eq!(attribute_mask(&first) & 1, 0, "the first file bit is back");
+    assert_eq!(
+        deny_aces_for_sid(&file_acl_bytes(&denied).expect("dir after"), &bytes),
+        before_denies,
+        "the directory deny ACE is back off"
+    );
+    assert_eq!(
+        deny_aces_for_sid(&file_acl_bytes(&first).expect("file after"), &bytes),
+        0
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn write_deny_directory_budget_does_not_start_the_child() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let _limits = tighten_write_deny_limits(64, 1);
+    let root = tempfile::tempdir().expect("temp");
+    let denied = root.path().join("denied");
+    std::fs::create_dir(&denied).expect("denied");
+    std::fs::write(denied.join("a.txt"), b"a").expect("a");
+    std::fs::write(denied.join("b.txt"), b"b").expect("b");
+    let marker = root.path().join("ran.txt");
+    let policy = super::process_jail(root.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_windows_backend(crate::WindowsBackend::Token)
+        .with_write_deny(&denied)
+        .expect("deny");
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "echo ran> ran.txt"])
+        .current_dir(root.path());
+    let err = policy.run_child(cmd).expect_err("budget");
+    assert!(
+        err.to_string().contains("budget") && err.to_string().contains("child was not started"),
+        "{err}"
+    );
+    assert!(
+        !marker.exists(),
+        "a budget failure must not start the child"
+    );
+    assert_eq!(
+        attribute_mask(&denied.join("a.txt")) & 1,
+        0,
+        "the stamped file bit is back after the failed spawn"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn write_deny_reparse_child_does_not_start_the_child() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let root = tempfile::tempdir().expect("temp");
+    let denied = root.path().join("denied");
+    std::fs::create_dir(&denied).expect("denied");
+    let outside = root.path().join("outside.txt");
+    std::fs::write(&outside, b"out").expect("outside");
+    let link = denied.join("link.txt");
+    std::os::windows::fs::symlink_file(&outside, &link).expect("symlink");
+    let user = current_user_sid().expect("user");
+    let before = deny_aces_for_sid(&file_acl_bytes(&denied).expect("before"), &user);
+    let policy = super::process_jail(root.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&denied)
+        .expect("deny");
+    let err = match grant_write_deny_aces(&policy, user_sid_handle(&user)) {
+        Err(err) => err,
+        Ok(_) => panic!("a reparse child must fail the grant"),
+    };
+    assert!(
+        err.to_string().contains("reparse point")
+            && err.to_string().contains("child was not started"),
+        "{err}"
+    );
+    assert!(outside.is_file(), "the symlink target stays");
+    assert_eq!(
+        deny_aces_for_sid(&file_acl_bytes(&denied).expect("after"), &user),
+        before
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn two_directory_write_denies_drop_the_first_deny_ace() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let root = tempfile::tempdir().expect("temp");
+    let denied = root.path().join("denied");
+    let nested = denied.join("sub");
+    std::fs::create_dir_all(&nested).expect("sub");
+    let file = nested.join("keep.txt");
+    std::fs::write(&file, b"keep").expect("file");
+    let direct = denied.join("a.txt");
+    std::fs::write(&direct, b"a").expect("direct");
+    let sid = RestrictedSid::isolated(0x6443).expect("sid");
+    let bytes = sid_byte_vec(&copy_sid_words(sid.0).expect("words")).expect("bytes");
+    let before_dir = deny_aces_for_sid(&file_acl_bytes(&denied).expect("dir"), &bytes);
+    let before_file = deny_aces_for_sid(&file_acl_bytes(&file).expect("file"), &bytes);
+    let before_direct = deny_aces_for_sid(&file_acl_bytes(&direct).expect("direct"), &bytes);
+    let policy = super::process_jail(root.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&denied)
+        .expect("deny");
+    let first = grant_write_deny_aces(&policy, sid.0).expect("first");
+    let second = grant_write_deny_aces(&policy, sid.0).expect("second");
+    assert_ne!(attribute_mask(&file) & 1, 0, "the nested file is read-only");
+    drop(first);
+    assert_ne!(
+        attribute_mask(&file) & 1,
+        0,
+        "the second jail keeps the read-only bit"
+    );
+    assert!(
+        deny_aces_for_sid(&file_acl_bytes(&file).expect("held"), &bytes) > before_file,
+        "the live jail still has a deny ACE"
+    );
+    drop(second);
+    assert_eq!(attribute_mask(&file) & 1, 0, "the bit is clear");
+    assert_eq!(
+        attribute_mask(&direct) & 1,
+        0,
+        "the direct file bit is clear"
+    );
+    assert_eq!(
+        deny_aces_for_sid(&file_acl_bytes(&file).expect("file after"), &bytes),
+        before_file,
+        "the nested file deny ACE is gone"
+    );
+    assert_eq!(
+        deny_aces_for_sid(&file_acl_bytes(&direct).expect("direct after"), &bytes),
+        before_direct
+    );
+    assert_eq!(
+        deny_aces_for_sid(&file_acl_bytes(&denied).expect("dir after"), &bytes),
+        before_dir,
+        "the directory deny ACE is gone"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn replace_stamp_revoke_keeps_a_file_read_execute_ace() {
     let dir = tempfile::tempdir().expect("temp");
     let file = dir.path().join("f0");
@@ -3575,6 +3765,32 @@ fn add_plain_read_ace(path: &Path, sid: Handle) {
         "AddAccessAllowedAce"
     );
     set_kernel_dacl(file.0, bytes.as_mut_ptr().cast()).expect("read ace");
+}
+
+#[cfg(test)]
+fn deny_aces_for_sid(acl: &[u8], sid: &[u8]) -> usize {
+    const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
+    if acl.len() < 8 {
+        return 0;
+    }
+    let count = u16::from_le_bytes([acl[4], acl[5]]) as usize;
+    let mut offset = 8usize;
+    let mut denies = 0usize;
+    for _ in 0..count {
+        if offset + 8 > acl.len() {
+            break;
+        }
+        let ace_size = u16::from_le_bytes([acl[offset + 2], acl[offset + 3]]) as usize;
+        if ace_size < 8 || offset + ace_size > acl.len() {
+            break;
+        }
+        let ace = &acl[offset..offset + ace_size];
+        if ace[0] == ACCESS_DENIED_ACE_TYPE && ace_has_sid(ace, sid) {
+            denies += 1;
+        }
+        offset += ace_size;
+    }
+    denies
 }
 
 #[cfg(test)]
@@ -11957,6 +12173,63 @@ fn rw_grant_paths(policy: &KernelPolicy) -> Vec<PathBuf> {
 #[cfg(test)]
 static FAIL_NEXT_ATTRIBUTES: Mutex<Option<u32>> = Mutex::new(None);
 
+#[cfg(test)]
+thread_local! {
+    static WRITE_DENY_LIMITS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static FAIL_WRITE_DENY_FILE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct WriteDenyLimits;
+
+#[cfg(test)]
+fn tighten_write_deny_limits(depth: usize, entries: usize) -> WriteDenyLimits {
+    WRITE_DENY_LIMITS.with(|slot| slot.set(Some((depth, entries))));
+    WriteDenyLimits
+}
+
+#[cfg(test)]
+impl Drop for WriteDenyLimits {
+    fn drop(&mut self) {
+        WRITE_DENY_LIMITS.with(|slot| slot.set(None));
+    }
+}
+
+#[cfg(test)]
+struct FailWriteDenyFile;
+
+#[cfg(test)]
+fn fail_write_deny_file(name: &str) -> FailWriteDenyFile {
+    FAIL_WRITE_DENY_FILE.with(|slot| *slot.borrow_mut() = Some(name.to_string()));
+    FailWriteDenyFile
+}
+
+#[cfg(test)]
+impl Drop for FailWriteDenyFile {
+    fn drop(&mut self) {
+        FAIL_WRITE_DENY_FILE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn write_deny_limits() -> (usize, usize) {
+    #[cfg(test)]
+    {
+        if let Some(limits) = WRITE_DENY_LIMITS.with(Cell::get) {
+            return limits;
+        }
+    }
+    (64, 4_096)
+}
+
+#[cfg(test)]
+fn write_deny_file_should_fail(path: &Path) -> bool {
+    FAIL_WRITE_DENY_FILE.with(|slot| {
+        slot.borrow()
+            .as_deref()
+            .is_some_and(|name| path.file_name().and_then(|got| got.to_str()) == Some(name))
+    })
+}
+
 /// Fails the next [`set_file_attributes`] once with `code`, then disarms.
 /// `Drop` clears a failure that the call never consumed.
 #[cfg(test)]
@@ -12064,38 +12337,154 @@ fn live_journal_attributes(path: &Path) -> Option<u32> {
 }
 
 fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
-    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return Ok(Vec::new());
+    let mut guards = Vec::new();
+    let mut seen = 0usize;
+    if let Err(err) = write_deny_tree(path, sid, &mut guards, 0, &mut seen, true) {
+        // Reverse restore. Drop would walk front to back and put an
+        // earlier deny back.
+        let _ = restore_guards(&mut guards);
+        return Err(err);
+    }
+    Ok(guards)
+}
+
+fn write_deny_budget_error(path: &Path) -> KernelError {
+    KernelError::Apply(format!(
+        "write deny directory budget exceeded for {}; child was not started",
+        path.display()
+    ))
+}
+
+fn write_deny_tree(
+    path: &Path,
+    sid: Handle,
+    guards: &mut Vec<AclRestore>,
+    depth: usize,
+    seen: &mut usize,
+    top: bool,
+) -> Result<(), KernelError> {
+    let (max_depth, max_entries) = write_deny_limits();
+    if !top {
+        *seen += 1;
+        if *seen > max_entries || depth > max_depth {
+            return Err(write_deny_budget_error(path));
+        }
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) if top => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(KernelError::Apply(format!(
+                "write deny {}: {err}",
+                path.display()
+            )));
+        }
     };
-    let directory = meta.is_dir();
+    if !top {
+        match path_is_reparse(path) {
+            Ok(true) => {
+                return Err(KernelError::Apply(format!(
+                    "write deny {} is a reparse point; child was not started",
+                    path.display()
+                )));
+            }
+            Ok(false) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(KernelError::Apply(format!(
+                    "write deny {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if meta.is_dir() {
+        if top {
+            push_directory_write_deny(path, sid, guards)?;
+        }
+        return walk_write_deny_children(path, sid, guards, depth, seen);
+    }
+    push_file_write_deny(path, sid, guards)
+}
+
+fn walk_write_deny_children(
+    path: &Path,
+    sid: Handle,
+    guards: &mut Vec<AclRestore>,
+    depth: usize,
+    seen: &mut usize,
+) -> Result<(), KernelError> {
+    let entries = std::fs::read_dir(path)
+        .map_err(|err| KernelError::Apply(format!("write deny {}: {err}", path.display())))?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| KernelError::Apply(format!("write deny {}: {err}", path.display())))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        write_deny_tree(&child, sid, guards, depth + 1, seen, false)?;
+    }
+    Ok(())
+}
+
+fn push_directory_write_deny(
+    path: &Path,
+    sid: Handle,
+    guards: &mut Vec<AclRestore>,
+) -> Result<(), KernelError> {
     // `FILE_GENERIC_WRITE` includes `SYNCHRONIZE`. Denying that blocks
     // every open, including a guest `cat` and a read of a child.
     const SYNCHRONIZE: u32 = 0x0010_0000;
     let write = FILE_GENERIC_WRITE & !SYNCHRONIZE;
-    let mask = if directory {
-        write | DELETE | FILE_DELETE_CHILD
+    let mask = write | DELETE | FILE_DELETE_CHILD;
+    guards.push(set_acl_entry_attributes(
+        path,
+        sid,
+        mask,
+        DENY_ACCESS,
+        NO_INHERITANCE,
+        None,
+    )?);
+    guards.push(set_acl_entry(
+        path,
+        sid,
+        mask,
+        DENY_ACCESS,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    )?);
+    Ok(())
+}
+
+fn push_file_write_deny(
+    path: &Path,
+    sid: Handle,
+    guards: &mut Vec<AclRestore>,
+) -> Result<(), KernelError> {
+    #[cfg(test)]
+    if write_deny_file_should_fail(path) {
+        return Err(KernelError::Apply(format!(
+            "write deny test stop {}; child was not started",
+            path.display()
+        )));
+    }
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let write = FILE_GENERIC_WRITE & !SYNCHRONIZE;
+    let mask = write | DELETE;
+    let attributes = read_file_attributes(path)?;
+    let (journal_attributes, set_bit) = if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        (live_journal_attributes(path), None)
     } else {
-        write | DELETE
-    };
-    // Journal the previous mask before the bit is set. A directory
-    // deny does not set the bit and writes no trailer.
-    let (journal_attributes, set_bit) = if directory {
-        (None, None)
-    } else {
-        let attributes = read_file_attributes(path)?;
-        if attributes & FILE_ATTRIBUTE_READONLY != 0 {
-            (live_journal_attributes(path), None)
-        } else {
-            (Some(attributes), Some(attributes))
-        }
+        (Some(attributes), Some(attributes))
     };
     // The current-user deny includes FILE_WRITE_ATTRIBUTES, so the
     // read-only bit has to be set before that ACE.
     if set_bit.is_some() {
         mark_readonly_file(path)?;
     }
-    let mut guards = Vec::new();
     let mut guard = match set_acl_entry_attributes(
         path,
         sid,
@@ -12118,41 +12507,7 @@ fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, Ke
         guard.restore_attributes = Some(copied);
     }
     guards.push(guard);
-    if directory {
-        guards.push(set_acl_entry(
-            path,
-            sid,
-            mask,
-            DENY_ACCESS,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-        )?);
-        // DELETE on an existing file is enough to remove it. The directory
-        // FILE_DELETE_CHILD deny does not override that allow. The file
-        // deny's read-only bit is what stops the delete.
-        let entries = std::fs::read_dir(path)
-            .map_err(|err| KernelError::Apply(format!("write deny {}: {err}", path.display())))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| {
-                KernelError::Apply(format!("write deny {}: {err}", path.display()))
-            })?;
-            let child = entry.path();
-            let meta = match std::fs::symlink_metadata(&child) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(KernelError::Apply(format!(
-                        "write deny {}: {err}",
-                        child.display()
-                    )));
-                }
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            guards.extend(grant_write_deny_path(&child, sid)?);
-        }
-    }
-    Ok(guards)
+    Ok(())
 }
 
 fn grant_write_deny_aces(
@@ -12474,7 +12829,8 @@ fn set_security_aces(
         }
         return Err(win32_error("GetNamedSecurityInfoW", got));
     }
-    let sd = LocalMem(sd);
+    let current_sd = LocalMem(sd);
+    let current_dacl = dacl;
     let mut raw: Vec<ExplicitAccessW> = entries
         .iter()
         .map(|(permissions, mode, inheritance)| ExplicitAccessW {
@@ -12491,8 +12847,15 @@ fn set_security_aces(
         })
         .collect();
     let mut new_acl = ptr::null_mut();
-    // SAFETY: `raw` lives for the call; `dacl` is the current DACL inside `sd`.
-    let set = unsafe { SetEntriesInAclW(raw.len() as u32, raw.as_mut_ptr(), dacl, &mut new_acl) };
+    // SAFETY: `raw` lives for the call; `current_dacl` is the live DACL.
+    let set = unsafe {
+        SetEntriesInAclW(
+            raw.len() as u32,
+            raw.as_mut_ptr(),
+            current_dacl,
+            &mut new_acl,
+        )
+    };
     if set != 0 {
         return Err(win32_error("SetEntriesInAclW", set));
     }
@@ -12502,7 +12865,14 @@ fn set_security_aces(
     } else {
         object_type
     };
-    let journal = journal_saved_dacl(&wide, stored_type, sd.0, attributes)?;
+    let (restore_sd, restore_dacl) = if let Some(bytes) = earliest_live_saved_sd(&wide) {
+        let mem = sd_local(&bytes)?;
+        let saved = dacl_from_mem(&mem)?;
+        (mem, saved)
+    } else {
+        (current_sd, current_dacl)
+    };
+    let journal = journal_saved_dacl(&wide, stored_type, restore_sd.0, attributes)?;
     let forget_journal = |journal: &Option<PathBuf>| {
         if let Some(path) = journal {
             acl_journal::forget(path);
@@ -12529,8 +12899,8 @@ fn set_security_aces(
     Ok(AclRestore {
         path: wide,
         object_type: stored_type,
-        _sd: sd,
-        dacl,
+        _sd: restore_sd,
+        dacl: restore_dacl,
         restored: false,
         restore_attributes: None,
         journal,
