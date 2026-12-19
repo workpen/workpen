@@ -146,7 +146,7 @@ pub(super) fn real_projection_dirs(volumes: &[WslcVolume], host: &Path) -> Vec<P
         if !spell_contains(real, host) {
             continue;
         }
-        let projected = join_tail(vol.host.as_path(), &relative_tail(real, host));
+        let projected = join_tail(vol.host.as_path(), &relative_spell_tail(real, host));
         let Ok(meta) = fs::symlink_metadata(&projected) else {
             continue;
         };
@@ -914,6 +914,16 @@ fn next_child(
 fn relative_tail(root: &Path, child: &Path) -> String {
     let root = path_key(root);
     let child = path_key(child);
+    child
+        .strip_prefix(&root)
+        .unwrap_or("")
+        .trim_start_matches('\\')
+        .replace('\\', "/")
+}
+
+fn relative_spell_tail(root: &Path, child: &Path) -> String {
+    let root = spell_key(root);
+    let child = spell_key(child);
     child
         .strip_prefix(&root)
         .unwrap_or("")

@@ -12069,8 +12069,11 @@ fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, Ke
         return Ok(Vec::new());
     };
     let directory = meta.is_dir();
+    // `FILE_GENERIC_WRITE` includes `SYNCHRONIZE`. Denying that on a
+    // directory makes an existing child unreadable on a Windows runner.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     let mask = if directory {
-        FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD
+        (FILE_GENERIC_WRITE & !SYNCHRONIZE) | DELETE | FILE_DELETE_CHILD
     } else {
         FILE_GENERIC_WRITE | DELETE
     };
