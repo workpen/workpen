@@ -458,16 +458,182 @@ fn patch_near(code: &mut [u8], at: usize, dest: usize) {
 
 /// Deny a `.env` leaf, then run the original `NtCreateFile` syscall.
 ///
-/// The process container installs this in the suspended child. The NUL
-/// rewrite is not included: a null duplicate handle would be called for
-/// `NUL`.
+/// `devices` is `(DuplicateHandle, handle, exact UTF-16 name)`. An empty
+/// list is the dotenv-only cave. A name is duplicated and returned
+/// without the syscall. `DuplicateHandle` failure falls through.
+/// The NUL rewrite is not included: a null duplicate handle would be
+/// called for `NUL`.
 #[allow(dead_code)]
-pub(crate) fn dotenv_syscall_hook(syscall: u32) -> Vec<u8> {
+pub(crate) fn dotenv_syscall_hook(syscall: u32, devices: &[(u64, u64, &[u16])]) -> Vec<u8> {
     let mut next = Vec::with_capacity(12);
     next.extend_from_slice(&[0x4C, 0x8B, 0xD1, 0xB8]);
     next.extend_from_slice(&syscall.to_le_bytes());
     next.extend_from_slice(&[0x0F, 0x05, 0xC3]);
-    deny_env_then(&next)
+    if !devices.iter().any(device_is_usable) {
+        return deny_env_then(&next);
+    }
+    deny_env_with_devices(&next, devices)
+}
+
+fn device_is_usable(device: &(u64, u64, &[u16])) -> bool {
+    device.0 != 0 && device.1 != 0 && !device.2.is_empty()
+}
+
+/// Same `.env` deny as [`deny_env_then`], then an exact device match.
+#[allow(dead_code)]
+fn deny_env_with_devices(next: &[u8], devices: &[(u64, u64, &[u16])]) -> Vec<u8> {
+    let mut code = Vec::new();
+    let mut jumps = Vec::new();
+    let jcc = |code: &mut Vec<u8>, jumps: &mut Vec<(usize, bool)>, op: u8| {
+        code.extend_from_slice(&[0x0F, op]);
+        let at = code.len();
+        code.extend_from_slice(&[0, 0, 0, 0]);
+        jumps.push((at, false));
+    };
+    code.extend_from_slice(&[0x53, 0x56, 0x57, 0x41, 0x54]);
+    code.extend_from_slice(&[
+        0x48, 0x89, 0xCB, 0x48, 0x89, 0xD6, 0x4C, 0x89, 0xC7, 0x4D, 0x89, 0xCC,
+    ]);
+    code.extend_from_slice(&[0x48, 0x85, 0xFF]);
+    jcc(&mut code, &mut jumps, 0x84);
+    code.extend_from_slice(&[0x48, 0x8B, 0x47, 0x10, 0x48, 0x85, 0xC0]);
+    jcc(&mut code, &mut jumps, 0x84);
+    code.extend_from_slice(&[0x0F, 0xB7, 0x10, 0x83, 0xFA, 0x08]);
+    jcc(&mut code, &mut jumps, 0x82);
+    code.extend_from_slice(&[0x48, 0x8B, 0x48, 0x08, 0x48, 0x85, 0xC9]);
+    jcc(&mut code, &mut jumps, 0x84);
+    code.push(0xE8);
+    let call_at = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85]);
+    let deny_jump = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    jumps.push((deny_jump, true));
+    // Object name is still in the saved attributes. Exact match uses r10/r11.
+    code.extend_from_slice(&[0x4C, 0x8B, 0x57, 0x10, 0x45, 0x0F, 0xB7, 0x1A, 0x4D, 0x8B, 0x52, 0x08]);
+    let mut volume_jumps = Vec::new();
+    let mut duplicate = 0u64;
+    let mut raw_names = Vec::new();
+    for device in devices {
+        if !device_is_usable(device) {
+            continue;
+        }
+        let Some(site) = emit_volume_match(&mut code, device.1, device.2) else {
+            continue;
+        };
+        if duplicate == 0 {
+            duplicate = device.0;
+        }
+        volume_jumps.push(site);
+        raw_names.extend(device.2.iter().copied().flat_map(u16::to_le_bytes));
+    }
+    code.push(0xE9);
+    let skip_dup = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    let dup_body = code.len();
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xEC, 0x40, // sub rsp, 0x40
+        0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, // mov rcx, -1
+        0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, // mov r8, -1
+        0x49, 0x89, 0xD9, // mov r9, rbx
+        0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0xC7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0xC7, 0x44, 0x24, 0x30, 0x02, 0x00, 0x00, 0x00,
+        0x48, 0xB8,
+    ]);
+    code.extend_from_slice(&duplicate.to_le_bytes());
+    code.extend_from_slice(&[0xFF, 0xD0, 0x85, 0xC0, 0x0F, 0x84]);
+    let je_fail = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    code.extend_from_slice(&[0x4D, 0x85, 0xE4, 0x0F, 0x84]);
+    let je_no_ios = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    code.extend_from_slice(&[
+        0x49, 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0xC7, 0x44, 0x24, 0x08, 0x01, 0x00, 0x00, 0x00,
+    ]);
+    let no_ios = code.len();
+    code.extend_from_slice(&[
+        0x31, 0xC0, 0x48, 0x83, 0xC4, 0x40, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3,
+    ]);
+    let dup_fail = code.len();
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x40]);
+    let restore = code.len();
+    code.extend_from_slice(&[
+        0x48, 0x89, 0xD9, 0x48, 0x89, 0xF2, 0x49, 0x89, 0xF8, 0x4D, 0x89, 0xE1,
+    ]);
+    code.extend_from_slice(&[0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xE9]);
+    let next_jump = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    let deny = code.len();
+    code.extend_from_slice(&[
+        0xB8, 0x22, 0x00, 0x00, 0xC0, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3,
+    ]);
+    let match_at = code.len();
+    code.extend_from_slice(&dotenv_match_code());
+    let next_at = code.len();
+    code.extend_from_slice(next);
+    let call_rel = i32::try_from(match_at as isize - (call_at as isize + 4)).expect("env call");
+    code[call_at..call_at + 4].copy_from_slice(&call_rel.to_le_bytes());
+    let next_rel = i32::try_from(next_at as isize - (next_jump as isize + 4)).expect("env next");
+    code[next_jump..next_jump + 4].copy_from_slice(&next_rel.to_le_bytes());
+    let skip_rel = i32::try_from(restore as isize - (skip_dup as isize + 4)).expect("skip dup");
+    code[skip_dup..skip_dup + 4].copy_from_slice(&skip_rel.to_le_bytes());
+    for (at, is_deny) in jumps {
+        let dest = if is_deny { deny } else { restore };
+        let rel = i32::try_from(dest as isize - (at as isize + 4)).expect("env jump");
+        code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    let fail_rel = i32::try_from(dup_fail as isize - (je_fail as isize + 4)).expect("dup fail");
+    code[je_fail..je_fail + 4].copy_from_slice(&fail_rel.to_le_bytes());
+    let ios_rel = i32::try_from(no_ios as isize - (je_no_ios as isize + 4)).expect("no ios");
+    code[je_no_ios..je_no_ios + 4].copy_from_slice(&ios_rel.to_le_bytes());
+    for at in volume_jumps {
+        let rel = i32::try_from(dup_body as isize - (at as isize + 4)).expect("device jump");
+        code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    code.extend_from_slice(&raw_names);
+    code
+}
+
+/// Environment block with `WORKPEN_KSEC` and `WORKPEN_CNG` removed.
+///
+/// The launcher passes this block to the native image. The handle
+/// number stays in the launcher only.
+#[allow(dead_code)]
+pub(crate) fn environment_without_device_handles(block: &[u16]) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < block.len() {
+        if block[i] == 0 {
+            break;
+        }
+        let start = i;
+        while i < block.len() && block[i] != 0 {
+            i += 1;
+        }
+        let entry = &block[start..i];
+        if i < block.len() {
+            i += 1;
+        }
+        if !device_handle_env_entry(entry) {
+            out.extend_from_slice(entry);
+            out.push(0);
+        }
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+fn device_handle_env_entry(entry: &[u16]) -> bool {
+    let Some(eq) = entry.iter().position(|unit| *unit == u16::from(b'=')) else {
+        return false;
+    };
+    let name = String::from_utf16_lossy(&entry[..eq]);
+    name.eq_ignore_ascii_case("WORKPEN_KSEC") || name.eq_ignore_ascii_case("WORKPEN_CNG")
 }
 
 /// Deny a final `.env` name, then run `next` with the original arguments.
@@ -603,5 +769,144 @@ mod tests {
                 .any(|window| window == 0x2222u64.to_le_bytes()),
             "NUL handle missing"
         );
+    }
+
+    #[test]
+    fn launcher_environment_drops_the_device_handle() {
+        let mut block = Vec::new();
+        for entry in ["WORKPEN_KSEC=123", "PATH=C:\\Windows", "WORKPEN_CNG=9"] {
+            block.extend(entry.encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        let got = environment_without_device_handles(&block);
+        let text = String::from_utf16_lossy(&got);
+        assert!(text.contains("PATH=C:\\Windows"), "{text}");
+        assert!(!text.contains("WORKPEN_KSEC"), "{text}");
+        assert!(!text.contains("WORKPEN_CNG"), "{text}");
+        assert!(got.ends_with(&[0, 0]), "{got:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dotenv_syscall_hook_duplicates_ksec_and_skips_other_names() {
+        let raw: Vec<u8> = r"\Device\KsecDD"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(raw.len(), 28);
+        let empty = dotenv_syscall_hook(0x1111_1111, &[]);
+        assert!(
+            !empty.windows(raw.len()).any(|window| window == raw.as_slice()),
+            "empty cave must not embed KsecDD"
+        );
+
+        unsafe extern "system" {
+            fn CreateEventW(
+                attrs: *mut core::ffi::c_void,
+                manual: i32,
+                initial: i32,
+                name: *const u16,
+            ) -> *mut core::ffi::c_void;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+            fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+            fn GetProcAddress(
+                module: *mut core::ffi::c_void,
+                name: *const u8,
+            ) -> *mut core::ffi::c_void;
+            fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, prot: u32) -> *mut u8;
+            fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+        }
+        let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null(), "CreateEventW");
+        let module_name: Vec<u16> = "kernel32.dll"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+        let duplicate = unsafe { GetProcAddress(module, c"DuplicateHandle".as_ptr().cast()) };
+        assert!(!duplicate.is_null(), "DuplicateHandle");
+        let name: Vec<u16> = r"\Device\KsecDD".encode_utf16().collect();
+        let devices = [(duplicate as u64, event as u64, name.as_slice())];
+        let mut code = dotenv_syscall_hook(0x1111_1111, &devices);
+        assert!(
+            code.windows(raw.len()).any(|window| window == raw.as_slice()),
+            "cave is missing the 28 UTF-16 bytes of KsecDD"
+        );
+        let syscall = code
+            .windows(2)
+            .position(|window| window == [0x0F, 0x05])
+            .expect("syscall follower");
+        code[syscall] = 0x90;
+        code[syscall + 1] = 0x90;
+
+        #[repr(C)]
+        struct Name {
+            len: u16,
+            max: u16,
+            pad: u32,
+            buf: *const u16,
+        }
+        #[repr(C)]
+        struct Object {
+            len: u32,
+            pad: u32,
+            root: usize,
+            name: *const Name,
+            attr: u32,
+            pad2: u32,
+            sec: usize,
+            sqos: usize,
+        }
+        let page = unsafe { VirtualAlloc(std::ptr::null_mut(), code.len(), 0x3000, 0x40) };
+        assert!(!page.is_null(), "VirtualAlloc");
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
+        let func: unsafe extern "system" fn(
+            *mut *mut core::ffi::c_void,
+            u32,
+            *const Object,
+            *mut u8,
+        ) -> u32 = unsafe { std::mem::transmute(page) };
+        let call = |text: &str| {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let bytes = u16::try_from(units.len() * 2).unwrap();
+            let name = Name {
+                len: bytes,
+                max: bytes,
+                pad: 0,
+                buf: units.as_ptr(),
+            };
+            let object = Object {
+                len: 48,
+                pad: 0,
+                root: 0,
+                name: &name,
+                attr: 0,
+                pad2: 0,
+                sec: 0,
+                sqos: 0,
+            };
+            let mut handle = std::ptr::null_mut();
+            let status = unsafe { func(&mut handle, 0, &object, std::ptr::null_mut()) };
+            (status, handle)
+        };
+        let (status, handle) = call(r"\Device\KsecDD");
+        assert_eq!(status, 0, "KsecDD status {status:#x}");
+        assert!(!handle.is_null(), "KsecDD did not duplicate");
+        assert_ne!(handle, event);
+        unsafe { CloseHandle(handle) };
+        let (status, handle) = call(r"\Device\KsecDD\extra");
+        assert_eq!(status, 0x1111_1111, "longer name reached the device path");
+        assert!(handle.is_null(), "longer name duplicated");
+        let (status, handle) = call(r"\??\C:\repo\file.rs");
+        assert_eq!(status, 0x1111_1111, "file.rs status {status:#x}");
+        assert!(handle.is_null(), "file.rs duplicated");
+        let (status, handle) = call(r"\??\C:\repo\.env");
+        assert_eq!(status, 0xC000_0022, ".env status {status:#x}");
+        assert!(handle.is_null(), ".env duplicated");
+        unsafe {
+            VirtualFree(page, 0, 0x8000);
+            CloseHandle(event);
+        }
     }
 }

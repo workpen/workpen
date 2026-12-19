@@ -146,6 +146,11 @@ pub fn run_mxc(
         let dir = msys_helper_dir(policy, cmd)?;
         let helper = MsysLauncher::install(&dir)?;
         let leader = helper.path().to_path_buf();
+        let ksec = super::windows::open_ksec();
+        if super::windows::ksec_is_null(&ksec) {
+            eprintln!("workpen: ksec device open failed");
+        }
+        let _ksec_slot = super::psec_pool::MxcKsecSlot::arm(super::windows::ksec_raw(&ksec));
         let started = run_sdk(
             policy,
             cmd,
@@ -164,7 +169,39 @@ pub fn run_mxc(
     }
 }
 
-/// Run `cmd` in a WSL container. Does not apply a token or write a journal.
+/// A failed restore or projection delete wins. A copy-back error is
+/// kept in the same string when both fail.
+#[cfg(any(feature = "wslc", test))]
+fn wslc_run_error(
+    copy_back: Option<super::KernelError>,
+    finish: Result<(), super::KernelError>,
+) -> Result<(), super::KernelError> {
+    match (finish, copy_back) {
+        (Err(finish_err), Some(copy_err)) => Err(finish_with_copy(finish_err, &copy_err)),
+        (Err(finish_err), None) => Err(finish_err),
+        (Ok(()), Some(copy_err)) => Err(copy_err),
+        (Ok(()), None) => Ok(()),
+    }
+}
+
+/// Hosts match `Restore` to see that a DACL may still be open.
+/// A copy-back failure must not hide that variant.
+#[cfg(any(feature = "wslc", test))]
+fn finish_with_copy(finish: super::KernelError, copy: &super::KernelError) -> super::KernelError {
+    let note = format!(" ({copy})");
+    match finish {
+        super::KernelError::Restore(msg) => super::KernelError::Restore(format!("{msg}{note}")),
+        super::KernelError::WindowsBackend(msg) => {
+            super::KernelError::WindowsBackend(format!("{msg}{note}"))
+        }
+        super::KernelError::Apply(msg) => super::KernelError::Apply(format!("{msg}{note}")),
+        super::KernelError::Root(msg) => super::KernelError::Root(format!("{msg}{note}")),
+        other => other,
+    }
+}
+
+/// Run `cmd` in a WSL container. Does not apply a token.
+/// A write-deny ACE writes the same ACL journal the token jail writes.
 ///
 /// Does not install the MXC MSYS launcher. `leader` stays `None`.
 pub fn run_wslc(
@@ -195,9 +232,20 @@ pub fn run_wslc(
                 ));
             }
             let (request, volumes) = prepare_wslc(policy, cmd, timeout)?;
+            let mut session = match super::windows::WslcWriteSession::arm(policy, &volumes) {
+                Ok(session) => session,
+                Err(err) => {
+                    for volume in &volumes {
+                        if volume.projection_for.is_some() {
+                            let _ = std::fs::remove_dir_all(&volume.host);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             let started = spawn_wslc(request);
+            let mut copy_err = None;
             if started.is_ok() {
-                let mut copy_err = None;
                 for volume in &volumes {
                     if let Err(err) = super::wslc::copy_back(volume, policy)
                         && copy_err.is_none()
@@ -205,15 +253,9 @@ pub fn run_wslc(
                         copy_err = Some(err);
                     }
                 }
-                if let Some(err) = copy_err {
-                    return Err(err);
-                }
-            } else {
-                for volume in &volumes {
-                    if volume.projection_for.is_some() {
-                        let _ = std::fs::remove_dir_all(&volume.host);
-                    }
-                }
+            }
+            if let Err(err) = wslc_run_error(copy_err, session.finish()) {
+                return Err(err);
             }
             started
         }
@@ -1664,6 +1706,8 @@ fn wslc_request_parts(
     let rw = workspace.join("rw");
     let ro = workspace.join("ro");
     let denied = workspace.join("secret.env");
+    std::fs::create_dir_all(&rw).expect("rw");
+    std::fs::create_dir_all(&ro).expect("ro");
     let mut policy =
         super::process_jail(workspace, std::iter::empty::<&std::path::Path>()).expect("jail");
     policy.grants = vec![
@@ -2917,6 +2961,49 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
                 assert!(!detail.contains("feature wslc"), "{detail}");
             }
             other => panic!("expected WindowsBackend, got {other}"),
+        }
+    }
+
+    #[test]
+    fn wslc_finish_error_keeps_the_copy_back_error() {
+        let finish =
+            super::super::KernelError::WindowsBackend("wslc projection remove failed".into());
+        let copy =
+            super::super::KernelError::WindowsBackend("wslc projection copy back failed".into());
+        let both = super::wslc_run_error(Some(copy), Err(finish)).expect_err("both");
+        let text = both.to_string();
+        assert!(text.contains("projection remove failed"), "{text}");
+        assert!(text.contains("projection copy back failed"), "{text}");
+        let only = super::wslc_run_error(
+            None,
+            Err(super::super::KernelError::WindowsBackend(
+                "restore failed".into(),
+            )),
+        )
+        .expect_err("finish");
+        assert_eq!(only.to_string(), "restore failed");
+        let copy_only = super::wslc_run_error(
+            Some(super::super::KernelError::WindowsBackend(
+                "copy failed".into(),
+            )),
+            Ok(()),
+        )
+        .expect_err("copy");
+        assert_eq!(copy_only.to_string(), "copy failed");
+        super::wslc_run_error(None, Ok(())).expect("neither");
+        let restore = super::wslc_run_error(
+            Some(super::super::KernelError::WindowsBackend(
+                "wslc projection copy back failed".into(),
+            )),
+            Err(super::super::KernelError::Restore("dacl open".into())),
+        )
+        .expect_err("restore");
+        match restore {
+            super::super::KernelError::Restore(msg) => {
+                assert!(msg.contains("dacl open"), "{msg}");
+                assert!(msg.contains("copy back failed"), "{msg}");
+            }
+            other => panic!("finish Restore must stay Restore, got {other}"),
         }
     }
 

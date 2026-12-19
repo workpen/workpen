@@ -690,6 +690,99 @@ fn check_command_argv_denies_assignment_values() {
 }
 
 #[test]
+fn check_command_argv_does_not_treat_a_comparison_as_an_env_basename() {
+    let ws = tempfile::tempdir().expect("workspace");
+    std::fs::write(ws.path().join(".env"), "SECRET=1\n").expect("write .env");
+    let policy = DenyPolicy::default();
+    let root = ws.path();
+
+    for body in [
+        "if r!=.env: failed=True",
+        "if r<=.env: failed=True",
+        "if r>=.env: failed=True",
+        "if r==.env: failed=True",
+    ] {
+        check_command_argv(&["python", "-c", body], root, &policy)
+            .unwrap_or_else(|err| panic!("{body} must be allowed, got {err}"));
+    }
+
+    let denies = [
+        "FOO=.env",
+        "FOO+=.env",
+        "BASH_ENV+=.env",
+        "FOO[0]=.env",
+        "FOO[0]+=.env",
+        "FOO=\".env\"",
+        "export FOO=.env",
+    ];
+    for body in denies {
+        let err = check_command_argv(&["python", "-c", body], root, &policy).expect_err(body);
+        match err {
+            CheckDestError::DestDeny(DestDenyError::Denied(d)) => {
+                assert_eq!(
+                    d.kind,
+                    DestDenyKind::DenyGlob,
+                    "{body} must be DenyGlob, got {:?}",
+                    d.kind
+                );
+            }
+            other => panic!("expected DestDeny DenyGlob for {body}, got {other:?}"),
+        }
+    }
+    let err = check_command_argv(&["cmd", "/c", "set FOO=.env"], root, &policy)
+        .expect_err("cmd /c set FOO=.env");
+    match err {
+        CheckDestError::DestDeny(DestDenyError::Denied(d)) => {
+            assert_eq!(d.kind, DestDenyKind::DenyGlob);
+        }
+        other => panic!("expected DestDeny DenyGlob for cmd set, got {other:?}"),
+    }
+    check_command_argv(&["env", "-S", "r!=.env"], root, &policy)
+        .expect("env -S r!=.env must be allowed");
+    let err = check_command_argv(&["env", "-S", "BASH_ENV=.env"], root, &policy)
+        .expect_err("env -S BASH_ENV=.env");
+    match err {
+        CheckDestError::DestDeny(DestDenyError::Denied(d)) => {
+            assert_eq!(d.kind, DestDenyKind::DenyGlob);
+        }
+        other => panic!("expected DestDeny DenyGlob for env -S BASH_ENV, got {other:?}"),
+    }
+    check_command_argv(&["python", "-c", "1FOO=.env"], root, &policy)
+        .expect("1FOO=.env must be allowed");
+    check_command_argv(&["python", "-c", "FOO++=.env"], root, &policy)
+        .expect("FOO++=.env must be allowed");
+    check_command_argv(&["python", "-c", "FOO!=.env"], root, &policy)
+        .expect("python FOO!=.env must be allowed");
+    check_command_argv(&["python", "-c", "FOO^=.env"], root, &policy)
+        .expect("python FOO^=.env must be allowed");
+    check_command_argv(&["python", "-c", "r!=e:"], root, &policy)
+        .expect("python r!=e: must be allowed");
+    for body in [
+        "set FOO^=.env& call type %FOO%",
+        "set FOO!=.env",
+        "set F^OO=.env",
+        "set ^FOO=.env",
+        "set FO^O=.env",
+        "set Q=.^env",
+        "set Q=^.env",
+        "set Q=.en^v",
+        "set Q=^^.env",
+        "set FO!O=.env",
+        "set F!OO=.env",
+    ] {
+        let err = check_command_argv(&["cmd", "/c", body], root, &policy).expect_err(body);
+        match err {
+            CheckDestError::DestDeny(DestDenyError::Denied(d)) => {
+                assert_eq!(d.kind, DestDenyKind::DenyGlob, "{body} {d:?}");
+            }
+            other => panic!("expected DestDeny DenyGlob for {body}, got {other:?}"),
+        }
+    }
+    check_command_argv(&["cmd", "/c", "set FOO^=readme.md"], root, &policy)
+        .expect("cmd caret assignment of readme.md stays allowed");
+}
+
+#[test]
 fn check_command_argv_denies_env_flags_after_timeout_nohup_nice() {
     let ws = tempfile::tempdir().expect("workspace");
     std::fs::write(ws.path().join(".env"), "SECRET=1\n").expect("write .env");
@@ -2660,4 +2753,52 @@ fn check_command_argv_windows_con_is_device_and_nul_stays_allowed() {
         Err(CheckDestError::DestDeny(_)) => {}
         other => panic!("argv .env must stay dest-deny, got {other:?}"),
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn check_command_argv_does_not_treat_a_comparison_as_a_drive() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect(".env");
+    let policy = DenyPolicy::default();
+    let root = dir.path();
+    for body in ["r!=e:", "r<=e:", "r>=e:", "r==e:"] {
+        check_command_argv(&["python", "-c", body], root, &policy)
+            .unwrap_or_else(|err| panic!("{body} must be allowed, got {err}"));
+    }
+    for token in ["e:", "E:"] {
+        match check_command_argv(&[token], root, &policy) {
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("path escapes workspace"),
+                    "{token} must escape, got {msg}"
+                );
+            }
+            Ok(()) => panic!("bare {token} must escape the workspace"),
+        }
+    }
+    check_command_argv(&["FOO=E:\\secret"], root, &policy).expect("FOO=E:\\secret stays allowed");
+    let err = check_command_argv(&["cmd", "/c", "set D=^e:"], root, &policy)
+        .expect_err("cmd caret drive");
+    assert!(
+        err.to_string().contains("path escapes workspace"),
+        "set D=^e: must escape, got {err}"
+    );
+    let err = check_command_argv(
+        &["cmd", "/c", "set \"FOO=E:\\My Documents\\.env\""],
+        root,
+        &policy,
+    )
+    .expect_err("spaced absolute .env");
+    match &err {
+        CheckDestError::DestDeny(DestDenyError::Denied(d)) => {
+            assert_eq!(d.kind, DestDenyKind::DenyGlob);
+        }
+        other => panic!("expected DestDeny DenyGlob, got {other:?}"),
+    }
+    assert!(
+        !err.to_string().contains("path escapes workspace"),
+        "spaced absolute .env is a glob, not an escape: {err}"
+    );
 }

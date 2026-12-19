@@ -658,7 +658,7 @@ unsafe extern "system" {
     fn LocalFree(h_mem: Handle) -> Handle;
 }
 
-struct CloseOnDrop(Handle);
+pub(super) struct CloseOnDrop(Handle);
 // SAFETY: exclusive kernel HANDLE; drain threads take ownership.
 unsafe impl Send for CloseOnDrop {}
 
@@ -2958,7 +2958,7 @@ fn missing_create_files_dir_matches_only_not_found() {
     assert!(!missing_create_files_dir(&write));
 }
 
-#[cfg(test)]
+#[cfg_attr(not(any(test, feature = "wslc")), allow(dead_code))]
 fn user_sid_handle(bytes: &[u8]) -> Handle {
     bytes.as_ptr().cast_mut().cast()
 }
@@ -3678,6 +3678,7 @@ fn launch_uses_native_hooks_for_a_non_msys_root() {
     let native_end = native_fn.find("\nfn export_rva").expect("export_rva");
     let native_fn = &native_fn[..native_end];
     assert!(native_fn.contains("dotenv_syscall_hook"), "{native_fn}");
+    assert!(!native_fn.contains("node.exe"), "{native_fn}");
     assert!(native_fn.contains("NtCreateFile"), "{native_fn}");
     assert!(native_fn.contains("NtOpenFile"), "{native_fn}");
     assert!(!native_fn.contains("pipe_open_shellcode"), "{native_fn}");
@@ -3772,6 +3773,7 @@ fn launch_uses_native_hooks_for_a_non_msys_root() {
     let hooks = &hooks[..hooks_end];
     assert!(!hooks.contains("OpenClipboard"), "{hooks}");
     assert!(!hooks.contains("user32.dll"), "{hooks}");
+    assert!(!hooks.contains("dotenv_syscall_hook"), "{hooks}");
 }
 
 /// A crashed jail can leave a clipboard deny on `WinSta0` with no
@@ -7411,6 +7413,128 @@ fn image_leaf_is_msys_launcher(leaf: &str) -> bool {
         && seq.iter().all(|byte| byte.is_ascii_digit())
 }
 
+/// Duplicate `source` into a suspended launcher and append `env_name`.
+///
+/// The environment pointer is `RTL_USER_PROCESS_PARAMETERS + 0x80`.
+/// A failure is logged. The spawn still continues.
+#[cfg(feature = "mxc")]
+pub(super) fn inject_launcher_device(process: Handle, source: Handle, env_name: &str) {
+    if process.is_null() || source.is_null() || env_name.is_empty() {
+        return;
+    }
+    let Ok(peb) = remote_peb(process) else {
+        return;
+    };
+    if !remote_image_is_msys_launcher(process, peb) {
+        return;
+    }
+    let mut remote = ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            source,
+            process,
+            &mut remote,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 || remote.is_null() {
+        eprintln!(
+            "workpen: {env_name} environment inject failed: {}",
+            last_error("DuplicateHandle")
+        );
+        return;
+    }
+    let binding = format!("{env_name}={}", remote as usize);
+    if let Err(err) = append_process_env(process, peb, &binding) {
+        eprintln!("workpen: {env_name} environment inject failed: {err}");
+    }
+}
+
+/// The block is copied until the UTF-16 double NUL, capped at 1 MiB.
+#[cfg(feature = "mxc")]
+fn append_process_env(process: Handle, peb: u64, binding: &str) -> Result<(), KernelError> {
+    let params = remote_u64(process, peb + 0x20)?;
+    if params == 0 {
+        return Err(KernelError::Apply("process parameters are null".into()));
+    }
+    let env_ptr = remote_u64(process, params + 0x80)?;
+    let mut units = read_env_block(process, env_ptr)?;
+    if units.len() >= 2 && units[units.len() - 1] == 0 && units[units.len() - 2] == 0 {
+        units.pop();
+    }
+    units.extend(binding.encode_utf16());
+    units.push(0);
+    units.push(0);
+    let bytes: Vec<u8> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
+    let remote =
+        unsafe { VirtualAllocEx(process, ptr::null_mut(), bytes.len().max(2), 0x3000, 0x04) };
+    if remote.is_null() {
+        return Err(last_error("VirtualAllocEx environment"));
+    }
+    if !write_remote(process, remote, &bytes) {
+        return Err(last_error("WriteProcessMemory environment"));
+    }
+    let ptr_bytes = (remote as u64).to_le_bytes();
+    if !write_remote(
+        process,
+        (params + 0x80) as *mut core::ffi::c_void,
+        &ptr_bytes,
+    ) {
+        return Err(last_error("WriteProcessMemory environment pointer"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mxc")]
+fn read_env_block(process: Handle, addr: u64) -> Result<Vec<u16>, KernelError> {
+    if addr == 0 {
+        return Ok(vec![0, 0]);
+    }
+    const CAP: usize = 1 << 20;
+    let mut bytes = Vec::new();
+    let mut cursor = addr;
+    let mut step = 256usize;
+    while bytes.len() < CAP {
+        let n = step.min(CAP - bytes.len());
+        let mut chunk = vec![0u8; n];
+        if read_remote(process, cursor, &mut chunk).is_err() {
+            if step == 2 {
+                return Err(KernelError::Apply(
+                    "ksec environment block is unreadable".into(),
+                ));
+            }
+            step = 2;
+            continue;
+        }
+        bytes.extend_from_slice(&chunk);
+        if let Some(end) = double_nul_end(&bytes) {
+            return Ok(bytes[..end]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect());
+        }
+        cursor = cursor.saturating_add(n as u64);
+    }
+    Err(KernelError::Apply(
+        "ksec environment block is too large".into(),
+    ))
+}
+
+#[cfg(feature = "mxc")]
+fn double_nul_end(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 0 {
+            return Some(i + 4);
+        }
+        i += 2;
+    }
+    None
+}
+
 #[cfg(feature = "mxc")]
 fn remote_exe_entry(process: Handle, image: u64) -> Result<u64, KernelError> {
     let mut dos = [0u8; 0x40];
@@ -7666,7 +7790,7 @@ fn install_dotenv_export(process: Handle, export: &[u8]) -> Result<(), KernelErr
         )));
     }
     let syscall = u32::from_le_bytes(head[4..8].try_into().unwrap());
-    let code = nul_hook::dotenv_syscall_hook(syscall);
+    let code = nul_hook::dotenv_syscall_hook(syscall, &[]);
     let cave = alloc_hook_cave(process, stub as usize);
     if cave.is_null() {
         return Err(last_error(&format!("VirtualAllocEx {name} hook")));
@@ -10241,7 +10365,7 @@ fn inheritable_std_handle(std_id: Dword, write: bool) -> Result<CloseOnDrop, Ker
     open_nul(write)
 }
 
-fn open_ksec() -> CloseOnDrop {
+pub(super) fn open_ksec() -> CloseOnDrop {
     let mut units: Vec<u16> = r"\Device\KsecDD".encode_utf16().collect();
     let mut name = UnicodeString {
         length: (units.len() * 2) as u16,
@@ -10262,7 +10386,7 @@ fn open_ksec() -> CloseOnDrop {
         information: 0,
     };
     // SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA. This is the access
-    // a normal user gets on the CNG device.
+    // a normal user gets on this `\Device\KsecDD` open.
     let status = unsafe {
         NtOpenFile(
             &mut handle,
@@ -10281,6 +10405,16 @@ fn open_ksec() -> CloseOnDrop {
         return CloseOnDrop(ptr::null_mut());
     }
     CloseOnDrop(handle)
+}
+
+#[cfg(feature = "mxc")]
+pub(super) fn ksec_is_null(handle: &CloseOnDrop) -> bool {
+    handle.0.is_null()
+}
+
+#[cfg(feature = "mxc")]
+pub(super) fn ksec_raw(handle: &CloseOnDrop) -> Handle {
+    handle.raw()
 }
 
 fn open_volume_query() -> CloseOnDrop {
@@ -11866,7 +12000,6 @@ fn set_file_attributes(wide: &[u16], attributes: u32) -> Result<(), KernelError>
     Ok(())
 }
 
-#[cfg(test)]
 fn set_file_attributes_path(path: &Path, attributes: u32) -> Result<(), KernelError> {
     use std::os::windows::ffi::OsStrExt;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -11930,60 +12063,180 @@ fn live_journal_attributes(path: &Path) -> Option<u32> {
         .and_then(|record| record.attributes)
 }
 
-fn grant_write_deny_aces(
-    policy: &super::KernelPolicy,
-    sid: Handle,
-) -> Result<Vec<AclRestore>, KernelError> {
+fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
     const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(Vec::new());
+    };
+    let directory = meta.is_dir();
+    // `FILE_GENERIC_WRITE` includes `SYNCHRONIZE`. Denying that on a
+    // directory makes an existing child unreadable on a Windows runner.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let mask = if directory {
+        (FILE_GENERIC_WRITE & !SYNCHRONIZE) | DELETE | FILE_DELETE_CHILD
+    } else {
+        FILE_GENERIC_WRITE | DELETE
+    };
+    // Journal the previous mask before the bit is set. A directory
+    // deny does not set the bit and writes no trailer.
+    let (journal_attributes, set_bit) = if directory {
+        (None, None)
+    } else {
+        let attributes = read_file_attributes(path)?;
+        if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            (live_journal_attributes(path), None)
+        } else {
+            (Some(attributes), Some(attributes))
+        }
+    };
+    // The current-user deny includes FILE_WRITE_ATTRIBUTES, so the
+    // read-only bit has to be set before that ACE.
+    if set_bit.is_some() {
+        mark_readonly_file(path)?;
+    }
     let mut guards = Vec::new();
-    for path in policy.write_denies() {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            continue;
-        };
-        let directory = meta.is_dir();
-        let mask = if directory {
-            FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD
-        } else {
-            FILE_GENERIC_WRITE | DELETE
-        };
-        // Journal the previous mask before the bit is set. A directory
-        // deny does not set the bit and writes no trailer.
-        let (journal_attributes, set_bit) = if directory {
-            (None, None)
-        } else {
-            let attributes = read_file_attributes(path)?;
-            if attributes & FILE_ATTRIBUTE_READONLY != 0 {
-                (live_journal_attributes(path), None)
-            } else {
-                (Some(attributes), Some(attributes))
+    let mut guard = match set_acl_entry_attributes(
+        path,
+        sid,
+        mask,
+        DENY_ACCESS,
+        NO_INHERITANCE,
+        journal_attributes,
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
+            if let Some(previous) = set_bit {
+                let _ = set_file_attributes_path(path, previous);
             }
-        };
-        let mut guard = set_acl_entry_attributes(
+            return Err(err);
+        }
+    };
+    if let Some(previous) = set_bit {
+        guard.restore_attributes = Some(previous);
+    } else if let Some(copied) = journal_attributes {
+        guard.restore_attributes = Some(copied);
+    }
+    guards.push(guard);
+    if directory {
+        guards.push(set_acl_entry(
             path,
             sid,
             mask,
             DENY_ACCESS,
-            NO_INHERITANCE,
-            journal_attributes,
-        )?;
-        if let Some(previous) = set_bit {
-            guard.restore_attributes = Some(previous);
-            mark_readonly_file(path)?;
-        } else if let Some(copied) = journal_attributes {
-            guard.restore_attributes = Some(copied);
-        }
-        guards.push(guard);
-        if directory {
-            guards.push(set_acl_entry(
-                path,
-                sid,
-                mask,
-                DENY_ACCESS,
-                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-            )?);
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        )?);
+    }
+    Ok(guards)
+}
+
+fn grant_write_deny_aces(
+    policy: &super::KernelPolicy,
+    sid: Handle,
+) -> Result<Vec<AclRestore>, KernelError> {
+    let mut guards = Vec::new();
+    for path in policy.write_denies() {
+        match grant_write_deny_path(path, sid) {
+            Ok(more) => guards.extend(more),
+            Err(err) => {
+                let _ = restore_guards(&mut guards);
+                return Err(err);
+            }
         }
     }
     Ok(guards)
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+pub(super) struct WslcWriteSession {
+    guards: Vec<AclRestore>,
+    projections: Vec<PathBuf>,
+    finished: bool,
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+impl WslcWriteSession {
+    pub(super) fn arm(
+        policy: &super::KernelPolicy,
+        volumes: &[super::wslc::WslcVolume],
+    ) -> Result<Self, KernelError> {
+        let projections = volumes
+            .iter()
+            .filter(|vol| vol.projection_for.is_some())
+            .map(|vol| vol.host.clone())
+            .collect();
+        let sid = current_user_sid()?;
+        let handle = user_sid_handle(&sid);
+        let mut guards = grant_write_deny_aces(policy, handle)?;
+        for path in policy.write_denies() {
+            for projected in super::wslc::real_projection_dirs(volumes, path) {
+                match grant_write_deny_path(&projected, handle) {
+                    Ok(more) => guards.extend(more),
+                    Err(err) => {
+                        let _ = restore_guards(&mut guards);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            guards,
+            projections,
+            finished: false,
+        })
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), KernelError> {
+        if self.finished {
+            return Ok(());
+        }
+        restore_each(&mut self.guards)?;
+        for path in &self.projections {
+            if let Err(err) = remove_projection_dir(path) {
+                let _ = restore_each(&mut self.guards);
+                return Err(err);
+            }
+        }
+        self.finished = true;
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+impl Drop for WslcWriteSession {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.finish();
+        }
+    }
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+fn restore_each(guards: &mut [AclRestore]) -> Result<(), KernelError> {
+    let _hold = lock_msys_grant()?;
+    let mut first = None;
+    for guard in guards.iter_mut().rev() {
+        if let Err(err) = guard.restore()
+            && first.is_none()
+        {
+            first = Some(err);
+        }
+    }
+    match first {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+fn remove_projection_dir(path: &Path) -> Result<(), KernelError> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(KernelError::WindowsBackend(format!(
+            "wslc projection remove failed {} ({err})",
+            path.display()
+        ))),
+    }
 }
 
 fn grant_write_aces(paths: &[PathBuf], sid: Handle) -> Result<Vec<AclRestore>, KernelError> {

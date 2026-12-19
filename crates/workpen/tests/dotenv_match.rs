@@ -125,7 +125,7 @@ fn deny_env_then_falls_through_unless_the_leaf_is_env() {
 
 #[test]
 fn dotenv_syscall_hook_runs_the_syscall_stub_for_nul() {
-    let code = nul_hook::dotenv_syscall_hook(0x55);
+    let code = nul_hook::dotenv_syscall_hook(0x55, &[]);
     let stub = [
         0x4C, 0x8B, 0xD1, 0xB8, 0x55, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3,
     ];
