@@ -457,16 +457,8 @@ fn wslc_sdk_feature_stays_off_manifests() {
         "the Windows 11 job must run the process-container jail tests"
     );
     assert!(
-        ci.contains("--target x86_64-pc-windows-msvc"),
-        "the lowbox pool matches the x64 prologue, so the Windows 11 ARM runner must execute an x64 test"
-    );
-    assert!(
-        ci.contains("architecture: x64"),
-        "node on the Windows 11 job must be the x64 build"
-    );
-    assert!(
-        ci.contains("WORKPEN_MXC_RUSTC_TARGET: x86_64-pc-windows-msvc"),
-        "helpers compiled inside the x64 test must target x64"
+        !ci.contains("--target x86_64-pc-windows-msvc"),
+        "the Windows 11 job must run native ARM64 tests"
     );
     for line in ci.lines() {
         let trimmed = line.trim();

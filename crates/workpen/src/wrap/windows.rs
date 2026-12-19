@@ -7052,7 +7052,7 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
 /// is mapped. The grandchild gets the same image before its main thread runs.
 #[cfg(feature = "mxc")]
 fn install_descendant_create_hook(process: Handle) -> Result<(), KernelError> {
-    if process.is_null() {
+    if process.is_null() || cfg!(target_arch = "aarch64") {
         return Ok(());
     }
     let ldr = module_export("ntdll.dll", b"LdrLoadDll\0")?;

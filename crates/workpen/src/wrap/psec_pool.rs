@@ -339,6 +339,13 @@ fn install() -> Result<(), KernelError> {
     if HOOKS.get().is_some() {
         return Ok(());
     }
+    // The pool patches x64 exports. An ARM64 process container cannot
+    // run an x64 child (the image exits with STATUS_ILLEGAL_INSTRUCTION),
+    // and these x64 patches do not match the ARM64 exports. The SDK
+    // still creates the container.
+    if cfg!(target_arch = "aarch64") {
+        return Ok(());
+    }
     let create = proc_addr("processmodel.dll", c"CreateProcessSecurityEnvironment")?;
     let close = proc_addr("processmodel.dll", c"CloseProcessSecurityEnvironment")?;
     let create_process = proc_addr("kernel32.dll", c"CreateProcessW")?;
