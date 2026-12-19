@@ -2958,7 +2958,7 @@ fn missing_create_files_dir_matches_only_not_found() {
     assert!(!missing_create_files_dir(&write));
 }
 
-#[cfg(test)]
+#[cfg_attr(not(any(test, feature = "wslc")), allow(dead_code))]
 fn user_sid_handle(bytes: &[u8]) -> Handle {
     bytes.as_ptr().cast_mut().cast()
 }
@@ -12000,7 +12000,6 @@ fn set_file_attributes(wide: &[u16], attributes: u32) -> Result<(), KernelError>
     Ok(())
 }
 
-#[cfg(test)]
 fn set_file_attributes_path(path: &Path, attributes: u32) -> Result<(), KernelError> {
     use std::os::windows::ffi::OsStrExt;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -12064,60 +12063,178 @@ fn live_journal_attributes(path: &Path) -> Option<u32> {
         .and_then(|record| record.attributes)
 }
 
-fn grant_write_deny_aces(
-    policy: &super::KernelPolicy,
-    sid: Handle,
-) -> Result<Vec<AclRestore>, KernelError> {
+fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
     const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(Vec::new());
+    };
+    let directory = meta.is_dir();
+    let mask = if directory {
+        FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD
+    } else {
+        FILE_GENERIC_WRITE | DELETE
+    };
+    // Journal the previous mask before the bit is set. A directory
+    // deny does not set the bit and writes no trailer.
+    let (journal_attributes, set_bit) = if directory {
+        (None, None)
+    } else {
+        let attributes = read_file_attributes(path)?;
+        if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            (live_journal_attributes(path), None)
+        } else {
+            (Some(attributes), Some(attributes))
+        }
+    };
+    // The current-user deny includes FILE_WRITE_ATTRIBUTES, so the
+    // read-only bit has to be set before that ACE.
+    if set_bit.is_some() {
+        mark_readonly_file(path)?;
+    }
     let mut guards = Vec::new();
-    for path in policy.write_denies() {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            continue;
-        };
-        let directory = meta.is_dir();
-        let mask = if directory {
-            FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD
-        } else {
-            FILE_GENERIC_WRITE | DELETE
-        };
-        // Journal the previous mask before the bit is set. A directory
-        // deny does not set the bit and writes no trailer.
-        let (journal_attributes, set_bit) = if directory {
-            (None, None)
-        } else {
-            let attributes = read_file_attributes(path)?;
-            if attributes & FILE_ATTRIBUTE_READONLY != 0 {
-                (live_journal_attributes(path), None)
-            } else {
-                (Some(attributes), Some(attributes))
+    let mut guard = match set_acl_entry_attributes(
+        path,
+        sid,
+        mask,
+        DENY_ACCESS,
+        NO_INHERITANCE,
+        journal_attributes,
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
+            if let Some(previous) = set_bit {
+                let _ = set_file_attributes_path(path, previous);
             }
-        };
-        let mut guard = set_acl_entry_attributes(
+            return Err(err);
+        }
+    };
+    if let Some(previous) = set_bit {
+        guard.restore_attributes = Some(previous);
+    } else if let Some(copied) = journal_attributes {
+        guard.restore_attributes = Some(copied);
+    }
+    guards.push(guard);
+    if directory {
+        guards.push(set_acl_entry(
             path,
             sid,
             mask,
             DENY_ACCESS,
-            NO_INHERITANCE,
-            journal_attributes,
-        )?;
-        if let Some(previous) = set_bit {
-            guard.restore_attributes = Some(previous);
-            mark_readonly_file(path)?;
-        } else if let Some(copied) = journal_attributes {
-            guard.restore_attributes = Some(copied);
-        }
-        guards.push(guard);
-        if directory {
-            guards.push(set_acl_entry(
-                path,
-                sid,
-                mask,
-                DENY_ACCESS,
-                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-            )?);
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        )?);
+    }
+    Ok(guards)
+}
+
+fn grant_write_deny_aces(
+    policy: &super::KernelPolicy,
+    sid: Handle,
+) -> Result<Vec<AclRestore>, KernelError> {
+    let mut guards = Vec::new();
+    for path in policy.write_denies() {
+        match grant_write_deny_path(path, sid) {
+            Ok(more) => guards.extend(more),
+            Err(err) => {
+                let _ = restore_guards(&mut guards);
+                return Err(err);
+            }
         }
     }
     Ok(guards)
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+pub(super) struct WslcWriteSession {
+    guards: Vec<AclRestore>,
+    projections: Vec<PathBuf>,
+    finished: bool,
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+impl WslcWriteSession {
+    pub(super) fn arm(
+        policy: &super::KernelPolicy,
+        volumes: &[super::wslc::WslcVolume],
+    ) -> Result<Self, KernelError> {
+        let projections = volumes
+            .iter()
+            .filter(|vol| vol.projection_for.is_some())
+            .map(|vol| vol.host.clone())
+            .collect();
+        let sid = current_user_sid()?;
+        let handle = user_sid_handle(&sid);
+        let mut guards = grant_write_deny_aces(policy, handle)?;
+        for path in policy.write_denies() {
+            let Some(projected) = super::wslc::real_projection_dir(volumes, path) else {
+                continue;
+            };
+            match grant_write_deny_path(&projected, handle) {
+                Ok(more) => guards.extend(more),
+                Err(err) => {
+                    let _ = restore_guards(&mut guards);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Self {
+            guards,
+            projections,
+            finished: false,
+        })
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), KernelError> {
+        if self.finished {
+            return Ok(());
+        }
+        restore_each(&mut self.guards)?;
+        for path in &self.projections {
+            if let Err(err) = remove_projection_dir(path) {
+                let _ = restore_each(&mut self.guards);
+                return Err(err);
+            }
+        }
+        self.finished = true;
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+impl Drop for WslcWriteSession {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.finish();
+        }
+    }
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+fn restore_each(guards: &mut [AclRestore]) -> Result<(), KernelError> {
+    let _hold = lock_msys_grant()?;
+    let mut first = None;
+    for guard in guards.iter_mut().rev() {
+        if let Err(err) = guard.restore()
+            && first.is_none()
+        {
+            first = Some(err);
+        }
+    }
+    match first {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
+fn remove_projection_dir(path: &Path) -> Result<(), KernelError> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(KernelError::WindowsBackend(format!(
+            "wslc projection remove failed {} ({err})",
+            path.display()
+        ))),
+    }
 }
 
 fn grant_write_aces(paths: &[PathBuf], sid: Handle) -> Result<Vec<AclRestore>, KernelError> {

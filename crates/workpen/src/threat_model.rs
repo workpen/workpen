@@ -304,7 +304,11 @@
 //!   Docker does not perform the MXC swap. A Windows path, including
 //!   `pwsh` and `powershell.exe`, is refused before the daemon probe.
 //!   Git `bash.exe` is not the Docker process root.
-//!   Neither writes a journal. Explicit `wslc` is not the automatic backend.
+//!   `none` does not write a journal. `wslc` writes an ACL journal only
+//!   for a write-deny ACE, the same record the token jail writes, and
+//!   restores that host record before the projection is removed. The
+//!   mount plan does not write a journal. Explicit `wslc` is not the
+//!   automatic backend.
 //!   This build does not download `wslcsdk.dll`. That run does not start a child.
 //!   On Windows the error is `wslc backend is not compiled`. A non-Windows
 //!   build with feature `mxc` reports `wslc sdk is not linked`.

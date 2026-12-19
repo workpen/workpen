@@ -169,7 +169,8 @@ pub fn run_mxc(
     }
 }
 
-/// Run `cmd` in a WSL container. Does not apply a token or write a journal.
+/// Run `cmd` in a WSL container. Does not apply a token.
+/// A write-deny ACE writes the same ACL journal the token jail writes.
 ///
 /// Does not install the MXC MSYS launcher. `leader` stays `None`.
 pub fn run_wslc(
@@ -200,25 +201,35 @@ pub fn run_wslc(
                 ));
             }
             let (request, volumes) = prepare_wslc(policy, cmd, timeout)?;
-            let started = spawn_wslc(request);
-            if started.is_ok() {
-                let mut copy_err = None;
-                for volume in &volumes {
-                    if let Err(err) = super::wslc::copy_back(volume, policy)
-                        && copy_err.is_none()
-                    {
-                        copy_err = Some(err);
+            let mut session = match super::windows::WslcWriteSession::arm(policy, &volumes) {
+                Ok(session) => session,
+                Err(err) => {
+                    for volume in &volumes {
+                        if volume.projection_for.is_some() {
+                            let _ = std::fs::remove_dir_all(&volume.host);
+                        }
                     }
-                }
-                if let Some(err) = copy_err {
                     return Err(err);
                 }
-            } else {
+            };
+            let started = spawn_wslc(request);
+            let mut first = None;
+            if started.is_ok() {
                 for volume in &volumes {
-                    if volume.projection_for.is_some() {
-                        let _ = std::fs::remove_dir_all(&volume.host);
+                    if let Err(err) = super::wslc::copy_back(volume, policy)
+                        && first.is_none()
+                    {
+                        first = Some(err);
                     }
                 }
+            }
+            if let Err(err) = session.finish()
+                && first.is_none()
+            {
+                first = Some(err);
+            }
+            if let Some(err) = first {
+                return Err(err);
             }
             started
         }
@@ -1669,6 +1680,8 @@ fn wslc_request_parts(
     let rw = workspace.join("rw");
     let ro = workspace.join("ro");
     let denied = workspace.join("secret.env");
+    std::fs::create_dir_all(&rw).expect("rw");
+    std::fs::create_dir_all(&ro).expect("ro");
     let mut policy =
         super::process_jail(workspace, std::iter::empty::<&std::path::Path>()).expect("jail");
     policy.grants = vec![

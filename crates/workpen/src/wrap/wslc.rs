@@ -130,22 +130,29 @@ pub(super) fn map_sdk_error(message: &str) -> String {
 }
 
 pub(super) fn refuse_unsupported(policy: &KernelPolicy) -> Result<(), KernelError> {
-    if !policy.write_denies().is_empty() {
-        return Err(KernelError::WindowsBackend(
-            "wslc backend does not grant a write deny".into(),
-        ));
-    }
-    if !policy.create_files().is_empty() {
-        return Err(KernelError::WindowsBackend(
-            "wslc backend does not grant create-files".into(),
-        ));
-    }
-    if !policy.replace_existing.is_empty() {
-        return Err(KernelError::WindowsBackend(
-            "wslc backend does not grant replace-existing".into(),
-        ));
-    }
+    let _ = policy;
     Ok(())
+}
+
+#[cfg_attr(not(any(test, feature = "wslc")), allow(dead_code))]
+pub(super) fn real_projection_dir(volumes: &[WslcVolume], host: &Path) -> Option<PathBuf> {
+    for vol in volumes {
+        let Some(real) = &vol.projection_for else {
+            continue;
+        };
+        if !path_contains(real, host) {
+            continue;
+        }
+        let projected = join_tail(vol.host.as_path(), &relative_tail(real, host));
+        let Ok(meta) = fs::symlink_metadata(&projected) else {
+            return None;
+        };
+        if meta.is_dir() && !is_reparse(&meta) {
+            return Some(projected);
+        }
+        return None;
+    }
+    None
 }
 
 pub(super) fn network_policy(blocked: bool) -> mxc_sdk::v1::NetworkPolicy {
@@ -943,6 +950,13 @@ fn junction_err(err: std::io::Error) -> KernelError {
     ))
 }
 
+fn write_path_denied(path: &Path, policy: &KernelPolicy) -> bool {
+    policy
+        .write_denies()
+        .iter()
+        .any(|deny| path_key(deny) == path_key(path))
+}
+
 fn name_denied(path: &Path, grant: &Path, policy: &KernelPolicy) -> bool {
     if policy
         .dest_denies()
@@ -1367,12 +1381,9 @@ pub(super) fn copy_back(vol: &WslcVolume, policy: &KernelPolicy) -> Result<(), K
         return Ok(());
     };
     if !vol.read_write {
-        let _ = fs::remove_dir_all(&vol.host);
         return Ok(());
     }
-    copy_new(&vol.host, real, real, policy)?;
-    let _ = fs::remove_dir_all(&vol.host);
-    Ok(())
+    copy_new(&vol.host, real, real, policy)
 }
 
 #[cfg_attr(not(feature = "wslc"), allow(dead_code))]
@@ -1414,7 +1425,7 @@ fn copy_new(
             continue;
         }
         let dest = real.join(entry.file_name());
-        if name_denied(&dest, grant, policy) {
+        if write_path_denied(&dest, policy) || name_denied(&dest, grant, policy) {
             continue;
         }
         if meta.is_dir() {
@@ -1810,36 +1821,182 @@ mod tests {
     }
 
     #[test]
-    fn refuse_unsupported_rejects_write_deny_create_files_and_replace_existing() {
+    fn refuse_unsupported_allows_a_write_deny() {
         let dir = tempfile::tempdir().expect("temp");
-        let notes = dir.path().join("notes");
-        fs::create_dir(&notes).expect("notes");
         let locked = dir.path().join("locked.txt");
         fs::write(&locked, "x").expect("locked");
-
         let denied = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
             .expect("jail")
             .with_write_deny(&locked)
             .expect("write deny");
-        let err = refuse_unsupported(&denied).expect_err("write deny");
-        assert_eq!(err.to_string(), "wslc backend does not grant a write deny");
-
-        let created = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
-            .expect("jail")
-            .with_create_files(&notes, None)
-            .expect("create-files");
-        let err = refuse_unsupported(&created).expect_err("create-files");
-        assert_eq!(err.to_string(), "wslc backend does not grant create-files");
-
-        let replaced = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
-            .expect("jail")
-            .with_replace_existing(&notes, false)
-            .expect("replace-existing");
-        let err = refuse_unsupported(&replaced).expect_err("replace-existing");
-        assert_eq!(
-            err.to_string(),
-            "wslc backend does not grant replace-existing"
+        refuse_unsupported(&denied).expect("write deny is not refused");
+        let lines = wslc_policy_lines(&denied).expect("lines");
+        let text = lines.join("\n");
+        assert!(!text.contains(&locked.display().to_string()), "{text}");
+        assert!(
+            lines.iter().all(|line| !line.contains("wslc-omit:")
+                || !line.contains(&locked.file_name().unwrap().to_string_lossy().to_string())),
+            "{text}"
         );
+    }
+
+    fn open_for_write(path: &Path) -> bool {
+        std::fs::OpenOptions::new().write(true).open(path).is_ok()
+    }
+
+    fn create_new_name(dir: &Path, name: &str) -> bool {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(name))
+            .is_ok()
+    }
+
+    #[test]
+    fn wslc_write_deny_hardlink_then_ace() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let locked = dir.path().join("locked.txt");
+        fs::write(&locked, "keep").expect("locked");
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).expect("nested");
+        fs::write(nested.join(".env"), "NEST").expect("nested env");
+        fs::write(nested.join("keep.txt"), "child").expect("child");
+        let missing = dir.path().join("missing.txt");
+        let policy = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&locked)
+            .expect("file deny")
+            .with_write_deny(&nested)
+            .expect("dir deny")
+            .with_write_deny(&missing)
+            .expect("missing deny");
+        assert!(!missing.exists(), "a missing write deny is not created");
+        let vols = volumes(&policy).expect("volumes");
+        assert!(!missing.exists());
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        let projected_file = workspace.host.join("locked.txt");
+        let host_id = file_id(&locked).expect("host id");
+        let proj_id = file_id(&projected_file).expect("projection id");
+        assert!(host_id == proj_id, "projection entry must be a hardlink");
+        let projected_dir = workspace.host.join("nested");
+        assert!(
+            !is_reparse(&fs::symlink_metadata(&projected_dir).expect("nested meta")),
+            "a write-denied directory that contains .env is a real directory"
+        );
+        let session = super::super::windows::WslcWriteSession::arm(&policy, &vols).expect("ace");
+        assert!(!open_for_write(&locked), "host write must fail");
+        assert!(
+            !create_new_name(&nested, "fresh.txt"),
+            "host create must fail"
+        );
+        assert!(
+            !create_new_name(&projected_dir, "fresh.txt"),
+            "projection create must fail"
+        );
+        assert_eq!(
+            fs::read_to_string(nested.join("keep.txt")).expect("read child"),
+            "child"
+        );
+        drop(session);
+        assert!(open_for_write(&locked), "write works after restore");
+        assert!(
+            !workspace.host.exists(),
+            "projection {}",
+            workspace.host.display()
+        );
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn copy_new_skips_a_write_deny_directory_before_recurse() {
+        let real = tempfile::tempdir().expect("real");
+        let proj = tempfile::tempdir().expect("proj");
+        let locked = real.path().join("locked");
+        fs::create_dir(&locked).expect("locked");
+        fs::write(locked.join("keep.txt"), "old").expect("keep");
+        let projected = proj.path().join("locked");
+        fs::create_dir(&projected).expect("projected");
+        fs::write(projected.join("keep.txt"), "old").expect("keep");
+        fs::write(projected.join("new.txt"), "new").expect("new");
+        let policy = super::super::process_jail(real.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&locked)
+            .expect("deny");
+        copy_new(proj.path(), real.path(), real.path(), &policy).expect("copy");
+        assert!(
+            !locked.join("new.txt").exists(),
+            "a write-denied directory must not be copied back"
+        );
+    }
+
+    #[cfg(feature = "wslc")]
+    #[test]
+    fn wslc_guest_honors_write_deny_when_integration_is_set() {
+        if std::env::var_os("WORKPEN_WSLC_INTEGRATION").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let locked = dir.path().join("locked.txt");
+        fs::write(&locked, "keep").expect("locked");
+        fs::write(dir.path().join("README"), "notes").expect("readme");
+        let policy = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Wslc)
+            .with_write_deny(&locked)
+            .expect("deny");
+        let vols = volumes(&policy).expect("volumes");
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        let host_id = file_id(&locked).expect("host id");
+        let proj_id = file_id(&workspace.host.join("locked.txt")).expect("proj id");
+        assert!(host_id == proj_id);
+        let projection = workspace.host.clone();
+        drop(vols);
+        let _ = fs::remove_dir_all(&projection);
+        let mut read_cmd = std::process::Command::new("sh");
+        read_cmd
+            .args(["-c", "cat locked.txt"])
+            .current_dir(dir.path());
+        let (_applied, output) = policy.run_child_output(read_cmd).expect("guest read");
+        assert!(
+            output.status.success(),
+            "guest read {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("keep"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let before = fs::read(&locked).expect("before");
+        let mut append = std::process::Command::new("sh");
+        append
+            .args(["-c", "printf x >> locked.txt"])
+            .current_dir(dir.path());
+        let (_applied, output) = policy.run_child_output(append).expect("guest append");
+        assert!(
+            !output.status.success(),
+            "guest append must fail {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(fs::read(&locked).expect("after"), before);
+        let open = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Wslc);
+        let mut allow = std::process::Command::new("sh");
+        allow
+            .args(["-c", "printf x >> locked.txt"])
+            .current_dir(dir.path());
+        let (_applied, output) = open.run_child_output(allow).expect("open append");
+        let _ = output;
+        assert_ne!(fs::read(&locked).expect("changed"), before);
     }
 
     struct ClearDllHook;

@@ -2078,6 +2078,10 @@ impl KernelPolicy {
     pub fn with_replace_existing(self, dir: &Path, recursive: bool) -> Result<Self, KernelError> {
         #[cfg(windows)]
         {
+            if self.windows_backend() == crate::WindowsBackend::Wslc {
+                let _ = (dir, recursive);
+                return Ok(self);
+            }
             let mut policy = self;
             let resolved = policy.admit_replace_existing(dir)?;
             policy.replace_existing.push((resolved, recursive));
@@ -2197,8 +2201,19 @@ impl KernelPolicy {
     /// Unix `run_child` stores this and still uses Landlock or Seatbelt.
     #[must_use]
     pub fn with_windows_backend(mut self, backend: crate::WindowsBackend) -> Self {
+        if backend == crate::WindowsBackend::Wslc {
+            self.create_files.clear();
+            #[cfg(windows)]
+            self.replace_existing.clear();
+        }
         self.windows_backend = backend;
         self
+    }
+
+    #[cfg(all(windows, test))]
+    #[must_use]
+    pub(crate) fn replace_existing_entries(&self) -> &[(PathBuf, bool)] {
+        &self.replace_existing
     }
 
     /// Backend from [`Self::with_windows_backend`], or [`crate::default_windows_backend`].
@@ -2495,6 +2510,15 @@ impl KernelPolicy {
         {
             let _ = prefix;
             linux_create_files_unsupported(self, dir)
+        }
+        #[cfg(windows)]
+        if self.windows_backend() == crate::WindowsBackend::Wslc {
+            let _ = prefix;
+            return FileGrantAttempt::Skipped {
+                policy: self,
+                path: dir.to_path_buf(),
+                reason: FileGrantReason::Unsupported,
+            };
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -7726,6 +7750,60 @@ mod write_file_grant_tests {
                 .expect("a later create-files call is a new grant");
             assert_eq!(again.create_files().len(), 1);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wslc_create_files_is_unsupported_when_the_backend_is_already_wslc() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let notes = root.path().join("notes");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&notes).expect("notes");
+        let skipped = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Wslc)
+            .try_create_files(&notes, None);
+        let super::FileGrantAttempt::Skipped { policy, reason, .. } = skipped else {
+            panic!("wslc create-files is unsupported");
+        };
+        assert_eq!(reason, super::FileGrantReason::Unsupported);
+        assert!(policy.create_files().is_empty());
+        let granted = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc)
+            .try_create_files(&notes, None);
+        let super::FileGrantAttempt::Granted(granted) = granted else {
+            panic!("mxc create-files still grants");
+        };
+        assert_eq!(granted.create_files().len(), 1);
+        let replaced = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Wslc)
+            .with_replace_existing(&workspace.join("missing"), false);
+        let replaced = replaced.expect("wslc replace-existing is a no-op");
+        assert!(replaced.replace_existing_entries().is_empty());
+    }
+
+    #[cfg(all(windows, feature = "mxc"))]
+    #[test]
+    fn switching_to_wslc_clears_create_files_and_does_not_refuse_spawn() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let notes = workspace.join("notes");
+        std::fs::create_dir_all(&notes).expect("notes");
+        let switched = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_create_files(&notes, None)
+            .expect("create-files")
+            .with_replace_existing(&notes, false)
+            .expect("replace")
+            .with_windows_backend(crate::WindowsBackend::Wslc);
+        assert!(switched.create_files().is_empty());
+        assert!(switched.replace_existing_entries().is_empty());
+        let lines = super::wslc::wslc_policy_lines(&switched).expect("policy lines");
+        let text = lines.join("\n");
+        assert!(!text.contains("does not grant"), "{text}");
     }
 
     #[cfg(target_os = "linux")]
