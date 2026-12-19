@@ -57,6 +57,41 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
+fn child_environment_block() -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut block = Vec::new();
+    for (key, value) in std::env::vars_os() {
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    nul_hook::environment_without_device_handles(&block)
+}
+
+#[cfg(windows)]
+fn duplicate_handle_addr() -> Option<u64> {
+    let module_name: Vec<u16> = "kernel32.dll"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    unsafe { GetProcAddress(module, c"DuplicateHandle".as_ptr().cast()) }
+        .map(|proc| proc as usize as u64)
+}
+
+#[cfg(windows)]
+fn inherited_handle(name: &str) -> Option<u64> {
+    let text = std::env::var(name).ok()?;
+    let value = text.trim().parse::<u64>().ok()?;
+    (value != 0).then_some(value)
+}
+
+#[cfg(windows)]
 fn launch(cmd: &[OsString]) -> Result<u32, String> {
     let namespace = open_package_namespace()?;
     let mut out_read = std::ptr::null_mut();
@@ -144,6 +179,7 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             return Err(err);
         }
     };
+    let mut child_env = child_environment_block();
     let created = unsafe {
         CreateProcessW(
             std::ptr::null(),
@@ -151,8 +187,8 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             1,
-            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
-            std::ptr::null_mut(),
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            child_env.as_mut_ptr().cast(),
             std::ptr::null(),
             (&mut startup) as *mut StartupInfoEx as *mut StartupInfo,
             &mut info,
@@ -1120,6 +1156,7 @@ fn rebase_entry(thread: *mut core::ffi::c_void, old: u64, size: u64, new: u64) {
 
 #[cfg(windows)]
 const CREATE_SUSPENDED: u32 = 4;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 #[cfg(windows)]
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 #[cfg(windows)]
@@ -1270,9 +1307,16 @@ fn install_native_object_hooks(
     let root = remote as u64;
     let sd = write_sd(process)?;
     let ntdll = module("ntdll.dll")?;
+    let ksec_name: Vec<u16> = r"\Device\KsecDD".encode_utf16().collect();
+    let mut devices: Vec<(u64, u64, &[u16])> = Vec::new();
+    if let (Some(duplicate), Some(handle)) =
+        (duplicate_handle_addr(), inherited_handle("WORKPEN_KSEC"))
+    {
+        devices.push((duplicate, handle, ksec_name.as_slice()));
+    }
     for export in [b"NtCreateFile\0".as_slice(), b"NtOpenFile\0".as_slice()] {
         let number = syscall(process, ntdll, export)?;
-        let code = nul_hook::dotenv_syscall_hook(number);
+        let code = nul_hook::dotenv_syscall_hook(number, &devices);
         install_code(process, ntdll, export, &code)?;
     }
     let pipe = b"NtCreateNamedPipeFile\0";

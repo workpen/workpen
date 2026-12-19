@@ -596,6 +596,73 @@ fn windows_mxc_open_network_reaches_loopback() {
 }
 
 #[test]
+fn windows_mxc_native_image_seeds_bcrypt() {
+    if workpen::default_windows_backend() != workpen::WindowsBackend::Mxc {
+        return;
+    }
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let helper = compile_bcrypt_seeder(ws.path());
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(workpen::WindowsBackend::Mxc);
+        let (applied, output) = policy
+            .run_child_output(Command::new(&helper))
+            .expect("bcrypt seed");
+        let text = output_text(&output);
+        assert!(
+            output.status.success(),
+            "BCryptGenRandom must return 0 ({applied:?}): {text}"
+        );
+        assert!(
+            text.contains("device-env-clear"),
+            "device handle names leaked or the helper did not report ({applied:?}): {text}"
+        );
+        assert!(
+            !text.contains("WORKPEN_KSEC") && !text.contains("WORKPEN_CNG"),
+            "device handle leaked into the image: {text}"
+        );
+    });
+}
+
+fn compile_bcrypt_seeder(dir: &Path) -> PathBuf {
+    let src = dir.join("bcrypt_seed.rs");
+    let exe = dir.join("bcrypt_seed.exe");
+    fs::write(
+        &src,
+        r#"fn main() {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(alg: *mut u8, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    let mut buf = [0u8; 16];
+    let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), 16, 2) };
+    if status != 0 {
+        eprintln!("bcrypt {status:#x}");
+        std::process::exit(1);
+    }
+    for (key, _) in std::env::vars() {
+        if key.eq_ignore_ascii_case("WORKPEN_KSEC") || key.eq_ignore_ascii_case("WORKPEN_CNG") {
+            eprintln!("{key}");
+            std::process::exit(2);
+        }
+    }
+    println!("device-env-clear");
+}
+"#,
+    )
+    .expect("src");
+    let status = Command::new("rustc")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc bcrypt_seed.exe");
+    exe
+}
+
+#[test]
 fn windows_reexec_blocked_network_refuses_a_public_connect() {
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");

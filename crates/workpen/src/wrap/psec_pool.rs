@@ -93,7 +93,28 @@ thread_local! {
     static IN_CREATE: Cell<bool> = const { Cell::new(false) };
     static IN_CLOSE: Cell<bool> = const { Cell::new(false) };
     static MXC_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static MXC_KSEC: Cell<*mut core::ffi::c_void> = const { Cell::new(std::ptr::null_mut()) };
     static DEST_FRAMES: RefCell<Vec<DestFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `\Device\KsecDD` for the life of `run_mxc` on this thread.
+pub(super) struct MxcKsecSlot;
+
+impl MxcKsecSlot {
+    pub(super) fn arm(handle: *mut core::ffi::c_void) -> Self {
+        MXC_KSEC.with(|slot| slot.set(handle));
+        Self
+    }
+
+    pub(super) fn get() -> *mut core::ffi::c_void {
+        MXC_KSEC.with(Cell::get)
+    }
+}
+
+impl Drop for MxcKsecSlot {
+    fn drop(&mut self) {
+        MXC_KSEC.with(|slot| slot.set(std::ptr::null_mut()));
+    }
 }
 
 /// Handles opened after the security environment exists and before the
@@ -720,6 +741,9 @@ unsafe extern "system" fn hooked_create_process(
                 (*info).thread = core::ptr::null_mut();
             }
             return 0;
+        }
+        if hook_this {
+            super::windows::inject_launcher_device(process, MxcKsecSlot::get(), "WORKPEN_KSEC");
         }
         // `user32.dll` is mapped after resume and before the entry
         // point. The clipboard hook plants `jmp $` first, then we

@@ -43,7 +43,7 @@ pub(crate) struct HookImage {
 }
 
 pub(crate) fn descendant_hook_image(apis: &DescendantApis) -> HookImage {
-    let template = nul_hook::dotenv_syscall_hook(0);
+    let template = nul_hook::dotenv_syscall_hook(0, &[]);
     let syscall_at = template
         .windows(4)
         .position(|bytes| bytes == [0x4C, 0x8B, 0xD1, 0xB8])
@@ -684,7 +684,7 @@ mod tests {
             image.bytes.windows(suspend.len()).any(|got| got == suspend),
             "missing CREATE_SUSPENDED or"
         );
-        let cave = super::nul_hook::dotenv_syscall_hook(0);
+        let cave = super::nul_hook::dotenv_syscall_hook(0, &[]);
         assert!(
             cave.starts_with(&[0x53, 0x56, 0x57, 0x41, 0x54]),
             "env cave prologue"

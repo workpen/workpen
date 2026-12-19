@@ -146,6 +146,11 @@ pub fn run_mxc(
         let dir = msys_helper_dir(policy, cmd)?;
         let helper = MsysLauncher::install(&dir)?;
         let leader = helper.path().to_path_buf();
+        let ksec = super::windows::open_ksec();
+        if super::windows::ksec_is_null(&ksec) {
+            eprintln!("workpen: ksec device open failed");
+        }
+        let _ksec_slot = super::psec_pool::MxcKsecSlot::arm(super::windows::ksec_raw(&ksec));
         let started = run_sdk(
             policy,
             cmd,
