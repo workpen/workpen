@@ -2039,10 +2039,11 @@ impl KernelPolicy {
     /// read-only mount of that file. A directory symlink name is not a
     /// mount point. The directory target stays read-only and the child
     /// starts. A symlink component in the link text is refused before
-    /// `..` is popped. A missing component in that text does not start
-    /// the child. A loop, a second symlink, a symlink ancestor, a missing
-    /// target, or a target outside the grant does not start the child. A
-    /// lexical inside check is not a containment proof.
+    /// `..` is popped when it sits inside the grant. A missing component
+    /// in that text does not start the child. A loop, a second symlink,
+    /// a symlink ancestor inside the grant, a missing target, or a target
+    /// outside the grant does not start the child. A lexical inside
+    /// check is not a containment proof.
     /// A missing write-deny path is skipped and is not created. No private
     /// mount namespace returns [`FileGrantReason::Unsupported`] and does
     /// not start the child. A dest-deny path, including the symlink path
@@ -5818,9 +5819,10 @@ fn join_link_text(link: &Path, raw: &Path) -> PathBuf {
 }
 
 /// Stat each component of the joined link text before `..` is popped.
-/// A symlink component is true. A missing component refuses the hop.
+/// A symlink counts only when it sits strictly inside a grant. A missing
+/// component refuses the hop.
 #[cfg(any(test, target_os = "linux"))]
-fn link_text_has_symlink(joined: &Path) -> std::io::Result<bool> {
+fn link_text_has_symlink(joined: &Path, grants: &[PathBuf]) -> std::io::Result<bool> {
     let mut current = PathBuf::new();
     for component in joined.components() {
         match component {
@@ -5840,8 +5842,9 @@ fn link_text_has_symlink(joined: &Path) -> std::io::Result<bool> {
             },
             std::path::Component::Normal(name) => {
                 current.push(name);
+                let inside_grant = grants.iter().any(|grant| deny_path_inside(&current, grant));
                 match std::fs::symlink_metadata(&current) {
-                    Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
+                    Ok(meta) if meta.file_type().is_symlink() && inside_grant => return Ok(true),
                     Ok(_) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         return Err(refuse_symlink_hop());
@@ -5881,13 +5884,18 @@ fn hidden_contains(path: &Path, hidden: &[PathBuf]) -> bool {
         .any(|deny| deny == path || lexical_normalize(deny) == key)
 }
 
+/// True when a parent strictly inside a grant is a symlink.
+/// The walk stops at the grant. A symlink above that root is not a hop.
 #[cfg(any(test, target_os = "linux"))]
-fn symlink_ancestor(path: &Path) -> std::io::Result<bool> {
+fn symlink_ancestor(path: &Path, grants: &[PathBuf]) -> std::io::Result<bool> {
     let mut current = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => return Ok(false),
     };
     loop {
+        if !grants.iter().any(|grant| deny_path_inside(&current, grant)) {
+            return Ok(false);
+        }
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
             Ok(_) => {}
@@ -5928,16 +5936,17 @@ fn write_deny_mount_plan(
     let raw = std::fs::read_link(path).map_err(|_| refuse_symlink_hop())?;
     let joined = join_link_text(path, &raw);
     // `jump/../secret.txt` must stat `jump` before `..` pops it.
-    if link_text_has_symlink(&joined).map_err(|_| refuse_symlink_hop())? {
+    // A symlink above the grant, such as macOS `/var`, is not a hop.
+    if link_text_has_symlink(&joined, grants).map_err(|_| refuse_symlink_hop())? {
         return Err(refuse_symlink_hop());
     }
     let target = lexical_normalize(&joined);
     if lexical_normalize(path) == target {
         return Err(refuse_symlink_hop());
     }
-    // An ancestor symlink is resolved by a later stat of the full path.
-    // Refuse before that stat. The lexical grant check is not a proof.
-    if symlink_ancestor(&target).map_err(|_| refuse_symlink_hop())? {
+    // An ancestor symlink inside a grant is resolved by a later stat.
+    // Refuse before that stat. The walk stops at the grant root.
+    if symlink_ancestor(&target, grants).map_err(|_| refuse_symlink_hop())? {
         return Err(refuse_symlink_hop());
     }
     let target_meta = match std::fs::symlink_metadata(&target) {
@@ -8397,6 +8406,21 @@ mod write_file_grant_tests {
                 directory: false,
             })
         );
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("ext.txt"), b"out").expect("ext");
+        let alias = parent.join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &alias).expect("alias");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside.path(), &alias).expect("alias");
+        let via = parent.join("via");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(alias.join("ext.txt"), &via).expect("via");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(alias.join("ext.txt"), &via).expect("via");
+        let err = super::write_deny_mount_plan(&via, &grants, &[])
+            .expect_err("alias/ext.txt must not start the child");
+        assert!(err.to_string().contains("child was not started"), "{err}");
         let secret = parent.join("secret.txt");
         std::fs::write(&secret, b"secret").expect("secret");
         let jump = parent.join("jump");

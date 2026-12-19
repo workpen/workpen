@@ -146,11 +146,11 @@ The parent is trusted. The child is not.
   with a read-only mount of that file. A directory symlink name is not
   a mount point. The directory target stays read-only and the child
   starts. A symlink component in the link text is refused before `..`
-  is popped. A missing component in that text does not start the child.
-  A loop, a second symlink, a symlink ancestor, a missing
-  target, or a target outside the grant does
-  not start the child. A lexical inside check is not a containment
-  proof. A missing write-deny path is skipped and is not created. No
+  is popped when it sits inside the grant. A missing component in that
+  text does not start the child. A loop, a second symlink, a symlink
+  ancestor inside the grant, a missing target, or a target outside the
+  grant does not start the child. A lexical inside check is not a
+  containment proof. A missing write-deny path is skipped and is not created. No
   private mount namespace returns `FileGrantReason::Unsupported` and
   does not start the child. A dest-deny path, including the symlink path
   itself, stays the empty hide. Landlock does not subtract the write.
@@ -495,11 +495,12 @@ The parent is trusted. The child is not.
   symlink name is pinned with a read-only mount of that file. A
   directory symlink name is not a mount point. The directory target
   stays read-only and the child starts. A symlink component in the
-  link text is refused before `..` is popped. A missing component in
-  that text does not start the child. A loop, a second symlink, a
-  symlink ancestor, a missing target, or a target
-  outside the grant does not start the child. A lexical inside check is
-  not a containment proof. A missing write-deny path is skipped and is
+  link text is refused before `..` is popped when it sits inside the
+  grant. A missing component in that text does not start the child.
+  A loop, a second symlink, a symlink ancestor inside the grant, a
+  missing target, or a target outside the grant does not start the
+  child. A lexical inside check is not a containment proof. A missing
+  write-deny path is skipped and is
   not created. No private mount namespace returns
   `FileGrantReason::Unsupported` and does not start the child. A
   dest-deny path, including the symlink path itself, stays the empty

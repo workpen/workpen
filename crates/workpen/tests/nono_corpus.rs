@@ -2970,10 +2970,11 @@ fn a_linux_symlink_write_deny_keeps_the_target_read_only() {
     fs::remove_file(dir.path().join(".env")).expect("remove env file");
     let notes = dir.path().join("notes.txt");
     fs::write(&notes, b"SECRET\n").expect("notes");
-    std::os::unix::fs::symlink(&notes, dir.path().join(".env")).expect("env symlink");
+    let env_name = dir.path().join(".env");
+    std::os::unix::fs::symlink(&notes, &env_name).expect("env symlink");
     let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
         .expect("jail")
-        .with_write_deny(dir.path().join(".env"))
+        .with_write_deny(&env_name)
         .expect("dest-deny symlink");
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
