@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.18.1](https://github.com/workpen/workpen/compare/v0.18.0...v0.18.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* keep Windows jail grants from false refusals ([#637](https://github.com/workpen/workpen/issues/637)) ([1328e33](https://github.com/workpen/workpen/commit/1328e33805dc3dc2b3d11bf7e17ded228d92b665))
+* pin mxc-sdk 1.3.0 and run the Windows 11 jail proofs ([#643](https://github.com/workpen/workpen/issues/643)) ([0959c86](https://github.com/workpen/workpen/commit/0959c86531c24aaf8dff4f2694c87a1b2b13bf88))
+* prove node and the WSL write-deny guest ([#639](https://github.com/workpen/workpen/issues/639)) ([57ec86f](https://github.com/workpen/workpen/commit/57ec86f33e7a4b77eaf41bc99b1626e3a7556eff))
+
 ## [0.18.0](https://github.com/workpen/workpen/compare/v0.17.1...v0.18.0) (2026-12-18)
 
 
