@@ -344,11 +344,11 @@ fn install() -> Result<(), KernelError> {
     let create_process = proc_addr("kernel32.dll", c"CreateProcessW")?;
     let stolen = create_prologue_len(create)?;
     let close_hook = prepare_close_hook(close)?;
-    expect_prefix(create_process, PROCESS_PREFIX, "CreateProcessW")?;
+    let process_stolen = process_prologue_len(create_process)?;
     let create_prep = prepare_export(create, stolen, hooked_create as *const () as usize)?;
     let process_prep = prepare_export(
         create_process,
-        PROCESS_PREFIX.len(),
+        process_stolen,
         hooked_create_process as *const () as usize,
     )?;
     let hooks = Hooks {
@@ -384,7 +384,28 @@ pub(super) fn prologue_bytes_allow_descendant_hook(
     bytes: &[u8],
     pool_target: usize,
 ) -> bool {
-    bytes == PROCESS_PREFIX || (pool_target != 0 && pool_jump_lands(export, bytes, pool_target))
+    bytes == PROCESS_PREFIX
+        || bytes == FRAME_RBX
+        || (pool_target != 0 && pool_jump_lands(export, bytes, pool_target))
+}
+
+fn process_prologue_len_bytes(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(PROCESS_PREFIX) {
+        return Some(PROCESS_PREFIX.len());
+    }
+    if bytes.starts_with(FRAME_RBX) {
+        return Some(FRAME_RBX.len());
+    }
+    None
+}
+
+fn process_prologue_len(addr: *const u8) -> Result<usize, KernelError> {
+    let got = unsafe { std::slice::from_raw_parts(addr, 16) };
+    process_prologue_len_bytes(got).ok_or_else(|| {
+        KernelError::Apply(format!(
+            "CreateProcessW prologue changed; lowbox pool was not installed; got {got:02x?}"
+        ))
+    })
 }
 
 fn pool_jump_lands(export: usize, bytes: &[u8], target: usize) -> bool {
@@ -462,17 +483,6 @@ fn commit_close_hook(addr: *const u8, hook: &CloseHook) -> Result<(), KernelErro
         commit_export(prepared)
     } else {
         commit_close(addr, hook.trampoline)
-    }
-}
-
-fn expect_prefix(addr: *const u8, prefix: &[u8], name: &str) -> Result<(), KernelError> {
-    let got = unsafe { std::slice::from_raw_parts(addr, prefix.len()) };
-    if got == prefix {
-        Ok(())
-    } else {
-        Err(KernelError::Apply(format!(
-            "{name} prologue changed; lowbox pool was not installed; got {got:02x?}"
-        )))
     }
 }
 
@@ -886,6 +896,15 @@ mod tests {
             super::PROCESS_PREFIX,
             0
         ));
+        assert!(super::prologue_bytes_allow_descendant_hook(
+            export,
+            super::FRAME_RBX,
+            0
+        ));
+        assert_eq!(
+            super::process_prologue_len_bytes(&[0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55]),
+            Some(7)
+        );
         let mut foreign = patched.clone();
         foreign[1] ^= 0xFF;
         assert!(!super::prologue_bytes_allow_descendant_hook(
