@@ -142,10 +142,12 @@ The parent is trusted. The child is not.
   container also lists the path read-only. The token jail denies write
   on that path. On Linux, `with_write_deny` follows one symlink hop when
   the target is a regular file or directory inside a read-write grant,
-  bind-mounts that target read-only, and bind-mounts that same target
-  onto the symlink path so the denied name cannot be unlinked or
-  replaced. A symlink component in the link text is refused before `..`
-  is popped. A loop, a second symlink, a symlink ancestor, a missing
+  and bind-mounts that target read-only. A file symlink name is pinned
+  with a read-only mount of that file. A directory symlink name is not
+  a mount point. The directory target stays read-only and the child
+  starts. A symlink component in the link text is refused before `..`
+  is popped. A missing component in that text does not start the child.
+  A loop, a second symlink, a symlink ancestor, a missing
   target, or a target outside the grant does
   not start the child. A lexical inside check is not a containment
   proof. A missing write-deny path is skipped and is not created. No
@@ -489,11 +491,13 @@ The parent is trusted. The child is not.
   directory is a subpath deny. Any other path, including one that does
   not exist yet, is a literal deny. On Linux, `with_write_deny` follows
   one symlink hop when the target is a regular file or directory inside
-  a read-write grant, bind-mounts that target read-only, and bind-mounts
-  that same target onto the symlink path so the denied name cannot be
-  unlinked or replaced. A symlink component in the link text is refused
-  before `..` is popped. A loop, a second symlink, a symlink ancestor,
-  a missing target, or a target
+  a read-write grant, and bind-mounts that target read-only. A file
+  symlink name is pinned with a read-only mount of that file. A
+  directory symlink name is not a mount point. The directory target
+  stays read-only and the child starts. A symlink component in the
+  link text is refused before `..` is popped. A missing component in
+  that text does not start the child. A loop, a second symlink, a
+  symlink ancestor, a missing target, or a target
   outside the grant does not start the child. A lexical inside check is
   not a containment proof. A missing write-deny path is skipped and is
   not created. No private mount namespace returns

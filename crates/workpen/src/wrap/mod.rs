@@ -2035,10 +2035,12 @@ impl KernelPolicy {
     /// denies, including `file-write-create`, after the workspace allow.
     /// On Linux, one symlink hop is followed when the target is a regular
     /// file or directory inside a read-write grant. That target is
-    /// bind-mounted read-only, and the same target is bind-mounted onto
-    /// the symlink path so the denied name cannot be unlinked or replaced.
-    /// A symlink component in the link text is refused before `..` is
-    /// popped. A loop, a second symlink, a symlink ancestor, a missing
+    /// bind-mounted read-only. A file symlink name is pinned with a
+    /// read-only mount of that file. A directory symlink name is not a
+    /// mount point. The directory target stays read-only and the child
+    /// starts. A symlink component in the link text is refused before
+    /// `..` is popped. A missing component in that text does not start
+    /// the child. A loop, a second symlink, a symlink ancestor, a missing
     /// target, or a target outside the grant does not start the child. A
     /// lexical inside check is not a containment proof.
     /// A missing write-deny path is skipped and is not created. No private
@@ -5772,8 +5774,9 @@ fn resolve_write_deny_path(path: &Path) -> PathBuf {
 
 /// How a stored write deny is applied.
 ///
-/// `SelfBind` mounts `inode` read-only. A one-hop symlink also mounts
-/// that inode onto `link`, so the denied name cannot be replaced.
+/// `SelfBind` mounts `inode` read-only. `link` is set only for a file
+/// symlink, and that name is pinned to the file. A directory symlink
+/// leaves `link` empty: the name is not a mount point.
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WriteDenyMount {
@@ -5787,6 +5790,9 @@ struct WriteDenyMount {
 enum WriteDenyPlan {
     SkipMissing,
     AlreadyHidden,
+    /// Empty read-only node on the symlink path. The hidden target
+    /// inode is not self-bound.
+    CoverLink(PathBuf),
     SelfBind(WriteDenyMount),
 }
 
@@ -5812,7 +5818,7 @@ fn join_link_text(link: &Path, raw: &Path) -> PathBuf {
 }
 
 /// Stat each component of the joined link text before `..` is popped.
-/// A symlink component is true. A missing component is not a symlink.
+/// A symlink component is true. A missing component refuses the hop.
 #[cfg(any(test, target_os = "linux"))]
 fn link_text_has_symlink(joined: &Path) -> std::io::Result<bool> {
     let mut current = PathBuf::new();
@@ -5837,7 +5843,9 @@ fn link_text_has_symlink(joined: &Path) -> std::io::Result<bool> {
                 match std::fs::symlink_metadata(&current) {
                     Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
                     Ok(_) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(refuse_symlink_hop());
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -5944,20 +5952,20 @@ fn write_deny_mount_plan(
         return Err(refuse_symlink_hop());
     }
     if hidden_contains(&target, hidden) {
-        return Ok(WriteDenyPlan::AlreadyHidden);
+        // The dest-deny hide covers the inode. Cover the symlink name
+        // too, and do not self-bind the hidden file.
+        return Ok(WriteDenyPlan::CoverLink(path.to_path_buf()));
     }
-    // A clone of a directory would not carry the empty hide of a file
-    // inside it. Refuse instead of uncovering that file through the link.
-    if target_meta.is_dir()
-        && hidden
-            .iter()
-            .any(|deny| deny.starts_with(&target) && deny.as_path() != target.as_path())
-    {
-        return Err(refuse_symlink_hop());
-    }
+    // `move_mount` of a directory onto a symlink returns EINVAL.
+    // The directory inode is read-only. Its name is not a mount point.
+    let link = if target_meta.is_dir() {
+        None
+    } else {
+        Some(path.to_path_buf())
+    };
     Ok(WriteDenyPlan::SelfBind(WriteDenyMount {
         inode: target,
-        link: Some(path.to_path_buf()),
+        link,
         directory: target_meta.is_dir(),
     }))
 }
@@ -8436,6 +8444,41 @@ mod write_file_grant_tests {
                 link: None,
                 directory: true,
             })
+        );
+        let dir_link = parent.join("dir-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, &dir_link).expect("dir link");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&dir, &dir_link).expect("dir link");
+        assert_eq!(
+            super::write_deny_mount_plan(&dir_link, &grants, &[]).expect("directory hop"),
+            super::WriteDenyPlan::SelfBind(super::WriteDenyMount {
+                inode: dir.clone(),
+                link: None,
+                directory: true,
+            }),
+            "a directory symlink does not plan the move_mount that returns EINVAL"
+        );
+        let env = parent.join(".env");
+        std::fs::write(&env, b"SECRET").expect("env");
+        let gap = parent.join("gap");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing/../.env", &gap).expect("gap");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("missing/../.env", &gap).expect("gap");
+        let err = super::write_deny_mount_plan(&gap, &grants, std::slice::from_ref(&env))
+            .expect_err("missing/../.env must not start the child");
+        assert!(err.to_string().contains("child was not started"), "{err}");
+        let env_link = parent.join("env-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&env, &env_link).expect("env link");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&env, &env_link).expect("env link");
+        assert_eq!(
+            super::write_deny_mount_plan(&env_link, &grants, std::slice::from_ref(&env))
+                .expect("link to hidden env"),
+            super::WriteDenyPlan::CoverLink(env_link),
+            "the hidden inode is not self-bound"
         );
         assert_ne!(
             super::WriteDenyPlan::SelfBind(super::WriteDenyMount {

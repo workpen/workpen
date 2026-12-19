@@ -1236,11 +1236,12 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// `NAME[subscript]`, or `NAME[subscript]+`. A comparison (`==`, `!=`,
 /// `<=`, `>=`) stays allowed inside `cmd /c` and `/k`, including when
 /// the value is `.env`, `e:`, or `id_rsa`. `echo` of that comparison
-/// stays allowed. A comparison value that contains `\` or `/` is still
-/// a dest, and the colon suffix of a comparison is not pushed. An
-/// assignment classifies only the value, so
-/// `FOO=https://example.com/.env` stays allowed and
-/// `FOO=C:\outside\.env` stays denied. `set` is still an assignment,
+/// stays allowed. A comparison returns without reading the value, so
+/// `if r!=C:\outside\.env` and `if r!=..\outside` stay allowed, and
+/// the colon suffix of a comparison is not pushed. An assignment
+/// classifies only the value, so `FOO=https://example.com/.env` stays
+/// allowed and `FOO=C:\outside\.env` stays denied. `set` is still an
+/// assignment,
 /// including a bang or a caret in the name and including `set D!=e:`.
 /// A `cmd` `/c` or `/k`
 /// body removes carets the way cmd does, including a caret in the name
@@ -1250,7 +1251,11 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// `http://` and `https://` are not dests. `file://` stays a path.
 /// A colon token is a drive dest only for bare `X:`, or when it
 /// contains `\` or `/`, or when it is absolute. `a:b`, `C:foo`, and
-/// `foo:bar` are not dests. `e:` and `C:foo\bar` stay outside the
+/// `foo:bar` are not dests. A non-`http` token whose text before the
+/// last colon is not one drive letter still checks that suffix, so
+/// `git show HEAD:.env` matches `**/.env`. `C:.env`, `C:foo`,
+/// `fix:bug`, and `https://example.com/.env` stay allowed. `e:` and
+/// `C:foo\bar` stay outside the
 /// workspace. Absolute `C:\outside` stays on dest-deny only, so a
 /// non-secret absolute path stays allowed and `C:\outside\.env` stays
 /// denied. Does not dest-deny a flattened join of all argv. Does not
@@ -1301,14 +1306,8 @@ fn check_argv_token(
     if token.starts_with('-') {
         return Ok(());
     }
-    // A comparison is not joined. A value with a slash is still a dest.
-    // `r!=.env` and `r!=e:` stay allowed. `r!=C:\outside\.env` does not.
+    // A comparison is not a dest. The value is not read.
     if is_comparison(token) {
-        if let Some(value) = comparison_rhs(token)
-            && comparison_value_is_dest(value)
-        {
-            check_filesystem_dest(value, root, policy, guard)?;
-        }
         return Ok(());
     }
     // `FOO=https://example.com/.env` is not a dest. `FOO=.env` is.
@@ -1316,13 +1315,30 @@ fn check_argv_token(
     if let Some(value) = assignment_dest_value(token) {
         return check_filesystem_dest(value, root, policy, guard);
     }
+    // `HEAD:.env` has no slash, so the whole token is not a dest.
+    // The suffix is. `C:.env` keeps the drive letter and is not split.
+    if let Some(suffix) = non_drive_colon_suffix(token) {
+        check_filesystem_dest(suffix, root, policy, guard)?;
+    }
     check_filesystem_dest(token, root, policy, guard)
 }
 
-/// A comparison of a bare name or a bare drive stays allowed.
-/// A value with `\` or `/`, or an absolute value, is a dest.
-fn comparison_value_is_dest(value: &str) -> bool {
-    is_filesystem_dest(value) && (value.contains(['\\', '/']) || Path::new(value).is_absolute())
+/// Suffix after the last colon when this is not an http URL and the
+/// text before that colon is not one drive letter.
+fn non_drive_colon_suffix(token: &str) -> Option<&str> {
+    if is_http_url(token) {
+        return None;
+    }
+    let (before, after) = token.rsplit_once(':')?;
+    if after.is_empty() || is_single_drive_letter(before) {
+        return None;
+    }
+    Some(after)
+}
+
+fn is_single_drive_letter(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 1 && bytes[0].is_ascii_alphabetic()
 }
 
 fn check_filesystem_dest(
@@ -4331,14 +4347,8 @@ fn candidate_is_denied(candidate: &str, policy: &DenyPolicy) -> bool {
         if peeled.starts_with('-') || is_http_url(peeled) {
             continue;
         }
-        // `r!=https://example.com/.env` is not a path. A slash value is.
+        // A comparison is not a path. The value is not read.
         if is_comparison(peeled) {
-            if let Some(value) = comparison_rhs(peeled)
-                && comparison_value_is_dest(value)
-                && is_path_denied(Path::new(value), policy)
-            {
-                return true;
-            }
             continue;
         }
         // Classify the value only. Do not colon-split `FOO=https://...`.

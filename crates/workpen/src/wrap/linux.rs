@@ -189,16 +189,21 @@ fn mount_in_namespace(
     let mut dir_binds = Vec::new();
     let mut file_binds = Vec::new();
     let mut link_binds: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut cover_links = Vec::new();
     for path in write_denies {
         match super::write_deny_mount_plan(path, grants, &hidden)? {
             super::WriteDenyPlan::SkipMissing | super::WriteDenyPlan::AlreadyHidden => {}
+            super::WriteDenyPlan::CoverLink(link) => cover_links.push(link),
             super::WriteDenyPlan::SelfBind(mount) => {
                 if mount.directory {
                     dir_binds.push(mount.inode.clone());
                 } else {
                     file_binds.push(mount.inode.clone());
                 }
-                if let Some(link) = mount.link {
+                // A directory clone on a symlink returns EINVAL.
+                if !mount.directory
+                    && let Some(link) = mount.link
+                {
                     link_binds.push((mount.inode, link));
                 }
             }
@@ -237,11 +242,19 @@ fn mount_in_namespace(
         for path in &file_binds {
             bind_self(path)?;
         }
-        // After the empty hide, so a cloned directory does not uncover a
-        // dest that the hide just covered. `move_mount` does not follow
-        // the symlink, so the denied name is the mount point.
+        // File names only. A directory hop does not move_mount.
         for (inode, link) in &link_binds {
             bind_target_onto_link(inode, link)?;
+        }
+        if !cover_links.is_empty() {
+            let Some((hide_file, _)) = hides else {
+                return Err(io::Error::other(
+                    "write-deny symlink cover unavailable; child was not started",
+                ));
+            };
+            for link in &cover_links {
+                bind_target_onto_link(hide_file, link)?;
+            }
         }
     }
     // `lock_namespaces` EPERMs `mount`, so the read-only remount has to
