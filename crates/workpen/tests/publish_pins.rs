@@ -440,6 +440,10 @@ fn wslc_sdk_feature_stays_off_manifests() {
     );
     let ci = read(&root.join(".github/workflows/ci.yml"));
     assert!(ci.contains("--features gc,nono,mxc,docker"));
+    assert!(
+        ci.contains("--test windows_jail windows_mxc_"),
+        "the MXC SDK job must run the process-container jail tests"
+    );
     for line in ci.lines() {
         let trimmed = line.trim();
         if trimmed.contains("cargo check") || trimmed.contains("cargo nextest") {
