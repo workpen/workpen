@@ -90,6 +90,16 @@ fn type_hidden(path: &Path) -> Command {
     })
 }
 
+fn rustc_for_host_child() -> Command {
+    let mut cmd = Command::new("rustc");
+    if let Ok(target) = std::env::var("WORKPEN_MXC_RUSTC_TARGET") {
+        if !target.is_empty() {
+            cmd.arg("--target").arg(target);
+        }
+    }
+    cmd
+}
+
 fn output_text(output: &std::process::Output) -> String {
     format!(
         "{}{}",
@@ -616,7 +626,8 @@ fn windows_mxc_open_network_reaches_loopback() {
         assert!(!timed_out, "open container hit the deadline");
         assert!(
             output.status.success(),
-            "open container must reach 127.0.0.1 ({applied:?}): {}",
+            "open container must reach 127.0.0.1 ({applied:?}, {:?}): {}",
+            output.status,
             output_text(&output)
         );
         let start = Instant::now();
@@ -648,7 +659,8 @@ fn windows_mxc_native_image_seeds_bcrypt() {
         let text = output_text(&output);
         assert!(
             output.status.success(),
-            "BCryptGenRandom must return 0 ({applied:?}): {text}"
+            "BCryptGenRandom must return 0 ({applied:?}, {:?}): {text}",
+            output.status
         );
         assert!(
             text.contains("device-env-clear"),
@@ -681,7 +693,8 @@ fn windows_mxc_node_check_exits_zero() {
         let text = output_text(&output);
         assert!(
             output.status.success(),
-            "node --version must exit 0 ({applied:?}): {text}"
+            "node --version must exit 0 ({applied:?}, {:?}): {text}",
+            output.status
         );
         assert!(
             text.contains("v"),
@@ -725,7 +738,7 @@ fn compile_bcrypt_seeder(dir: &Path) -> PathBuf {
 "#,
     )
     .expect("src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -792,7 +805,7 @@ fn compile_public_connector(dir: &Path) -> PathBuf {
 "#,
     )
     .expect("src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -824,7 +837,7 @@ fn compile_blocked_connector(dir: &Path, port: u16) -> PathBuf {
         ),
     )
     .expect("src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -862,7 +875,7 @@ fn compile_marker_sleeper(dir: &Path) -> PathBuf {
         "fn main() {\n    let mut out = std::io::stdout();\n    let _ = std::io::Write::write_all(&mut out, b\"MARKER\\n\");\n    let _ = std::io::Write::flush(&mut out);\n    std::thread::sleep(std::time::Duration::from_secs(30));\n}\n",
     )
     .expect("marker src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -882,7 +895,7 @@ fn compile_ready_sleeper(dir: &Path, seconds: u64) -> PathBuf {
         ),
     )
     .expect("ready sleeper src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -900,7 +913,7 @@ fn compile_sleeper(dir: &Path) -> PathBuf {
         "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
     )
     .expect("sleeper src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -1229,7 +1242,7 @@ fn compile_ui_probe(dir: &Path) -> PathBuf {
     let src = dir.join("ui_probe.rs");
     let exe = dir.join("ui_probe.exe");
     fs::write(&src, UI_PROBE).expect("probe src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg("-l")
@@ -2985,7 +2998,7 @@ fn compile_hide_probe(dir: &Path) -> PathBuf {
 "#,
     )
     .expect("hide probe src");
-    let status = Command::new("rustc")
+    let status = rustc_for_host_child()
         .arg("-o")
         .arg(&exe)
         .arg(&src)

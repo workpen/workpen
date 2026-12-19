@@ -160,6 +160,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          architecture: x64
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
@@ -170,6 +171,7 @@ jobs:
         shell: bash
         env:
           WORKPEN_MXC_CI: "1"
+          WORKPEN_MXC_RUSTC_TARGET: x86_64-pc-windows-msvc
         run: |
           set -euo pipefail
           node --version
