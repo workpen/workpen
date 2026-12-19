@@ -4,7 +4,7 @@
 //! builds a same-volume projection and omits those names.
 
 #[cfg(test)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -223,11 +223,9 @@ pub(super) fn plan_volumes(policy: &KernelPolicy) -> Result<Vec<WslcVolume>, Ker
             continue;
         }
         let _ = container_path(&grant.path)?;
-        scan_outward(&grant.path, &grant.path)?;
-        let dirty = policy
-            .dest_denies()
-            .iter()
-            .any(|deny| path_contains(&grant.path, &deny.path));
+        let _ = walk_cap();
+        check_grant_root(&grant.path)?;
+        let dirty = grant_dir_dirty(&grant.path, policy);
         if !dirty {
             out.push(WslcVolume {
                 container: container_path(&grant.path)?,
@@ -608,15 +606,21 @@ fn collect_omitted(
     if !dir.is_dir() {
         return Ok(());
     }
-    let entries = fs::read_dir(dir).map_err(walk_err)?;
+    let dirty = grant_dir_dirty(dir, policy);
+    let Some(entries) = read_children(dir)? else {
+        return Ok(());
+    };
     for entry in entries {
-        *seen += 1;
-        if *seen > WALK_LIMIT {
-            return Err(walk_limit());
+        let Some(entry) = next_child(entry)? else {
+            continue;
+        };
+        if dirty {
+            note_seen(seen)?;
         }
-        let entry = entry.map_err(walk_err)?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(walk_err)?;
+        let Some(meta) = child_metadata(&path)? else {
+            continue;
+        };
         if name_denied(&path, grant, policy) || (!meta.is_dir() && file_id_denied(&path, ids)) {
             omitted.push(path);
             continue;
@@ -624,45 +628,34 @@ fn collect_omitted(
         if is_reparse(&meta) {
             if !meta.is_dir() && reparse_file_is_denied(&path, grant, policy, ids)? {
                 omitted.push(path);
+            } else if meta.is_dir() {
+                let target = final_target(&path)?;
+                if !target_inside(grant, &target) {
+                    return Err(leave_grant());
+                }
             }
             continue;
         }
-        if meta.is_dir() {
+        if meta.is_dir() && directory_needs_fill(&path, grant, policy, ids)? {
             collect_omitted(&path, grant, policy, ids, omitted, seen)?;
         }
     }
     Ok(())
 }
 
-fn scan_outward(path: &Path, grant: &Path) -> Result<(), KernelError> {
-    let mut seen = 0u64;
-    scan_node(path, grant, &mut seen)
-}
-
-fn scan_node(path: &Path, grant: &Path, seen: &mut u64) -> Result<(), KernelError> {
-    let meta = match fs::symlink_metadata(path) {
+fn check_grant_root(path: &Path) -> Result<(), KernelError> {
+    let meta = match symlink_meta(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(walk_err(err)),
+        Err(err) => return Err(unreadable(err)),
     };
-    if is_reparse(&meta) {
-        let target = final_target(path)?;
-        if !target_inside(grant, &target) {
-            return Err(leave_grant());
-        }
+    if !is_reparse(&meta) {
         return Ok(());
     }
-    if !meta.is_dir() {
-        return Ok(());
-    }
-    let entries = fs::read_dir(path).map_err(walk_err)?;
-    for entry in entries {
-        *seen += 1;
-        if *seen > WALK_LIMIT {
-            return Err(walk_limit());
-        }
-        let entry = entry.map_err(walk_err)?;
-        scan_node(&entry.path(), grant, seen)?;
+    let target = final_target(path)?;
+    // `target_inside` canonicalizes the grant. A junction root canonicalizes
+    // to its target, so that check would call the target inside.
+    if !path_contains(&lexical_path(path), &lexical_path(&target)) {
+        return Err(leave_grant());
     }
     Ok(())
 }
@@ -757,10 +750,79 @@ fn walk_limit() -> KernelError {
     KernelError::WindowsBackend("wslc mount walk exceeded; child was not started".into())
 }
 
-fn walk_err(err: std::io::Error) -> KernelError {
+fn unreadable(err: std::io::Error) -> KernelError {
     KernelError::WindowsBackend(format!(
-        "wslc mount walk exceeded; child was not started ({err})"
+        "wslc mount entry is unreadable; child was not started ({err})"
     ))
+}
+
+fn walk_cap() -> u64 {
+    #[cfg(test)]
+    {
+        let set = WALK_CAP.with(Cell::get);
+        let cap = if set == 0 { WALK_LIMIT } else { set };
+        OBSERVED_CAP.with(|slot| slot.set(cap));
+        return cap;
+    }
+    #[cfg(not(test))]
+    WALK_LIMIT
+}
+
+fn note_seen(seen: &mut u64) -> Result<(), KernelError> {
+    *seen += 1;
+    if *seen > walk_cap() {
+        return Err(walk_limit());
+    }
+    Ok(())
+}
+
+fn symlink_meta(path: &Path) -> std::io::Result<fs::Metadata> {
+    #[cfg(test)]
+    if let Some(kind) = injected_meta_error(path) {
+        return Err(std::io::Error::new(kind, "injected"));
+    }
+    fs::symlink_metadata(path)
+}
+
+#[cfg(test)]
+fn injected_meta_error(path: &Path) -> Option<std::io::ErrorKind> {
+    let kind = META_KIND.with(Cell::get)?;
+    let name = META_NAME.with(|slot| slot.borrow().clone());
+    if name.is_empty()
+        || path
+            .file_name()
+            .and_then(|got| got.to_str())
+            .is_some_and(|got| got == name)
+    {
+        return Some(kind);
+    }
+    None
+}
+
+fn child_metadata(path: &Path) -> Result<Option<fs::Metadata>, KernelError> {
+    match symlink_meta(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(unreadable(err)),
+    }
+}
+
+fn read_children(path: &Path) -> Result<Option<fs::ReadDir>, KernelError> {
+    match fs::read_dir(path) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(unreadable(err)),
+    }
+}
+
+fn next_child(
+    entry: Result<fs::DirEntry, std::io::Error>,
+) -> Result<Option<fs::DirEntry>, KernelError> {
+    match entry {
+        Ok(entry) => Ok(Some(entry)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(unreadable(err)),
+    }
 }
 
 fn relative_tail(root: &Path, child: &Path) -> String {
@@ -781,25 +843,31 @@ fn fill(
     seen: &mut u64,
     ids: &HashSet<FileId>,
 ) -> Result<(), KernelError> {
-    let entries = fs::read_dir(src).map_err(walk_err)?;
+    let dirty = grant_dir_dirty(src, policy);
+    let Some(entries) = read_children(src)? else {
+        return Ok(());
+    };
     for entry in entries {
-        *seen += 1;
-        if *seen > WALK_LIMIT {
-            return Err(walk_limit());
+        let Some(entry) = next_child(entry)? else {
+            continue;
+        };
+        if dirty {
+            note_seen(seen)?;
         }
-        let entry = entry.map_err(walk_err)?;
         let path = entry.path();
         if name_denied(&path, grant, policy) {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).map_err(junction_err)?;
+        let Some(meta) = child_metadata(&path)? else {
+            continue;
+        };
         let link = dest.join(entry.file_name());
         if is_reparse(&meta) {
             project_reparse(&path, &link, grant, policy, seen, ids)?;
             continue;
         }
         if meta.is_dir() {
-            if directory_needs_fill(&path, grant, policy, ids, seen)? {
+            if directory_needs_fill(&path, grant, policy, ids)? {
                 fs::create_dir_all(&link).map_err(junction_err)?;
                 fill(&path, &link, grant, policy, seen, ids)?;
             } else if junction(&link, &path).is_err() {
@@ -828,7 +896,7 @@ fn project_reparse(
     }
     let target_meta = fs::symlink_metadata(&target).map_err(|_| leave_grant())?;
     if target_meta.is_dir() {
-        if directory_needs_fill(&target, grant, policy, ids, seen)? {
+        if directory_needs_fill(&target, grant, policy, ids)? {
             fs::create_dir_all(link).map_err(junction_err)?;
             fill(&target, link, grant, policy, seen, ids)?;
         } else if junction(link, &target).is_err() {
@@ -895,10 +963,9 @@ fn directory_needs_fill(
     grant: &Path,
     policy: &KernelPolicy,
     ids: &HashSet<FileId>,
-    seen: &mut u64,
 ) -> Result<bool, KernelError> {
     let mut visited = HashSet::new();
-    directory_needs_fill_visit(dir, grant, policy, ids, seen, &mut visited)
+    directory_needs_fill_visit(dir, grant, policy, ids, &mut visited)
 }
 
 fn directory_needs_fill_visit(
@@ -906,7 +973,6 @@ fn directory_needs_fill_visit(
     grant: &Path,
     policy: &KernelPolicy,
     ids: &HashSet<FileId>,
-    seen: &mut u64,
     visited: &mut HashSet<String>,
 ) -> Result<bool, KernelError> {
     if grant_dir_dirty(dir, policy) {
@@ -915,15 +981,17 @@ fn directory_needs_fill_visit(
     if !visited.insert(path_key(dir)) {
         return Ok(false);
     }
-    let entries = fs::read_dir(dir).map_err(walk_err)?;
+    let Some(entries) = read_children(dir)? else {
+        return Ok(false);
+    };
     for entry in entries {
-        *seen += 1;
-        if *seen > WALK_LIMIT {
-            return Err(walk_limit());
-        }
-        let entry = entry.map_err(walk_err)?;
+        let Some(entry) = next_child(entry)? else {
+            continue;
+        };
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(walk_err)?;
+        let Some(meta) = child_metadata(&path)? else {
+            continue;
+        };
         if name_denied(&path, grant, policy) || (!meta.is_dir() && file_id_denied(&path, ids)) {
             return Ok(true);
         }
@@ -934,7 +1002,7 @@ fn directory_needs_fill_visit(
             }
             let target_meta = fs::symlink_metadata(&target).map_err(|_| leave_grant())?;
             if target_meta.is_dir() {
-                if directory_needs_fill_visit(&target, grant, policy, ids, seen, visited)? {
+                if directory_needs_fill_visit(&target, grant, policy, ids, visited)? {
                     return Ok(true);
                 }
             } else if name_denied(&target, grant, policy)
@@ -945,7 +1013,7 @@ fn directory_needs_fill_visit(
             }
             continue;
         }
-        if meta.is_dir() && directory_needs_fill_visit(&path, grant, policy, ids, seen, visited)? {
+        if meta.is_dir() && directory_needs_fill_visit(&path, grant, policy, ids, visited)? {
             return Ok(true);
         }
     }
@@ -1139,6 +1207,10 @@ fn write_utf16(wide: &[u16], dest: &mut [u8]) {
 #[cfg(test)]
 thread_local! {
     static FILE_ID_FAIL: Cell<bool> = const { Cell::new(false) };
+    static WALK_CAP: Cell<u64> = const { Cell::new(0) };
+    static OBSERVED_CAP: Cell<u64> = const { Cell::new(0) };
+    static META_KIND: Cell<Option<std::io::ErrorKind>> = const { Cell::new(None) };
+    static META_NAME: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 #[cfg(test)]
@@ -1172,7 +1244,7 @@ fn denied_file_ids(policy: &KernelPolicy) -> Result<HashSet<FileId>, KernelError
                     "wslc projection file id failed; child was not started".into(),
                 ));
             }
-            Err(err) => return Err(walk_err(err)),
+            Err(err) => return Err(unreadable(err)),
         }
     }
     Ok(ids)
@@ -1823,6 +1895,270 @@ mod tests {
         }
         let sibling = dir.path().parent().expect("parent").join("workpen-wslc-1");
         assert!(!sibling.exists(), "projection {}", sibling.display());
+    }
+
+    struct WalkCapGuard;
+
+    impl Drop for WalkCapGuard {
+        fn drop(&mut self) {
+            WALK_CAP.with(|cap| cap.set(0));
+            OBSERVED_CAP.with(|cap| cap.set(0));
+            META_KIND.with(|kind| kind.set(None));
+            META_NAME.with(|name| name.borrow_mut().clear());
+        }
+    }
+
+    fn set_walk_cap(cap: u64) {
+        WALK_CAP.with(|slot| slot.set(cap));
+    }
+
+    fn set_meta_inject(name: &str, kind: std::io::ErrorKind) {
+        META_NAME.with(|slot| *slot.borrow_mut() = name.to_string());
+        META_KIND.with(|slot| slot.set(Some(kind)));
+    }
+
+    fn clear_meta_inject() {
+        META_KIND.with(|slot| slot.set(None));
+        META_NAME.with(|slot| slot.borrow_mut().clear());
+    }
+
+    fn mount_point_tag(path: &Path) -> u32 {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut core::ffi::c_void,
+                disposition: u32,
+                flags: u32,
+                template: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn DeviceIoControl(
+                device: *mut core::ffi::c_void,
+                code: u32,
+                input: *const u8,
+                input_len: u32,
+                output: *mut u8,
+                output_len: u32,
+                returned: *mut u32,
+                overlapped: *mut core::ffi::c_void,
+            ) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0x0080,
+                0x7,
+                std::ptr::null_mut(),
+                3,
+                0x0200_0000 | 0x0020_0000,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!handle.is_null() && handle != (-1isize as *mut core::ffi::c_void));
+        let mut buf = [0u8; 1024];
+        let mut got = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                0x0009_00A8,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        assert_ne!(ok, 0, "reparse tag {}", path.display());
+        u32::from_le_bytes(buf[0..4].try_into().unwrap())
+    }
+
+    #[test]
+    fn walk_limit_constant_is_65536() {
+        assert_eq!(WALK_LIMIT, 65_536);
+    }
+
+    #[test]
+    fn clean_grant_does_not_count_entries() {
+        let dir = tempfile::tempdir().expect("temp");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(dir.path().join(name), "x").expect(name);
+        }
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let _guard = WalkCapGuard;
+        set_walk_cap(1);
+        let vols = plan_volumes(&policy).expect("clean grant");
+        assert_eq!(OBSERVED_CAP.with(Cell::get), 1);
+        assert!(
+            vols.iter()
+                .any(|vol| { path_eq(&vol.host, dir.path()) && vol.projection_for.is_none() }),
+            "clean grant must be the real directory"
+        );
+    }
+
+    #[test]
+    fn clean_child_of_a_dirty_grant_is_a_junction_without_counting_descendants() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let target = dir.path().join("target");
+        fs::create_dir(&target).expect("target");
+        for index in 0..5 {
+            fs::write(target.join(format!("f{index}.txt")), "x").expect("file");
+        }
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let _guard = WalkCapGuard;
+        set_walk_cap(3);
+        let vols = volumes(&policy).expect("volumes");
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        assert!(!workspace.host.join(".env").exists());
+        let linked = workspace.host.join("target");
+        assert_eq!(mount_point_tag(&linked), 0xA000_0003);
+        let _ = fs::remove_dir_all(&workspace.host);
+    }
+
+    #[test]
+    fn alias_under_target_is_omitted_without_tripping_the_cap() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let target = dir.path().join("target");
+        fs::create_dir(&target).expect("target");
+        for index in 0..5 {
+            fs::write(target.join(format!("f{index}.txt")), "x").expect("file");
+        }
+        fs::hard_link(dir.path().join(".env"), target.join("alias")).expect("alias");
+        let host_id = file_id(&dir.path().join(".env")).expect("host id");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+        let _guard = WalkCapGuard;
+        set_walk_cap(2);
+        let vols = volumes(&policy).expect("volumes");
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        let projected = workspace.host.join("target");
+        assert!(!projected.join("alias").exists());
+        for entry in fs::read_dir(&projected).expect("projected target") {
+            let entry = entry.expect("entry");
+            if let Some(id) = file_id(&entry.path()) {
+                assert!(id != host_id, "{}", entry.path().display());
+            }
+        }
+        let _ = fs::remove_dir_all(&workspace.host);
+    }
+
+    #[test]
+    fn outward_junction_under_target_leaves_the_grant() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        fs::create_dir(&grant).expect("grant");
+        fs::write(grant.join(".env"), "SECRET").expect("env");
+        let target = grant.join("target");
+        fs::create_dir(&target).expect("target");
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).expect("outside");
+        junction(&target.join("link"), &outside).expect("link");
+        let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
+        let _guard = WalkCapGuard;
+        set_walk_cap(2);
+        match volumes(&policy) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("wslc mount target leaves the grant"),
+                "{err}"
+            ),
+            Ok(_) => panic!("outward junction under target was mounted"),
+        }
+        let sibling = root.path().join("workpen-wslc-1");
+        assert!(!sibling.exists(), "projection {}", sibling.display());
+    }
+
+    #[test]
+    fn plan_volumes_skips_a_missing_child_and_names_permission_denied() {
+        let _guard = WalkCapGuard;
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        fs::write(dir.path().join("gone.txt"), "x").expect("gone");
+        let policy =
+            super::super::process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
+
+        set_meta_inject("gone.txt", std::io::ErrorKind::NotFound);
+        plan_volumes(&policy).expect("missing child is skipped");
+        clear_meta_inject();
+
+        set_meta_inject("gone.txt", std::io::ErrorKind::PermissionDenied);
+        let text = match plan_volumes(&policy) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("permission denied was mounted"),
+        };
+        assert!(
+            text.contains("wslc mount entry is unreadable; child was not started"),
+            "{text}"
+        );
+        assert!(!text.contains("walk exceeded"), "{text}");
+        clear_meta_inject();
+
+        let root_name = dir
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("root name")
+            .to_string();
+        set_meta_inject(&root_name, std::io::ErrorKind::NotFound);
+        match plan_volumes(&policy) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("wslc mount entry is unreadable; child was not started"),
+                "{err}"
+            ),
+            Ok(_) => panic!("missing grant root was mounted"),
+        }
+        clear_meta_inject();
+
+        fs::write(dir.path().join("extra.txt"), "x").expect("extra");
+        set_walk_cap(1);
+        match plan_volumes(&policy) {
+            Err(err) => assert_eq!(
+                err.to_string(),
+                "wslc mount walk exceeded; child was not started"
+            ),
+            Ok(_) => panic!("the walk cap was not applied"),
+        }
+    }
+
+    #[test]
+    fn grant_root_reparse_that_leaves_is_still_refused() {
+        let root = tempfile::tempdir().expect("temp");
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).expect("outside");
+        let grant = root.path().join("grant");
+        junction(&grant, &outside).expect("grant junction");
+        let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
+        match plan_volumes(&policy) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("wslc mount target leaves the grant"),
+                "{err}"
+            ),
+            Ok(_) => panic!("a junction grant root was mounted"),
+        }
+        assert!(!root.path().join("workpen-wslc-1").exists());
     }
 
     #[test]
