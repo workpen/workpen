@@ -176,12 +176,25 @@ fn wslc_run_error(
     finish: Result<(), super::KernelError>,
 ) -> Result<(), super::KernelError> {
     match (finish, copy_back) {
-        (Err(finish_err), Some(copy_err)) => Err(super::KernelError::WindowsBackend(format!(
-            "{finish_err} ({copy_err})"
-        ))),
+        (Err(finish_err), Some(copy_err)) => Err(finish_with_copy(finish_err, &copy_err)),
         (Err(finish_err), None) => Err(finish_err),
         (Ok(()), Some(copy_err)) => Err(copy_err),
         (Ok(()), None) => Ok(()),
+    }
+}
+
+/// Hosts match `Restore` to see that a DACL may still be open.
+/// A copy-back failure must not hide that variant.
+fn finish_with_copy(finish: super::KernelError, copy: &super::KernelError) -> super::KernelError {
+    let note = format!(" ({copy})");
+    match finish {
+        super::KernelError::Restore(msg) => super::KernelError::Restore(format!("{msg}{note}")),
+        super::KernelError::WindowsBackend(msg) => {
+            super::KernelError::WindowsBackend(format!("{msg}{note}"))
+        }
+        super::KernelError::Apply(msg) => super::KernelError::Apply(format!("{msg}{note}")),
+        super::KernelError::Root(msg) => super::KernelError::Root(format!("{msg}{note}")),
+        other => other,
     }
 }
 
@@ -2976,6 +2989,20 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         .expect_err("copy");
         assert_eq!(copy_only.to_string(), "copy failed");
         super::wslc_run_error(None, Ok(())).expect("neither");
+        let restore = super::wslc_run_error(
+            Some(super::super::KernelError::WindowsBackend(
+                "wslc projection copy back failed".into(),
+            )),
+            Err(super::super::KernelError::Restore("dacl open".into())),
+        )
+        .expect_err("restore");
+        match restore {
+            super::super::KernelError::Restore(msg) => {
+                assert!(msg.contains("dacl open"), "{msg}");
+                assert!(msg.contains("copy back failed"), "{msg}");
+            }
+            other => panic!("finish Restore must stay Restore, got {other}"),
+        }
     }
 
     #[cfg(windows)]

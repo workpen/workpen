@@ -757,7 +757,19 @@ fn check_command_argv_does_not_treat_a_comparison_as_an_env_basename() {
         .expect("python FOO^=.env must be allowed");
     check_command_argv(&["python", "-c", "r!=e:"], root, &policy)
         .expect("python r!=e: must be allowed");
-    for body in ["set FOO^=.env& call type %FOO%", "set FOO!=.env"] {
+    for body in [
+        "set FOO^=.env& call type %FOO%",
+        "set FOO!=.env",
+        "set F^OO=.env",
+        "set ^FOO=.env",
+        "set FO^O=.env",
+        "set Q=.^env",
+        "set Q=^.env",
+        "set Q=.en^v",
+        "set Q=^^.env",
+        "set FO!O=.env",
+        "set F!OO=.env",
+    ] {
         let err = check_command_argv(&["cmd", "/c", body], root, &policy).expect_err(body);
         match err {
             CheckDestError::DestDeny(DestDenyError::Denied(d)) => {
@@ -2767,6 +2779,12 @@ fn check_command_argv_does_not_treat_a_comparison_as_a_drive() {
         }
     }
     check_command_argv(&["FOO=E:\\secret"], root, &policy).expect("FOO=E:\\secret stays allowed");
+    let err = check_command_argv(&["cmd", "/c", "set D=^e:"], root, &policy)
+        .expect_err("cmd caret drive");
+    assert!(
+        err.to_string().contains("path escapes workspace"),
+        "set D=^e: must escape, got {err}"
+    );
     let err = check_command_argv(
         &["cmd", "/c", "set \"FOO=E:\\My Documents\\.env\""],
         root,

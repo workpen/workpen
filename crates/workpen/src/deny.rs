@@ -1198,9 +1198,11 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// and `--jobs=4` stay allowed when the suffix is not a dest-deny name.
 /// A non-flag shell assignment dest-denies the value. The left side is
 /// `NAME`, `NAME+`, `NAME[subscript]`, or `NAME[subscript]+`. A comparison
-/// such as `r!=e:` is not an assignment. A `cmd` `/c` body also dest-denies
-/// the value when one `^` or `!` sits immediately before `=`.
-/// `FOO^=.env` and `FOO!=.env` are that form. Does not dest-deny a
+/// such as `r!=e:` is not an assignment. A `cmd` `/c` or `/k` body
+/// removes carets the way cmd does, including a caret in the name or
+/// the value, and drops a `!` that is not the last character of a `set`
+/// name, before that same check. `F^OO=.env`, `^^.env`, and `FO!O=.env`
+/// are that form. A Python comparison is not. Does not dest-deny a
 /// flattened join of all argv. Does not dest-deny a following separate
 /// token unless that token is already a raw dest.
 /// A relative token that is a symlink out of the workspace is refused,
@@ -1300,6 +1302,151 @@ fn check_cmd_escaped_assignments(
         }
     }
     Ok(())
+}
+
+fn check_cmd_script_dests(
+    body: &str,
+    root: &Path,
+    policy: &DenyPolicy,
+) -> Result<(), CheckDestError> {
+    check_command_dests(body, root, policy)?;
+    check_cmd_escaped_assignments(body, root, policy)?;
+    let normalized = cmd_normalize_script(body);
+    if normalized != body {
+        check_command_dests(&normalized, root, policy)?;
+        check_cmd_escaped_assignments(&normalized, root, policy)?;
+    }
+    Ok(())
+}
+
+/// Cmd removes `^` before it splits on `=`. A later command strips a
+/// caret that `^^` left behind, so repeat until the text is stable.
+fn cmd_normalize_script(body: &str) -> String {
+    let mut current = body.to_string();
+    let limit = body.chars().count().saturating_add(1);
+    for _ in 0..limit {
+        let next = cmd_strip_carets_once(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    cmd_drop_set_name_bangs(&current)
+}
+
+fn cmd_strip_carets_once(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    let mut in_quote = false;
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            out.push(ch);
+            continue;
+        }
+        if !in_quote && ch == '^' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn cmd_drop_set_name_bangs(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let split_at = rest.find(['&', '|', '\n', '\r', '(', ')']);
+        let Some(at) = split_at else {
+            out.push_str(&rewrite_set_segment(rest));
+            break;
+        };
+        out.push_str(&rewrite_set_segment(&rest[..at]));
+        let delim = rest[at..].chars().next().expect("delimiter");
+        out.push(delim);
+        rest = &rest[at + delim.len_utf8()..];
+    }
+    out
+}
+
+fn rewrite_set_segment(seg: &str) -> String {
+    let lead = seg.len() - seg.trim_start().len();
+    let trimmed = &seg[lead..];
+    let Some(cmd_end) = trimmed.find(char::is_whitespace) else {
+        return seg.to_string();
+    };
+    let cmd = &trimmed[..cmd_end];
+    if !cmd.eq_ignore_ascii_case("set") {
+        return seg.to_string();
+    }
+    let after_cmd = &trimmed[cmd_end..];
+    let ws = after_cmd.len() - after_cmd.trim_start().len();
+    let tail = &after_cmd[ws..];
+    let (word, word_rest) = cmd_first_word(tail);
+    let rewritten = rewrite_set_assignment(word);
+    if rewritten == word {
+        return seg.to_string();
+    }
+    let mut out = String::with_capacity(seg.len());
+    out.push_str(&seg[..lead]);
+    out.push_str(cmd);
+    out.push_str(&after_cmd[..ws]);
+    out.push_str(&rewritten);
+    out.push_str(word_rest);
+    out
+}
+
+fn cmd_first_word(text: &str) -> (&str, &str) {
+    let mut in_quote = false;
+    for (i, ch) in text.char_indices() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if !in_quote && ch.is_whitespace() {
+            return (&text[..i], &text[i..]);
+        }
+    }
+    (text, "")
+}
+
+fn rewrite_set_assignment(word: &str) -> String {
+    let bytes = word.as_bytes();
+    let (open_q, body, close_q) = match bytes.first().copied() {
+        Some(q @ (b'"' | b'\'')) if bytes.len() >= 2 && bytes.last() == Some(&q) => (
+            &word[..1],
+            &word[1..word.len() - 1],
+            &word[word.len() - 1..],
+        ),
+        _ => ("", word, ""),
+    };
+    let Some((name, value)) = body.split_once('=') else {
+        return word.to_string();
+    };
+    let new_name = drop_interior_bangs(name);
+    if new_name == name {
+        return word.to_string();
+    }
+    format!("{open_q}{new_name}={value}{close_q}")
+}
+
+/// A `!` that is the last character of the name stays. `FOO!=.env`
+/// is still the trailing-bang form.
+fn drop_interior_bangs(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let last = chars.len() - 1;
+    chars
+        .into_iter()
+        .enumerate()
+        .filter(|(index, ch)| *ch != '!' || *index == last)
+        .map(|(_, ch)| ch)
+        .collect()
 }
 
 /// `cmd /c` / `/k` script body (`/c`, `/C`, `/kBODY`).
@@ -1441,8 +1588,7 @@ fn check_cmd_powershell_remaining_dests(
         for (j, token) in rest.iter().enumerate() {
             if let Some(body) = cmd_script_body(token.as_ref(), rest.get(j + 1).map(|s| s.as_ref()))
             {
-                check_command_dests(body, root, policy)?;
-                return check_cmd_escaped_assignments(body, root, policy);
+                return check_cmd_script_dests(body, root, policy);
             }
         }
     }
