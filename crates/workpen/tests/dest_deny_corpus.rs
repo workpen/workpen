@@ -2765,6 +2765,9 @@ fn check_command_argv_does_not_treat_a_comparison_as_a_drive() {
     for body in ["r!=e:", "r<=e:", "r>=e:", "r==e:"] {
         check_command_argv(&["python", "-c", body], root, &policy)
             .unwrap_or_else(|err| panic!("{body} must be allowed, got {err}"));
+        let wrapped = format!("( python -c \"if {body} failed=True\" ) > out 2> err");
+        check_command_argv(&["cmd.exe", "/C", &wrapped], root, &policy)
+            .unwrap_or_else(|err| panic!("cmd wrapper {body} must be allowed, got {err}"));
     }
     for token in ["e:", "E:"] {
         match check_command_argv(&[token], root, &policy) {

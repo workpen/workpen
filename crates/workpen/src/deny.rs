@@ -1269,6 +1269,13 @@ fn is_powershell_program(program: &str) -> bool {
 
 /// Cmd drops one `^` or `!` immediately before `=`.
 /// `FOO^=.env` and `FOO!=.env` both assign `.env`.
+/// A bare drive such as `e:` is a comparison label (`r!=e:`), not that
+/// assignment. `set D=e:` and `set D=^e:` stay drives.
+fn bare_drive_label(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn cmd_escaped_assignment_value(token: &str) -> Option<&str> {
     let (left, mut value) = token.split_once('=')?;
     let left = left.strip_suffix(['^', '!'])?;
@@ -1282,7 +1289,11 @@ fn cmd_escaped_assignment_value(token: &str) -> Option<&str> {
             value = &value[1..bytes.len() - 1];
         }
     }
-    if value.is_empty() { None } else { Some(value) }
+    if value.is_empty() || bare_drive_label(value) {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 fn check_cmd_escaped_assignments(
