@@ -169,6 +169,22 @@ pub fn run_mxc(
     }
 }
 
+/// A failed restore or projection delete wins. A copy-back error is
+/// kept in the same string when both fail.
+fn wslc_run_error(
+    copy_back: Option<super::KernelError>,
+    finish: Result<(), super::KernelError>,
+) -> Result<(), super::KernelError> {
+    match (finish, copy_back) {
+        (Err(finish_err), Some(copy_err)) => Err(super::KernelError::WindowsBackend(format!(
+            "{finish_err} ({copy_err})"
+        ))),
+        (Err(finish_err), None) => Err(finish_err),
+        (Ok(()), Some(copy_err)) => Err(copy_err),
+        (Ok(()), None) => Ok(()),
+    }
+}
+
 /// Run `cmd` in a WSL container. Does not apply a token.
 /// A write-deny ACE writes the same ACL journal the token jail writes.
 ///
@@ -213,22 +229,17 @@ pub fn run_wslc(
                 }
             };
             let started = spawn_wslc(request);
-            let mut first = None;
+            let mut copy_err = None;
             if started.is_ok() {
                 for volume in &volumes {
                     if let Err(err) = super::wslc::copy_back(volume, policy)
-                        && first.is_none()
+                        && copy_err.is_none()
                     {
-                        first = Some(err);
+                        copy_err = Some(err);
                     }
                 }
             }
-            if let Err(err) = session.finish()
-                && first.is_none()
-            {
-                first = Some(err);
-            }
-            if let Some(err) = first {
+            if let Err(err) = wslc_run_error(copy_err, session.finish()) {
                 return Err(err);
             }
             started
@@ -2936,6 +2947,35 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
             }
             other => panic!("expected WindowsBackend, got {other}"),
         }
+    }
+
+    #[test]
+    fn wslc_finish_error_keeps_the_copy_back_error() {
+        let finish =
+            super::super::KernelError::WindowsBackend("wslc projection remove failed".into());
+        let copy =
+            super::super::KernelError::WindowsBackend("wslc projection copy back failed".into());
+        let both = super::wslc_run_error(Some(copy), Err(finish)).expect_err("both");
+        let text = both.to_string();
+        assert!(text.contains("projection remove failed"), "{text}");
+        assert!(text.contains("projection copy back failed"), "{text}");
+        let only = super::wslc_run_error(
+            None,
+            Err(super::super::KernelError::WindowsBackend(
+                "restore failed".into(),
+            )),
+        )
+        .expect_err("finish");
+        assert_eq!(only.to_string(), "restore failed");
+        let copy_only = super::wslc_run_error(
+            Some(super::super::KernelError::WindowsBackend(
+                "copy failed".into(),
+            )),
+            Ok(()),
+        )
+        .expect_err("copy");
+        assert_eq!(copy_only.to_string(), "copy failed");
+        super::wslc_run_error(None, Ok(())).expect("neither");
     }
 
     #[cfg(windows)]

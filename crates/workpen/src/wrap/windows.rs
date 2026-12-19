@@ -12165,14 +12165,13 @@ impl WslcWriteSession {
         let handle = user_sid_handle(&sid);
         let mut guards = grant_write_deny_aces(policy, handle)?;
         for path in policy.write_denies() {
-            let Some(projected) = super::wslc::real_projection_dir(volumes, path) else {
-                continue;
-            };
-            match grant_write_deny_path(&projected, handle) {
-                Ok(more) => guards.extend(more),
-                Err(err) => {
-                    let _ = restore_guards(&mut guards);
-                    return Err(err);
+            for projected in super::wslc::real_projection_dirs(volumes, path) {
+                match grant_write_deny_path(&projected, handle) {
+                    Ok(more) => guards.extend(more),
+                    Err(err) => {
+                        let _ = restore_guards(&mut guards);
+                        return Err(err);
+                    }
                 }
             }
         }

@@ -1198,7 +1198,9 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// and `--jobs=4` stay allowed when the suffix is not a dest-deny name.
 /// A non-flag shell assignment dest-denies the value. The left side is
 /// `NAME`, `NAME+`, `NAME[subscript]`, or `NAME[subscript]+`. A comparison
-/// such as `r!=e:` is not an assignment. Does not dest-deny a
+/// such as `r!=e:` is not an assignment. A `cmd` `/c` body also dest-denies
+/// the value when one `^` or `!` sits immediately before `=`.
+/// `FOO^=.env` and `FOO!=.env` are that form. Does not dest-deny a
 /// flattened join of all argv. Does not dest-deny a following separate
 /// token unless that token is already a raw dest.
 /// A relative token that is a symlink out of the workspace is refused,
@@ -1261,6 +1263,43 @@ fn is_powershell_program(program: &str) -> bool {
         || name.eq_ignore_ascii_case("powershell.exe")
         || name.eq_ignore_ascii_case("pwsh")
         || name.eq_ignore_ascii_case("pwsh.exe")
+}
+
+/// Cmd drops one `^` or `!` immediately before `=`.
+/// `FOO^=.env` and `FOO!=.env` both assign `.env`.
+fn cmd_escaped_assignment_value(token: &str) -> Option<&str> {
+    let (left, mut value) = token.split_once('=')?;
+    let left = left.strip_suffix(['^', '!'])?;
+    if !shell_assignment_left(left) {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 {
+        let quote = bytes[0];
+        if (quote == b'\'' || quote == b'"') && bytes[bytes.len() - 1] == quote {
+            value = &value[1..bytes.len() - 1];
+        }
+    }
+    if value.is_empty() { None } else { Some(value) }
+}
+
+fn check_cmd_escaped_assignments(
+    command: &str,
+    root: &Path,
+    policy: &DenyPolicy,
+) -> Result<(), CheckDestError> {
+    let guard = workspace_guard(root);
+    for (_display, candidate) in command_path_tokens(command) {
+        for peeled in peel_shell_parts(&candidate) {
+            let Some(value) = cmd_escaped_assignment_value(peeled) else {
+                continue;
+            };
+            let dest = dest_under_root(root, value);
+            check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
+            refuse_relative_symlink(guard.as_ref(), value)?;
+        }
+    }
+    Ok(())
 }
 
 /// `cmd /c` / `/k` script body (`/c`, `/C`, `/kBODY`).
@@ -1402,7 +1441,8 @@ fn check_cmd_powershell_remaining_dests(
         for (j, token) in rest.iter().enumerate() {
             if let Some(body) = cmd_script_body(token.as_ref(), rest.get(j + 1).map(|s| s.as_ref()))
             {
-                return check_command_dests(body, root, policy);
+                check_command_dests(body, root, policy)?;
+                return check_cmd_escaped_assignments(body, root, policy);
             }
         }
     }

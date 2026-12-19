@@ -751,6 +751,23 @@ fn check_command_argv_does_not_treat_a_comparison_as_an_env_basename() {
         .expect("1FOO=.env must be allowed");
     check_command_argv(&["python", "-c", "FOO++=.env"], root, &policy)
         .expect("FOO++=.env must be allowed");
+    check_command_argv(&["python", "-c", "FOO!=.env"], root, &policy)
+        .expect("python FOO!=.env must be allowed");
+    check_command_argv(&["python", "-c", "FOO^=.env"], root, &policy)
+        .expect("python FOO^=.env must be allowed");
+    check_command_argv(&["python", "-c", "r!=e:"], root, &policy)
+        .expect("python r!=e: must be allowed");
+    for body in ["set FOO^=.env& call type %FOO%", "set FOO!=.env"] {
+        let err = check_command_argv(&["cmd", "/c", body], root, &policy).expect_err(body);
+        match err {
+            CheckDestError::DestDeny(DestDenyError::Denied(d)) => {
+                assert_eq!(d.kind, DestDenyKind::DenyGlob, "{body} {d:?}");
+            }
+            other => panic!("expected DestDeny DenyGlob for {body}, got {other:?}"),
+        }
+    }
+    check_command_argv(&["cmd", "/c", "set FOO^=readme.md"], root, &policy)
+        .expect("cmd caret assignment of readme.md stays allowed");
 }
 
 #[test]

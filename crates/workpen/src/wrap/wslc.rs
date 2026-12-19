@@ -135,7 +135,8 @@ pub(super) fn refuse_unsupported(policy: &KernelPolicy) -> Result<(), KernelErro
 }
 
 #[cfg_attr(not(any(test, feature = "wslc")), allow(dead_code))]
-pub(super) fn real_projection_dir(volumes: &[WslcVolume], host: &Path) -> Option<PathBuf> {
+pub(super) fn real_projection_dirs(volumes: &[WslcVolume], host: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for vol in volumes {
         let Some(real) = &vol.projection_for else {
             continue;
@@ -145,14 +146,13 @@ pub(super) fn real_projection_dir(volumes: &[WslcVolume], host: &Path) -> Option
         }
         let projected = join_tail(vol.host.as_path(), &relative_tail(real, host));
         let Ok(meta) = fs::symlink_metadata(&projected) else {
-            return None;
+            continue;
         };
         if meta.is_dir() && !is_reparse(&meta) {
-            return Some(projected);
+            found.push(projected);
         }
-        return None;
     }
-    None
+    found
 }
 
 pub(super) fn network_policy(blocked: bool) -> mxc_sdk::v1::NetworkPolicy {
@@ -234,6 +234,8 @@ pub(super) fn plan_volumes(policy: &KernelPolicy) -> Result<Vec<WslcVolume>, Ker
         check_grant_root(&grant.path)?;
         let dirty = grant_dir_dirty(&grant.path, policy);
         if !dirty {
+            let mut reparses = 0u64;
+            walk_clean_reparses(&grant.path, &grant.path, &mut reparses)?;
             out.push(WslcVolume {
                 container: container_path(&grant.path)?,
                 host: grant.path.clone(),
@@ -667,6 +669,35 @@ fn check_grant_root(path: &Path) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// Reparse entries only. Ordinary files and directories are not charged.
+/// A reparse past the walk cap still refuses the mount.
+fn walk_clean_reparses(dir: &Path, grant: &Path, seen: &mut u64) -> Result<(), KernelError> {
+    let Some(entries) = read_children(dir)? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Some(entry) = next_child(entry)? else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(meta) = child_metadata(&path)? else {
+            continue;
+        };
+        if is_reparse(&meta) {
+            note_seen(seen)?;
+            let target = final_target(&path)?;
+            if !target_inside(grant, &target) {
+                return Err(leave_grant());
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            walk_clean_reparses(&path, grant, seen)?;
+        }
+    }
+    Ok(())
+}
+
 fn final_target(path: &Path) -> Result<PathBuf, KernelError> {
     let mut current = lexical_path(path);
     for _ in 0..8 {
@@ -1039,6 +1070,10 @@ fn grant_dir_dirty(dir: &Path, policy: &KernelPolicy) -> bool {
         .dest_denies()
         .iter()
         .any(|deny| path_contains(dir, &deny.path))
+        || policy
+            .write_denies()
+            .iter()
+            .any(|deny| path_contains(dir, deny) && !path_eq(dir, deny))
 }
 
 fn is_reparse(meta: &fs::Metadata) -> bool {
@@ -1912,6 +1947,80 @@ mod tests {
     }
 
     #[test]
+    fn missing_write_deny_is_not_created_on_the_host() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(dir.path().join(".env"), "SECRET").expect("env");
+        let src = dir.path().join("src");
+        fs::create_dir(&src).expect("src");
+        fs::write(src.join("main.rs"), "fn main() {}").expect("rs");
+        let missing = src.join("missing-hook");
+        let policy = super::super::process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&missing)
+            .expect("deny");
+        assert!(!missing.exists());
+        let vols = volumes(&policy).expect("child can start");
+        let workspace = vols
+            .iter()
+            .find(|vol| vol.projection_for.is_some())
+            .expect("projection");
+        let projected = workspace.host.join("src");
+        assert!(
+            !is_reparse(&fs::symlink_metadata(&projected).expect("src meta")),
+            "a directory that contains a missing write deny is not a junction"
+        );
+        fs::write(projected.join("missing-hook"), "guest").expect("projection create");
+        copy_back(workspace, &policy).expect("copy");
+        assert!(!missing.exists(), "the host file must stay absent");
+        assert_eq!(
+            fs::read_to_string(src.join("main.rs")).expect("main"),
+            "fn main() {}"
+        );
+        let _ = fs::remove_dir_all(&workspace.host);
+    }
+
+    #[test]
+    fn write_deny_ace_covers_every_real_projection_directory() {
+        let root = tempfile::tempdir().expect("temp");
+        let ws = root.path().join("ws");
+        let inner = ws.join("inner");
+        let locked = inner.join("locked");
+        fs::create_dir_all(&locked).expect("locked");
+        fs::write(ws.join(".env"), "SECRET").expect("env");
+        fs::write(inner.join(".env"), "INNER").expect("inner env");
+        fs::write(locked.join(".env"), "LOCK").expect("lock env");
+        fs::write(locked.join("keep.txt"), "keep").expect("keep");
+        let mut policy =
+            super::super::process_jail(&ws, std::iter::empty::<&Path>()).expect("jail");
+        policy.grants.push(super::super::KernelGrant {
+            path: inner.clone(),
+            access: super::super::KernelAccess::ReadWrite,
+        });
+        let policy = policy.with_write_deny(&locked).expect("deny");
+        let vols = volumes(&policy).expect("volumes");
+        let projected = real_projection_dirs(&vols, &locked);
+        assert!(
+            projected.len() >= 2,
+            "both projections should be real directories, got {}",
+            projected.len()
+        );
+        let session = super::super::windows::WslcWriteSession::arm(&policy, &vols).expect("ace");
+        for dir in &projected {
+            assert!(
+                !create_new_name(dir, "fresh.txt"),
+                "create in {}",
+                dir.display()
+            );
+        }
+        drop(session);
+        for vol in &vols {
+            if vol.projection_for.is_some() {
+                let _ = fs::remove_dir_all(&vol.host);
+            }
+        }
+    }
+
+    #[test]
     fn copy_new_skips_a_write_deny_directory_before_recurse() {
         let real = tempfile::tempdir().expect("real");
         let proj = tempfile::tempdir().expect("proj");
@@ -1965,6 +2074,7 @@ mod tests {
             .args(["-c", "cat locked.txt"])
             .current_dir(dir.path());
         let (_applied, output) = policy.run_child_output(read_cmd).expect("guest read");
+        assert!(!projection.exists(), "projection remains after guest read");
         assert!(
             output.status.success(),
             "guest read {}",
@@ -1982,6 +2092,10 @@ mod tests {
             .current_dir(dir.path());
         let (_applied, output) = policy.run_child_output(append).expect("guest append");
         assert!(
+            !projection.exists(),
+            "projection remains after guest append"
+        );
+        assert!(
             !output.status.success(),
             "guest append must fail {}",
             String::from_utf8_lossy(&output.stdout)
@@ -1996,6 +2110,10 @@ mod tests {
             .current_dir(dir.path());
         let (_applied, output) = open.run_child_output(allow).expect("open append");
         let _ = output;
+        assert!(
+            !projection.exists(),
+            "projection remains after the open append"
+        );
         assert_ne!(fs::read(&locked).expect("changed"), before);
     }
 
@@ -2144,6 +2262,36 @@ mod tests {
     #[test]
     fn walk_limit_constant_is_65536() {
         assert_eq!(WALK_LIMIT, 65_536);
+    }
+
+    #[test]
+    fn clean_grant_outward_junction_leaves_the_grant() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        fs::create_dir(&grant).expect("grant");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(grant.join(name), "x").expect(name);
+        }
+        let sub = grant.join("sub");
+        fs::create_dir(&sub).expect("sub");
+        fs::write(sub.join("d.txt"), "x").expect("d");
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).expect("outside");
+        junction(&sub.join("link"), &outside).expect("link");
+        let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
+        let _guard = WalkCapGuard;
+        set_walk_cap(1);
+        match plan_volumes(&policy) {
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    text.contains("wslc mount target leaves the grant"),
+                    "{text}"
+                );
+                assert!(!text.contains("walk exceeded"), "{text}");
+            }
+            Ok(_) => panic!("clean grant mounted an outward junction"),
+        }
     }
 
     #[test]
