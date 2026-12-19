@@ -171,6 +171,7 @@ pub fn run_mxc(
 
 /// A failed restore or projection delete wins. A copy-back error is
 /// kept in the same string when both fail.
+#[cfg(any(feature = "wslc", test))]
 fn wslc_run_error(
     copy_back: Option<super::KernelError>,
     finish: Result<(), super::KernelError>,
@@ -185,6 +186,7 @@ fn wslc_run_error(
 
 /// Hosts match `Restore` to see that a DACL may still be open.
 /// A copy-back failure must not hide that variant.
+#[cfg(any(feature = "wslc", test))]
 fn finish_with_copy(finish: super::KernelError, copy: &super::KernelError) -> super::KernelError {
     let note = format!(" ({copy})");
     match finish {
