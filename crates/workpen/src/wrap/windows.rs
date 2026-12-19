@@ -12069,13 +12069,14 @@ fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, Ke
         return Ok(Vec::new());
     };
     let directory = meta.is_dir();
-    // `FILE_GENERIC_WRITE` includes `SYNCHRONIZE`. Denying that on a
-    // directory makes an existing child unreadable on a Windows runner.
+    // `FILE_GENERIC_WRITE` includes `SYNCHRONIZE`. Denying that blocks
+    // every open, including a guest `cat` and a read of a child.
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    let write = FILE_GENERIC_WRITE & !SYNCHRONIZE;
     let mask = if directory {
-        (FILE_GENERIC_WRITE & !SYNCHRONIZE) | DELETE | FILE_DELETE_CHILD
+        write | DELETE | FILE_DELETE_CHILD
     } else {
-        FILE_GENERIC_WRITE | DELETE
+        write | DELETE
     };
     // Journal the previous mask before the bit is set. A directory
     // deny does not set the bit and writes no trailer.
