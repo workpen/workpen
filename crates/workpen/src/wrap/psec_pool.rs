@@ -20,8 +20,10 @@ const CREATE_PROLOGUES: &[&[u8]] = &[
     ],
     // mov rax, rsp; mov [rax+20h], rbx
     // Windows 11 25H2 uses this before the rest of the frame.
-    &[0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20],
+    FRAME_RBX,
 ];
+/// `mov rax, rsp; mov [rax+20h], rbx` on Windows 11 25H2.
+const FRAME_RBX: &[u8] = &[0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20];
 const CLOSE_PREFIX: &[u8] = &[0x48, 0x85, 0xC9, 0x74, 0x60];
 const PROCESS_PREFIX: &[u8] = &[0x4C, 0x8B, 0xDC, 0x48, 0x83, 0xEC, 0x58];
 
@@ -341,10 +343,9 @@ fn install() -> Result<(), KernelError> {
     let close = proc_addr("processmodel.dll", c"CloseProcessSecurityEnvironment")?;
     let create_process = proc_addr("kernel32.dll", c"CreateProcessW")?;
     let stolen = create_prologue_len(create)?;
-    expect_prefix(close, CLOSE_PREFIX, "CloseProcessSecurityEnvironment")?;
+    let close_hook = prepare_close_hook(close)?;
     expect_prefix(create_process, PROCESS_PREFIX, "CreateProcessW")?;
     let create_prep = prepare_export(create, stolen, hooked_create as *const () as usize)?;
-    let close_tramp = prepare_close(close)?;
     let process_prep = prepare_export(
         create_process,
         PROCESS_PREFIX.len(),
@@ -352,14 +353,14 @@ fn install() -> Result<(), KernelError> {
     )?;
     let hooks = Hooks {
         create: unsafe { std::mem::transmute::<usize, CreateFn>(create_prep.trampoline) },
-        close: unsafe { std::mem::transmute::<usize, CloseFn>(close_tramp) },
+        close: unsafe { std::mem::transmute::<usize, CloseFn>(close_hook.trampoline) },
         create_process: unsafe {
             std::mem::transmute::<usize, CreateProcessFn>(process_prep.trampoline)
         },
     };
     // Patch first. A failed commit must not stick as a successful install.
     commit_export(&create_prep)?;
-    commit_close(close, close_tramp)?;
+    commit_close_hook(close, &close_hook)?;
     commit_export(&process_prep)?;
     PROCESS_HOOK_TARGET.store(process_prep.rust_hook, std::sync::atomic::Ordering::Relaxed);
     let _ = HOOKS.set(hooks);
@@ -417,6 +418,51 @@ fn create_prologue_len(addr: *const u8) -> Result<usize, KernelError> {
             "CreateProcessSecurityEnvironment prologue changed; lowbox pool was not installed; got {got:02x?}"
         ))
     })
+}
+
+struct CloseHook {
+    trampoline: usize,
+    /// Set when the export uses the 25H2 frame prologue. The legacy
+    /// null-check export keeps `prepare_close` instead.
+    generic: Option<Prepared>,
+}
+
+fn close_hook_bytes(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(CLOSE_PREFIX) {
+        return Some(CLOSE_PREFIX.len());
+    }
+    if bytes.starts_with(FRAME_RBX) {
+        return Some(FRAME_RBX.len());
+    }
+    None
+}
+
+fn prepare_close_hook(addr: *const u8) -> Result<CloseHook, KernelError> {
+    let got = unsafe { std::slice::from_raw_parts(addr, 16) };
+    match close_hook_bytes(got) {
+        Some(len) if len == CLOSE_PREFIX.len() => Ok(CloseHook {
+            trampoline: prepare_close(addr)?,
+            generic: None,
+        }),
+        Some(len) => {
+            let prepared = prepare_export(addr, len, hooked_close as *const () as usize)?;
+            Ok(CloseHook {
+                trampoline: prepared.trampoline,
+                generic: Some(prepared),
+            })
+        }
+        None => Err(KernelError::Apply(format!(
+            "CloseProcessSecurityEnvironment prologue changed; lowbox pool was not installed; got {got:02x?}"
+        ))),
+    }
+}
+
+fn commit_close_hook(addr: *const u8, hook: &CloseHook) -> Result<(), KernelError> {
+    if let Some(prepared) = &hook.generic {
+        commit_export(prepared)
+    } else {
+        commit_close(addr, hook.trampoline)
+    }
 }
 
 fn expect_prefix(addr: *const u8, prefix: &[u8], name: &str) -> Result<(), KernelError> {
@@ -795,6 +841,18 @@ mod tests {
     use super::super::KernelError;
     use super::{DEST_FRAMES, MXC_DEPTH, finish_enter};
     use std::cell::Cell;
+
+    #[test]
+    fn close_security_environment_accepts_the_null_check_and_the_frame() {
+        let legacy = [0x48, 0x85, 0xC9, 0x74, 0x60, 0x90];
+        let frame = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0xC3];
+        assert_eq!(super::close_hook_bytes(&legacy), Some(5));
+        assert_eq!(super::close_hook_bytes(&frame), Some(7));
+        assert_eq!(
+            super::close_hook_bytes(&[0x90, 0x90, 0x90, 0x90, 0x90]),
+            None
+        );
+    }
 
     #[test]
     fn create_security_environment_accepts_both_x64_prologues() {
