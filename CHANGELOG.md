@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.2](https://github.com/workpen/workpen/compare/v0.18.1...v0.18.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* allow a comparison label that is a bare drive ([#649](https://github.com/workpen/workpen/issues/649)) ([23da464](https://github.com/workpen/workpen/commit/23da4642e393cada1c1c4e22a3a06e3bc278ebcb))
+
 ## [0.18.1](https://github.com/workpen/workpen/compare/v0.18.0...v0.18.1) (2026-12-19)
 
 
