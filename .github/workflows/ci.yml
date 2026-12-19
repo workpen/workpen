@@ -190,10 +190,22 @@ jobs:
           fi
           echo "using $vsdev"
           win_vsdev=${vsdev//\//\\}
+          # cmd.exe does not accept the quotes Git bash adds on a /c string.
+          # A command file keeps the Visual Studio path quoted for cmd itself.
+          bat="${RUNNER_TEMP}/mxc-jail.cmd"
+          printf '%s\r\n' \
+            '@echo off' \
+            "call \"$win_vsdev\" -arch=amd64 -host_arch=arm64" \
+            'if errorlevel 1 exit /b 1' \
+            'cargo test -p workpen --locked --features gc,nono,mxc,docker --target x86_64-pc-windows-msvc --test windows_jail windows_mxc_ -- --test-threads=1' \
+            'exit /b %ERRORLEVEL%' \
+            > "$bat"
+          win_bat=$(cygpath -w "$bat")
+          echo "using $win_bat"
           set +e
           # The lowbox pool compares an x64 prologue. This runner is ARM64
           # Windows 11, so the test binary is x64 and runs under emulation.
-          jail=$(cmd.exe //c "call \"$win_vsdev\" -arch=amd64 -host_arch=arm64 && cargo test -p workpen --locked --features gc,nono,mxc,docker --target x86_64-pc-windows-msvc --test windows_jail windows_mxc_ -- --test-threads=1" 2>&1)
+          jail=$(cmd.exe //c "$win_bat" 2>&1)
           status=$?
           set -e
           printf '%s\n' "$jail"
