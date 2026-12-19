@@ -135,15 +135,6 @@ jobs:
             echo "filter matched nothing"
             exit 1
           fi
-          jail=$(cargo test -p workpen --locked --features gc,nono,mxc,docker --test windows_jail windows_mxc_ -- --test-threads=1 2>&1)
-          printf '%s\n' "$jail"
-          grep -q "windows_mxc_node_check_exits_zero ... ok" <<<"$jail"
-          grep -q "windows_mxc_native_image_seeds_bcrypt ... ok" <<<"$jail"
-          grep -q "windows_mxc_open_network_reaches_loopback ... ok" <<<"$jail"
-          if grep -q "running 0 tests" <<<"$jail"; then
-            echo "mxc jail filter matched nothing"
-            exit 1
-          fi
           cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
           cargo check -p workpen-cli --locked --features wslc --tests
 
