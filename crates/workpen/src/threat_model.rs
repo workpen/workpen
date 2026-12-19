@@ -61,7 +61,12 @@
 //!   [`crate::check_dest`] before spawn. Dest-deny globs accept brace
 //!   alternation and backslash escapes, with the same meaning in the
 //!   Seatbelt regex and the in-process matcher. `.` and `..` and empty
-//!   segments stay rejected. `.env` stays denied.
+//!   segments stay rejected. `.env` stays denied. On Windows, `C:foo`
+//!   and `C:.env` are not dests, so `type C:foo` and `type C:.env` can
+//!   name the current directory of that drive when it is not the
+//!   workspace. The same shape as a set value (`set D=C:.env`) is the
+//!   same residual. Bare `X:` and any token that contains `\` or `/`
+//!   still escape.
 //! * **Kernel dest-deny** hides existing dests after spawn: Linux
 //!   remount bind-over (then read-only, with the user-namespace
 //!   capabilities cleared), macOS Seatbelt last-match (read, write,
@@ -69,13 +74,30 @@
 //!   [`crate::KernelPolicy::with_write_deny`] keeps the path readable
 //!   and refuses writes on macOS, including `file-write-create`. On
 //!   macOS, a directory is a subpath deny. Any other path, including
-//!   one that does not exist yet, is a literal deny. On Linux, a
-//!   missing path is not created and is skipped at apply, a symlink
-//!   does not start the child, and a file or directory is a read-only
-//!   bind of the real path so the existing bytes stay readable. Linux
-//!   returns [`crate::FileGrantReason::Unsupported`] without starting
-//!   the child when a private mount namespace is not available. Windows
-//!   stores the path.
+//!   one that does not exist yet, is a literal deny. On Linux,
+//!   `with_write_deny` follows one symlink hop when the target is a
+//!   regular file or directory inside a read-write grant, and
+//!   bind-mounts that target read-only. A file symlink name is pinned
+//!   with a read-only mount of that file. A directory symlink name is
+//!   not a mount point. The directory target stays read-only and the
+//!   child starts. A symlink component in the link text is refused
+//!   before `..` is popped when it sits inside the grant. A missing
+//!   component in that text does not start the child. A loop, a second
+//!   symlink, a symlink ancestor inside the grant, a missing target, or
+//!   a target outside the grant does not start the child. A lexical
+//!   inside check is not a containment proof. A missing write-deny
+//!   path is skipped and is not
+//!   created. No private mount namespace returns
+//!   [`crate::FileGrantReason::Unsupported`] and does not start the
+//!   child. A dest-deny path, including the symlink path itself, stays
+//!   the empty hide. Landlock does not subtract the write. On Windows,
+//!   `with_write_deny` sets the read-only attribute on a file before the
+//!   write deny, so a parent delete-child grant cannot remove that file.
+//!   The journal restores the previous attributes when the last jail
+//!   exits. A file that was already read-only stays read-only. A
+//!   directory deny does not set the attribute. It denies a new name and
+//!   delete-child. The process container also lists the path read-only.
+//!   The token jail denies write on that path.
 //!
 //! # What `KernelApply::Applied` does not mean
 //!
@@ -154,21 +176,32 @@
 //!   still keeps one named file unchanged. Other platforms leave the
 //!   policy unchanged.
 //!   On Windows, [`KernelPolicy::with_write_deny`](crate::KernelPolicy::with_write_deny)
-//!   stays readable and refuses writes on the process container and the
-//!   token jail. A file deny also sets the read-only attribute so a
+//!   sets the read-only attribute on a file before the write deny, so a
 //!   parent delete-child grant cannot remove that file. The journal
-//!   stores the previous attributes when this process sets that bit,
-//!   and a later jail on that path copies the trailer instead of
+//!   restores the previous attributes when the last jail exits. The
+//!   journal stores the previous attributes when this process sets that
+//!   bit, and a later jail on that path copies the trailer instead of
 //!   dropping it. `repair_abandoned_acl_journals`, and a restore that
 //!   could not write the attribute, put those attributes back. A file
-//!   that was already read-only stays read-only. The last live jail is
-//!   the one that clears the bit. On Linux, `with_write_deny`
-//!   bind-mounts the real file or directory read-only inside the child
-//!   mount namespace, so the existing bytes stay readable and write,
-//!   truncation, and replace of that path fail. The child is not started
-//!   when that mount cannot be applied. Landlock does not subtract the
-//!   write. A missing path is not created. A dest-deny name is still the
-//!   empty hide.
+//!   that was already read-only stays read-only. A directory deny does
+//!   not set the attribute. It denies a new name and delete-child. The
+//!   process container also lists the path read-only. The token jail
+//!   denies write on that path. On Linux, `with_write_deny` follows one
+//!   symlink hop when the target is a regular file or directory inside a
+//!   read-write grant, and bind-mounts that target read-only. A file
+//!   symlink name is pinned with a read-only mount of that file. A
+//!   directory symlink name is not a mount point. The directory target
+//!   stays read-only and the child starts. A symlink component in the
+//!   link text is refused before `..` is popped when it sits inside the
+//!   grant. A missing component in that text does not start the child.
+//!   A loop, a second symlink, a symlink ancestor inside the grant, a
+//!   missing target, or a target outside the grant does not start the
+//!   child. A lexical inside check is not a containment proof. A
+//!   missing write-deny path is skipped
+//!   and is not created. No private mount namespace returns
+//!   [`crate::FileGrantReason::Unsupported`] and does not start the
+//!   child. A dest-deny path, including the symlink path itself, stays
+//!   the empty hide. Landlock does not subtract the write.
 //!   In-child open of a planted `/tmp/proj/sub/leaked` is the same
 //!   class as post-create.
 //! * Windows WFP ran. Win32 5 is `WfpSkipped`. AppContainer is still

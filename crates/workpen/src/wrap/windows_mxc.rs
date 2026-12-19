@@ -3,7 +3,8 @@
 //! Windows release builds compile this with feature `mxc` and link
 //! `mxc-sdk` 1.3.0. Unit tests also compile it off Windows. Those
 //! builds do not link the SDK. These functions do not spawn the token
-//! jail and do not write an ACL journal.
+//! jail. The process container holds the current-user write-deny
+//! journal for the `run_sdk` call and restores it when that call returns.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -116,7 +117,9 @@ type ChildRun = Result<
     super::KernelError,
 >;
 
-/// Run `cmd` in a process container. Does not apply a token or write a journal.
+/// Run `cmd` in a process container. Does not apply a token.
+/// The process container holds the current-user write-deny journal for
+/// the `run_sdk` call and restores it when that call returns.
 pub fn run_mxc(
     policy: &super::KernelPolicy,
     cmd: &mut std::process::Command,
@@ -151,6 +154,7 @@ pub fn run_mxc(
             eprintln!("workpen: ksec device open failed");
         }
         let _ksec_slot = super::psec_pool::MxcKsecSlot::arm(super::windows::ksec_raw(&ksec));
+        let mut write_deny = super::windows::UserWriteDenySession::arm(policy)?;
         let started = run_sdk(
             policy,
             cmd,
@@ -159,6 +163,9 @@ pub fn run_mxc(
             &program,
             Some(leader.as_path()),
         );
+        if started.is_ok() {
+            write_deny.finish()?;
+        }
         drop(helper);
         started
     }

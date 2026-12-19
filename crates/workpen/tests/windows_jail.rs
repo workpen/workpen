@@ -3892,6 +3892,211 @@ fn windows_write_deny_blocks_write_and_leaves_the_file_readable() {
     });
 }
 
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+
+fn file_attributes(path: &Path) -> u32 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    unsafe { GetFileAttributesW(wide.as_ptr()) }
+}
+
+fn readonly_bit(path: &Path) -> bool {
+    let attrs = file_attributes(path);
+    assert_ne!(
+        attrs,
+        INVALID_FILE_ATTRIBUTES,
+        "GetFileAttributesW failed for {}",
+        path.display()
+    );
+    attrs & FILE_ATTRIBUTE_READONLY != 0
+}
+
+fn file_write_deny_survives_delete_child(jail: impl Fn(&Path) -> workpen::KernelPolicy) {
+    let ws = TempDir::new().expect("workspace");
+    let nested = ws.path().join("nested");
+    fs::create_dir(&nested).expect("nested");
+    let secret = nested.join("keep.txt");
+    fs::write(&secret, b"keep").expect("file");
+    assert!(!readonly_bit(&secret), "the file starts writable");
+
+    let policy = jail(ws.path()).with_write_deny(&secret).expect("deny");
+    let (_applied, output) = policy
+        .run_child_output(com(|command| {
+            command
+                .current_dir(ws.path())
+                .args(["/C", "type nested\\keep.txt"]);
+        }))
+        .expect("read");
+    assert!(
+        output.status.success() && output.stdout.windows(4).any(|chunk| chunk == b"keep"),
+        "{}",
+        output_text(&output)
+    );
+    policy
+        .run_child(com(|command| {
+            command
+                .current_dir(ws.path())
+                .args(["/C", "echo overwrite> nested\\keep.txt"]);
+        }))
+        .expect("write spawn");
+    assert_eq!(fs::read(&secret).expect("after write"), b"keep");
+    policy
+        .run_child(com(|command| {
+            command
+                .current_dir(ws.path())
+                .args(["/C", "del /f /q nested\\keep.txt"]);
+        }))
+        .expect("delete spawn");
+    assert_eq!(fs::read(&secret).expect("after delete"), b"keep");
+
+    let sleeper = compile_ready_sleeper(ws.path(), 30);
+    let hold = jail(ws.path()).with_write_deny(&secret).expect("hold");
+    let ready = ws.path().join("ready.txt");
+    let ws_path = ws.path().to_path_buf();
+    let holder = std::thread::spawn(move || {
+        let mut cmd = Command::new(sleeper);
+        cmd.current_dir(&ws_path);
+        hold.run_child_timeout(cmd, Duration::from_secs(5))
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready.exists() {
+        if holder.is_finished() {
+            let ended = holder.join().expect("holder");
+            panic!("holder exited before ready.txt: {ended:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ready.txt was not created while the child was blocked"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        readonly_bit(&secret),
+        "FILE_ATTRIBUTE_READONLY must be set while the child is blocked"
+    );
+    let ended = holder.join().expect("holder");
+    assert!(
+        matches!(ended, Err(KernelError::Timeout)),
+        "the hold must hit the timeout, got {ended:?}"
+    );
+    assert!(
+        !readonly_bit(&secret),
+        "the read-only bit must be clear after the jail returns"
+    );
+
+    let already = nested.join("already.txt");
+    fs::write(&already, b"ro").expect("already");
+    let mut perms = fs::metadata(&already).expect("meta").permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&already, perms).expect("set readonly");
+    assert!(readonly_bit(&already), "precondition");
+    let policy = jail(ws.path())
+        .with_write_deny(&already)
+        .expect("already deny");
+    policy
+        .run_child(com(|command| {
+            command.current_dir(ws.path()).args(["/C", "echo hi"]);
+        }))
+        .expect("already child");
+    assert!(
+        readonly_bit(&already),
+        "a file that was already read-only stays read-only"
+    );
+
+    let sub = nested.join("sub");
+    fs::create_dir(&sub).expect("sub");
+    let child = sub.join("keep.txt");
+    fs::write(&child, b"keep").expect("child");
+    let dir_before = file_attributes(&sub);
+    assert_ne!(dir_before, INVALID_FILE_ATTRIBUTES);
+    let policy = jail(ws.path()).with_write_deny(&sub).expect("dir deny");
+    policy
+        .run_child(com(|command| {
+            command.current_dir(ws.path()).args([
+                "/C",
+                "echo x> nested\\sub\\new.txt & del /f /q nested\\sub\\keep.txt",
+            ]);
+        }))
+        .expect("dir child");
+    assert!(
+        !sub.join("new.txt").exists(),
+        "a directory write deny must block a new name"
+    );
+    assert_eq!(fs::read(&child).expect("child bytes"), b"keep");
+    assert_eq!(
+        file_attributes(&sub),
+        dir_before,
+        "a directory deny must not change the attribute bit"
+    );
+
+    let deep = nested.join("deep");
+    let deep_sub = deep.join("sub");
+    fs::create_dir_all(&deep_sub).expect("deep sub");
+    let deep_file = deep_sub.join("keep.txt");
+    fs::write(&deep_file, b"deep").expect("deep file");
+    let policy = jail(ws.path()).with_write_deny(&deep).expect("deep deny");
+    policy
+        .run_child(com(|command| {
+            command
+                .current_dir(ws.path())
+                .args(["/C", "del /f /q nested\\deep\\sub\\keep.txt"]);
+        }))
+        .expect("deep child");
+    assert_eq!(
+        fs::read(&deep_file).expect("nested file bytes"),
+        b"deep",
+        "a nested file under a directory write deny cannot be deleted"
+    );
+
+    let missing = ws.path().join("missing-write-deny");
+    assert!(!missing.exists());
+    let policy = jail(ws.path())
+        .with_write_deny(&missing)
+        .expect("missing stored");
+    assert!(
+        !missing.exists(),
+        "with_write_deny must not create a missing path"
+    );
+    policy
+        .run_child(com(|command| {
+            command.current_dir(ws.path()).args(["/C", "echo hi"]);
+        }))
+        .expect("missing child");
+    assert!(
+        !missing.exists(),
+        "the child must not create the missing path"
+    );
+}
+
+#[test]
+fn a_file_write_deny_survives_delete_child() {
+    with_jail_lock(|| {
+        file_write_deny_survives_delete_child(|root| {
+            token_jail(root, std::iter::empty::<&Path>()).expect("token jail")
+        });
+    });
+}
+
+#[test]
+fn windows_mxc_file_write_deny_survives_delete_child() {
+    if !mxc_jail_available() {
+        return;
+    }
+    with_jail_lock(|| {
+        file_write_deny_survives_delete_child(|root| {
+            process_jail(root, std::iter::empty::<&Path>())
+                .expect("jail")
+                .with_windows_backend(workpen::WindowsBackend::Mxc)
+        });
+    });
+}
+
 #[test]
 fn windows_replace_existing_rewrites_a_nested_ref_and_write_deny_blocks_hooks() {
     with_jail_lock(|| {

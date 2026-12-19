@@ -111,12 +111,13 @@ pub(super) fn apply_dest_deny_remounts(
     workspace: &Path,
     require_remount: bool,
 ) -> io::Result<()> {
-    apply_namespace_mounts(paths, &[], workspace, require_remount)
+    apply_namespace_mounts(paths, &[], &[], workspace, require_remount)
 }
 
 pub(super) fn apply_namespace_mounts(
     dests: &[PathBuf],
     write_denies: &[PathBuf],
+    grants: &[PathBuf],
     workspace: &Path,
     require_remount: bool,
 ) -> io::Result<()> {
@@ -142,6 +143,7 @@ pub(super) fn apply_namespace_mounts(
         dests,
         &expanded,
         write_denies,
+        grants,
         workspace,
         hides.as_ref(),
         require_remount,
@@ -152,6 +154,7 @@ fn mount_in_namespace(
     original: &[PathBuf],
     paths: &[PathBuf],
     write_denies: &[PathBuf],
+    grants: &[PathBuf],
     workspace: &Path,
     hides: Option<&(PathBuf, PathBuf)>,
     require_remount: bool,
@@ -185,19 +188,23 @@ fn mount_in_namespace(
     hidden.extend(paths.iter().cloned());
     let mut dir_binds = Vec::new();
     let mut file_binds = Vec::new();
+    let mut link_binds: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut cover_links = Vec::new();
     for path in write_denies {
-        match super::write_deny_mount_plan(path, &hidden) {
+        match super::write_deny_mount_plan(path, grants, &hidden)? {
             super::WriteDenyPlan::SkipMissing | super::WriteDenyPlan::AlreadyHidden => {}
-            super::WriteDenyPlan::RefuseSymlink => {
-                return Err(io::Error::other(
-                    "write-deny does not follow a symlink; child was not started",
-                ));
-            }
-            super::WriteDenyPlan::SelfBind => {
-                if path.is_dir() {
-                    dir_binds.push(path.clone());
+            super::WriteDenyPlan::CoverLink(link) => cover_links.push(link),
+            super::WriteDenyPlan::SelfBind(mount) => {
+                if mount.directory {
+                    dir_binds.push(mount.inode.clone());
                 } else {
-                    file_binds.push(path.clone());
+                    file_binds.push(mount.inode.clone());
+                }
+                // A directory clone on a symlink returns EINVAL.
+                if !mount.directory
+                    && let Some(link) = mount.link
+                {
+                    link_binds.push((mount.inode, link));
                 }
             }
         }
@@ -235,6 +242,20 @@ fn mount_in_namespace(
         for path in &file_binds {
             bind_self(path)?;
         }
+        // File names only. A directory hop does not move_mount.
+        for (inode, link) in &link_binds {
+            bind_target_onto_link(inode, link)?;
+        }
+        if !cover_links.is_empty() {
+            let Some((hide_file, _)) = hides else {
+                return Err(io::Error::other(
+                    "write-deny symlink cover unavailable; child was not started",
+                ));
+            };
+            for link in &cover_links {
+                bind_target_onto_link(hide_file, link)?;
+            }
+        }
     }
     // `lock_namespaces` EPERMs `mount`, so the read-only remount has to
     // land first. Capability drop is last: Landlock and seccomp do not
@@ -253,6 +274,83 @@ fn mount_in_namespace(
     lock_namespaces()?;
     if real_ns {
         drop_user_namespace_caps()?;
+    }
+    Ok(())
+}
+
+/// Bind `source` onto `link` without following `link`.
+///
+/// `mount` follows a symlink and would leave the denied name replaceable.
+/// `move_mount` without `MOVE_MOUNT_T_SYMLINKS` attaches to that name.
+/// The clone is read-only before it is attached.
+fn bind_link_error(link: &Path, err: io::Error) -> io::Error {
+    io::Error::other(format!(
+        "write-deny read-only bind failed for {}: {err}; child was not started",
+        link.display()
+    ))
+}
+
+fn bind_target_onto_link(source: &Path, link: &Path) -> io::Result<()> {
+    let source_c = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "write-deny path contains NUL"))
+        .map_err(|err| bind_link_error(link, err))?;
+    let link_c = std::ffi::CString::new(link.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "write-deny path contains NUL"))
+        .map_err(|err| bind_link_error(link, err))?;
+    let flags = libc::OPEN_TREE_CLONE
+        | libc::OPEN_TREE_CLOEXEC
+        | (libc::AT_NO_AUTOMOUNT as libc::c_uint)
+        | (libc::AT_SYMLINK_NOFOLLOW as libc::c_uint);
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            source_c.as_ptr(),
+            flags,
+        )
+    } as libc::c_int;
+    if fd < 0 {
+        return Err(bind_link_error(link, io::Error::last_os_error()));
+    }
+    let mut attr = libc::mount_attr {
+        attr_set: libc::MOUNT_ATTR_RDONLY,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            &mut attr as *mut libc::mount_attr,
+            std::mem::size_of::<libc::mount_attr>(),
+        )
+    };
+    if set != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(bind_link_error(link, err));
+    }
+    let moved = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            fd,
+            c"".as_ptr(),
+            libc::AT_FDCWD,
+            link_c.as_ptr(),
+            libc::MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    };
+    let move_err = if moved != 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe { libc::close(fd) };
+    if let Some(err) = move_err {
+        return Err(bind_link_error(link, err));
     }
     Ok(())
 }
@@ -1350,6 +1448,7 @@ mod tests {
         let err = super::apply_namespace_mounts(
             &[],
             &[PathBuf::from("/tmp/workpen-write-deny-note.txt")],
+            &[],
             Path::new("/tmp"),
             true,
         )
