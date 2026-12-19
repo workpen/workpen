@@ -1196,7 +1196,9 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// after an ASCII-letter cluster when that remainder starts with `.`
 /// `/` or `~`. `-areadme.md` and `-color` stay allowed. `--color=always`
 /// and `--jobs=4` stay allowed when the suffix is not a dest-deny name.
-/// A non-flag `NAME=value` dest-denies the value. Does not dest-deny a
+/// A non-flag shell assignment dest-denies the value. The left side is
+/// `NAME`, `NAME+`, `NAME[subscript]`, or `NAME[subscript]+`. A comparison
+/// such as `r!=e:` is not an assignment. Does not dest-deny a
 /// flattened join of all argv. Does not dest-deny a following separate
 /// token unless that token is already a raw dest.
 /// A relative token that is a symlink out of the workspace is refused,
@@ -1566,16 +1568,22 @@ fn attached_flag_dest(token: &str) -> Option<&str> {
     None
 }
 
-/// Value after the first `=` on a non-flag token.
+/// Value after the first `=` when the left side is a shell assignment.
 ///
-/// Empty tokens and tokens that start with `-` are ignored
-/// (`--file=.env` stays on [`attached_flag_dest`]). One matching
-/// quote pair around the value is stripped. An empty value is ignored.
+/// The left side is `NAME` (`[A-Za-z_][A-Za-z0-9_]*`), `NAME+` (one plus,
+/// for `+=`), `NAME[subscript]`, or `NAME[subscript]+`. The subscript is
+/// non-empty and contains neither `]` nor `=`. Empty tokens, a leading
+/// `-`, and an empty value are ignored (`--file=.env` stays on
+/// [`attached_flag_dest`]). One matching quote pair around the value is
+/// stripped.
 fn assignment_dest_value(token: &str) -> Option<&str> {
     if token.is_empty() || token.starts_with('-') {
         return None;
     }
-    let (_, mut value) = token.split_once('=')?;
+    let (left, mut value) = token.split_once('=')?;
+    if !shell_assignment_left(left) {
+        return None;
+    }
     let bytes = value.as_bytes();
     if bytes.len() >= 2 {
         let quote = bytes[0];
@@ -1584,6 +1592,59 @@ fn assignment_dest_value(token: &str) -> Option<&str> {
         }
     }
     if value.is_empty() { None } else { Some(value) }
+}
+
+/// `NAME`, `NAME+`, `NAME[subscript]`, or `NAME[subscript]+`.
+fn shell_assignment_left(left: &str) -> bool {
+    let bytes = left.as_bytes();
+    let Some(name_end) = shell_assign_name_end(bytes) else {
+        return false;
+    };
+    if name_end == bytes.len() {
+        return true;
+    }
+    if bytes[name_end] == b'+' {
+        return name_end + 1 == bytes.len();
+    }
+    if bytes[name_end] != b'[' {
+        return false;
+    }
+    let rest = &bytes[name_end + 1..];
+    let Some(close) = rest.iter().position(|b| *b == b']') else {
+        return false;
+    };
+    if close == 0 || rest[..close].contains(&b'=') {
+        return false;
+    }
+    let after = &rest[close + 1..];
+    after.is_empty() || after == b"+"
+}
+
+fn shell_assign_name_end(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    Some(i)
+}
+
+#[cfg(test)]
+mod assignment_dest_value_tests {
+    use super::assignment_dest_value;
+
+    #[test]
+    fn equals_equals_is_a_value_and_array_append_stays() {
+        assert_eq!(assignment_dest_value("r==.env"), Some("=.env"));
+        assert_eq!(assignment_dest_value("r==e:"), Some("=e:"));
+        assert_eq!(assignment_dest_value("r!=.env"), None);
+        assert_eq!(assignment_dest_value("FOO+=.env"), Some(".env"));
+        assert_eq!(assignment_dest_value("FOO[0]=.env"), Some(".env"));
+        assert_eq!(assignment_dest_value("FOO[0]+=.env"), Some(".env"));
+        assert_eq!(assignment_dest_value("FOO++=.env"), None);
+    }
 }
 
 #[cfg(feature = "nono")]
@@ -1755,10 +1816,7 @@ fn check_env_flag_dests_inner(
         }
         if !raw.starts_with('-') {
             if raw.contains('=') {
-                if deny_assign_values
-                    && let Some((_, value)) = raw.split_once('=')
-                    && !value.is_empty()
-                {
+                if deny_assign_values && let Some(value) = assignment_dest_value(raw) {
                     check_env_file_dest(value, root, policy)?;
                 }
                 i += 1;
