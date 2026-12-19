@@ -1128,6 +1128,41 @@ pub fn dest_under_root(root: &Path, path: &str) -> PathBuf {
     }
 }
 
+/// Whether `token` is a filesystem dest before [`dest_under_root`].
+///
+/// `http://` and `https://` are not dests. A colon token is a dest only
+/// for bare `X:`, a `\` or `/`, or an absolute path. `file://` stays a path.
+pub(crate) fn is_filesystem_dest(token: &str) -> bool {
+    if is_http_url(token) {
+        return false;
+    }
+    if is_bare_drive(token) {
+        return true;
+    }
+    if token.contains(['\\', '/']) || Path::new(token).is_absolute() {
+        return true;
+    }
+    if token.contains(':') {
+        return false;
+    }
+    true
+}
+
+fn is_http_url(token: &str) -> bool {
+    starts_with_ascii_ignore(token, "https://") || starts_with_ascii_ignore(token, "http://")
+}
+
+fn starts_with_ascii_ignore(token: &str, prefix: &str) -> bool {
+    token
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_bare_drive(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// Script body after a shell `-c` cluster (`-c`, `-lc`, `-ic`) or `-cBODY`.
 ///
 /// Cluster letters are the usual bash short options that combine with
@@ -1196,15 +1231,26 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// after an ASCII-letter cluster when that remainder starts with `.`
 /// `/` or `~`. `-areadme.md` and `-color` stay allowed. `--color=always`
 /// and `--jobs=4` stay allowed when the suffix is not a dest-deny name.
-/// A non-flag shell assignment dest-denies the value. The left side is
-/// `NAME`, `NAME+`, `NAME[subscript]`, or `NAME[subscript]+`. A comparison
-/// such as `r!=e:` is not an assignment. A `cmd` `/c` or `/k` body
-/// removes carets the way cmd does, including a caret in the name or
-/// the value, and drops a `!` that is not the last character of a `set`
-/// name, before that same check. `F^OO=.env`, `^^.env`, and `FO!O=.env`
-/// are that form. A Python comparison is not. Does not dest-deny a
-/// flattened join of all argv. Does not dest-deny a following separate
-/// token unless that token is already a raw dest.
+/// A non-flag shell assignment dest-denies the value when that value is
+/// a filesystem dest. The left side is `NAME`, `NAME+`,
+/// `NAME[subscript]`, or `NAME[subscript]+`. A comparison (`==`, `!=`,
+/// `<=`, `>=`) stays allowed inside `cmd /c` and `/k`, including when
+/// the value is `.env`, `e:`, or `id_rsa`. `echo` of that comparison
+/// stays allowed. `set` is still an assignment, including a bang or a
+/// caret in the name and including `set D!=e:`. A `cmd` `/c` or `/k`
+/// body removes carets the way cmd does, including a caret in the name
+/// or the value, and drops a `!` that is not the last character of a
+/// `set` name, before that same check. `F^OO=.env`, `^^.env`, and
+/// `FO!O=.env` are that form. A Python comparison is not.
+/// `http://` and `https://` are not dests. `file://` stays a path.
+/// A colon token is a drive dest only for bare `X:`, or when it
+/// contains `\` or `/`, or when it is absolute. `a:b`, `C:foo`, and
+/// `foo:bar` are not dests. `e:` and `C:foo\bar` stay outside the
+/// workspace. Absolute `C:\outside` stays on dest-deny only, so a
+/// non-secret absolute path stays allowed and `C:\outside\.env` stays
+/// denied. Does not dest-deny a flattened join of all argv. Does not
+/// dest-deny a following separate token unless that token is already a
+/// raw dest.
 /// A relative token that is a symlink out of the workspace is refused,
 /// the same way `why` refuses it. Absolute tokens stay on dest-deny
 /// only, so `/bin/cat` and `/etc/passwd` are unchanged.
@@ -1216,20 +1262,11 @@ pub fn check_command_argv(
     let guard = workspace_guard(root);
     for (i, token) in cmd.iter().enumerate() {
         let token = token.as_ref();
-        if !token.is_empty() && !token.starts_with('-') {
-            let dest = dest_under_root(root, token);
-            check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
-            refuse_relative_symlink(guard.as_ref(), token)?;
-            if let Some(value) = assignment_dest_value(token) {
-                let dest = dest_under_root(root, value);
-                check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
-                refuse_relative_symlink(guard.as_ref(), value)?;
-            }
-        }
-        if let Some(value) = attached_flag_dest(token) {
-            let dest = dest_under_root(root, value);
-            check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
-            refuse_relative_symlink(guard.as_ref(), value)?;
+        // A cmd, PowerShell, or shell `-c` body is one argv slot. The
+        // parsers below peel it. Joining that slot as a path turns
+        // `curl https://example.com/.env` into a workspace `.env`.
+        if !argv_slot_is_parsed_script(cmd, i) {
+            check_argv_token(token, root, policy, guard.as_ref())?;
         }
         if let Some(body) = shell_c_body(token, cmd.get(i + 1).map(|s| s.as_ref())) {
             check_command_dests(body, root, policy)?;
@@ -1242,6 +1279,138 @@ pub fn check_command_argv(
         }
     }
     Ok(())
+}
+
+fn check_argv_token(
+    token: &str,
+    root: &Path,
+    policy: &DenyPolicy,
+    guard: Option<&PathGuard>,
+) -> Result<(), CheckDestError> {
+    if token.is_empty() {
+        return Ok(());
+    }
+    if let Some(value) = attached_flag_dest(token) {
+        if is_filesystem_dest(value) {
+            check_filesystem_dest(value, root, policy, guard)?;
+        }
+        return Ok(());
+    }
+    if token.starts_with('-') || is_comparison(token) {
+        return Ok(());
+    }
+    if is_filesystem_dest(token) {
+        check_filesystem_dest(token, root, policy, guard)?;
+    } else if windows_reserved_argv_token(token) {
+        // `CON::` is not a drive dest. The device check still runs.
+        check_filesystem_dest(token, root, policy, guard)?;
+    }
+    if let Some(value) = assignment_dest_value(token)
+        && is_filesystem_dest(value)
+    {
+        check_filesystem_dest(value, root, policy, guard)?;
+    }
+    Ok(())
+}
+
+fn check_filesystem_dest(
+    token: &str,
+    root: &Path,
+    policy: &DenyPolicy,
+    guard: Option<&PathGuard>,
+) -> Result<(), CheckDestError> {
+    let dest = dest_under_root(root, token);
+    check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
+    refuse_relative_symlink(guard, token)
+}
+
+fn windows_reserved_argv_token(token: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows_device_kind(token).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = token;
+        false
+    }
+}
+
+fn argv_slot_is_parsed_script(cmd: &[impl AsRef<str>], index: usize) -> bool {
+    if index == 0 {
+        return false;
+    }
+    for i in 0..index {
+        let token = cmd[i].as_ref();
+        if shell_separate_c_body_index(cmd, i) == Some(index) {
+            return true;
+        }
+        if is_cmd_program(token) && cmd_separate_body_index(cmd, i) == Some(index) {
+            return true;
+        }
+        if is_powershell_program(token)
+            && powershell_separate_command_body_index(cmd, i) == Some(index)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn shell_separate_c_body_index(cmd: &[impl AsRef<str>], flag_at: usize) -> Option<usize> {
+    let token = cmd.get(flag_at)?.as_ref();
+    let rest = token.strip_prefix('-')?;
+    if rest.starts_with('-') || !is_shell_c_cluster(rest) {
+        return None;
+    }
+    let body_at = flag_at + 1;
+    if body_at >= cmd.len() {
+        None
+    } else {
+        Some(body_at)
+    }
+}
+
+fn cmd_separate_body_index(cmd: &[impl AsRef<str>], cmd_at: usize) -> Option<usize> {
+    for j in (cmd_at + 1)..cmd.len() {
+        let token = cmd[j].as_ref();
+        let next = cmd.get(j + 1).map(|s| s.as_ref());
+        if cmd_script_body(token, next).is_none() {
+            continue;
+        }
+        let after_switch = token.strip_prefix('/').unwrap_or("").get(1..).unwrap_or("");
+        if after_switch.is_empty() {
+            return Some(j + 1).filter(|idx| *idx < cmd.len());
+        }
+        return None;
+    }
+    None
+}
+
+fn powershell_separate_command_body_index(cmd: &[impl AsRef<str>], ps_at: usize) -> Option<usize> {
+    for j in (ps_at + 1)..cmd.len() {
+        let token = cmd[j].as_ref();
+        let next = cmd.get(j + 1).map(|s| s.as_ref());
+        if powershell_encoded_payload(token, next).is_some()
+            || powershell_encoded_arguments_payload(token, next).is_some()
+            || powershell_file_dest(token, next).is_some()
+        {
+            return None;
+        }
+        if powershell_command_body(token, next).is_none() {
+            continue;
+        }
+        let rest = strip_ps_switch(token)?;
+        if rest.contains(':') || !is_powershell_command_name(rest) {
+            return None;
+        }
+        let body_at = j + 1;
+        if body_at >= cmd.len() {
+            return None;
+        }
+        return Some(body_at);
+    }
+    None
 }
 
 pub(crate) fn is_env_program(program: impl AsRef<OsStr>) -> bool {
@@ -1269,16 +1438,19 @@ fn is_powershell_program(program: &str) -> bool {
 
 /// Cmd drops one `^` or `!` immediately before `=`.
 /// `FOO^=.env` and `FOO!=.env` both assign `.env`.
-/// A bare drive such as `e:` is a comparison label (`r!=e:`), not that
-/// assignment. `set D=e:` and `set D=^e:` stay drives.
-fn bare_drive_label(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn cmd_escaped_assignment_value(token: &str) -> Option<&str> {
+/// A comparison is not that assignment. A `set` operand still is,
+/// including `set D!=e:`. The value is checked only when
+/// [`is_filesystem_dest`] accepts it.
+fn cmd_escaped_assignment_value(token: &str, set_operand: bool) -> Option<&str> {
+    if !set_operand && is_comparison(token) {
+        return None;
+    }
     let (left, mut value) = token.split_once('=')?;
-    let left = left.strip_suffix(['^', '!'])?;
+    let left = match left.strip_suffix(['^', '!']) {
+        Some(left) => left,
+        None if set_operand => left,
+        None => return None,
+    };
     if !shell_assignment_left(left) {
         return None;
     }
@@ -1289,7 +1461,7 @@ fn cmd_escaped_assignment_value(token: &str) -> Option<&str> {
             value = &value[1..bytes.len() - 1];
         }
     }
-    if value.is_empty() || bare_drive_label(value) {
+    if value.is_empty() || !is_filesystem_dest(value) {
         None
     } else {
         Some(value)
@@ -1302,14 +1474,14 @@ fn check_cmd_escaped_assignments(
     policy: &DenyPolicy,
 ) -> Result<(), CheckDestError> {
     let guard = workspace_guard(root);
+    let operands = cmd_set_operands(command);
     for (_display, candidate) in command_path_tokens(command) {
         for peeled in peel_shell_parts(&candidate) {
-            let Some(value) = cmd_escaped_assignment_value(peeled) else {
+            let set_operand = operands.iter().any(|op| op == peeled);
+            let Some(value) = cmd_escaped_assignment_value(peeled, set_operand) else {
                 continue;
             };
-            let dest = dest_under_root(root, value);
-            check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
-            refuse_relative_symlink(guard.as_ref(), value)?;
+            check_filesystem_dest(value, root, policy, guard.as_ref())?;
         }
     }
     Ok(())
@@ -1423,6 +1595,58 @@ fn cmd_first_word(text: &str) -> (&str, &str) {
         }
     }
     (text, "")
+}
+
+/// `set` operands in one cmd body. Segments match [`cmd_drop_set_name_bangs`].
+fn cmd_set_operands(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let split_at = rest.find(['&', '|', '\n', '\r', '(', ')']);
+        let Some(at) = split_at else {
+            if let Some(word) = cmd_set_operand_word(rest) {
+                out.push(word);
+            }
+            break;
+        };
+        if let Some(word) = cmd_set_operand_word(&rest[..at]) {
+            out.push(word);
+        }
+        let delim = rest[at..].chars().next().expect("delimiter");
+        rest = &rest[at + delim.len_utf8()..];
+    }
+    out
+}
+
+fn cmd_set_operand_word(seg: &str) -> Option<String> {
+    let trimmed = seg.trim_start();
+    let cmd_end = trimmed.find(char::is_whitespace)?;
+    let cmd = &trimmed[..cmd_end];
+    if !cmd.eq_ignore_ascii_case("set") {
+        return None;
+    }
+    let after = trimmed[cmd_end..].trim_start();
+    if after.is_empty() {
+        return None;
+    }
+    let (word, _) = cmd_first_word(after);
+    let word = strip_one_quote_pair(word);
+    if word.is_empty() {
+        None
+    } else {
+        Some(word.to_string())
+    }
+}
+
+fn strip_one_quote_pair(word: &str) -> &str {
+    let bytes = word.as_bytes();
+    if bytes.len() >= 2 {
+        let quote = bytes[0];
+        if (quote == b'"' || quote == b'\'') && bytes[bytes.len() - 1] == quote {
+            return &word[1..word.len() - 1];
+        }
+    }
+    word
 }
 
 fn rewrite_set_assignment(word: &str) -> String {
@@ -1829,6 +2053,26 @@ fn shell_assign_name_end(bytes: &[u8]) -> Option<usize> {
     Some(i)
 }
 
+/// `NAME`, then `==` / `!=` / `<=` / `>=`, then a non-empty value.
+/// Not an assignment. `split_once('=')` would turn `r==.env` into `=.env`.
+fn is_comparison(token: &str) -> bool {
+    let Some(name_end) = shell_assign_name_end(token.as_bytes()) else {
+        return false;
+    };
+    let Some(rest) = token.get(name_end..) else {
+        return false;
+    };
+    let Some(value) = rest
+        .strip_prefix("==")
+        .or_else(|| rest.strip_prefix("!="))
+        .or_else(|| rest.strip_prefix("<="))
+        .or_else(|| rest.strip_prefix(">="))
+    else {
+        return false;
+    };
+    !value.is_empty()
+}
+
 #[cfg(test)]
 mod assignment_dest_value_tests {
     use super::assignment_dest_value;
@@ -2149,26 +2393,7 @@ pub fn check_command_dests(
     let guard = workspace_guard(root);
     for (_display, candidate) in command_path_tokens(command) {
         for peeled in peel_shell_parts(&candidate) {
-            if peeled.is_empty() {
-                continue;
-            }
-            if let Some(value) = attached_flag_dest(peeled) {
-                let dest = dest_under_root(root, value);
-                check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
-                refuse_relative_symlink(guard.as_ref(), value)?;
-                continue;
-            }
-            if peeled.starts_with('-') {
-                continue;
-            }
-            let dest = dest_under_root(root, peeled);
-            check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
-            refuse_relative_symlink(guard.as_ref(), peeled)?;
-            if let Some(value) = assignment_dest_value(peeled) {
-                let dest = dest_under_root(root, value);
-                check_dest_rooted(&dest.to_string_lossy(), policy, None, Some(root))?;
-                refuse_relative_symlink(guard.as_ref(), value)?;
-            }
+            check_argv_token(peeled, root, policy, guard.as_ref())?;
         }
     }
     check_command_string_env_dests(command, root, policy)
@@ -2687,6 +2912,9 @@ fn fold_glob_literal_run(text: &str) -> String {
 /// An extended `//?/` path is the literal spelling.
 #[cfg(windows)]
 fn strip_drive_current(path: &str) -> &str {
+    if !is_filesystem_dest(path) {
+        return path;
+    }
     let bytes = path.as_bytes();
     if bytes.len() >= 2
         && bytes[0].is_ascii_alphabetic()
@@ -2704,8 +2932,9 @@ fn windows_secret_spelling(path: &str) -> String {
         if path.starts_with("//?/") {
             return path.to_string();
         }
-        // `C:.env` is `.env` in the current directory on that drive.
-        // A slash after the colon (`C:/.env`) is already a separate segment.
+        // `C:.env` is not a filesystem dest, so the drive prefix stays.
+        // `C:.ssh/config` still is: the slash is the current directory
+        // on that drive.
         let path = strip_drive_current(path);
         let (dir, name) = match path.rfind('/') {
             Some(i) => (&path[..=i], &path[i + 1..]),
@@ -4217,7 +4446,13 @@ fn collect_quoted_and_words(s: &str, out: &mut Vec<(String, String)>) {
         let raw = &s[start..i];
         let peeled = peel_shell_meta(raw);
         out.push((raw.to_string(), peeled.to_string()));
-        if let Some((_, after)) = peeled.rsplit_once(':') {
+        // Flag values are classified on their own. The suffix of
+        // `--file=https://example.com/.env` is `//example.com/.env`.
+        let suffix_from = attached_flag_dest(peeled).unwrap_or(peeled);
+        if let Some((_, after)) = suffix_from.rsplit_once(':')
+            && is_filesystem_dest(suffix_from)
+            && is_filesystem_dest(after)
+        {
             out.push((raw.to_string(), after.to_string()));
         }
     }

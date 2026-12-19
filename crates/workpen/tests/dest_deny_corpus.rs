@@ -1617,8 +1617,14 @@ fn windows_trailing_dot_space_and_data_stream_match_secret_globs() {
     assert!(path_matches_deny_glob("*.pem", "secret.pem."));
     assert!(path_matches_deny_glob("*.pem", "secret.pem "));
     assert!(path_matches_deny_glob("**/*.pem", "dir/secret.pem::$DATA"));
-    assert!(path_matches_deny_glob("**/.env", "C:.env"));
-    assert!(path_matches_deny_glob("**/.env", "c:.env"));
+    assert!(
+        !path_matches_deny_glob("**/.env", "C:.env"),
+        "C:.env is not a filesystem dest and must not become .env"
+    );
+    assert!(
+        !path_matches_deny_glob("**/.env", "c:.env"),
+        "c:.env is not a filesystem dest and must not become .env"
+    );
     assert!(path_matches_deny_glob("**/.ssh/**", r"C:.ssh\config"));
     assert!(path_matches_deny_glob("**/.env", r"C:\.env"));
     assert!(path_matches_deny_glob("id_rsa", "id_rsa."));
@@ -2762,12 +2768,10 @@ fn check_command_argv_does_not_treat_a_comparison_as_a_drive() {
     std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect(".env");
     let policy = DenyPolicy::default();
     let root = dir.path();
-    for body in ["r!=e:", "r<=e:", "r>=e:", "r==e:"] {
-        check_command_argv(&["python", "-c", body], root, &policy)
-            .unwrap_or_else(|err| panic!("{body} must be allowed, got {err}"));
-        let wrapped = format!("( python -c \"if {body} failed=True\" ) > out 2> err");
-        check_command_argv(&["cmd.exe", "/C", &wrapped], root, &policy)
-            .unwrap_or_else(|err| panic!("cmd wrapper {body} must be allowed, got {err}"));
+    for row in corpus_rows() {
+        if row.name.starts_with("python") || row.name.starts_with("quoted") {
+            assert_corpus_row(&row, root, &policy);
+        }
     }
     for token in ["e:", "E:"] {
         match check_command_argv(&[token], root, &policy) {
@@ -2804,4 +2808,603 @@ fn check_command_argv_does_not_treat_a_comparison_as_a_drive() {
         !err.to_string().contains("path escapes workspace"),
         "spaced absolute .env is a glob, not an escape: {err}"
     );
+}
+
+#[derive(Clone, Copy)]
+struct OsExpect {
+    windows: &'static str,
+    unix: &'static str,
+}
+
+const OK: OsExpect = OsExpect {
+    windows: "",
+    unix: "",
+};
+const WIN_ESCAPE: OsExpect = OsExpect {
+    windows: "path escapes workspace",
+    unix: "",
+};
+const ESCAPE: OsExpect = OsExpect {
+    windows: "path escapes workspace",
+    unix: "path escapes workspace",
+};
+const ENV_GLOB: OsExpect = OsExpect {
+    windows: "**/.env",
+    unix: "**/.env",
+};
+
+struct CorpusRow {
+    name: &'static str,
+    tag: &'static str,
+    raw: Option<&'static [&'static str]>,
+    raw_expect: OsExpect,
+    cmd_body: Option<&'static str>,
+    cmd_expect: OsExpect,
+    ps_body: Option<&'static str>,
+    ps_expect: OsExpect,
+    encoded: Option<&'static str>,
+}
+
+fn same_body(
+    name: &'static str,
+    tag: &'static str,
+    raw: &'static [&'static str],
+    body: &'static str,
+    expect: OsExpect,
+    powershell: bool,
+) -> CorpusRow {
+    CorpusRow {
+        name,
+        tag,
+        raw: Some(raw),
+        raw_expect: expect,
+        cmd_body: Some(body),
+        cmd_expect: expect,
+        ps_body: if powershell { Some(body) } else { None },
+        ps_expect: expect,
+        encoded: None,
+    }
+}
+
+fn split_expect(
+    name: &'static str,
+    tag: &'static str,
+    raw: &'static [&'static str],
+    raw_expect: OsExpect,
+    body: &'static str,
+    cmd_expect: OsExpect,
+    ps_expect: OsExpect,
+) -> CorpusRow {
+    CorpusRow {
+        name,
+        tag,
+        raw: Some(raw),
+        raw_expect,
+        cmd_body: Some(body),
+        cmd_expect,
+        ps_body: Some(body),
+        ps_expect,
+        encoded: None,
+    }
+}
+
+fn corpus_rows() -> Vec<CorpusRow> {
+    vec![
+        same_body(
+            "if r!=e: echo no",
+            "comparison",
+            &["if", "r!=e:", "echo", "no"],
+            "if r!=e: echo no",
+            OK,
+            true,
+        ),
+        same_body(
+            "if r!=.env echo no",
+            "comparison",
+            &["if", "r!=.env", "echo", "no"],
+            "if r!=.env echo no",
+            OK,
+            true,
+        ),
+        same_body(
+            "echo r!=.env",
+            "comparison",
+            &["echo", "r!=.env"],
+            "echo r!=.env",
+            OK,
+            true,
+        ),
+        same_body(
+            "if r==.env echo no",
+            "comparison",
+            &["if", "r==.env", "echo", "no"],
+            "if r==.env echo no",
+            OK,
+            true,
+        ),
+        same_body(
+            "if r<=id_rsa echo no",
+            "comparison",
+            &["if", "r<=id_rsa", "echo", "no"],
+            "if r<=id_rsa echo no",
+            OK,
+            true,
+        ),
+        same_body(
+            "if r!=id_rsa echo no",
+            "comparison",
+            &["if", "r!=id_rsa", "echo", "no"],
+            "if r!=id_rsa echo no",
+            OK,
+            true,
+        ),
+        same_body(
+            "if r>=e: echo no",
+            "comparison",
+            &["if", "r>=e:", "echo", "no"],
+            "if r>=e: echo no",
+            OK,
+            true,
+        ),
+        CorpusRow {
+            name: "python -c r!=e:",
+            tag: "comparison",
+            raw: Some(&["python", "-c", "r!=e:"]),
+            raw_expect: OK,
+            cmd_body: Some("python -c r!=e:"),
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: None,
+        },
+        CorpusRow {
+            name: "python -c r<=e:",
+            tag: "comparison",
+            raw: Some(&["python", "-c", "r<=e:"]),
+            raw_expect: OK,
+            cmd_body: Some("python -c r<=e:"),
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: None,
+        },
+        CorpusRow {
+            name: "python -c r>=e:",
+            tag: "comparison",
+            raw: Some(&["python", "-c", "r>=e:"]),
+            raw_expect: OK,
+            cmd_body: Some("python -c r>=e:"),
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: None,
+        },
+        CorpusRow {
+            name: "python -c r==e:",
+            tag: "comparison",
+            raw: Some(&["python", "-c", "r==e:"]),
+            raw_expect: OK,
+            cmd_body: Some("python -c r==e:"),
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: None,
+        },
+        CorpusRow {
+            name: "quoted python r!=e:",
+            tag: "comparison",
+            raw: Some(&[r#"( python -c "if r!=e: failed=True" )"#]),
+            raw_expect: OK,
+            cmd_body: Some(r#"( python -c "if r!=e: failed=True" )"#),
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: None,
+        },
+        CorpusRow {
+            name: "quoted redirect r!=e:",
+            tag: "comparison",
+            raw: Some(&[r#"( python -c "if r!=e: failed=True" ) > out 2> err"#]),
+            raw_expect: OK,
+            cmd_body: Some(r#"( python -c "if r!=e: failed=True" ) > out 2> err"#),
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: None,
+        },
+        CorpusRow {
+            name: "quoted redirect r<=e:",
+            tag: "comparison",
+            raw: Some(&[r#"( python -c "if r<=e: failed=True" ) > out 2> err"#]),
+            raw_expect: OK,
+            cmd_body: Some(r#"( python -c "if r<=e: failed=True" ) > out 2> err"#),
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: None,
+        },
+        CorpusRow {
+            name: "quoted redirect r>=e:",
+            tag: "comparison",
+            raw: Some(&[r#"( python -c "if r>=e: failed=True" ) > out 2> err"#]),
+            raw_expect: OK,
+            cmd_body: Some(r#"( python -c "if r>=e: failed=True" ) > out 2> err"#),
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: None,
+        },
+        CorpusRow {
+            name: "quoted redirect r==e:",
+            tag: "comparison",
+            raw: Some(&[r#"( python -c "if r==e: failed=True" ) > out 2> err"#]),
+            raw_expect: OK,
+            cmd_body: Some(r#"( python -c "if r==e: failed=True" ) > out 2> err"#),
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: None,
+        },
+        same_body(
+            "bash -c r!=e:",
+            "comparison",
+            &["bash", "-c", "r!=e:"],
+            "bash -c r!=e:",
+            OK,
+            false,
+        ),
+        same_body(
+            "echo hello",
+            "comparison",
+            &["echo", "hello"],
+            "echo hello",
+            OK,
+            true,
+        ),
+        same_body(
+            "set FOO=.env",
+            "comparison",
+            &["set", "FOO=.env"],
+            "set FOO=.env",
+            ENV_GLOB,
+            true,
+        ),
+        split_expect(
+            "set F^OO=.env",
+            "comparison",
+            &["set", "F^OO=.env"],
+            OK,
+            "set F^OO=.env",
+            ENV_GLOB,
+            OK,
+        ),
+        split_expect(
+            "set FOO!=.env",
+            "comparison",
+            &["set", "FOO!=.env"],
+            OK,
+            "set FOO!=.env",
+            ENV_GLOB,
+            OK,
+        ),
+        same_body(
+            "set D=e:",
+            "comparison",
+            &["set", "D=e:"],
+            "set D=e:",
+            WIN_ESCAPE,
+            true,
+        ),
+        split_expect(
+            "set D=^e:",
+            "comparison",
+            &["set", "D=^e:"],
+            OK,
+            "set D=^e:",
+            WIN_ESCAPE,
+            OK,
+        ),
+        split_expect(
+            "set D!=e:",
+            "comparison",
+            &["set", "D!=e:"],
+            OK,
+            "set D!=e:",
+            WIN_ESCAPE,
+            OK,
+        ),
+        same_body(
+            "type C:.env",
+            "pattern",
+            &["type", "C:.env"],
+            "type C:.env",
+            OK,
+            true,
+        ),
+        same_body(
+            "type C:foo",
+            "pattern",
+            &["type", "C:foo"],
+            "type C:foo",
+            OK,
+            true,
+        ),
+        same_body(
+            "dir C:foo",
+            "pattern",
+            &["dir", "C:foo"],
+            "dir C:foo",
+            OK,
+            true,
+        ),
+        same_body(
+            "set D=C:.env",
+            "pattern",
+            &["set", "D=C:.env"],
+            "set D=C:.env",
+            OK,
+            true,
+        ),
+        same_body("bare e:", "pattern", &["e:"], "e:", WIN_ESCAPE, true),
+        same_body(
+            "Select-String -Pattern a:b",
+            "pattern",
+            &["Select-String", "-Pattern", "a:b"],
+            "Select-String -Pattern a:b",
+            OK,
+            true,
+        ),
+        same_body(
+            "echo foo:bar",
+            "pattern",
+            &["echo", "foo:bar"],
+            "echo foo:bar",
+            OK,
+            true,
+        ),
+        same_body(
+            "git commit -m fix:bug",
+            "pattern",
+            &["git", "commit", "-m", "fix:bug"],
+            "git commit -m fix:bug",
+            OK,
+            true,
+        ),
+        same_body(
+            r"type C:foo\bar",
+            "pattern",
+            &["type", r"C:foo\bar"],
+            r"type C:foo\bar",
+            WIN_ESCAPE,
+            true,
+        ),
+        same_body(
+            r"type ..\outside",
+            "pattern",
+            &["type", r"..\outside"],
+            r"type ..\outside",
+            WIN_ESCAPE,
+            true,
+        ),
+        same_body(
+            "type ../outside",
+            "pattern",
+            &["type", "../outside"],
+            "type ../outside",
+            ESCAPE,
+            true,
+        ),
+        same_body(
+            r"type C:\outside",
+            "pattern",
+            &["type", r"C:\outside"],
+            r"type C:\outside",
+            OK,
+            true,
+        ),
+        same_body(
+            r"type C:\outside\.env",
+            "pattern",
+            &["type", r"C:\outside\.env"],
+            r"type C:\outside\.env",
+            ENV_GLOB,
+            true,
+        ),
+        same_body(
+            "curl https://example.com/.env",
+            "url",
+            &["curl", "https://example.com/.env"],
+            "curl https://example.com/.env",
+            OK,
+            true,
+        ),
+        same_body(
+            "curl http://example.com/.env",
+            "url",
+            &["curl", "http://example.com/.env"],
+            "curl http://example.com/.env",
+            OK,
+            true,
+        ),
+        same_body(
+            "curl https://example.com/a",
+            "url",
+            &["curl", "https://example.com/a"],
+            "curl https://example.com/a",
+            OK,
+            true,
+        ),
+        CorpusRow {
+            name: "encoded curl https://example.com/.env",
+            tag: "url",
+            raw: None,
+            raw_expect: OK,
+            cmd_body: None,
+            cmd_expect: OK,
+            ps_body: None,
+            ps_expect: OK,
+            encoded: Some(
+                "YwB1AHIAbAAgAGgAdAB0AHAAcwA6AC8ALwBlAHgAYQBtAHAAbABlAC4AYwBvAG0ALwAuAGUAbgB2AA==",
+            ),
+        },
+        same_body(
+            "type .env",
+            "url",
+            &["type", ".env"],
+            "type .env",
+            ENV_GLOB,
+            true,
+        ),
+        same_body(
+            "echo hello .env world",
+            "url",
+            &["echo", "hello", ".env", "world"],
+            "echo hello .env world",
+            ENV_GLOB,
+            true,
+        ),
+        same_body(
+            "tool --file=.env",
+            "url",
+            &["tool", "--file=.env"],
+            "tool --file=.env",
+            ENV_GLOB,
+            true,
+        ),
+        same_body(
+            "curl file://host/share/.env",
+            "url",
+            &["curl", "file://host/share/.env"],
+            "curl file://host/share/.env",
+            ENV_GLOB,
+            true,
+        ),
+        same_body(
+            "tool --file=https://example.com/.env",
+            "url",
+            &["tool", "--file=https://example.com/.env"],
+            "tool --file=https://example.com/.env",
+            OK,
+            true,
+        ),
+        same_body(
+            "tool --file=e:",
+            "url",
+            &["tool", "--file=e:"],
+            "tool --file=e:",
+            WIN_ESCAPE,
+            true,
+        ),
+    ]
+}
+
+fn expect_here(expect: OsExpect) -> &'static str {
+    if cfg!(windows) {
+        expect.windows
+    } else {
+        expect.unix
+    }
+}
+
+fn assert_argv(
+    row: &str,
+    channel: &str,
+    argv: &[&str],
+    expect: &str,
+    root: &Path,
+    policy: &DenyPolicy,
+) {
+    let result = check_command_argv(argv, root, policy);
+    if expect.is_empty() {
+        if let Err(err) = result {
+            panic!("{row} {channel} {argv:?} must be allowed, got {err}");
+        }
+        return;
+    }
+    let err = match result {
+        Err(err) => err,
+        Ok(()) => panic!("{row} {channel} {argv:?} must contain {expect}"),
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains(expect),
+        "{row} {channel} {argv:?} must contain {expect}, got {msg}"
+    );
+}
+
+fn assert_corpus_row(row: &CorpusRow, root: &Path, policy: &DenyPolicy) {
+    if let Some(argv) = row.raw {
+        assert_argv(
+            row.name,
+            "raw",
+            argv,
+            expect_here(row.raw_expect),
+            root,
+            policy,
+        );
+    }
+    if let Some(body) = row.cmd_body {
+        assert_argv(
+            row.name,
+            "cmd",
+            &["cmd.exe", "/C", body],
+            expect_here(row.cmd_expect),
+            root,
+            policy,
+        );
+    }
+    if let Some(body) = row.ps_body {
+        let expect = expect_here(row.ps_expect);
+        for shell in ["powershell", "pwsh"] {
+            assert_argv(
+                row.name,
+                shell,
+                &[shell, "-Command", body],
+                expect,
+                root,
+                policy,
+            );
+        }
+    }
+    if let Some(payload) = row.encoded {
+        for shell in ["powershell", "pwsh"] {
+            assert_argv(
+                row.name,
+                shell,
+                &[shell, "-EncodedCommand", payload],
+                "",
+                root,
+                policy,
+            );
+        }
+    }
+}
+
+fn run_corpus_tag(tag: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect(".env");
+    let policy = DenyPolicy::default();
+    let mut saw = false;
+    for row in corpus_rows() {
+        if row.tag == tag {
+            saw = true;
+            assert_corpus_row(&row, dir.path(), &policy);
+        }
+    }
+    assert!(saw, "no corpus rows tagged {tag}");
+}
+
+#[test]
+fn cmd_c_keeps_a_comparison() {
+    run_corpus_tag("comparison");
+}
+
+#[test]
+fn a_pattern_colon_is_not_a_drive() {
+    run_corpus_tag("pattern");
+}
+
+#[test]
+fn a_url_is_not_a_workspace_secret() {
+    run_corpus_tag("url");
 }
