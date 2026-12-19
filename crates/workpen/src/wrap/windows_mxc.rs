@@ -1,7 +1,7 @@
 //! MXC and WSLC child dispatch.
 //!
 //! Windows release builds compile this with feature `mxc` and link
-//! `mxc-sdk` 1.2.0. Unit tests also compile it off Windows. Those
+//! `mxc-sdk` 1.3.0. Unit tests also compile it off Windows. Those
 //! builds do not link the SDK. These functions do not spawn the token
 //! jail and do not write an ACL journal.
 
@@ -613,6 +613,10 @@ fn sdk_network(
 #[cfg(windows)]
 fn finish_sdk_run(result: Result<mxc_sdk::v1::ExecutionResult, super::KernelError>) -> ChildRun {
     let result = result?;
+    // mxc-sdk 1.3.0's timeout note is an existing IsolationSession:
+    // killing its cmd.exe wrapper can leave the requested command
+    // running. This path is `v1::run` for a new process container.
+    // TimedOut means that process has already exited.
     let (code, timed_out) = match result.outcome {
         mxc_sdk::v1::WaitResult::Exited(code) => (code, false),
         mxc_sdk::v1::WaitResult::TimedOut => (1, true),

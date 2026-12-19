@@ -537,9 +537,45 @@ fn windows_network_jail_outbound_connect_fails() {
     });
 }
 
+fn mxc_jail_available() -> bool {
+    if workpen::default_windows_backend() == workpen::WindowsBackend::Mxc {
+        return true;
+    }
+    // windows-latest is Windows Server and has no PSEC API, so the
+    // workspace Test job skips. The Windows 11 job sets this variable
+    // and must start a container.
+    if std::env::var_os("WORKPEN_MXC_CI").is_some() {
+        panic!("WORKPEN_MXC_CI is set but the process container probe did not select Mxc");
+    }
+    false
+}
+
+fn node_for_mxc_check() -> Option<PathBuf> {
+    let absent = || {
+        if std::env::var_os("WORKPEN_MXC_CI").is_some() {
+            panic!("node.exe is required for windows_mxc_node_check_exits_zero");
+        }
+    };
+    match Command::new("where.exe").arg("node").output() {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let path = text.lines().next().unwrap_or("").trim();
+            if path.is_empty() {
+                absent();
+                return None;
+            }
+            Some(PathBuf::from(path))
+        }
+        _ => {
+            absent();
+            None
+        }
+    }
+}
+
 #[test]
 fn windows_mxc_open_network_reaches_loopback() {
-    if workpen::default_windows_backend() != workpen::WindowsBackend::Mxc {
+    if !mxc_jail_available() {
         return;
     }
     with_jail_lock(|| {
@@ -597,7 +633,7 @@ fn windows_mxc_open_network_reaches_loopback() {
 
 #[test]
 fn windows_mxc_native_image_seeds_bcrypt() {
-    if workpen::default_windows_backend() != workpen::WindowsBackend::Mxc {
+    if !mxc_jail_available() {
         return;
     }
     with_jail_lock(|| {
@@ -627,19 +663,11 @@ fn windows_mxc_native_image_seeds_bcrypt() {
 
 #[test]
 fn windows_mxc_node_check_exits_zero() {
-    if workpen::default_windows_backend() != workpen::WindowsBackend::Mxc {
+    if !mxc_jail_available() {
         return;
     }
-    let node = match Command::new("where.exe").arg("node").output() {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let path = text.lines().next().unwrap_or("").trim();
-            if path.is_empty() {
-                return;
-            }
-            PathBuf::from(path)
-        }
-        _ => return,
+    let Some(node) = node_for_mxc_check() else {
+        return;
     };
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");

@@ -421,6 +421,10 @@ fn wslc_sdk_feature_stays_off_manifests() {
         sdk.contains("default-features = false") && !sdk.contains("wslc"),
         "mxc-sdk line must not enable wslc: {sdk}"
     );
+    assert!(
+        sdk.contains("version = \"=1.3.0\""),
+        "mxc-sdk must stay on 1.3.0: {sdk}"
+    );
     let docs = toml_table(&manifest, "[package.metadata.docs.rs]");
     assert!(docs.contains("gc") && docs.contains("nono"), "{docs}");
     assert!(!docs.contains("wslc") && !docs.contains("mxc"), "{docs}");
@@ -440,6 +444,18 @@ fn wslc_sdk_feature_stays_off_manifests() {
     );
     let ci = read(&root.join(".github/workflows/ci.yml"));
     assert!(ci.contains("--features gc,nono,mxc,docker"));
+    assert!(
+        ci.contains("runs-on: windows-11-arm"),
+        "the MXC jail proofs need a Windows 11 runner"
+    );
+    assert!(
+        ci.contains("WORKPEN_MXC_CI"),
+        "the Windows 11 job must fail when the probe does not select Mxc"
+    );
+    assert!(
+        ci.contains("--test windows_jail windows_mxc_"),
+        "the Windows 11 job must run the process-container jail tests"
+    );
     for line in ci.lines() {
         let trimmed = line.trim();
         if trimmed.contains("cargo check") || trimmed.contains("cargo nextest") {
