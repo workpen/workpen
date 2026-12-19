@@ -8,7 +8,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{KernelError, KernelPolicy, WslcEnvScope};
 
@@ -141,7 +143,7 @@ pub(super) fn real_projection_dirs(volumes: &[WslcVolume], host: &Path) -> Vec<P
         let Some(real) = &vol.projection_for else {
             continue;
         };
-        if !path_contains(real, host) {
+        if !spell_contains(real, host) {
             continue;
         }
         let projected = join_tail(vol.host.as_path(), &relative_tail(real, host));
@@ -546,19 +548,63 @@ fn path_contains(root: &Path, child: &Path) -> bool {
     child == root || child.starts_with(&format!("{root}\\"))
 }
 
+fn spell_key(path: &Path) -> String {
+    path_key(&full_path(path))
+}
+
+fn spell_contains(root: &Path, child: &Path) -> bool {
+    let root = spell_key(root);
+    let child = spell_key(child);
+    child == root || child.starts_with(&format!("{root}\\"))
+}
+
+fn projection_label(n: u64) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("workpen-wslc-{}-{seq}-{}", std::process::id(), n + 1)
+}
+
+/// `GetFullPathNameW` expands an 8.3 temp path to the long path. It does
+/// not follow a junction, which a canonical path would.
+fn full_path(path: &Path) -> PathBuf {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe {
+        GetFullPathNameW(
+            wide.as_ptr(),
+            buf.len() as u32,
+            buf.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if n == 0 || n as usize >= buf.len() {
+        return path.to_path_buf();
+    }
+    PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFullPathNameW(
+        name: *const u16,
+        buflen: u32,
+        buf: *mut u16,
+        file_part: *mut *mut u16,
+    ) -> u32;
+}
+
 fn projection_path(grant: &Path, policy: &KernelPolicy, n: u64) -> Result<PathBuf, KernelError> {
     let drive = path_key(grant);
     let letter = drive.chars().next().unwrap_or('c');
-    let shown = n + 1;
+    let label = projection_label(n);
     let candidates = [
-        grant
-            .parent()
-            .map(|parent| parent.join(format!("workpen-wslc-{shown}"))),
+        grant.parent().map(|parent| parent.join(&label)),
         std::env::var("LOCALAPPDATA").ok().map(|local| {
             PathBuf::from(local)
                 .join("workpen")
                 .join("wslc-proj")
-                .join(format!("{}-{shown}", std::process::id()))
+                .join(label)
         }),
     ];
     let mut saw_inside = false;
@@ -982,10 +1028,11 @@ fn junction_err(err: std::io::Error) -> KernelError {
 }
 
 fn write_path_denied(path: &Path, policy: &KernelPolicy) -> bool {
+    let path = spell_key(path);
     policy
         .write_denies()
         .iter()
-        .any(|deny| path_key(deny) == path_key(path))
+        .any(|deny| spell_key(deny) == path)
 }
 
 fn name_denied(path: &Path, grant: &Path, policy: &KernelPolicy) -> bool {
@@ -1073,7 +1120,7 @@ fn grant_dir_dirty(dir: &Path, policy: &KernelPolicy) -> bool {
         || policy
             .write_denies()
             .iter()
-            .any(|deny| path_contains(dir, deny) && !path_eq(dir, deny))
+            .any(|deny| spell_contains(dir, deny) && spell_key(dir) != spell_key(deny))
 }
 
 fn is_reparse(meta: &fs::Metadata) -> bool {

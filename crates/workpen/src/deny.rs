@@ -1344,11 +1344,12 @@ fn cmd_strip_carets_once(input: &str) -> String {
             out.push(ch);
             continue;
         }
-        if !in_quote && ch == '^' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-                continue;
-            }
+        if !in_quote
+            && ch == '^'
+            && let Some(next) = chars.next()
+        {
+            out.push(next);
+            continue;
         }
         out.push(ch);
     }
