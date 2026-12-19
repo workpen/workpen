@@ -294,21 +294,23 @@ fn launch(cmd: &[OsString]) -> Result<u32, String> {
             return Err(err);
         }
     };
-    if let Err(err) = arm_create_hook(
-        info.process,
-        root_page,
-        root_page + DATA_BROKER,
-        launcher_in_root,
-    ) {
-        unsafe {
-            NtClose(namespace);
-            TerminateProcess(info.process, 1);
-            CloseHandle(info.thread);
-            CloseHandle(info.process);
-            CloseHandle(out_read);
-            CloseHandle(err_read);
+    if !(cfg!(target_arch = "aarch64") && !msys) {
+        if let Err(err) = arm_create_hook(
+            info.process,
+            root_page,
+            root_page + DATA_BROKER,
+            launcher_in_root,
+        ) {
+            unsafe {
+                NtClose(namespace);
+                TerminateProcess(info.process, 1);
+                CloseHandle(info.thread);
+                CloseHandle(info.process);
+                CloseHandle(out_read);
+                CloseHandle(err_read);
+            }
+            return Err(err);
         }
-        return Err(err);
     }
     let watches = std::sync::Arc::new(std::sync::Mutex::new(vec![LayoutWatch {
         process: info.process as usize,
