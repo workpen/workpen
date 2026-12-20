@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.18.3](https://github.com/workpen/workpen/compare/v0.18.2...v0.18.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* allow a drive-relative .env in the command-string scan ([#653](https://github.com/workpen/workpen/issues/653)) ([9816c11](https://github.com/workpen/workpen/commit/9816c11d6d902681f2054bfce254a672f7354af1))
+* close the jail holes found since v0.18.0 ([#662](https://github.com/workpen/workpen/issues/662)) ([e9f6646](https://github.com/workpen/workpen/commit/e9f664660e4f878686fbbc98536d975b7dd01db3))
+* deny bare secret stream names and correct help text ([#655](https://github.com/workpen/workpen/issues/655)) ([f6ab85f](https://github.com/workpen/workpen/commit/f6ab85f68d564db4c8633ff6ceea859c78e0944a))
+* do not report ARM64 x64 hooks as patched ([#663](https://github.com/workpen/workpen/issues/663)) ([8998b5f](https://github.com/workpen/workpen/commit/8998b5f9e8135a1eea65277a1774d0bd6e20a92b))
+
 ## [0.18.2](https://github.com/workpen/workpen/compare/v0.18.1...v0.18.2) (2026-12-19)
 
 
