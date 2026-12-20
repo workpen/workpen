@@ -1255,8 +1255,9 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// last colon is not one drive letter still checks that suffix, so
 /// `git show HEAD:.env` matches `**/.env`. A non-http colon token that
 /// is not drive-relative and not already a filesystem dest still
-/// dest-denies the text before the first colon, so `.env::$DATA` and
-/// `.env:` match `**/.env`. `C:.env`, `C:foo`, `fix:bug`, and
+/// dest-denies the text before the first colon when that text matches
+/// a secret glob, so `.env::$DATA` and `.env:` match `**/.env`.
+/// `COM1:9600`, `..:leaf`, `C:.env`, `C:foo`, `fix:bug`, and
 /// `https://example.com/.env` stay allowed. `e:` and
 /// `C:foo\bar` stay outside the
 /// workspace. Absolute `C:\outside` stays on dest-deny only, so a
@@ -1363,11 +1364,13 @@ fn check_filesystem_dest(
     guard: Option<&PathGuard>,
 ) -> Result<(), CheckDestError> {
     if !is_filesystem_dest(token) && !windows_reserved_argv_token(token) {
-        // `name::$DATA` and `name:` open `name`. `C:.env` is drive-relative.
+        // `name::$DATA` and `name:` open `name` when `name` is a secret
+        // glob. `C:.env` is drive-relative. `COM1` and `..` are not.
         if !is_http_url(token)
             && !is_drive_relative_name(token)
             && let Some((prefix, _)) = token.split_once(':')
             && !prefix.is_empty()
+            && is_path_denied(Path::new(prefix), policy)
         {
             return check_filesystem_dest(prefix, root, policy, guard);
         }

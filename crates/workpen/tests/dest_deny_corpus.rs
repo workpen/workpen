@@ -1651,6 +1651,10 @@ fn command_string_scan_allows_a_drive_relative_env() {
         .expect("type c:.env is the same drive-relative name");
     reject_command_secret_path_tokens("type .env", &policy).expect_err("type .env stays denied");
     check_command_argv(&["type", "C:.env"], root, &policy).expect("argv C:.env stays allowed");
+    check_command_argv(&["mode", "COM1:9600"], root, &DenyPolicy::default())
+        .expect("COM1:9600 is not a secret prefix");
+    check_command_argv(&["echo", "..:leaf"], root, &policy)
+        .expect("..:leaf is not a secret prefix");
     check_command_argv(&["git", "show", "HEAD:.env"], root, &policy)
         .expect_err("git show HEAD:.env stays denied");
     let deny_argv = |args: &[&str], needle: &str| {
