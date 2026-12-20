@@ -1810,16 +1810,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clean_short_name_dotdot_through_a_junction_leaves_the_grant() {
+    /// A link target whose raw key is not a prefix of `grant`, with `..`
+    /// still in the text. An 8.3 grant spelling is that target. When this
+    /// volume has no short name, a junction outside the grant is the same
+    /// shape: its canonical key is inside and its raw key is not.
+    fn non_prefix_dotdot_target(grant: &Path) -> PathBuf {
+        if let Some(short) = short_grant_path(grant)
+            && path_key(&short) != path_key(grant)
+        {
+            return short.join("sub").join("..").join("sentinel");
+        }
+        let alias = grant.parent().expect("grant parent").join("alias-outside");
+        junction(&alias, grant)
+            .unwrap_or_else(|err| panic!("host cannot build a non-prefix reparse spelling: {err}"));
+        alias.join("sub").join("..").join("sentinel")
+    }
+
+    fn short_grant_path(grant: &Path) -> Option<PathBuf> {
         use std::os::windows::ffi::OsStrExt;
-        let root = tempfile::tempdir().expect("temp");
-        let grant = root.path().join("grant");
-        let vault = grant.join("vault");
-        let sentinel = grant.join("sentinel");
-        fs::create_dir_all(&vault).expect("vault");
-        fs::create_dir(&sentinel).expect("sentinel");
-        junction(&grant.join("sub"), &vault).expect("sub");
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetShortPathNameW(name: *const u16, buf: *mut u16, buflen: u32) -> u32;
@@ -1829,15 +1837,33 @@ mod tests {
         let mut buf = vec![0u16; 32768];
         let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
         if n == 0 || n as usize >= buf.len() {
-            return;
+            return None;
         }
-        let short = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
-        if path_key(&short) == path_key(&grant) {
-            return;
-        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
+    }
+
+    #[test]
+    fn clean_short_name_dotdot_through_a_junction_leaves_the_grant() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        let vault = grant.join("vault");
+        let sentinel = grant.join("sentinel");
+        fs::create_dir_all(&vault).expect("vault");
+        fs::create_dir(&sentinel).expect("sentinel");
+        junction(&grant.join("sub"), &vault).expect("sub");
         let hole = grant.join("hole");
-        let dotted = short.join("sub").join("..").join("sentinel");
-        junction(&hole, &dotted).expect("short dotted junction");
+        let dotted = non_prefix_dotdot_target(&grant);
+        junction(&hole, &dotted).expect("dotted junction");
+        let stored = fs::read_link(&hole).expect("read link");
+        let stored_text = stored.display().to_string();
+        assert!(
+            stored_text.contains(".."),
+            "reparse lost the dots: {stored_text}"
+        );
+        assert!(
+            !strictly_inside(&grant, &stored),
+            "stored target is a raw grant prefix: {stored_text}"
+        );
         let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
         match volumes(&policy) {
             Err(err) => assert!(
@@ -1845,7 +1871,7 @@ mod tests {
                     .contains("wslc mount target leaves the grant"),
                 "{err}"
             ),
-            Ok(_) => panic!("8.3 dot-dot through a junction was mounted"),
+            Ok(_) => panic!("dot-dot through a junction was mounted: {stored_text}"),
         }
     }
 

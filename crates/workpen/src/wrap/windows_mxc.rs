@@ -3089,25 +3089,39 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn run_mxc_finishes_the_write_deny_session_when_start_fails() {
-        let src = include_str!("windows_mxc.rs");
-        let run_at = src.find("pub fn run_mxc(").expect("run_mxc");
-        let run = &src[run_at..];
-        let end = run.find("\npub fn run_wslc(").expect("run_wslc");
-        let run = &run[..end];
-        assert!(
-            run.contains("finish_mxc_run("),
-            "run_mxc must finish the write-deny session on every start: {run}"
+        let _lock = super::super::windows::hold_acl_journal_test_lock().expect("journal lock");
+        let root = tempfile::tempdir().expect("temp");
+        let denied = root.path().join("denied");
+        std::fs::create_dir(&denied).expect("denied");
+        let policy = process_jail(root.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_write_deny(&denied)
+            .expect("deny");
+        let mut session =
+            super::super::windows::UserWriteDenySession::arm(&policy).expect("arm write-deny");
+        let created = denied.join("new.txt");
+        let blocked = std::fs::write(&created, b"no").expect_err("armed deny must block create");
+        assert_eq!(
+            blocked.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "armed deny must be access denied, got {blocked}"
         );
-        assert!(
-            !run.contains("if started.is_ok()"),
-            "a failed start must not skip finish: {run}"
+        let started: Result<(), super::super::KernelError> = Err(super::super::KernelError::Apply(
+            "container start failed".into(),
+        ));
+        let err = super::finish_mxc_run(started, &mut session).expect_err("start");
+        assert_eq!(
+            err.to_string(),
+            "kernel wrap apply failed: container start failed"
         );
-        let seam_at = src.find("fn finish_mxc_run").expect("seam");
-        let seam = &src[seam_at..seam_at + 500];
-        assert!(seam.contains(".finish()"), "{seam}");
-        assert!(seam.contains("mxc_run_error"), "{seam}");
+        // Drop would restore the DACL even if `finish_mxc_run` skipped
+        // `finish`. The create has to succeed while the session is alive.
+        std::fs::write(&created, b"yes")
+            .unwrap_or_else(|err| panic!("write-deny session was not finished before drop: {err}"));
+        drop(session);
     }
 
     #[cfg(windows)]

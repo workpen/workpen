@@ -1316,12 +1316,12 @@ pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
 }
 
 #[cfg(test)]
-struct AclJournalTestLock {
+pub(super) struct AclJournalTestLock {
     mutex: Handle,
 }
 
 #[cfg(test)]
-fn hold_acl_journal_test_lock() -> Result<AclJournalTestLock, KernelError> {
+pub(super) fn hold_acl_journal_test_lock() -> Result<AclJournalTestLock, KernelError> {
     let name = wide_os(OsStr::new(r"Local\workpen-acl-journal-test"));
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
     if mutex.is_null() {

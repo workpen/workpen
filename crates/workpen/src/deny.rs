@@ -1318,7 +1318,26 @@ fn argv_dest_text(token: &str) -> Option<&str> {
     if let Some(value) = assignment_dest_value(token) {
         return Some(value);
     }
+    // `FOO^=HEAD:.env` is a caret escape, not a comparison and not a
+    // path. A `set` command still checks the value on its own.
+    if non_set_caret_value_is_not_a_path(token) {
+        return None;
+    }
     Some(token)
+}
+
+/// `NAME^=value` whose value is not itself a filesystem dest.
+///
+/// The raw token still contains a colon. Treating that colon as a
+/// suffix would deny `HEAD:.env` inside a non-set escape.
+fn non_set_caret_value_is_not_a_path(token: &str) -> bool {
+    let Some((left, value)) = token.split_once('=') else {
+        return false;
+    };
+    let Some(name) = left.strip_suffix('^') else {
+        return false;
+    };
+    !value.is_empty() && shell_assignment_left(name) && !is_filesystem_dest(value)
 }
 
 fn check_argv_token(
@@ -1553,7 +1572,9 @@ fn check_cmd_escaped_assignments(
     let operands = cmd_set_operands(command);
     for (_display, candidate) in command_path_tokens(command) {
         for peeled in peel_shell_parts(&candidate) {
-            let set_operand = operands.iter().any(|op| op == peeled);
+            let set_operand = operands
+                .iter()
+                .any(|op| op == peeled || peel_shell_parts(op).any(|part| part == peeled));
             let Some(value) = cmd_escaped_assignment_value(peeled, set_operand) else {
                 continue;
             };
@@ -1572,10 +1593,79 @@ fn check_cmd_script_dests(
     check_cmd_escaped_assignments(body, root, policy)?;
     let normalized = cmd_normalize_script(body);
     if normalized != body {
-        check_command_dests(&normalized, root, policy)?;
         check_cmd_escaped_assignments(&normalized, root, policy)?;
+        // Cmd deletes `^`. `set Q=.^env` becomes `set Q=.env` and stays
+        // denied. A non-set `FOO^=HEAD:.env` becomes `FOO=HEAD:.env`,
+        // which cmd does not assign, so that token is not a dest.
+        let paths = hide_non_set_caret_assignments(body, &normalized);
+        check_command_dests(&paths, root, policy)?;
     }
     Ok(())
+}
+
+/// Drop `NAME=value` tokens that exist only because a non-set `NAME^=value`
+/// lost its caret. Set commands stay intact.
+fn hide_non_set_caret_assignments(original: &str, normalized: &str) -> String {
+    let mut out = String::with_capacity(normalized.len());
+    let mut rest = normalized;
+    let mut orig = original;
+    while !rest.is_empty() {
+        let split_at = rest.find(['&', '|', '\n', '\r', '(', ')']);
+        let (seg, delim, next, orig_seg, orig_next) = if let Some(at) = split_at {
+            let delim = rest[at..].chars().next().expect("delimiter");
+            let orig_at = orig.find(delim).unwrap_or(orig.len());
+            let orig_seg = &orig[..orig_at];
+            let orig_next = if orig_at < orig.len() {
+                &orig[orig_at + delim.len_utf8()..]
+            } else {
+                ""
+            };
+            (
+                &rest[..at],
+                Some(delim),
+                &rest[at + delim.len_utf8()..],
+                orig_seg,
+                orig_next,
+            )
+        } else {
+            (rest, None, "", orig, "")
+        };
+        if cmd_set_assignment_at(seg).is_some() {
+            out.push_str(seg);
+        } else {
+            out.push_str(&mask_caret_assignments(orig_seg, seg));
+        }
+        if let Some(delim) = delim {
+            out.push(delim);
+        }
+        rest = next;
+        orig = orig_next;
+    }
+    out
+}
+
+fn mask_caret_assignments(original: &str, normalized: &str) -> String {
+    let mut out = String::new();
+    let mut rest = normalized;
+    while !rest.is_empty() {
+        let ws = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..ws]);
+        rest = &rest[ws..];
+        if rest.is_empty() {
+            break;
+        }
+        let (word, next) = cmd_first_word(rest);
+        if let Some((name, value)) = word.split_once('=')
+            && shell_assignment_left(name)
+            && original.contains(&format!("{name}^={value}"))
+        {
+            rest = next;
+            continue;
+        }
+        out.push_str(word);
+        rest = next;
+    }
+    out
 }
 
 /// Cmd removes `^` before it splits on `=`. A later command strips a
@@ -1633,27 +1723,15 @@ fn cmd_drop_set_name_bangs(input: &str) -> String {
 }
 
 fn rewrite_set_segment(seg: &str) -> String {
-    let lead = seg.len() - seg.trim_start().len();
-    let trimmed = &seg[lead..];
-    let Some(cmd_end) = trimmed.find(char::is_whitespace) else {
+    let Some((word, word_rest, word_at)) = cmd_set_assignment_at(seg) else {
         return seg.to_string();
     };
-    let cmd = &trimmed[..cmd_end];
-    if !cmd.eq_ignore_ascii_case("set") {
-        return seg.to_string();
-    }
-    let after_cmd = &trimmed[cmd_end..];
-    let ws = after_cmd.len() - after_cmd.trim_start().len();
-    let tail = &after_cmd[ws..];
-    let (word, word_rest) = cmd_first_word(tail);
     let rewritten = rewrite_set_assignment(word);
     if rewritten == word {
         return seg.to_string();
     }
     let mut out = String::with_capacity(seg.len());
-    out.push_str(&seg[..lead]);
-    out.push_str(cmd);
-    out.push_str(&after_cmd[..ws]);
+    out.push_str(&seg[..word_at]);
     out.push_str(&rewritten);
     out.push_str(word_rest);
     out
@@ -1695,23 +1773,66 @@ fn cmd_set_operands(body: &str) -> Vec<String> {
 }
 
 fn cmd_set_operand_word(seg: &str) -> Option<String> {
-    let trimmed = seg.trim_start();
-    let cmd_end = trimmed.find(char::is_whitespace)?;
-    let cmd = &trimmed[..cmd_end];
-    if !cmd.eq_ignore_ascii_case("set") {
-        return None;
-    }
-    let after = trimmed[cmd_end..].trim_start();
-    if after.is_empty() {
-        return None;
-    }
-    let (word, _) = cmd_first_word(after);
+    let (word, _, _) = cmd_set_assignment_at(seg)?;
     let word = strip_one_quote_pair(word);
+    let word = peel_shell_meta(word);
     if word.is_empty() {
         None
     } else {
         Some(word.to_string())
     }
+}
+
+/// `set`, `@set`, or `call set`, then the assignment word.
+///
+/// The word index is into `seg`. A trailing `)` is peeled later, the
+/// same way a command token is peeled, so `(set E!=.env::$DATA)` matches.
+fn cmd_set_assignment_at(seg: &str) -> Option<(&str, &str, usize)> {
+    let trimmed = seg.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (first, after_first) = cmd_first_word(trimmed);
+    if first.is_empty() {
+        return None;
+    }
+    let (set_word, after_set) = if is_cmd_call_word(first) {
+        let skipped = after_first.trim_start();
+        if skipped.is_empty() {
+            return None;
+        }
+        let (second, rest) = cmd_first_word(skipped);
+        if second.is_empty() {
+            return None;
+        }
+        (second, rest)
+    } else {
+        (first, after_first)
+    };
+    if !is_cmd_set_word(set_word) {
+        return None;
+    }
+    let tail = after_set.trim_start();
+    if tail.is_empty() {
+        return None;
+    }
+    let (word, word_rest) = cmd_first_word(tail);
+    if word.is_empty() {
+        return None;
+    }
+    let word_at = seg.len() - tail.len();
+    Some((word, word_rest, word_at))
+}
+
+fn is_cmd_call_word(word: &str) -> bool {
+    peel_shell_meta(strip_one_quote_pair(word)).eq_ignore_ascii_case("call")
+}
+
+/// One check for a cmd `set` command: `set`, `@set`, and `(set`.
+fn is_cmd_set_word(word: &str) -> bool {
+    let word = peel_shell_meta(strip_one_quote_pair(word));
+    let word = word.strip_prefix('@').unwrap_or(word);
+    word.eq_ignore_ascii_case("set")
 }
 
 fn strip_one_quote_pair(word: &str) -> &str {
@@ -2508,6 +2629,14 @@ fn check_command_string_env_dests(
     root: &Path,
     policy: &DenyPolicy,
 ) -> Result<(), CheckDestError> {
+    // Parentheses belong to the `/c` body. Peeling them first leaves
+    // `cmd /c` with no command, so `(set E!=.env::$DATA)` is never a set.
+    let raw = command_string_tokens(command);
+    for (i, token) in raw.iter().enumerate() {
+        if is_cmd_program(token) || is_powershell_program(token) {
+            check_cmd_powershell_remaining_dests(token, &raw[i + 1..], root, policy)?;
+        }
+    }
     for part in peel_shell_parts(command) {
         let tokens = command_string_tokens(part);
         for (i, token) in tokens.iter().enumerate() {

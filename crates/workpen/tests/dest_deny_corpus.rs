@@ -1792,14 +1792,26 @@ fn cmd_set_bang_denies_colon_suffixes_that_are_not_filesystem_dests() {
     };
     deny_body("set E!=.env::$DATA");
     deny_body("set FOO!=HEAD:.env");
-    check_command_argv(&["cmd", "/c", "set E!=C:.env"], root, &policy)
-        .expect("set E!=C:.env stays drive-relative");
-    check_command_dests("cmd /c set E!=C:.env", root, &policy)
-        .expect("set E!=C:.env command string stays drive-relative");
-    check_command_argv(&["cmd", "/c", "if r!=.env echo no"], root, &policy)
-        .expect("a non-set comparison stays allowed");
-    check_command_argv(&["cmd", "/c", "if r==sub/.env echo no"], root, &policy)
-        .expect("env -S style comparison inside cmd stays allowed");
+    deny_body("call set E!=.env::$DATA");
+    deny_body("@set E!=.env::$DATA");
+    deny_body("(set E!=.env::$DATA)");
+    deny_body("call set FOO!=HEAD:.env");
+    deny_body("@set FOO!=HEAD:.env");
+    deny_body("(set FOO!=HEAD:.env)");
+    let allow_body = |body: &str| {
+        check_command_argv(&["cmd", "/c", body], root, &policy)
+            .unwrap_or_else(|err| panic!("{body} must stay allowed, got {err}"));
+        check_command_dests(&format!("cmd /c {body}"), root, &policy)
+            .unwrap_or_else(|err| panic!("{body} command string must stay allowed, got {err}"));
+    };
+    allow_body("set E!=C:.env");
+    allow_body("call set E!=C:.env");
+    allow_body("@set E!=C:.env");
+    allow_body("(set E!=C:.env)");
+    allow_body("FOO^=HEAD:.env");
+    allow_body("FOO^=.env::$DATA");
+    allow_body("if r!=.env echo no");
+    allow_body("if r==sub/.env echo no");
 }
 
 #[test]
