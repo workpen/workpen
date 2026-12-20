@@ -708,10 +708,10 @@ fn check_grant_root(path: &Path) -> Result<(), KernelError> {
     if !is_reparse(&meta) {
         return Ok(());
     }
-    let target = final_target(path)?;
+    let resolved = resolved_reparse_text(path, path)?;
     // `target_inside` canonicalizes the grant. A junction root canonicalizes
     // to its target, so that check would call the target inside.
-    if !path_contains(&lexical_path(path), &lexical_path(&target)) {
+    if !path_contains(&lexical_path(path), &lexical_path(&resolved)) {
         return Err(leave_grant());
     }
     Ok(())
@@ -733,8 +733,8 @@ fn walk_clean_reparses(dir: &Path, grant: &Path, seen: &mut u64) -> Result<(), K
         };
         if is_reparse(&meta) {
             note_seen(seen)?;
-            let target = final_target(&path)?;
-            if !target_inside(grant, &target) {
+            let resolved = resolved_reparse_text(&path, grant)?;
+            if !target_inside(grant, &resolved) {
                 return Err(leave_grant());
             }
             continue;
@@ -760,16 +760,67 @@ fn final_target(path: &Path) -> Result<PathBuf, KernelError> {
 }
 
 fn collapsed_link(current: &Path, linked: &Path) -> PathBuf {
+    lexical_path(&join_reparse_text(current, linked))
+}
+
+/// Link text joined to `current`, still containing `..`.
+fn join_reparse_text(current: &Path, linked: &Path) -> PathBuf {
     let linked = strip_nt_prefix(linked);
-    let joined = if linked.is_absolute() {
+    if linked.is_absolute() {
         linked
     } else {
         current
             .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("\\"))
             .join(linked)
-    };
-    lexical_path(&joined)
+    }
+}
+
+/// Walk link text and stat each in-grant component before `..` pops it.
+/// An in-grant reparse component refuses the mount. The returned path
+/// is what remains after those pops.
+fn resolved_reparse_text(path: &Path, grant: &Path) -> Result<PathBuf, KernelError> {
+    let linked = fs::read_link(path).map_err(|_| leave_grant())?;
+    let joined = join_reparse_text(path, &linked);
+    let mut current = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+            }
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match current.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    current.pop();
+                }
+                Some(Component::ParentDir) | None => current.push(".."),
+                _ => {}
+            },
+            Component::Normal(name) => {
+                current.push(name);
+                if !strictly_inside(grant, &current) {
+                    continue;
+                }
+                // `sub\..\outside` must see that `sub` is a reparse
+                // before `..` removes that component.
+                match symlink_meta(&current) {
+                    Ok(meta) if is_reparse(&meta) => return Err(leave_grant()),
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(unreadable(err)),
+                }
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn strictly_inside(grant: &Path, path: &Path) -> bool {
+    let grant = path_key(grant);
+    let path = path_key(path);
+    path.starts_with(&format!("{grant}\\"))
 }
 
 fn strip_nt_prefix(path: &Path) -> PathBuf {
@@ -1641,6 +1692,54 @@ mod tests {
         }
         let sibling = root.path().join("workpen-wslc-1");
         assert!(!sibling.exists(), "projection {}", sibling.display());
+    }
+
+    #[test]
+    fn clean_reparse_dotdot_through_a_symlink_leaves_the_grant() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        let vault = grant.join("vault");
+        fs::create_dir_all(&vault).expect("vault");
+        fs::write(grant.join("sentinel"), "in").expect("sentinel");
+        junction(&grant.join("sub"), &vault).expect("sub junction");
+        let hole = grant.join("hole");
+        let dotted = grant.join("sub").join("..").join("sentinel");
+        junction(&hole, &dotted).expect("dotted junction");
+        let stored = fs::read_link(&hole).expect("read link");
+        assert!(
+            stored.display().to_string().contains(".."),
+            "reparse lost the dots: {}",
+            stored.display()
+        );
+        let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
+        match volumes(&policy) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("wslc mount target leaves the grant"),
+                "{err}"
+            ),
+            Ok(_) => panic!("dot-dot through a symlink was mounted"),
+        }
+    }
+
+    #[test]
+    fn clean_inside_reparse_stays_allowed() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        let vault = grant.join("vault");
+        fs::create_dir_all(&vault).expect("vault");
+        fs::write(vault.join("ok.txt"), "ok").expect("ok");
+        junction(&grant.join("door"), &vault).expect("door");
+        let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
+        let vols = volumes(&policy).expect("inside link stays mounted");
+        assert!(
+            vols.iter()
+                .any(|vol| vol.projection_for.is_none() && path_eq(&vol.host, &grant)),
+            "clean mount should keep the grant"
+        );
+        assert!(is_reparse(
+            &fs::symlink_metadata(grant.join("door")).expect("door meta")
+        ));
     }
 
     #[test]
