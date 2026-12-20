@@ -888,8 +888,23 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn x64_pool_hook_still_checks_the_prologue() {
-        assert!(super::create_prologue_len_bytes(&[0x90; 7]).is_none());
-        assert!(super::process_prologue_len_bytes(&[0x90; 7]).is_none());
+        // `install` returns Err from these two reads before it can
+        // return Ok. An early Ok inside either function fails this test.
+        let bad = [0x90u8; 16];
+        let create = super::create_prologue_len(bad.as_ptr()).expect_err("create prologue");
+        let create = create.to_string();
+        assert!(
+            create.contains("CreateProcessSecurityEnvironment prologue changed")
+                && create.contains("lowbox pool was not installed"),
+            "{create}"
+        );
+        let process = super::process_prologue_len(bad.as_ptr()).expect_err("process prologue");
+        let process = process.to_string();
+        assert!(
+            process.contains("CreateProcessW prologue changed")
+                && process.contains("lowbox pool was not installed"),
+            "{process}"
+        );
         assert_eq!(super::FRAME_RBX.len(), 7);
         assert_eq!(
             super::process_prologue_len_bytes(super::FRAME_RBX),

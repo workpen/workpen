@@ -1775,6 +1775,34 @@ fn command_string_scan_denies_colon_suffix_on_flags_and_assignments() {
 }
 
 #[test]
+fn cmd_set_bang_denies_colon_suffixes_that_are_not_filesystem_dests() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let policy = DenyPolicy::default();
+    let deny_body = |body: &str| {
+        let err = check_command_argv(&["cmd", "/c", body], root, &policy).expect_err(body);
+        let msg = err.to_string();
+        assert!(msg.contains(".env"), "{body} must name .env, got {msg}");
+        let err = check_command_dests(&format!("cmd /c {body}"), root, &policy).expect_err(body);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(".env"),
+            "{body} command string must name .env, got {msg}"
+        );
+    };
+    deny_body("set E!=.env::$DATA");
+    deny_body("set FOO!=HEAD:.env");
+    check_command_argv(&["cmd", "/c", "set E!=C:.env"], root, &policy)
+        .expect("set E!=C:.env stays drive-relative");
+    check_command_dests("cmd /c set E!=C:.env", root, &policy)
+        .expect("set E!=C:.env command string stays drive-relative");
+    check_command_argv(&["cmd", "/c", "if r!=.env echo no"], root, &policy)
+        .expect("a non-set comparison stays allowed");
+    check_command_argv(&["cmd", "/c", "if r==sub/.env echo no"], root, &policy)
+        .expect("env -S style comparison inside cmd stays allowed");
+}
+
+#[test]
 fn dest_deny_glob_regex_bare_double_star_matches_files_under_the_prefix() {
     assert!(path_matches_deny_glob("**", "file"));
     assert!(path_matches_deny_glob("**", "a/b"));

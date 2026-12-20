@@ -165,9 +165,9 @@ pub fn run_mxc(
             &program,
             Some(leader.as_path()),
         );
-        let finished = write_deny.finish();
+        let finished = finish_mxc_run(started, &mut write_deny);
         drop(helper);
-        mxc_run_error(started, finished)
+        finished
     }
     #[cfg(not(windows))]
     {
@@ -189,6 +189,16 @@ fn wslc_run_error(
         (Ok(()), Some(copy_err)) => Err(copy_err),
         (Ok(()), None) => Ok(()),
     }
+}
+
+/// `run_mxc` always finishes the write-deny session, then combines that
+/// result with the start result. A failed start still calls `finish`.
+#[cfg(windows)]
+fn finish_mxc_run<T>(
+    started: Result<T, super::KernelError>,
+    write_deny: &mut super::windows::UserWriteDenySession,
+) -> Result<T, super::KernelError> {
+    mxc_run_error(started, write_deny.finish())
 }
 
 /// Spawn plus write-deny restore. Same pairing as `wslc_run_error`:
@@ -3035,9 +3045,13 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         let finish = super::super::KernelError::WindowsBackend("write-deny restore failed".into());
         let spawn = super::super::KernelError::Apply("container start failed".into());
         let both = super::mxc_run_error::<()>(Err(spawn), Err(finish)).expect_err("both");
-        let text = both.to_string();
-        assert!(text.contains("write-deny restore failed"), "{text}");
-        assert!(text.contains("container start failed"), "{text}");
+        match both {
+            super::super::KernelError::WindowsBackend(msg) => {
+                assert!(msg.contains("write-deny restore failed"), "{msg}");
+                assert!(msg.contains("container start failed"), "{msg}");
+            }
+            other => panic!("finish WindowsBackend must stay WindowsBackend, got {other}"),
+        }
         let only = super::mxc_run_error(
             Err::<(), _>(super::super::KernelError::Apply("start failed".into())),
             Ok(()),
@@ -3073,6 +3087,27 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
             }
             other => panic!("finish Restore must stay Restore, got {other}"),
         }
+    }
+
+    #[test]
+    fn run_mxc_finishes_the_write_deny_session_when_start_fails() {
+        let src = include_str!("windows_mxc.rs");
+        let run_at = src.find("pub fn run_mxc(").expect("run_mxc");
+        let run = &src[run_at..];
+        let end = run.find("\npub fn run_wslc(").expect("run_wslc");
+        let run = &run[..end];
+        assert!(
+            run.contains("finish_mxc_run("),
+            "run_mxc must finish the write-deny session on every start: {run}"
+        );
+        assert!(
+            !run.contains("if started.is_ok()"),
+            "a failed start must not skip finish: {run}"
+        );
+        let seam_at = src.find("fn finish_mxc_run").expect("seam");
+        let seam = &src[seam_at..seam_at + 500];
+        assert!(seam.contains(".finish()"), "{seam}");
+        assert!(seam.contains("mxc_run_error"), "{seam}");
     }
 
     #[cfg(windows)]

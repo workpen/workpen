@@ -800,7 +800,10 @@ fn resolved_reparse_text(path: &Path, grant: &Path) -> Result<PathBuf, KernelErr
             },
             Component::Normal(name) => {
                 current.push(name);
-                if !strictly_inside(grant, &current) {
+                // An 8.3 grant spelling is not a raw prefix of the long
+                // grant. Expand before deciding the component is outside,
+                // and stat it before `..` pops the name.
+                if !component_in_grant(grant, &current) {
                     continue;
                 }
                 // `sub\..\outside` must see that `sub` is a reparse
@@ -821,6 +824,23 @@ fn strictly_inside(grant: &Path, path: &Path) -> bool {
     let grant = path_key(grant);
     let path = path_key(path);
     path.starts_with(&format!("{grant}\\"))
+}
+
+/// Raw prefix, `GetLongPathNameW`, or the canonical key. Any one of
+/// those means the component is inside the grant and must be stated.
+fn component_in_grant(grant: &Path, path: &Path) -> bool {
+    if strictly_inside(grant, path) {
+        return true;
+    }
+    let long = long_path(path);
+    if strictly_inside(grant, &long) {
+        return true;
+    }
+    let Some(path_canon) = canonical_key(path) else {
+        return false;
+    };
+    let grant_canon = canonical_key(grant).unwrap_or_else(|| path_key(grant));
+    path_canon.starts_with(&format!("{grant_canon}\\"))
 }
 
 fn strip_nt_prefix(path: &Path) -> PathBuf {
@@ -1740,6 +1760,93 @@ mod tests {
         assert!(is_reparse(
             &fs::symlink_metadata(grant.join("door")).expect("door meta")
         ));
+    }
+
+    #[test]
+    fn clean_dotdot_through_a_real_directory_stays_inside() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        let vault = grant.join("vault");
+        let sentinel = grant.join("sentinel");
+        fs::create_dir_all(&vault).expect("vault");
+        fs::create_dir(&sentinel).expect("sentinel");
+        let door = grant.join("door");
+        let dotted = vault.join("..").join("sentinel");
+        junction(&door, &dotted).expect("door");
+        let stored = fs::read_link(&door).expect("read link");
+        assert!(
+            stored.display().to_string().contains(".."),
+            "reparse lost the dots: {}",
+            stored.display()
+        );
+        let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
+        volumes(&policy).expect("vault/../sentinel stays inside the grant");
+    }
+
+    #[test]
+    fn clean_dotdot_outside_leaves_the_grant() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        fs::create_dir(&grant).expect("grant");
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).expect("outside");
+        let escape = grant.join("escape");
+        let dotted = grant.join("..").join("outside");
+        junction(&escape, &dotted).expect("escape");
+        let stored = fs::read_link(&escape).expect("read link");
+        assert!(
+            stored.display().to_string().contains(".."),
+            "reparse lost the dots: {}",
+            stored.display()
+        );
+        let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
+        match volumes(&policy) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("wslc mount target leaves the grant"),
+                "{err}"
+            ),
+            Ok(_) => panic!("..\\outside was mounted"),
+        }
+    }
+
+    #[test]
+    fn clean_short_name_dotdot_through_a_junction_leaves_the_grant() {
+        use std::os::windows::ffi::OsStrExt;
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        let vault = grant.join("vault");
+        let sentinel = grant.join("sentinel");
+        fs::create_dir_all(&vault).expect("vault");
+        fs::create_dir(&sentinel).expect("sentinel");
+        junction(&grant.join("sub"), &vault).expect("sub");
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(name: *const u16, buf: *mut u16, buflen: u32) -> u32;
+        }
+        let mut wide: Vec<u16> = grant.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 || n as usize >= buf.len() {
+            return;
+        }
+        let short = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+        if path_key(&short) == path_key(&grant) {
+            return;
+        }
+        let hole = grant.join("hole");
+        let dotted = short.join("sub").join("..").join("sentinel");
+        junction(&hole, &dotted).expect("short dotted junction");
+        let policy = super::super::process_jail(&grant, std::iter::empty::<&Path>()).expect("jail");
+        match volumes(&policy) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("wslc mount target leaves the grant"),
+                "{err}"
+            ),
+            Ok(_) => panic!("8.3 dot-dot through a junction was mounted"),
+        }
     }
 
     #[test]

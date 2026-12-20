@@ -8036,39 +8036,24 @@ mod write_file_grant_tests {
         let notes = root.path().join("notes");
         std::fs::create_dir_all(&workspace).expect("ws");
         std::fs::create_dir_all(&notes).expect("notes");
-        let attempt = process_jail(&workspace, std::iter::empty::<&Path>())
-            .expect("jail")
-            .try_create_files(&notes, None);
-        #[cfg(target_os = "macos")]
-        {
-            let super::FileGrantAttempt::Granted(policy) = attempt else {
-                panic!("macos create-files should be recorded");
-            };
-            assert_eq!(policy.create_files().len(), 1);
-            let directory = policy.create_files()[0].directory.clone();
-            let switched = policy.with_windows_backend(crate::WindowsBackend::Wslc);
-            assert_eq!(switched.windows_backend(), crate::WindowsBackend::Wslc);
-            assert_eq!(
-                switched.create_files().len(),
-                1,
-                "macos create-files stay when the WSLC backend is stored"
-            );
-            assert_eq!(switched.create_files()[0].directory, directory);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let super::FileGrantAttempt::Skipped { policy, reason, .. } = attempt else {
-                panic!("linux create-files stays unsupported");
-            };
-            assert_eq!(reason, super::FileGrantReason::Unsupported);
-            assert!(policy.create_files().is_empty());
-            let switched = policy.with_windows_backend(crate::WindowsBackend::Wslc);
-            assert_eq!(switched.windows_backend(), crate::WindowsBackend::Wslc);
-            assert!(
-                switched.create_files().is_empty(),
-                "storing WSLC does not clear create-files on unix"
-            );
-        }
+        let mut policy = process_jail(&workspace, std::iter::empty::<&Path>()).expect("jail");
+        // Linux `try_create_files` cannot record a grant. Push the same
+        // field a successful grant stores so an empty clear is not a pass.
+        let directory = std::fs::canonicalize(&notes).unwrap_or(notes);
+        policy.create_files.push(super::CreateFiles {
+            directory: directory.clone(),
+            prefix: None,
+        });
+        assert_eq!(policy.create_files().len(), 1);
+        let switched = policy.with_windows_backend(crate::WindowsBackend::Wslc);
+        assert_eq!(switched.windows_backend(), crate::WindowsBackend::Wslc);
+        assert_eq!(
+            switched.create_files().len(),
+            1,
+            "unix create-files stay when the WSLC backend is stored"
+        );
+        assert_eq!(switched.create_files()[0].directory, directory);
+        assert_eq!(switched.create_files()[0].prefix, None);
     }
 
     #[test]

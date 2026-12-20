@@ -1245,6 +1245,9 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// checks that value's colon suffix. `set` is still an
 /// assignment,
 /// including a bang or a caret in the name and including `set D!=e:`.
+/// `set E!=.env::$DATA` and `set FOO!=HEAD:.env` are denied. `set E!=C:.env`
+/// stays drive-relative. A non-set comparison such as `r!=.env` is not
+/// that assignment.
 /// A `cmd` `/c` or `/k`
 /// body removes carets the way cmd does, including a caret in the name
 /// or the value, and drops a `!` that is not the last character of a
@@ -1505,8 +1508,9 @@ fn is_powershell_program(program: &str) -> bool {
 /// Cmd drops one `^` or `!` immediately before `=`.
 /// `FOO^=.env` and `FOO!=.env` both assign `.env`.
 /// A comparison is not that assignment. A `set` operand still is,
-/// including `set D!=e:`. The value is checked only when
-/// [`is_filesystem_dest`] accepts it.
+/// including `set D!=e:`. The value is passed to [`check_filesystem_dest`]
+/// even when it is not a filesystem dest, so `.env::$DATA` and `HEAD:.env`
+/// are denied and `C:.env` stays allowed.
 fn cmd_escaped_assignment_value(token: &str, set_operand: bool) -> Option<&str> {
     if !set_operand && is_comparison(token) {
         return None;
@@ -1527,10 +1531,16 @@ fn cmd_escaped_assignment_value(token: &str, set_operand: bool) -> Option<&str> 
             value = &value[1..bytes.len() - 1];
         }
     }
-    if value.is_empty() || !is_filesystem_dest(value) {
-        None
-    } else {
+    if value.is_empty() {
+        return None;
+    }
+    // `set` stores the value even when it has no slash. Colon suffixes
+    // are classified by `check_filesystem_dest`. A non-set token still
+    // needs a filesystem dest so `FOO^=fix:bug` is not a path.
+    if set_operand || is_filesystem_dest(value) {
         Some(value)
+    } else {
+        None
     }
 }
 
@@ -1765,6 +1775,27 @@ fn cmd_script_body<'a>(token: &'a str, next: Option<&'a str>) -> Option<&'a str>
     Some(after)
 }
 
+/// Text `cmd /c` or `cmd /k` actually runs: the attached suffix plus
+/// every following word. `set E!=.env::$DATA` is one assignment even
+/// when the command string split it into words.
+fn cmd_script_line(token: &str, after: &[impl AsRef<str>]) -> Option<String> {
+    let probe = after.first().map(|word| word.as_ref());
+    cmd_script_body(token, probe)?;
+    let switched = token.strip_prefix('/').expect("cmd /c switch");
+    let attached = switched.get(1..).unwrap_or("");
+    let mut body = String::new();
+    if !attached.is_empty() {
+        body.push_str(attached);
+    }
+    for word in after {
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(word.as_ref());
+    }
+    if body.is_empty() { None } else { Some(body) }
+}
+
 /// Strip one or two leading `-`/`/` from a PowerShell host switch.
 /// `--Command` and `/Command` both yield `Command`.
 fn strip_ps_switch(token: &str) -> Option<&str> {
@@ -1880,6 +1911,9 @@ fn is_powershell_encoded_arguments_name(name: &str) -> bool {
 /// `-EncodedCommand`, `-EncodedArguments`, `-File`, or `-Command`
 /// (including `--switch` and unique prefixes) wins. A leftover
 /// operand that is exactly `-` is positional File-from-stdin.
+///
+/// `cmd /c` and `cmd /k` run every word after the switch. The next
+/// word alone would drop `set E!=.env::$DATA`.
 fn check_cmd_powershell_remaining_dests(
     program: &str,
     rest: &[impl AsRef<str>],
@@ -1888,9 +1922,8 @@ fn check_cmd_powershell_remaining_dests(
 ) -> Result<(), CheckDestError> {
     if is_cmd_program(program) {
         for (j, token) in rest.iter().enumerate() {
-            if let Some(body) = cmd_script_body(token.as_ref(), rest.get(j + 1).map(|s| s.as_ref()))
-            {
-                return check_cmd_script_dests(body, root, policy);
+            if let Some(body) = cmd_script_line(token.as_ref(), &rest[j + 1..]) {
+                return check_cmd_script_dests(&body, root, policy);
             }
         }
     }

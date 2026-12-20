@@ -7345,8 +7345,61 @@ fn arm64_descendant_hook_is_not_installed() {
 #[cfg(all(test, feature = "mxc", target_arch = "x86_64"))]
 #[test]
 fn x64_descendant_hook_still_checks_the_prologue() {
-    assert!(!descendant_hook::LDR_LOAD_PREFIX.is_empty());
-    assert_ne!(descendant_hook::LDR_LOAD_PREFIX, [0x90; 7]);
+    let bad = [0x90u8; 16];
+    let local = ensure_descendant_ldr_prologue(&bad, false).expect_err("local prologue");
+    assert!(
+        local
+            .to_string()
+            .contains("LdrLoadDll prologue is not the descendant hook"),
+        "{local}"
+    );
+    let child = ensure_descendant_ldr_prologue(&bad, true).expect_err("child prologue");
+    assert!(
+        child
+            .to_string()
+            .contains("child LdrLoadDll prologue is not the descendant hook"),
+        "{child}"
+    );
+    assert!(
+        ensure_descendant_ldr_prologue(descendant_hook::LDR_LOAD_PREFIX.as_slice(), false).is_ok()
+    );
+    let create = ensure_descendant_create_prologue(bad.as_ptr()).expect_err("create prologue");
+    assert!(
+        create
+            .to_string()
+            .contains("CreateProcessW prologue is not the descendant hook"),
+        "{create}"
+    );
+    assert!(
+        ensure_descendant_ldr_prologue(descendant_hook::LDR_LOAD_PREFIX.as_slice(), true).is_ok()
+    );
+}
+
+/// Same byte compare `install_descendant_create_hook` uses for `LdrLoadDll`.
+#[cfg(all(feature = "mxc", not(target_arch = "aarch64")))]
+fn ensure_descendant_ldr_prologue(bytes: &[u8], child: bool) -> Result<(), KernelError> {
+    let prefix = descendant_hook::LDR_LOAD_PREFIX;
+    let matches = bytes.len() >= prefix.len() && bytes[..prefix.len()] == prefix;
+    if matches {
+        return Ok(());
+    }
+    Err(KernelError::Apply(if child {
+        "child LdrLoadDll prologue is not the descendant hook".into()
+    } else {
+        "LdrLoadDll prologue is not the descendant hook".into()
+    }))
+}
+
+/// Same `CreateProcessW` compare `install_descendant_create_hook` uses.
+#[cfg(all(feature = "mxc", not(target_arch = "aarch64")))]
+fn ensure_descendant_create_prologue(export: *const u8) -> Result<(), KernelError> {
+    if super::psec_pool::create_process_prologue_allows_descendant_hook(export) {
+        Ok(())
+    } else {
+        Err(KernelError::Apply(
+            "CreateProcessW prologue is not the descendant hook".into(),
+        ))
+    }
 }
 
 /// The x64 cave is wrong on ARM64, same as a prologue that does not match.
@@ -7368,18 +7421,10 @@ fn install_descendant_create_hook(process: Handle) -> Result<(), KernelError> {
     let create = module_export("kernel32.dll", b"CreateProcessW\0")?;
     let ldr_bytes =
         unsafe { std::slice::from_raw_parts(ldr, descendant_hook::LDR_LOAD_PREFIX.len()) };
-    if ldr_bytes != descendant_hook::LDR_LOAD_PREFIX {
-        return Err(KernelError::Apply(
-            "LdrLoadDll prologue is not the descendant hook".into(),
-        ));
-    }
+    ensure_descendant_ldr_prologue(ldr_bytes, false)?;
     // The lowbox pool may already have overwritten this export. The
     // child still has the original prologue in its own `kernel32`.
-    if !super::psec_pool::create_process_prologue_allows_descendant_hook(create) {
-        return Err(KernelError::Apply(
-            "CreateProcessW prologue is not the descendant hook".into(),
-        ));
-    }
+    ensure_descendant_create_prologue(create)?;
     let mut remote = [0u8; 8];
     read_remote(process, ldr as u64, &mut remote)?;
     if remote[0] == 0xE9 {
@@ -7394,11 +7439,7 @@ fn install_descendant_create_hook(process: Handle) -> Result<(), KernelError> {
             "LdrLoadDll stub is already hooked".into(),
         ));
     }
-    if remote[..descendant_hook::LDR_LOAD_PREFIX.len()] != descendant_hook::LDR_LOAD_PREFIX {
-        return Err(KernelError::Apply(
-            "child LdrLoadDll prologue is not the descendant hook".into(),
-        ));
-    }
+    ensure_descendant_ldr_prologue(&remote, true)?;
     let apis = descendant_apis(ldr, create)?;
     let image = descendant_hook::descendant_hook_image(&apis);
     let cave = alloc_hook_cave(process, ldr as usize);
