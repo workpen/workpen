@@ -7314,6 +7314,11 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
     if process.is_null() {
         return Ok(());
     }
+    if cfg!(target_arch = "aarch64") {
+        // The x64 caves are the wrong instruction stream. Skip them.
+        // Ok lets the native container start. The patched flag stays false.
+        return Ok(());
+    }
     // The x64 cave access-violates in a 32-bit ntdll. Refuse the child.
     if process_is_wow64(process) {
         return Err(KernelError::Apply(
@@ -7339,6 +7344,7 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
 #[test]
 fn arm64_descendant_hook_skips_the_x64_cave() {
     install_descendant_create_hook(std::ptr::null_mut()).expect("arm64");
+    assert!(!descendant_hook_patched());
 }
 
 #[cfg(all(test, feature = "mxc", target_arch = "x86_64"))]
@@ -7401,7 +7407,17 @@ fn ensure_descendant_create_prologue(export: *const u8) -> Result<(), KernelErro
     }
 }
 
+#[cfg(feature = "mxc")]
+static DESCENDANT_HOOK_PATCHED: AtomicBool = AtomicBool::new(false);
+
+/// True only after an x64 descendant cave was written.
+#[cfg(feature = "mxc")]
+pub(super) fn descendant_hook_patched() -> bool {
+    DESCENDANT_HOOK_PATCHED.load(Ordering::Relaxed)
+}
+
 /// The x64 cave is wrong on ARM64. The native jail still starts.
+/// Ok does not mean the hook was written. `descendant_hook_patched` stays false.
 #[cfg(all(feature = "mxc", target_arch = "aarch64"))]
 fn install_descendant_create_hook(_process: Handle) -> Result<(), KernelError> {
     Ok(())
@@ -7458,6 +7474,12 @@ fn install_descendant_create_hook(process: Handle) -> Result<(), KernelError> {
     unsafe {
         FlushInstructionCache(process, ldr.cast(), patch.len());
         FlushInstructionCache(process, cave, image.bytes.len());
+    }
+    DESCENDANT_HOOK_PATCHED.store(true, Ordering::Relaxed);
+    if !descendant_hook_patched() {
+        return Err(KernelError::Apply(
+            "descendant hook was not recorded after the cave was written".into(),
+        ));
     }
     Ok(())
 }
