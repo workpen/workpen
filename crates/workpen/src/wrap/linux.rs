@@ -189,6 +189,7 @@ fn mount_in_namespace(
     let mut dir_binds = Vec::new();
     let mut file_binds = Vec::new();
     let mut link_binds: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut dir_link_pins = Vec::new();
     let mut cover_links = Vec::new();
     for path in write_denies {
         match super::write_deny_mount_plan(path, grants, &hidden)? {
@@ -197,14 +198,15 @@ fn mount_in_namespace(
             super::WriteDenyPlan::SelfBind(mount) => {
                 if mount.directory {
                     dir_binds.push(mount.inode.clone());
+                    // A directory mount on a symlink returns EINVAL.
+                    if let Some(link) = mount.link {
+                        dir_link_pins.push(link);
+                    }
                 } else {
                     file_binds.push(mount.inode.clone());
-                }
-                // A directory clone on a symlink returns EINVAL.
-                if !mount.directory
-                    && let Some(link) = mount.link
-                {
-                    link_binds.push((mount.inode, link));
+                    if let Some(link) = mount.link {
+                        link_binds.push((mount.inode, link));
+                    }
                 }
             }
         }
@@ -242,9 +244,11 @@ fn mount_in_namespace(
         for path in &file_binds {
             bind_self(path)?;
         }
-        // File names only. A directory hop does not move_mount.
         for (inode, link) in &link_binds {
             bind_target_onto_link(inode, link)?;
+        }
+        if !dir_link_pins.is_empty() {
+            pin_directory_symlink_names(&dir_link_pins)?;
         }
         if !cover_links.is_empty() {
             let Some((hide_file, _)) = hides else {
@@ -353,6 +357,29 @@ fn bind_target_onto_link(source: &Path, link: &Path) -> io::Result<()> {
         return Err(bind_link_error(link, err));
     }
     Ok(())
+}
+
+/// A directory mount on a symlink returns EINVAL. Pin the name with a
+/// file mount, then drop the host path. The mount keeps the inode.
+fn pin_directory_symlink_names(links: &[PathBuf]) -> io::Result<()> {
+    let root = unique_hide_root().map_err(|err| {
+        io::Error::other(format!(
+            "write-deny directory symlink pin failed: {err}; child was not started"
+        ))
+    })?;
+    let pin = root.join("name");
+    if let Err(err) = std::fs::write(&pin, []) {
+        let _ = std::fs::remove_dir(&root);
+        return Err(io::Error::other(format!(
+            "write-deny directory symlink pin failed: {err}; child was not started"
+        )));
+    }
+    let mounted = links
+        .iter()
+        .try_for_each(|link| bind_target_onto_link(&pin, link));
+    let _ = std::fs::remove_file(&pin);
+    let _ = std::fs::remove_dir(&root);
+    mounted
 }
 
 fn bind_self(path: &Path) -> io::Result<()> {

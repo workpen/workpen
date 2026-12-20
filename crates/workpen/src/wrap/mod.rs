@@ -2033,17 +2033,18 @@ impl KernelPolicy {
     /// On macOS, a directory is a subpath deny. Any other path, including
     /// one that does not exist yet, is a literal deny. macOS emits write
     /// denies, including `file-write-create`, after the workspace allow.
-    /// On Linux, one symlink hop is followed when the target is a regular
-    /// file or directory inside a read-write grant. That target is
-    /// bind-mounted read-only. A file symlink name is pinned with a
-    /// read-only mount of that file. A directory symlink name is not a
-    /// mount point. The directory target stays read-only and the child
-    /// starts. A symlink component in the link text is refused before
-    /// `..` is popped when it sits inside the grant. A missing component
-    /// in that text does not start the child. A loop, a second symlink,
-    /// a symlink ancestor inside the grant, a missing target, or a target
-    /// outside the grant does not start the child. A lexical inside
-    /// check is not a containment proof.
+    /// On Linux, a symlink is followed while each hop stays inside a
+    /// read-write grant and the final target is a regular file or
+    /// directory. A symlink whose target is another symlink inside the
+    /// grant still starts the child, and the denied name stays
+    /// unwritable. A symlink to a directory inside the grant pins that
+    /// name as well as the directory. A file symlink name is pinned with
+    /// a read-only mount of that file. A symlink component in the link
+    /// text is refused before `..` is popped when it sits inside the
+    /// grant. A missing component in that text does not start the child.
+    /// A loop, a symlink ancestor inside the grant, a missing target, or
+    /// a target outside the grant does not start the child. A lexical
+    /// inside check is not a containment proof.
     /// A missing write-deny path is skipped and is not created. No private
     /// mount namespace returns [`FileGrantReason::Unsupported`] and does
     /// not start the child. A dest-deny path, including the symlink path
@@ -5777,9 +5778,9 @@ fn resolve_write_deny_path(path: &Path) -> PathBuf {
 
 /// How a stored write deny is applied.
 ///
-/// `SelfBind` mounts `inode` read-only. `link` is set only for a file
-/// symlink, and that name is pinned to the file. A directory symlink
-/// leaves `link` empty: the name is not a mount point.
+/// `SelfBind` mounts `inode` read-only. `link` is the denied symlink
+/// name, pinned so it cannot be replaced. A directory mount on that
+/// name returns EINVAL, so the name is pinned with a file mount.
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WriteDenyMount {
@@ -5821,12 +5822,14 @@ fn join_link_text(link: &Path, raw: &Path) -> PathBuf {
 }
 
 /// Stat each component of the joined link text before `..` is popped.
-/// A symlink counts only when it sits strictly inside a grant. A missing
-/// component refuses the hop.
+/// A symlink counts only when it sits strictly inside a grant and another
+/// component follows it. The final component is the next hop, not a block.
+/// A missing component refuses the hop.
 #[cfg(any(test, target_os = "linux"))]
 fn link_text_has_symlink(joined: &Path, grants: &[PathBuf]) -> std::io::Result<bool> {
+    let components: Vec<std::path::Component<'_>> = joined.components().collect();
     let mut current = PathBuf::new();
-    for component in joined.components() {
+    for (index, component) in components.iter().copied().enumerate() {
         match component {
             std::path::Component::Prefix(prefix) => {
                 current.push(prefix.as_os_str());
@@ -5845,8 +5848,16 @@ fn link_text_has_symlink(joined: &Path, grants: &[PathBuf]) -> std::io::Result<b
             std::path::Component::Normal(name) => {
                 current.push(name);
                 let inside_grant = grants.iter().any(|grant| deny_path_inside(&current, grant));
+                let more = components[index + 1..].iter().any(|next| {
+                    matches!(
+                        next,
+                        std::path::Component::Normal(_) | std::path::Component::ParentDir
+                    )
+                });
                 match std::fs::symlink_metadata(&current) {
-                    Ok(meta) if meta.file_type().is_symlink() && inside_grant => return Ok(true),
+                    Ok(meta) if meta.file_type().is_symlink() && inside_grant && more => {
+                        return Ok(true);
+                    }
                     Ok(_) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         return Err(refuse_symlink_hop());
@@ -5935,49 +5946,58 @@ fn write_deny_mount_plan(
     if hidden_contains(path, hidden) {
         return Ok(WriteDenyPlan::AlreadyHidden);
     }
-    let raw = std::fs::read_link(path).map_err(|_| refuse_symlink_hop())?;
-    let joined = join_link_text(path, &raw);
-    // `jump/../secret.txt` must stat `jump` before `..` pops it.
-    // A symlink above the grant, such as macOS `/var`, is not a hop.
-    if link_text_has_symlink(&joined, grants).map_err(|_| refuse_symlink_hop())? {
-        return Err(refuse_symlink_hop());
-    }
-    let target = lexical_normalize(&joined);
-    if lexical_normalize(path) == target {
-        return Err(refuse_symlink_hop());
-    }
-    // An ancestor symlink inside a grant is resolved by a later stat.
-    // Refuse before that stat. The walk stops at the grant root.
-    if symlink_ancestor(&target, grants).map_err(|_| refuse_symlink_hop())? {
-        return Err(refuse_symlink_hop());
-    }
-    let target_meta = match std::fs::symlink_metadata(&target) {
-        Ok(meta) => meta,
-        Err(_) => return Err(refuse_symlink_hop()),
+    // 40 matches the kernel's symlink walk. One more hop is a loop.
+    let mut current = path.to_path_buf();
+    let mut seen = vec![lexical_normalize(path)];
+    let target = loop {
+        if seen.len() > 40 {
+            return Err(refuse_symlink_hop());
+        }
+        let raw = std::fs::read_link(&current).map_err(|_| refuse_symlink_hop())?;
+        let joined = join_link_text(&current, &raw);
+        // `jump/../secret.txt` must stat `jump` before `..` pops it.
+        // A symlink above the grant, such as macOS `/var`, is not a hop.
+        // The final component is the next hop and is not a block.
+        if link_text_has_symlink(&joined, grants).map_err(|_| refuse_symlink_hop())? {
+            return Err(refuse_symlink_hop());
+        }
+        let target = lexical_normalize(&joined);
+        if seen.contains(&target) {
+            return Err(refuse_symlink_hop());
+        }
+        // An ancestor symlink inside a grant is resolved by a later stat.
+        // Refuse before that stat. The walk stops at the grant root.
+        if symlink_ancestor(&target, grants).map_err(|_| refuse_symlink_hop())? {
+            return Err(refuse_symlink_hop());
+        }
+        let target_meta = match std::fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(_) => return Err(refuse_symlink_hop()),
+        };
+        let inside = grants.iter().any(|grant| deny_path_inside(&target, grant));
+        if !inside {
+            return Err(refuse_symlink_hop());
+        }
+        if target_meta.file_type().is_symlink() {
+            seen.push(target.clone());
+            current = target;
+            continue;
+        }
+        if !target_meta.is_file() && !target_meta.is_dir() {
+            return Err(refuse_symlink_hop());
+        }
+        break (target, target_meta.is_dir());
     };
-    if target_meta.file_type().is_symlink() || (!target_meta.is_file() && !target_meta.is_dir()) {
-        return Err(refuse_symlink_hop());
-    }
-    let inside = grants.iter().any(|grant| deny_path_inside(&target, grant));
-    if !inside {
-        return Err(refuse_symlink_hop());
-    }
+    let (target, directory) = target;
     if hidden_contains(&target, hidden) {
         // The dest-deny hide covers the inode. Cover the symlink name
         // too, and do not self-bind the hidden file.
         return Ok(WriteDenyPlan::CoverLink(path.to_path_buf()));
     }
-    // `move_mount` of a directory onto a symlink returns EINVAL.
-    // The directory inode is read-only. Its name is not a mount point.
-    let link = if target_meta.is_dir() {
-        None
-    } else {
-        Some(path.to_path_buf())
-    };
     Ok(WriteDenyPlan::SelfBind(WriteDenyMount {
         inode: target,
-        link,
-        directory: target_meta.is_dir(),
+        link: Some(path.to_path_buf()),
+        directory,
     }))
 }
 
@@ -8508,10 +8528,10 @@ mod write_file_grant_tests {
             super::write_deny_mount_plan(&dir_link, &grants, &[]).expect("directory hop"),
             super::WriteDenyPlan::SelfBind(super::WriteDenyMount {
                 inode: dir.clone(),
-                link: None,
+                link: Some(dir_link.clone()),
                 directory: true,
             }),
-            "a directory symlink does not plan the move_mount that returns EINVAL"
+            "a directory symlink pins the name as well as the directory"
         );
         let env = parent.join(".env");
         std::fs::write(&env, b"SECRET").expect("env");
@@ -8543,6 +8563,165 @@ mod write_file_grant_tests {
             super::WriteDenyPlan::AlreadyHidden,
             "a self bind is not the empty dest-deny hide"
         );
+    }
+
+    fn symlink_to(target: &std::path::Path, link: &std::path::Path, directory: bool) {
+        #[cfg(unix)]
+        {
+            let _ = directory;
+            std::os::unix::fs::symlink(target, link).expect("symlink");
+        }
+        #[cfg(windows)]
+        {
+            if directory {
+                std::os::windows::fs::symlink_dir(target, link).expect("symlink");
+            } else {
+                std::os::windows::fs::symlink_file(target, link).expect("symlink");
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link, directory);
+            panic!("symlink");
+        }
+    }
+
+    #[test]
+    fn write_deny_second_symlink_hop_pins_the_link_and_starts() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        std::fs::create_dir(&grant).expect("grant");
+        let secret = grant.join("secret.txt");
+        std::fs::write(&secret, b"secret").expect("secret");
+        let mid = grant.join("mid");
+        symlink_to(&secret, &mid, false);
+        let link = grant.join("link");
+        symlink_to(&mid, &link, false);
+        let grants = [grant.clone()];
+        assert_eq!(
+            super::write_deny_mount_plan(&link, &grants, &[]).expect("second hop"),
+            super::WriteDenyPlan::SelfBind(super::WriteDenyMount {
+                inode: secret.clone(),
+                link: Some(link.clone()),
+                directory: false,
+            })
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                super::linux::write_deny_namespace_available(),
+                "skip is not a pass: write-deny namespace is unavailable"
+            );
+            let policy = process_jail(&grant, std::iter::empty::<&std::path::Path>())
+                .expect("jail")
+                .with_write_deny(&link)
+                .expect("policy");
+            let script = format!(
+                "fail=0; \
+                 if rm -- '{link}'; then echo RM_OK; fail=1; else echo RM_FAIL; fi; \
+                 if ln -sf /tmp '{link}'; then echo LN_OK; fail=1; else echo LN_FAIL; fi; \
+                 if printf x >> '{secret}'; then echo SECRET_OK; fail=1; else echo SECRET_FAIL; fi; \
+                 if printf x >> '{link}'; then echo LINK_OK; fail=1; else echo LINK_FAIL; fi; \
+                 if printf x >> '{mid}'; then echo MID_OK; fail=1; else echo MID_FAIL; fi; \
+                 exit $fail",
+                link = link.display(),
+                secret = secret.display(),
+                mid = mid.display(),
+            );
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(&script);
+            let (applied, output) = policy.run_child_output(cmd).expect("child starts");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(applied, super::KernelApply::Applied, "{stderr}");
+            assert!(
+                output.status.success(),
+                "writes must fail: {stdout} {stderr}"
+            );
+            assert!(
+                !stderr.to_ascii_lowercase().contains("not found"),
+                "{stderr}"
+            );
+            assert!(stdout.contains("RM_FAIL"), "{stdout}");
+            assert!(stdout.contains("LN_FAIL"), "{stdout}");
+            assert!(stdout.contains("SECRET_FAIL"), "{stdout}");
+            assert!(stdout.contains("LINK_FAIL"), "{stdout}");
+            assert!(stdout.contains("MID_FAIL"), "{stdout}");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .expect("link")
+                    .file_type()
+                    .is_symlink(),
+                "link was replaced"
+            );
+            assert_eq!(std::fs::read(&secret).expect("secret"), b"secret");
+        }
+    }
+
+    #[test]
+    fn write_deny_directory_symlink_pins_the_name() {
+        let root = tempfile::tempdir().expect("temp");
+        let grant = root.path().join("grant");
+        std::fs::create_dir(&grant).expect("grant");
+        let dir = grant.join("dir");
+        std::fs::create_dir(&dir).expect("dir");
+        let link = grant.join("link");
+        symlink_to(&dir, &link, true);
+        let grants = [grant.clone()];
+        assert_eq!(
+            super::write_deny_mount_plan(&link, &grants, &[]).expect("directory hop"),
+            super::WriteDenyPlan::SelfBind(super::WriteDenyMount {
+                inode: dir.clone(),
+                link: Some(link.clone()),
+                directory: true,
+            })
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                super::linux::write_deny_namespace_available(),
+                "skip is not a pass: write-deny namespace is unavailable"
+            );
+            let policy = process_jail(&grant, std::iter::empty::<&std::path::Path>())
+                .expect("jail")
+                .with_write_deny(&link)
+                .expect("policy");
+            let created = dir.join("new.txt");
+            let script = format!(
+                "fail=0; \
+                 if rm -- '{link}'; then echo RM_OK; fail=1; else echo RM_FAIL; fi; \
+                 if ln -sf /tmp '{link}'; then echo LN_OK; fail=1; else echo LN_FAIL; fi; \
+                 if printf x > '{created}'; then echo DIR_OK; fail=1; else echo DIR_FAIL; fi; \
+                 exit $fail",
+                link = link.display(),
+                created = created.display(),
+            );
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(&script);
+            let (applied, output) = policy.run_child_output(cmd).expect("child starts");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(applied, super::KernelApply::Applied, "{stderr}");
+            assert!(
+                output.status.success(),
+                "replace and writes must fail: {stdout} {stderr}"
+            );
+            assert!(
+                !stderr.to_ascii_lowercase().contains("not found"),
+                "{stderr}"
+            );
+            assert!(stdout.contains("RM_FAIL"), "{stdout}");
+            assert!(stdout.contains("LN_FAIL"), "{stdout}");
+            assert!(stdout.contains("DIR_FAIL"), "{stdout}");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .expect("link")
+                    .file_type()
+                    .is_symlink(),
+                "link was replaced"
+            );
+            assert!(!created.exists(), "a write inside dir must fail");
+        }
     }
 
     #[cfg(target_os = "macos")]
