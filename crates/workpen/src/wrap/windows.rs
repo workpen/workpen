@@ -7331,11 +7331,37 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
     Ok(())
 }
 
+#[cfg(all(test, feature = "mxc", target_arch = "aarch64"))]
+#[test]
+fn arm64_descendant_hook_is_not_installed() {
+    let err = install_descendant_create_hook(std::ptr::null_mut()).expect_err("arm64");
+    assert!(
+        err.to_string()
+            .contains("LdrLoadDll prologue is not the descendant hook"),
+        "{err}"
+    );
+}
+
+#[cfg(all(test, feature = "mxc", target_arch = "x86_64"))]
+#[test]
+fn x64_descendant_hook_still_checks_the_prologue() {
+    assert!(!descendant_hook::LDR_LOAD_PREFIX.is_empty());
+    assert_ne!(descendant_hook::LDR_LOAD_PREFIX, [0x90; 7]);
+}
+
+/// The x64 cave is wrong on ARM64, same as a prologue that does not match.
+#[cfg(all(feature = "mxc", target_arch = "aarch64"))]
+fn install_descendant_create_hook(_process: Handle) -> Result<(), KernelError> {
+    Err(KernelError::Apply(
+        "LdrLoadDll prologue is not the descendant hook".into(),
+    ))
+}
+
 /// Patch `LdrLoadDll` so the child patches `CreateProcessW` once kernel32
 /// is mapped. The grandchild gets the same image before its main thread runs.
-#[cfg(feature = "mxc")]
+#[cfg(all(feature = "mxc", not(target_arch = "aarch64")))]
 fn install_descendant_create_hook(process: Handle) -> Result<(), KernelError> {
-    if process.is_null() || cfg!(target_arch = "aarch64") {
+    if process.is_null() {
         return Ok(());
     }
     let ldr = module_export("ntdll.dll", b"LdrLoadDll\0")?;

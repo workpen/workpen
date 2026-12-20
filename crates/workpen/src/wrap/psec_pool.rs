@@ -335,15 +335,17 @@ fn finish_link_hold(paths: &[PathBuf], held: bool) -> bool {
     held
 }
 
+/// x64 patches do not match ARM64 exports. Ok would start the container.
+#[cfg(target_arch = "aarch64")]
+fn install() -> Result<(), KernelError> {
+    Err(KernelError::Apply(
+        "CreateProcessW prologue changed; lowbox pool was not installed; got []".into(),
+    ))
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 fn install() -> Result<(), KernelError> {
     if HOOKS.get().is_some() {
-        return Ok(());
-    }
-    // The pool patches x64 exports. An ARM64 process container cannot
-    // run an x64 child (the image exits with STATUS_ILLEGAL_INSTRUCTION),
-    // and these x64 patches do not match the ARM64 exports. The SDK
-    // still creates the container.
-    if cfg!(target_arch = "aarch64") {
         return Ok(());
     }
     let create = proc_addr("processmodel.dll", c"CreateProcessSecurityEnvironment")?;
@@ -868,6 +870,30 @@ mod tests {
         assert_eq!(
             super::close_hook_bytes(&[0x90, 0x90, 0x90, 0x90, 0x90]),
             None
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm64_pool_hook_is_not_installed() {
+        let err = super::install().expect_err("arm64 pool hook");
+        let text = err.to_string();
+        assert!(
+            text.contains("CreateProcessW prologue changed")
+                && text.contains("lowbox pool was not installed"),
+            "{text}"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x64_pool_hook_still_checks_the_prologue() {
+        assert!(super::create_prologue_len_bytes(&[0x90; 7]).is_none());
+        assert!(super::process_prologue_len_bytes(&[0x90; 7]).is_none());
+        assert_eq!(super::FRAME_RBX.len(), 7);
+        assert_eq!(
+            super::process_prologue_len_bytes(super::FRAME_RBX),
+            Some(super::FRAME_RBX.len())
         );
     }
 
