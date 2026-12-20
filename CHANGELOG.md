@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.18.2](https://github.com/workpen/workpen/compare/v0.18.1...v0.18.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* allow a comparison label that is a bare drive ([#649](https://github.com/workpen/workpen/issues/649)) ([23da464](https://github.com/workpen/workpen/commit/23da4642e393cada1c1c4e22a3a06e3bc278ebcb))
+* classify argv dests and match write-deny to the threat model ([#651](https://github.com/workpen/workpen/issues/651)) ([e9974ab](https://github.com/workpen/workpen/commit/e9974abd8701bfa45c2584fb86519d78deb4b24d))
+
 ## [0.18.1](https://github.com/workpen/workpen/compare/v0.18.0...v0.18.1) (2026-12-19)
 
 
