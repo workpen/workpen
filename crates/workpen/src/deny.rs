@@ -4362,7 +4362,8 @@ fn candidate_is_denied(candidate: &str, policy: &DenyPolicy) -> bool {
             return true;
         }
         // `HEAD:.env` and `file://` still split. An https URL does not.
-        if let Some((_, after)) = peeled.rsplit_once(':') {
+        // `C:.env` keeps the drive letter and is not split.
+        if let Some(after) = non_drive_colon_suffix(peeled) {
             let after = peel_shell_meta(after);
             if !after.is_empty()
                 && !after.starts_with('-')
