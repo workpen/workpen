@@ -1825,14 +1825,18 @@ fn cmd_set_assignment_at(seg: &str) -> Option<(&str, &str, usize)> {
 }
 
 fn is_cmd_call_word(word: &str) -> bool {
-    peel_shell_meta(strip_one_quote_pair(word)).eq_ignore_ascii_case("call")
+    peel_one_echo_off(word).eq_ignore_ascii_case("call")
 }
 
 /// One check for a cmd `set` command: `set`, `@set`, and `(set`.
 fn is_cmd_set_word(word: &str) -> bool {
+    peel_one_echo_off(word).eq_ignore_ascii_case("set")
+}
+
+/// One leading `@` after the shell-meta peel. `@@call` stays `@call`.
+fn peel_one_echo_off(word: &str) -> &str {
     let word = peel_shell_meta(strip_one_quote_pair(word));
-    let word = word.strip_prefix('@').unwrap_or(word);
-    word.eq_ignore_ascii_case("set")
+    word.strip_prefix('@').unwrap_or(word)
 }
 
 fn strip_one_quote_pair(word: &str) -> &str {

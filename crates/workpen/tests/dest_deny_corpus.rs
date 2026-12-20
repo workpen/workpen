@@ -1793,9 +1793,11 @@ fn cmd_set_bang_denies_colon_suffixes_that_are_not_filesystem_dests() {
     deny_body("set E!=.env::$DATA");
     deny_body("set FOO!=HEAD:.env");
     deny_body("call set E!=.env::$DATA");
+    deny_body("@call set E!=.env::$DATA");
     deny_body("@set E!=.env::$DATA");
     deny_body("(set E!=.env::$DATA)");
     deny_body("call set FOO!=HEAD:.env");
+    deny_body("@call set FOO!=HEAD:.env");
     deny_body("@set FOO!=HEAD:.env");
     deny_body("(set FOO!=HEAD:.env)");
     let allow_body = |body: &str| {
@@ -1806,6 +1808,7 @@ fn cmd_set_bang_denies_colon_suffixes_that_are_not_filesystem_dests() {
     };
     allow_body("set E!=C:.env");
     allow_body("call set E!=C:.env");
+    allow_body("@call set E!=C:.env");
     allow_body("@set E!=C:.env");
     allow_body("(set E!=C:.env)");
     allow_body("FOO^=HEAD:.env");
