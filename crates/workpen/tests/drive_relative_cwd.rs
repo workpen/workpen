@@ -49,13 +49,14 @@ fn command_string_scan_allows_drive_relative_env_when_cwd_has_env() {
 
     let policy = DenyPolicy::default();
     let root = dir.path();
-    reject_command_secret_path_tokens("type C:.env", &policy)
+    reject_command_secret_path_tokens("type C:.env", root, &policy)
         .expect("type C:.env stays allowed when the drive cwd has .env");
-    reject_command_secret_path_tokens("type c:.env", &policy)
+    reject_command_secret_path_tokens("type c:.env", root, &policy)
         .expect("type c:.env stays allowed when the drive cwd has .env");
-    reject_command_secret_path_tokens("set D=C:.env", &policy)
+    reject_command_secret_path_tokens("set D=C:.env", root, &policy)
         .expect("set D=C:.env stays allowed when the drive cwd has .env");
-    reject_command_secret_path_tokens("type .env", &policy).expect_err("type .env stays denied");
+    reject_command_secret_path_tokens("type .env", root, &policy)
+        .expect_err("type .env stays denied");
     check_command_argv(&["type", "C:.env"], root, &policy)
         .expect("argv C:.env stays allowed when the file exists");
     check_command_argv(&["set", "D=C:.env"], root, &policy)

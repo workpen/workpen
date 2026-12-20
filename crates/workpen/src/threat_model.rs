@@ -58,7 +58,11 @@
 //!   does not provide`. A directory grant, and a one-file grant whose
 //!   ancestors are already covered, do not use this ruleset.
 //! * **Userspace dest-deny** refuses secret dests in argv and
-//!   [`crate::check_dest`] before spawn. Dest-deny globs accept brace
+//!   [`crate::check_dest`] before spawn. The command-string scan, given
+//!   a workspace root, agrees with [`crate::check_command_argv`] on cmd
+//!   caret normalization, PowerShell `-EncodedCommand` (including an
+//!   invalid payload), `pwsh -File -` and `-Command -`, a Windows 8.3
+//!   short name, and a hardlink of a denied name. Dest-deny globs accept brace
 //!   alternation and backslash escapes, with the same meaning in the
 //!   Seatbelt regex and the in-process matcher. `.` and `..` and empty
 //!   segments stay rejected. `.env` stays denied. On Windows, `C:foo`
