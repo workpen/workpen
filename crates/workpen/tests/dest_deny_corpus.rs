@@ -1653,15 +1653,21 @@ fn command_string_scan_allows_a_drive_relative_env() {
     check_command_argv(&["type", "C:.env"], root, &policy).expect("argv C:.env stays allowed");
     check_command_argv(&["git", "show", "HEAD:.env"], root, &policy)
         .expect_err("git show HEAD:.env stays denied");
-    let deny_env = |command: &str| {
+    let deny_named = |command: &str, needle: &str| {
         let err = reject_command_secret_path_tokens(command, &policy).expect_err(command);
         let msg = err.to_string();
-        assert!(msg.contains(".env"), "{command} must name .env, got {msg}");
+        assert!(
+            msg.contains(needle),
+            "{command} must name {needle}, got {msg}"
+        );
     };
-    deny_env("git show HEAD:.env");
-    deny_env(r"type C:\.env");
-    deny_env("type C:/.env");
-    deny_env("git show C:foo:.env");
+    deny_named("git show HEAD:.env", ".env");
+    deny_named(r"type C:\.env", ".env");
+    deny_named("type C:/.env", ".env");
+    deny_named("git show C:foo:.env", ".env");
+    deny_named(r"set D=C:\.env", ".env");
+    deny_named("set D=C:/.env", ".env");
+    deny_named(r"set D=C:.ssh\config", ".ssh");
 }
 
 #[test]

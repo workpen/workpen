@@ -4366,11 +4366,24 @@ fn candidate_is_denied(candidate: &str, policy: &DenyPolicy) -> bool {
         // Classify the value only. Do not colon-split `FOO=https://...`.
         // `D=C:.env` is the same drive-relative residual as `type C:.env`.
         if let Some(value) = assignment_dest_value(peeled) {
-            if !is_http_url(value)
-                && !is_drive_relative_name(value)
-                && is_path_denied(Path::new(value), policy)
-            {
-                return true;
+            if !is_http_url(value) && !is_drive_relative_name(value) {
+                let mut denied = is_path_denied(Path::new(value), policy);
+                // Windows folds `C:.ssh\config` onto `.ssh\config`. On
+                // other hosts the drive letter stays in that segment,
+                // so a slash body is classified when the whole value is not.
+                if !denied {
+                    let bytes = value.as_bytes();
+                    if bytes.len() >= 4
+                        && bytes[0].is_ascii_alphabetic()
+                        && bytes[1] == b':'
+                        && value[2..].contains(['\\', '/'])
+                    {
+                        denied = is_path_denied(Path::new(&value[2..]), policy);
+                    }
+                }
+                if denied {
+                    return true;
+                }
             }
             continue;
         }
