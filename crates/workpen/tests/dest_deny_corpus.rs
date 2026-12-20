@@ -1701,6 +1701,123 @@ fn command_string_scan_allows_a_drive_relative_env() {
 }
 
 #[test]
+fn command_string_scan_denies_colon_suffix_on_flags_and_assignments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let policy = DenyPolicy::default();
+    let deny_msg = |label: &str, msg: String| {
+        assert!(msg.contains(".env"), "{label} must name .env, got {msg}");
+    };
+    let deny_argv = |args: &[&str]| {
+        let label = args.join(" ");
+        let err = check_command_argv(args, root, &policy).expect_err(&label);
+        deny_msg(&label, err.to_string());
+    };
+    let allow_argv = |args: &[&str]| {
+        let label = args.join(" ");
+        check_command_argv(args, root, &policy)
+            .unwrap_or_else(|err| panic!("{label} must be allowed, got {err}"));
+    };
+    let deny_command = |command: &str| {
+        let err = check_command_dests(command, root, &policy).expect_err(command);
+        deny_msg(command, err.to_string());
+        let err = reject_command_secret_path_tokens(command, &policy).expect_err(command);
+        deny_msg(command, err.to_string());
+    };
+    let allow_command = |command: &str| {
+        check_command_dests(command, root, &policy)
+            .unwrap_or_else(|err| panic!("{command} must be allowed, got {err}"));
+        reject_command_secret_path_tokens(command, &policy)
+            .unwrap_or_else(|err| panic!("{command} token scan must be allowed, got {err}"));
+    };
+
+    deny_argv(&["tool", "--file=HEAD:.env"]);
+    deny_argv(&["tool", "--config=C:foo:.env"]);
+    deny_argv(&["FOO=HEAD:.env"]);
+    deny_argv(&["git", "show", "HEAD:.env"]);
+    deny_argv(&["FOO=.env"]);
+    deny_argv(&["FOO=sub/.env"]);
+    deny_argv(&["env", "-S", "FOO=.env"]);
+    deny_argv(&["env", "-S", "FOO=sub/.env"]);
+    deny_argv(&["env", "-S", "--file=HEAD:.env"]);
+    deny_argv(&["env", "-S", "FOO=HEAD:.env"]);
+    deny_argv(&["env", "-S", "--config=C:foo:.env"]);
+    deny_command("tool --file=HEAD:.env");
+    deny_command("tool --config=C:foo:.env");
+    deny_command("FOO=HEAD:.env");
+    deny_command("git show HEAD:.env");
+    deny_command("FOO=.env");
+    deny_command("FOO=sub/.env");
+    deny_command("env -S FOO=.env");
+    deny_command("env -S FOO=sub/.env");
+    deny_command("env -S --file=HEAD:.env");
+    deny_command("env -S FOO=HEAD:.env");
+
+    allow_argv(&["type", "C:.env"]);
+    allow_argv(&["FOO=C:.env"]);
+    allow_argv(&["tool", "--file=C:.env"]);
+    allow_argv(&["mode", "COM1:9600"]);
+    allow_argv(&["echo", "..:leaf"]);
+    allow_argv(&["tool", "--speed=COM1:9600"]);
+    allow_argv(&["FOO=..:leaf"]);
+    allow_argv(&["r==sub/.env"]);
+    allow_argv(&["env", "-S", "r==sub/.env"]);
+    allow_argv(&[r"r==C:\outside\.env"]);
+    allow_argv(&["env", "-S", r"r==C:\outside\.env"]);
+    allow_command("type C:.env");
+    allow_command("FOO=C:.env");
+    allow_command("tool --file=C:.env");
+    allow_command("mode COM1:9600");
+    allow_command("echo ..:leaf");
+    allow_command("r==sub/.env");
+    allow_command("env -S 'r==sub/.env'");
+    allow_command(r"env -S 'r==C:\outside\.env'");
+}
+
+#[test]
+fn cmd_set_bang_denies_colon_suffixes_that_are_not_filesystem_dests() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let policy = DenyPolicy::default();
+    let deny_body = |body: &str| {
+        let err = check_command_argv(&["cmd", "/c", body], root, &policy).expect_err(body);
+        let msg = err.to_string();
+        assert!(msg.contains(".env"), "{body} must name .env, got {msg}");
+        let err = check_command_dests(&format!("cmd /c {body}"), root, &policy).expect_err(body);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(".env"),
+            "{body} command string must name .env, got {msg}"
+        );
+    };
+    deny_body("set E!=.env::$DATA");
+    deny_body("set FOO!=HEAD:.env");
+    deny_body("call set E!=.env::$DATA");
+    deny_body("@call set E!=.env::$DATA");
+    deny_body("@set E!=.env::$DATA");
+    deny_body("(set E!=.env::$DATA)");
+    deny_body("call set FOO!=HEAD:.env");
+    deny_body("@call set FOO!=HEAD:.env");
+    deny_body("@set FOO!=HEAD:.env");
+    deny_body("(set FOO!=HEAD:.env)");
+    let allow_body = |body: &str| {
+        check_command_argv(&["cmd", "/c", body], root, &policy)
+            .unwrap_or_else(|err| panic!("{body} must stay allowed, got {err}"));
+        check_command_dests(&format!("cmd /c {body}"), root, &policy)
+            .unwrap_or_else(|err| panic!("{body} command string must stay allowed, got {err}"));
+    };
+    allow_body("set E!=C:.env");
+    allow_body("call set E!=C:.env");
+    allow_body("@call set E!=C:.env");
+    allow_body("@set E!=C:.env");
+    allow_body("(set E!=C:.env)");
+    allow_body("FOO^=HEAD:.env");
+    allow_body("FOO^=.env::$DATA");
+    allow_body("if r!=.env echo no");
+    allow_body("if r==sub/.env echo no");
+}
+
+#[test]
 fn dest_deny_glob_regex_bare_double_star_matches_files_under_the_prefix() {
     assert!(path_matches_deny_glob("**", "file"));
     assert!(path_matches_deny_glob("**", "a/b"));

@@ -119,7 +119,9 @@ type ChildRun = Result<
 
 /// Run `cmd` in a process container. Does not apply a token.
 /// The process container holds the current-user write-deny journal for
-/// the `run_sdk` call and restores it when that call returns.
+/// the `run_sdk` call and restores it when that call returns, including
+/// when start fails. If restore also fails, the error stays
+/// [`super::KernelError::Restore`] and the start text is kept.
 pub fn run_mxc(
     policy: &super::KernelPolicy,
     cmd: &mut std::process::Command,
@@ -163,11 +165,9 @@ pub fn run_mxc(
             &program,
             Some(leader.as_path()),
         );
-        if started.is_ok() {
-            write_deny.finish()?;
-        }
+        let finished = finish_mxc_run(started, &mut write_deny);
         drop(helper);
-        started
+        finished
     }
     #[cfg(not(windows))]
     {
@@ -191,9 +191,31 @@ fn wslc_run_error(
     }
 }
 
+/// `run_mxc` always finishes the write-deny session, then combines that
+/// result with the start result. A failed start still calls `finish`.
+#[cfg(windows)]
+fn finish_mxc_run<T>(
+    started: Result<T, super::KernelError>,
+    write_deny: &mut super::windows::UserWriteDenySession,
+) -> Result<T, super::KernelError> {
+    mxc_run_error(started, write_deny.finish())
+}
+
+/// Spawn plus write-deny restore. Same pairing as `wslc_run_error`:
+/// restore wins when both fail, and the spawn text stays on that error.
+fn mxc_run_error<T>(
+    started: Result<T, super::KernelError>,
+    finished: Result<(), super::KernelError>,
+) -> Result<T, super::KernelError> {
+    match (finished, started) {
+        (Ok(()), started) => started,
+        (Err(finish), Ok(_)) => Err(finish),
+        (Err(finish), Err(spawn)) => Err(finish_with_copy(finish, &spawn)),
+    }
+}
+
 /// Hosts match `Restore` to see that a DACL may still be open.
-/// A copy-back failure must not hide that variant.
-#[cfg(any(feature = "wslc", test))]
+/// A copy-back or spawn failure must not hide that variant.
 fn finish_with_copy(finish: super::KernelError, copy: &super::KernelError) -> super::KernelError {
     let note = format!(" ({copy})");
     match finish {
@@ -3016,6 +3038,90 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
             }
             other => panic!("finish Restore must stay Restore, got {other}"),
         }
+    }
+
+    #[test]
+    fn mxc_finish_error_keeps_the_spawn_error() {
+        let finish = super::super::KernelError::WindowsBackend("write-deny restore failed".into());
+        let spawn = super::super::KernelError::Apply("container start failed".into());
+        let both = super::mxc_run_error::<()>(Err(spawn), Err(finish)).expect_err("both");
+        match both {
+            super::super::KernelError::WindowsBackend(msg) => {
+                assert!(msg.contains("write-deny restore failed"), "{msg}");
+                assert!(msg.contains("container start failed"), "{msg}");
+            }
+            other => panic!("finish WindowsBackend must stay WindowsBackend, got {other}"),
+        }
+        let only = super::mxc_run_error(
+            Err::<(), _>(super::super::KernelError::Apply("start failed".into())),
+            Ok(()),
+        )
+        .expect_err("spawn");
+        assert_eq!(only.to_string(), "kernel wrap apply failed: start failed");
+        let restore_only = super::mxc_run_error(
+            Ok("ran"),
+            Err(super::super::KernelError::Restore("dacl open".into())),
+        )
+        .expect_err("restore");
+        match restore_only {
+            super::super::KernelError::Restore(msg) => {
+                assert!(msg.contains("dacl open"), "{msg}");
+            }
+            other => panic!("restore must stay Restore, got {other}"),
+        }
+        assert_eq!(
+            super::mxc_run_error(Ok("ran"), Ok(())).expect("neither"),
+            "ran"
+        );
+        let restore = super::mxc_run_error::<()>(
+            Err(super::super::KernelError::Apply(
+                "container start failed".into(),
+            )),
+            Err(super::super::KernelError::Restore("dacl open".into())),
+        )
+        .expect_err("restore wins");
+        match restore {
+            super::super::KernelError::Restore(msg) => {
+                assert!(msg.contains("dacl open"), "{msg}");
+                assert!(msg.contains("container start failed"), "{msg}");
+            }
+            other => panic!("finish Restore must stay Restore, got {other}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_mxc_finishes_the_write_deny_session_when_start_fails() {
+        let _lock = super::super::windows::hold_acl_journal_test_lock().expect("journal lock");
+        let root = tempfile::tempdir().expect("temp");
+        let denied = root.path().join("denied");
+        std::fs::create_dir(&denied).expect("denied");
+        let policy = process_jail(root.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_write_deny(&denied)
+            .expect("deny");
+        let mut session =
+            super::super::windows::UserWriteDenySession::arm(&policy).expect("arm write-deny");
+        let created = denied.join("new.txt");
+        let blocked = std::fs::write(&created, b"no").expect_err("armed deny must block create");
+        assert_eq!(
+            blocked.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "armed deny must be access denied, got {blocked}"
+        );
+        let started: Result<(), super::super::KernelError> = Err(super::super::KernelError::Apply(
+            "container start failed".into(),
+        ));
+        let err = super::finish_mxc_run(started, &mut session).expect_err("start");
+        assert_eq!(
+            err.to_string(),
+            "kernel wrap apply failed: container start failed"
+        );
+        // Drop would restore the DACL even if `finish_mxc_run` skipped
+        // `finish`. The create has to succeed while the session is alive.
+        std::fs::write(&created, b"yes")
+            .unwrap_or_else(|err| panic!("write-deny session was not finished before drop: {err}"));
+        drop(session);
     }
 
     #[cfg(windows)]

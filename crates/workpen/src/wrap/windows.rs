@@ -1,4 +1,8 @@
 //! Write-restricted token spawn. Not a dest-parent-copy of Bline.
+//!
+//! ARM64 refuses the x64 process-container hooks before they run.
+//! The jail CI build denies unused code, and x64 still calls them.
+#![cfg_attr(all(target_arch = "aarch64", feature = "mxc"), allow(dead_code))]
 
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
@@ -1316,12 +1320,12 @@ pub(super) fn repair_abandoned_acl_journals() -> Result<(), KernelError> {
 }
 
 #[cfg(test)]
-struct AclJournalTestLock {
+pub(super) struct AclJournalTestLock {
     mutex: Handle,
 }
 
 #[cfg(test)]
-fn hold_acl_journal_test_lock() -> Result<AclJournalTestLock, KernelError> {
+pub(super) fn hold_acl_journal_test_lock() -> Result<AclJournalTestLock, KernelError> {
     let name = wide_os(OsStr::new(r"Local\workpen-acl-journal-test"));
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
     if mutex.is_null() {
@@ -3677,6 +3681,45 @@ fn two_directory_write_denies_drop_the_first_deny_ace() {
 
 #[cfg(test)]
 #[test]
+fn write_deny_blocks_a_new_file_under_an_existing_subdirectory() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let root = tempfile::tempdir().expect("temp");
+    let denied = root.path().join("root");
+    let sub = denied.join("sub");
+    std::fs::create_dir_all(&sub).expect("sub");
+    let existing = sub.join("keep.txt");
+    std::fs::write(&existing, b"keep").expect("keep");
+    // The current-user deny includes FILE_WRITE_ATTRIBUTES, so the
+    // grant cannot set this bit after that ACE is on the file.
+    mark_readonly_file(&existing).expect("readonly");
+    let policy = super::process_jail(root.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&denied)
+        .expect("deny");
+    let user = current_user_sid().expect("user");
+    let _guards = grant_write_deny_aces(&policy, user_sid_handle(&user)).expect("aces");
+    let sub_acl = file_acl_bytes(&sub).expect("sub acl");
+    assert!(
+        direct_deny_aces_for_sid(&sub_acl, &user) > 0,
+        "an existing subdirectory needs its own deny ACE"
+    );
+    let created = sub.join("new.txt");
+    let err = std::fs::write(&created, b"no").expect_err("root\\sub\\new.txt must fail");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "root\\sub\\new.txt must be access denied, got {err}"
+    );
+    assert!(!created.exists(), "root\\sub\\new.txt must not be created");
+    assert_eq!(
+        std::fs::read(&existing).expect("read keep.txt"),
+        b"keep",
+        "an existing file under sub stays readable"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn replace_stamp_revoke_keeps_a_file_read_execute_ace() {
     let dir = tempfile::tempdir().expect("temp");
     let file = dir.path().join("f0");
@@ -3786,6 +3829,34 @@ fn deny_aces_for_sid(acl: &[u8], sid: &[u8]) -> usize {
         }
         let ace = &acl[offset..offset + ace_size];
         if ace[0] == ACCESS_DENIED_ACE_TYPE && ace_has_sid(ace, sid) {
+            denies += 1;
+        }
+        offset += ace_size;
+    }
+    denies
+}
+
+#[cfg(test)]
+fn direct_deny_aces_for_sid(acl: &[u8], sid: &[u8]) -> usize {
+    const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
+    const INHERITED_ACE: u8 = 0x10;
+    if acl.len() < 8 {
+        return 0;
+    }
+    let count = u16::from_le_bytes([acl[4], acl[5]]) as usize;
+    let mut offset = 8usize;
+    let mut denies = 0usize;
+    for _ in 0..count {
+        if offset + 8 > acl.len() {
+            break;
+        }
+        let ace_size = u16::from_le_bytes([acl[offset + 2], acl[offset + 3]]) as usize;
+        if ace_size < 8 || offset + ace_size > acl.len() {
+            break;
+        }
+        let ace = &acl[offset..offset + ace_size];
+        if ace[0] == ACCESS_DENIED_ACE_TYPE && ace[1] & INHERITED_ACE == 0 && ace_has_sid(ace, sid)
+        {
             denies += 1;
         }
         offset += ace_size;
@@ -7264,29 +7335,93 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
     Ok(())
 }
 
+#[cfg(all(test, feature = "mxc", target_arch = "aarch64"))]
+#[test]
+fn arm64_descendant_hook_skips_the_x64_cave() {
+    install_descendant_create_hook(std::ptr::null_mut()).expect("arm64");
+}
+
+#[cfg(all(test, feature = "mxc", target_arch = "x86_64"))]
+#[test]
+fn x64_descendant_hook_still_checks_the_prologue() {
+    let bad = [0x90u8; 16];
+    let local = ensure_descendant_ldr_prologue(&bad, false).expect_err("local prologue");
+    assert!(
+        local
+            .to_string()
+            .contains("LdrLoadDll prologue is not the descendant hook"),
+        "{local}"
+    );
+    let child = ensure_descendant_ldr_prologue(&bad, true).expect_err("child prologue");
+    assert!(
+        child
+            .to_string()
+            .contains("child LdrLoadDll prologue is not the descendant hook"),
+        "{child}"
+    );
+    assert!(
+        ensure_descendant_ldr_prologue(descendant_hook::LDR_LOAD_PREFIX.as_slice(), false).is_ok()
+    );
+    let create = ensure_descendant_create_prologue(bad.as_ptr()).expect_err("create prologue");
+    assert!(
+        create
+            .to_string()
+            .contains("CreateProcessW prologue is not the descendant hook"),
+        "{create}"
+    );
+    assert!(
+        ensure_descendant_ldr_prologue(descendant_hook::LDR_LOAD_PREFIX.as_slice(), true).is_ok()
+    );
+}
+
+/// Same byte compare `install_descendant_create_hook` uses for `LdrLoadDll`.
+#[cfg(all(feature = "mxc", not(target_arch = "aarch64")))]
+fn ensure_descendant_ldr_prologue(bytes: &[u8], child: bool) -> Result<(), KernelError> {
+    let prefix = descendant_hook::LDR_LOAD_PREFIX;
+    let matches = bytes.len() >= prefix.len() && bytes[..prefix.len()] == prefix;
+    if matches {
+        return Ok(());
+    }
+    Err(KernelError::Apply(if child {
+        "child LdrLoadDll prologue is not the descendant hook".into()
+    } else {
+        "LdrLoadDll prologue is not the descendant hook".into()
+    }))
+}
+
+/// Same `CreateProcessW` compare `install_descendant_create_hook` uses.
+#[cfg(all(feature = "mxc", not(target_arch = "aarch64")))]
+fn ensure_descendant_create_prologue(export: *const u8) -> Result<(), KernelError> {
+    if super::psec_pool::create_process_prologue_allows_descendant_hook(export) {
+        Ok(())
+    } else {
+        Err(KernelError::Apply(
+            "CreateProcessW prologue is not the descendant hook".into(),
+        ))
+    }
+}
+
+/// The x64 cave is wrong on ARM64. The native jail still starts.
+#[cfg(all(feature = "mxc", target_arch = "aarch64"))]
+fn install_descendant_create_hook(_process: Handle) -> Result<(), KernelError> {
+    Ok(())
+}
+
 /// Patch `LdrLoadDll` so the child patches `CreateProcessW` once kernel32
 /// is mapped. The grandchild gets the same image before its main thread runs.
-#[cfg(feature = "mxc")]
+#[cfg(all(feature = "mxc", not(target_arch = "aarch64")))]
 fn install_descendant_create_hook(process: Handle) -> Result<(), KernelError> {
-    if process.is_null() || cfg!(target_arch = "aarch64") {
+    if process.is_null() {
         return Ok(());
     }
     let ldr = module_export("ntdll.dll", b"LdrLoadDll\0")?;
     let create = module_export("kernel32.dll", b"CreateProcessW\0")?;
     let ldr_bytes =
         unsafe { std::slice::from_raw_parts(ldr, descendant_hook::LDR_LOAD_PREFIX.len()) };
-    if ldr_bytes != descendant_hook::LDR_LOAD_PREFIX {
-        return Err(KernelError::Apply(
-            "LdrLoadDll prologue is not the descendant hook".into(),
-        ));
-    }
+    ensure_descendant_ldr_prologue(ldr_bytes, false)?;
     // The lowbox pool may already have overwritten this export. The
     // child still has the original prologue in its own `kernel32`.
-    if !super::psec_pool::create_process_prologue_allows_descendant_hook(create) {
-        return Err(KernelError::Apply(
-            "CreateProcessW prologue is not the descendant hook".into(),
-        ));
-    }
+    ensure_descendant_create_prologue(create)?;
     let mut remote = [0u8; 8];
     read_remote(process, ldr as u64, &mut remote)?;
     if remote[0] == 0xE9 {
@@ -7301,11 +7436,7 @@ fn install_descendant_create_hook(process: Handle) -> Result<(), KernelError> {
             "LdrLoadDll stub is already hooked".into(),
         ));
     }
-    if remote[..descendant_hook::LDR_LOAD_PREFIX.len()] != descendant_hook::LDR_LOAD_PREFIX {
-        return Err(KernelError::Apply(
-            "child LdrLoadDll prologue is not the descendant hook".into(),
-        ));
-    }
+    ensure_descendant_ldr_prologue(&remote, true)?;
     let apis = descendant_apis(ldr, create)?;
     let image = descendant_hook::descendant_hook_image(&apis);
     let cave = alloc_hook_cave(process, ldr as usize);
@@ -12400,9 +12531,9 @@ fn write_deny_tree(
         }
     }
     if meta.is_dir() {
-        if top {
-            push_directory_write_deny(path, sid, guards)?;
-        }
+        // `NO_INHERITANCE` does not update a directory that already
+        // exists, so each directory in the walk needs its own deny.
+        push_directory_write_deny(path, sid, guards)?;
         return walk_write_deny_children(path, sid, guards, depth, seen);
     }
     push_file_write_deny(path, sid, guards)

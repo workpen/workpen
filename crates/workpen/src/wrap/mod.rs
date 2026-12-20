@@ -2212,11 +2212,13 @@ impl KernelPolicy {
     /// Choose the Windows jail. A new policy uses [`crate::default_windows_backend`].
     ///
     /// Unix `run_child` stores this and still uses Landlock or Seatbelt.
+    /// WSLC drops create-files and replace-existing only on Windows, so a
+    /// macOS Seatbelt create-files grant stays when the backend is stored.
     #[must_use]
     pub fn with_windows_backend(mut self, backend: crate::WindowsBackend) -> Self {
+        #[cfg(windows)]
         if backend == crate::WindowsBackend::Wslc {
             self.create_files.clear();
-            #[cfg(windows)]
             self.replace_existing.clear();
         }
         self.windows_backend = backend;
@@ -8024,6 +8026,34 @@ mod write_file_grant_tests {
         assert!(sentence.contains("Landlock"), "{sentence}");
         assert!(sentence.contains("beneath"), "{sentence}");
         assert_ne!(reason.to_string(), sentence);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_wslc_backend_keeps_create_files() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let notes = root.path().join("notes");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&notes).expect("notes");
+        let mut policy = process_jail(&workspace, std::iter::empty::<&Path>()).expect("jail");
+        // Linux `try_create_files` cannot record a grant. Push the same
+        // field a successful grant stores so an empty clear is not a pass.
+        let directory = std::fs::canonicalize(&notes).unwrap_or(notes);
+        policy.create_files.push(super::CreateFiles {
+            directory: directory.clone(),
+            prefix: None,
+        });
+        assert_eq!(policy.create_files().len(), 1);
+        let switched = policy.with_windows_backend(crate::WindowsBackend::Wslc);
+        assert_eq!(switched.windows_backend(), crate::WindowsBackend::Wslc);
+        assert_eq!(
+            switched.create_files().len(),
+            1,
+            "unix create-files stay when the WSLC backend is stored"
+        );
+        assert_eq!(switched.create_files()[0].directory, directory);
+        assert_eq!(switched.create_files()[0].prefix, None);
     }
 
     #[test]

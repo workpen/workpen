@@ -1,5 +1,9 @@
 //! One process-security environment per distinct specification.
 //!
+//! ARM64 `install` returns before these x64 bodies run. The jail CI
+//! build denies unused code, and x64 still calls them.
+#![cfg_attr(target_arch = "aarch64", allow(dead_code))]
+//!
 //! `CreateProcessSecurityEnvironment` leaks one lowbox number until reboot.
 //! Closing the environment does not free it. A later command whose
 //! specification bytes match reuses the handle, so that command does not
@@ -335,15 +339,16 @@ fn finish_link_hold(paths: &[PathBuf], held: bool) -> bool {
     held
 }
 
+/// x64 patches do not match ARM64 exports. The native ARM jail still
+/// starts the container, so this skip stays Ok.
+#[cfg(target_arch = "aarch64")]
+fn install() -> Result<(), KernelError> {
+    Ok(())
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 fn install() -> Result<(), KernelError> {
     if HOOKS.get().is_some() {
-        return Ok(());
-    }
-    // The pool patches x64 exports. An ARM64 process container cannot
-    // run an x64 child (the image exits with STATUS_ILLEGAL_INSTRUCTION),
-    // and these x64 patches do not match the ARM64 exports. The SDK
-    // still creates the container.
-    if cfg!(target_arch = "aarch64") {
         return Ok(());
     }
     let create = proc_addr("processmodel.dll", c"CreateProcessSecurityEnvironment")?;
@@ -868,6 +873,39 @@ mod tests {
         assert_eq!(
             super::close_hook_bytes(&[0x90, 0x90, 0x90, 0x90, 0x90]),
             None
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm64_pool_hook_skips_the_x64_patch() {
+        super::install().expect("arm64 pool skip");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x64_pool_hook_still_checks_the_prologue() {
+        // `install` returns Err from these two reads before it can
+        // return Ok. An early Ok inside either function fails this test.
+        let bad = [0x90u8; 16];
+        let create = super::create_prologue_len(bad.as_ptr()).expect_err("create prologue");
+        let create = create.to_string();
+        assert!(
+            create.contains("CreateProcessSecurityEnvironment prologue changed")
+                && create.contains("lowbox pool was not installed"),
+            "{create}"
+        );
+        let process = super::process_prologue_len(bad.as_ptr()).expect_err("process prologue");
+        let process = process.to_string();
+        assert!(
+            process.contains("CreateProcessW prologue changed")
+                && process.contains("lowbox pool was not installed"),
+            "{process}"
+        );
+        assert_eq!(super::FRAME_RBX.len(), 7);
+        assert_eq!(
+            super::process_prologue_len_bytes(super::FRAME_RBX),
+            Some(super::FRAME_RBX.len())
         );
     }
 
