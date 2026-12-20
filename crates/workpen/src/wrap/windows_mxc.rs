@@ -119,7 +119,9 @@ type ChildRun = Result<
 
 /// Run `cmd` in a process container. Does not apply a token.
 /// The process container holds the current-user write-deny journal for
-/// the `run_sdk` call and restores it when that call returns.
+/// the `run_sdk` call and restores it when that call returns, including
+/// when start fails. If restore also fails, the error stays
+/// [`super::KernelError::Restore`] and the start text is kept.
 pub fn run_mxc(
     policy: &super::KernelPolicy,
     cmd: &mut std::process::Command,
@@ -163,11 +165,9 @@ pub fn run_mxc(
             &program,
             Some(leader.as_path()),
         );
-        if started.is_ok() {
-            write_deny.finish()?;
-        }
+        let finished = write_deny.finish();
         drop(helper);
-        started
+        mxc_run_error(started, finished)
     }
     #[cfg(not(windows))]
     {
@@ -191,9 +191,21 @@ fn wslc_run_error(
     }
 }
 
+/// Spawn plus write-deny restore. Same pairing as `wslc_run_error`:
+/// restore wins when both fail, and the spawn text stays on that error.
+fn mxc_run_error<T>(
+    started: Result<T, super::KernelError>,
+    finished: Result<(), super::KernelError>,
+) -> Result<T, super::KernelError> {
+    match (finished, started) {
+        (Ok(()), started) => started,
+        (Err(finish), Ok(_)) => Err(finish),
+        (Err(finish), Err(spawn)) => Err(finish_with_copy(finish, &spawn)),
+    }
+}
+
 /// Hosts match `Restore` to see that a DACL may still be open.
-/// A copy-back failure must not hide that variant.
-#[cfg(any(feature = "wslc", test))]
+/// A copy-back or spawn failure must not hide that variant.
 fn finish_with_copy(finish: super::KernelError, copy: &super::KernelError) -> super::KernelError {
     let note = format!(" ({copy})");
     match finish {
@@ -3013,6 +3025,51 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
             super::super::KernelError::Restore(msg) => {
                 assert!(msg.contains("dacl open"), "{msg}");
                 assert!(msg.contains("copy back failed"), "{msg}");
+            }
+            other => panic!("finish Restore must stay Restore, got {other}"),
+        }
+    }
+
+    #[test]
+    fn mxc_finish_error_keeps_the_spawn_error() {
+        let finish = super::super::KernelError::WindowsBackend("write-deny restore failed".into());
+        let spawn = super::super::KernelError::Apply("container start failed".into());
+        let both = super::mxc_run_error::<()>(Err(spawn), Err(finish)).expect_err("both");
+        let text = both.to_string();
+        assert!(text.contains("write-deny restore failed"), "{text}");
+        assert!(text.contains("container start failed"), "{text}");
+        let only = super::mxc_run_error(
+            Err::<(), _>(super::super::KernelError::Apply("start failed".into())),
+            Ok(()),
+        )
+        .expect_err("spawn");
+        assert_eq!(only.to_string(), "kernel wrap apply failed: start failed");
+        let restore_only = super::mxc_run_error(
+            Ok("ran"),
+            Err(super::super::KernelError::Restore("dacl open".into())),
+        )
+        .expect_err("restore");
+        match restore_only {
+            super::super::KernelError::Restore(msg) => {
+                assert!(msg.contains("dacl open"), "{msg}");
+            }
+            other => panic!("restore must stay Restore, got {other}"),
+        }
+        assert_eq!(
+            super::mxc_run_error(Ok("ran"), Ok(())).expect("neither"),
+            "ran"
+        );
+        let restore = super::mxc_run_error::<()>(
+            Err(super::super::KernelError::Apply(
+                "container start failed".into(),
+            )),
+            Err(super::super::KernelError::Restore("dacl open".into())),
+        )
+        .expect_err("restore wins");
+        match restore {
+            super::super::KernelError::Restore(msg) => {
+                assert!(msg.contains("dacl open"), "{msg}");
+                assert!(msg.contains("container start failed"), "{msg}");
             }
             other => panic!("finish Restore must stay Restore, got {other}"),
         }
