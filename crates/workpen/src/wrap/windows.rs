@@ -1,4 +1,8 @@
 //! Write-restricted token spawn. Not a dest-parent-copy of Bline.
+//!
+//! ARM64 refuses the x64 process-container hooks before they run.
+//! The jail CI build denies unused code, and x64 still calls them.
+#![cfg_attr(all(target_arch = "aarch64", feature = "mxc"), allow(dead_code))]
 
 #[cfg(test)]
 use std::cell::{Cell, RefCell};

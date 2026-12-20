@@ -1,5 +1,9 @@
 //! One process-security environment per distinct specification.
 //!
+//! ARM64 `install` returns before these x64 bodies run. The jail CI
+//! build denies unused code, and x64 still calls them.
+#![cfg_attr(target_arch = "aarch64", allow(dead_code))]
+//!
 //! `CreateProcessSecurityEnvironment` leaks one lowbox number until reboot.
 //! Closing the environment does not free it. A later command whose
 //! specification bytes match reuses the handle, so that command does not
