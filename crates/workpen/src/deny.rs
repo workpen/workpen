@@ -1236,11 +1236,13 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// `NAME[subscript]`, or `NAME[subscript]+`. A comparison (`==`, `!=`,
 /// `<=`, `>=`) stays allowed inside `cmd /c` and `/k`, including when
 /// the value is `.env`, `e:`, or `id_rsa`. `echo` of that comparison
-/// stays allowed. A comparison returns without reading the value, so
+/// stays allowed. `env -S` does not split `==`, so `r==sub/.env` stays
+/// allowed. A comparison returns without reading the value, so
 /// `if r!=C:\outside\.env` and `if r!=..\outside` stay allowed, and
 /// the colon suffix of a comparison is not pushed. An assignment
 /// classifies only the value, so `FOO=https://example.com/.env` stays
-/// allowed and `FOO=C:\outside\.env` stays denied. `set` is still an
+/// allowed and `FOO=C:\outside\.env` stays denied. `FOO=HEAD:.env`
+/// checks that value's colon suffix. `set` is still an
 /// assignment,
 /// including a bang or a caret in the name and including `set D!=e:`.
 /// A `cmd` `/c` or `/k`
@@ -1253,7 +1255,10 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// contains `\` or `/`, or when it is absolute. `a:b`, `C:foo`, and
 /// `foo:bar` are not dests. A non-`http` token whose text before the
 /// last colon is not one drive letter still checks that suffix, so
-/// `git show HEAD:.env` matches `**/.env`. A non-http colon token that
+/// `git show HEAD:.env` matches `**/.env`. A flag value and an
+/// assignment value use that same suffix check, so `--file=HEAD:.env`,
+/// `--config=C:foo:.env`, and `FOO=HEAD:.env` match `**/.env`.
+/// `FOO=C:.env` keeps the drive letter. A non-http colon token that
 /// is not drive-relative and not already a filesystem dest still
 /// dest-denies the text before the first colon when that text matches
 /// a secret glob, so `.env::$DATA` and `.env:` match `**/.env`.
@@ -1295,36 +1300,34 @@ pub fn check_command_argv(
     Ok(())
 }
 
+/// Attached flag value, or assignment value, or the token itself.
+/// A comparison and a flag with no dest are not dests.
+fn argv_dest_text(token: &str) -> Option<&str> {
+    if token.is_empty() {
+        return None;
+    }
+    if let Some(value) = attached_flag_dest(token) {
+        return Some(value);
+    }
+    if token.starts_with('-') || is_comparison(token) {
+        return None;
+    }
+    if let Some(value) = assignment_dest_value(token) {
+        return Some(value);
+    }
+    Some(token)
+}
+
 fn check_argv_token(
     token: &str,
     root: &Path,
     policy: &DenyPolicy,
     guard: Option<&PathGuard>,
 ) -> Result<(), CheckDestError> {
-    if token.is_empty() {
+    let Some(text) = argv_dest_text(token) else {
         return Ok(());
-    }
-    if let Some(value) = attached_flag_dest(token) {
-        return check_filesystem_dest(value, root, policy, guard);
-    }
-    if token.starts_with('-') {
-        return Ok(());
-    }
-    // A comparison is not a dest. The value is not read.
-    if is_comparison(token) {
-        return Ok(());
-    }
-    // `FOO=https://example.com/.env` is not a dest. `FOO=.env` is.
-    // The whole token is not joined, so a colon suffix is not a path.
-    if let Some(value) = assignment_dest_value(token) {
-        return check_filesystem_dest(value, root, policy, guard);
-    }
-    // `HEAD:.env` has no slash, so the whole token is not a dest.
-    // The suffix is. `C:.env` keeps the drive letter and is not split.
-    if let Some(suffix) = non_drive_colon_suffix(token) {
-        check_filesystem_dest(suffix, root, policy, guard)?;
-    }
-    check_filesystem_dest(token, root, policy, guard)
+    };
+    check_filesystem_dest(text, root, policy, guard)
 }
 
 /// Suffix after the last colon when this is not an http URL and the
@@ -1363,6 +1366,12 @@ fn check_filesystem_dest(
     policy: &DenyPolicy,
     guard: Option<&PathGuard>,
 ) -> Result<(), CheckDestError> {
+    // `HEAD:.env` is not a filesystem dest. The suffix is. One drive
+    // letter (`C:.env`) is not split. Flag and assignment values use
+    // this same check, so they cannot return before the suffix.
+    if let Some(suffix) = non_drive_colon_suffix(token) {
+        check_filesystem_dest(suffix, root, policy, guard)?;
+    }
     if !is_filesystem_dest(token) && !windows_reserved_argv_token(token) {
         // `name::$DATA` and `name:` open `name` when `name` is a secret
         // glob. `C:.env` is drive-relative. `COM1` and `..` are not.
@@ -2310,7 +2319,11 @@ fn check_env_flag_dests_inner(
         }
         if !raw.starts_with('-') {
             if raw.contains('=') {
-                if deny_assign_values && let Some(value) = assignment_dest_value(raw) {
+                // `r==sub/.env` is a comparison. `split_once` would read `=sub/.env`.
+                if deny_assign_values
+                    && !is_comparison(raw)
+                    && let Some(value) = assignment_dest_value(raw)
+                {
                     check_env_file_dest(value, root, policy)?;
                 }
                 i += 1;
@@ -4370,33 +4383,23 @@ fn peel_shell_parts(s: &str) -> impl Iterator<Item = &str> {
 
 fn candidate_is_denied(candidate: &str, policy: &DenyPolicy) -> bool {
     for peeled in peel_shell_parts(candidate) {
-        if peeled.starts_with('-') || is_http_url(peeled) {
+        // Same text as `check_argv_token`: flag value, assignment value,
+        // or the token. A comparison is not a path.
+        let Some(text) = argv_dest_text(peeled) else {
             continue;
-        }
-        // A comparison is not a path. The value is not read.
-        if is_comparison(peeled) {
-            continue;
-        }
-        // Classify the value only. Do not colon-split `FOO=https://...`.
-        // `D=C:.env` is the same drive-relative residual as `type C:.env`.
-        if let Some(value) = assignment_dest_value(peeled) {
-            if !is_http_url(value)
-                && !is_drive_relative_name(value)
-                && is_path_denied(Path::new(value), policy)
-            {
-                return true;
-            }
+        };
+        if is_http_url(text) {
             continue;
         }
         // Skip a one-letter drive plus a relative name (`C:.env`).
         // `C:\.env`, `file://`, and `C:.ssh\config` are still classified.
-        // `HEAD:.env` falls through to the suffix.
-        if !is_drive_relative_name(peeled) && is_path_denied(Path::new(peeled), policy) {
+        // `HEAD:.env` and `FOO=HEAD:.env` fall through to the suffix.
+        if !is_drive_relative_name(text) && is_path_denied(Path::new(text), policy) {
             return true;
         }
         // `HEAD:.env` and `file://` still split. An https URL does not.
         // `C:.env` keeps the drive letter and is not split.
-        if let Some(after) = non_drive_colon_suffix(peeled) {
+        if let Some(after) = non_drive_colon_suffix(text) {
             let after = peel_shell_meta(after);
             if !after.is_empty()
                 && !after.starts_with('-')
