@@ -73,9 +73,10 @@ same commands.
 
 `workpen run` checks dest-deny before it starts the child. By default
 the network is off. `$HOME` is not a workspace and not an extra root.
-`--extra-root` is an explicit extra directory with read-write access,
-so a write outside the workspace is possible only when you pass that
-flag. PathGuard still refuses `/` and `$HOME` as either root.
+`--extra-root` and `--write` are explicit extra directories with
+read-write access, so a write outside the workspace needs
+`--extra-root` or `--write`. PathGuard still refuses `/` and `$HOME`
+as either root.
 
 `agent.lock` in the workspace adds dest-deny globs on top of the
 built-in list. One glob per line. A line that starts with `#` is a
@@ -118,7 +119,7 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 | `none` | No OS jail. Argv dest-deny and child-env scrub, then the child starts. |
 | `mxc` | Feature `mxc`. A process container when the host probe succeeds. Otherwise the child does not start. |
 | `wslc` | Opt-in feature `wslc`. A WSL container through the same SDK. Not the automatic choice. The default build does not download `wslcsdk.dll`. A build with feature `wslc` on Windows does. The child does not start when that feature is off. |
-| `docker` | Feature `docker`. Not the default. On macOS and Linux this is the only `--windows-backend` name that changes the jail: the child is the guest, not a host binary. The child starts only after the local CLI and daemon are confirmed and `ubuntu:24.04` is already present (`--pull never`). |
+| `docker` | Feature `docker`. Not the default. On macOS and Linux this is the only `--windows-backend` name that changes the jail: the child is the guest, not a host binary. The child starts only after the local CLI and daemon are confirmed. The default image is `ubuntu:24.04` unless `--docker-image` names another image that is already present (`--pull never`). |
 | `token` | Write-restricted token, AppContainer, and WFP. |
 
 `token` mutates DACLs and restores them from a journal. Auto is `mxc` when the process-container probe succeeds, and `none` otherwise. `token` is used only when `--windows-backend token` is passed. Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child. On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`. A build with feature `wslc` on Windows downloads `wslcsdk.dll`. A build without that feature still returns `wslc backend is not compiled`.

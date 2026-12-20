@@ -34,11 +34,11 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor> ...
   init [--root DIR]
   doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
 
-The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root is read-write, so a write outside the workspace needs that flag. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
+The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root and --write are read-write, so a write outside the workspace needs --extra-root or --write. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
 run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto uses a process container when the host reports one.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
-Exit status 0 is success. 1 is a why denial. 2 is usage or a setup failure. 3 is a policy refusal before the child starts. 4 means descendants were not fully stopped. 124 is a timeout. 127 means the program was not found. The child status is passed through, including 2, 3, and 127.";
+Exit status 0 is success. 1 is a why denial or a failed doctor probe. 2 is usage or a setup failure. 3 is a policy refusal before the child starts. 4 means descendants were not fully stopped. 124 is a timeout. 127 means the program was not found. The child status is passed through, including 2, 3, and 127.";
 
 const WHY_USAGE: &str = "usage: workpen why [--root DIR] [--extra-root DIR] PATH";
 
@@ -1671,8 +1671,17 @@ mod spawn_failure_tests {
 
     #[test]
     fn help_text_matches_doctor_and_env_clear() {
-        use super::{DOCTOR_USAGE, RUN_HELP};
+        use super::{DOCTOR_USAGE, RUN_HELP, TOP_USAGE};
 
+        assert!(
+            TOP_USAGE.contains("a write outside the workspace needs --extra-root or --write"),
+            "{TOP_USAGE}"
+        );
+        assert!(!TOP_USAGE.contains("1 is a why denial."), "{TOP_USAGE}");
+        assert!(
+            TOP_USAGE.contains("1 is a why denial or a failed doctor probe."),
+            "{TOP_USAGE}"
+        );
         assert!(
             RUN_HELP.contains("SystemRoot"),
             "run help must name SystemRoot"
