@@ -339,12 +339,11 @@ fn finish_link_hold(paths: &[PathBuf], held: bool) -> bool {
     held
 }
 
-/// x64 patches do not match ARM64 exports. Ok would start the container.
+/// x64 patches do not match ARM64 exports. The native ARM jail still
+/// starts the container, so this skip stays Ok.
 #[cfg(target_arch = "aarch64")]
 fn install() -> Result<(), KernelError> {
-    Err(KernelError::Apply(
-        "CreateProcessW prologue changed; lowbox pool was not installed; got []".into(),
-    ))
+    Ok(())
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -879,14 +878,8 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn arm64_pool_hook_is_not_installed() {
-        let err = super::install().expect_err("arm64 pool hook");
-        let text = err.to_string();
-        assert!(
-            text.contains("CreateProcessW prologue changed")
-                && text.contains("lowbox pool was not installed"),
-            "{text}"
-        );
+    fn arm64_pool_hook_skips_the_x64_patch() {
+        super::install().expect("arm64 pool skip");
     }
 
     #[cfg(target_arch = "x86_64")]

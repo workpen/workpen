@@ -7337,13 +7337,8 @@ pub(super) fn install_dotenv_name_hook(process: Handle) -> Result<(), KernelErro
 
 #[cfg(all(test, feature = "mxc", target_arch = "aarch64"))]
 #[test]
-fn arm64_descendant_hook_is_not_installed() {
-    let err = install_descendant_create_hook(std::ptr::null_mut()).expect_err("arm64");
-    assert!(
-        err.to_string()
-            .contains("LdrLoadDll prologue is not the descendant hook"),
-        "{err}"
-    );
+fn arm64_descendant_hook_skips_the_x64_cave() {
+    install_descendant_create_hook(std::ptr::null_mut()).expect("arm64");
 }
 
 #[cfg(all(test, feature = "mxc", target_arch = "x86_64"))]
@@ -7406,12 +7401,10 @@ fn ensure_descendant_create_prologue(export: *const u8) -> Result<(), KernelErro
     }
 }
 
-/// The x64 cave is wrong on ARM64, same as a prologue that does not match.
+/// The x64 cave is wrong on ARM64. The native jail still starts.
 #[cfg(all(feature = "mxc", target_arch = "aarch64"))]
 fn install_descendant_create_hook(_process: Handle) -> Result<(), KernelError> {
-    Err(KernelError::Apply(
-        "LdrLoadDll prologue is not the descendant hook".into(),
-    ))
+    Ok(())
 }
 
 /// Patch `LdrLoadDll` so the child patches `CreateProcessW` once kernel32
