@@ -1651,8 +1651,35 @@ fn command_string_scan_allows_a_drive_relative_env() {
         .expect("type c:.env is the same drive-relative name");
     reject_command_secret_path_tokens("type .env", &policy).expect_err("type .env stays denied");
     check_command_argv(&["type", "C:.env"], root, &policy).expect("argv C:.env stays allowed");
+    check_command_argv(&["mode", "COM1:9600"], root, &DenyPolicy::default())
+        .expect("COM1:9600 is not a secret prefix");
+    check_command_argv(&["echo", "..:leaf"], root, &policy)
+        .expect("..:leaf is not a secret prefix");
     check_command_argv(&["git", "show", "HEAD:.env"], root, &policy)
         .expect_err("git show HEAD:.env stays denied");
+    let deny_argv = |args: &[&str], needle: &str| {
+        let label = args.join(" ");
+        let err = check_command_argv(args, root, &policy).expect_err(&label);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(needle),
+            "{label} must name {needle}, got {msg}"
+        );
+    };
+    deny_argv(&["type", ".env::$DATA"], ".env");
+    deny_argv(&["type", ".env:"], ".env");
+    deny_argv(&["set", "D=.env::$DATA"], ".env");
+    deny_argv(&["set", "D=.env:"], ".env");
+    let deny_command = |command: &str, needle: &str| {
+        let err = check_command_dests(command, root, &policy).expect_err(command);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(needle),
+            "{command} must name {needle}, got {msg}"
+        );
+    };
+    deny_command("type .env::$DATA", ".env");
+    deny_command("type .env:", ".env");
     let deny_named = |command: &str, needle: &str| {
         let err = reject_command_secret_path_tokens(command, &policy).expect_err(command);
         let msg = err.to_string();

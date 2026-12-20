@@ -312,13 +312,9 @@ fn check_path_entry_rejects_parent_junction_escape() {
             &junction.to_string_lossy(),
             &outside.path().to_string_lossy(),
         ])
-        .status();
-    let Ok(status) = status else {
-        return;
-    };
-    if !status.success() {
-        return;
-    }
+        .status()
+        .expect("mklink");
+    assert!(status.success(), "mklink /J {status}");
     let guard = PathGuard::new(dir.path(), AbsolutePathPolicy::AllowIfContained).expect("guard");
     match guard.check_path_entry("out/leaf.txt") {
         Err(PathGuardError::Denied(deny)) => {
