@@ -72,11 +72,14 @@ const INIT_USAGE: &str = "usage: workpen init [--root DIR]";
 
 const DOCTOR_USAGE: &str = "\
 usage: workpen doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
-Print whether this machine can jail a child. Does not start a command.
-Exit 0 when a child can be jailed, including when Windows WFP is skipped.
-Exit 1 when the kernel jail is unavailable, or on Linux when secret names cannot be hidden.
-On Windows, the windows-backend line is the automatic jail.
-none, mxc, and token are not probed.
+Prints the kernel probe. Does not start a command.
+Exit 0 means the kernel probe succeeded, including when Windows WFP is skipped.
+On Windows that probe is the write-restricted token (kernel: supported), not the automatic backend.
+Exit 1 when that probe fails, setup fails, or on Linux when secret names cannot be hidden.
+On Windows, the windows-backend line is the automatic jail for the next run.
+none means that run does not apply an OS jail.
+Passing --windows-backend none, mxc, or token does not probe that backend.
+Only docker or wslc changes the report.
 --windows-backend docker prints docker lines and exits 1 when that probe fails.
 It does not start a container. A missing CLI is not exit 2.
 --windows-backend wslc on Windows prints the feature, DLL, and component lines.
@@ -365,7 +368,7 @@ const RUN_HELP: &str = "\
 usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] \
 [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
-The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux bind-mounts the path read-only when a private mount namespace is available, and does not start the child when it is not. Windows accepts it when the path sits inside a read-write root. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
+The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux bind-mounts the path read-only when a private mount namespace is available, and does not start the child when it is not. Windows accepts it when the path sits inside a read-write root. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, and on Windows also SystemRoot, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 const POLICY_USAGE: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]";
@@ -1664,5 +1667,34 @@ mod spawn_failure_tests {
         if std::env::var_os("PATH").is_some() {
             assert!(path_kept, "PATH was not restored");
         }
+    }
+
+    #[test]
+    fn help_text_matches_doctor_and_env_clear() {
+        use super::{DOCTOR_USAGE, RUN_HELP};
+
+        assert!(
+            RUN_HELP.contains("SystemRoot"),
+            "run help must name SystemRoot"
+        );
+        assert!(
+            RUN_HELP.contains("except PATH, and on Windows also SystemRoot"),
+            "{RUN_HELP}"
+        );
+        assert!(DOCTOR_USAGE.contains("windows-backend"), "{DOCTOR_USAGE}");
+        assert!(DOCTOR_USAGE.contains("none"), "{DOCTOR_USAGE}");
+        assert!(
+            !DOCTOR_USAGE.contains("none, mxc, and token are not probed."),
+            "{DOCTOR_USAGE}"
+        );
+        assert!(
+            !DOCTOR_USAGE.contains("a child can be jailed"),
+            "{DOCTOR_USAGE}"
+        );
+        assert!(DOCTOR_USAGE.contains("kernel: supported"), "{DOCTOR_USAGE}");
+        assert!(
+            DOCTOR_USAGE.contains("does not apply an OS jail"),
+            "{DOCTOR_USAGE}"
+        );
     }
 }

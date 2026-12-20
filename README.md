@@ -98,7 +98,7 @@ On Windows, `why` and `run` treat `CON`, `PRN`, `AUX`, `COM1` through
 including `\\.\` and `\\?\` forms and a path whose last name is one of
 those. A trailing colon still counts (`CON:`, `CON::`). `NUL` stays
 allowed, the same way `/dev/null` does on Unix.
-`explain` reports allowed for that null device. `NUL.txt` stays an
+`why` reports allowed for that null device. `NUL.txt` stays an
 ordinary file.
 
 `--timeout 1s` is how long the command may run after Seatbelt apply
