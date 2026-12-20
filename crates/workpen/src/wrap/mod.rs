@@ -2053,9 +2053,12 @@ impl KernelPolicy {
     /// write deny, so a parent delete-child grant cannot remove that file.
     /// The journal restores the previous attributes when the last jail
     /// exits. A file that was already read-only stays read-only. A
-    /// directory deny does not set the attribute. It denies a new name and
-    /// delete-child. The process container also lists the path read-only.
-    /// The token jail denies write on that path.
+    /// symlink file is denied as the reparse point. The target's
+    /// attributes are not changed. A reparse point under a denied
+    /// directory does not cancel the child. A directory deny does not
+    /// set the attribute. It denies a new name and delete-child. The
+    /// process container also lists the path read-only. The token jail
+    /// denies write on that path.
     pub fn with_write_deny(self, path: &Path) -> Result<Self, KernelError> {
         #[cfg(target_os = "linux")]
         {
@@ -5739,6 +5742,18 @@ fn resolve_write_deny_path(path: &Path) -> PathBuf {
 
 #[cfg(windows)]
 fn resolve_write_deny_path(path: &Path) -> PathBuf {
+    // `canonicalize` follows a symlink, so a deny of the link would
+    // stamp the target. Keep the reparse leaf.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || windows_reparse(&meta))
+    {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(parent) = dunce::canonicalize(parent)
+        {
+            return parent.join(name);
+        }
+        return win_spell(path);
+    }
     if let Ok(canon) = dunce::canonicalize(path) {
         return canon;
     }

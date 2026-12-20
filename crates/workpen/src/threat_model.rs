@@ -96,9 +96,12 @@
 //!   write deny, so a parent delete-child grant cannot remove that file.
 //!   The journal restores the previous attributes when the last jail
 //!   exits. A file that was already read-only stays read-only. A
-//!   directory deny does not set the attribute. It denies a new name and
-//!   delete-child. The process container also lists the path read-only.
-//!   The token jail denies write on that path.
+//!   symlink file is denied as the reparse point. The target's
+//!   attributes are not changed. A reparse point under a denied
+//!   directory does not cancel the child. A directory deny does not
+//!   set the attribute. It denies a new name and delete-child. The
+//!   process container also lists the path read-only. The token jail
+//!   denies write on that path.
 //!
 //! # What `KernelApply::Applied` does not mean
 //!
@@ -184,10 +187,13 @@
 //!   bit, and a later jail on that path copies the trailer instead of
 //!   dropping it. `repair_abandoned_acl_journals`, and a restore that
 //!   could not write the attribute, put those attributes back. A file
-//!   that was already read-only stays read-only. A directory deny does
-//!   not set the attribute. It denies a new name and delete-child. The
-//!   process container also lists the path read-only. The token jail
-//!   denies write on that path. On Linux, `with_write_deny` follows a
+//!   that was already read-only stays read-only. A symlink file is
+//!   denied as the reparse point. The target's attributes are not
+//!   changed. A reparse point under a denied directory does not cancel
+//!   the child. A directory deny does not set the attribute. It denies
+//!   a new name and delete-child. The process container also lists the
+//!   path read-only. The token jail denies write on that path. On
+//!   Linux, `with_write_deny` follows a
 //!   symlink while each hop stays inside a read-write grant and the
 //!   final target is a regular file or directory. A symlink whose
 //!   target is another symlink inside the grant still starts the child,

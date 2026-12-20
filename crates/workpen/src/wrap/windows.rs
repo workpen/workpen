@@ -154,6 +154,9 @@ const WRITE_TREE_REVOKE: u32 = 0x4E50_4657;
 /// by the jail that was still live. This record only puts the read-only
 /// bit back.
 const ATTR_ONLY: u32 = 0x4E50_4658;
+/// Not a Windows `SE_OBJECT_TYPE`. The path is a reparse point.
+/// Restore opens it with `FILE_FLAG_OPEN_REPARSE_POINT`.
+const FILE_REPARSE_NOFOLLOW: u32 = 0x4E50_4659;
 const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_OPENIF: u32 = 0x80;
@@ -1024,6 +1027,23 @@ fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), 
         set_kernel_dacl(dir.0, dacl)?;
         strip_inherited_allows(path)?;
         return Ok(());
+    } else if object_type == FILE_REPARSE_NOFOLLOW {
+        let units: Vec<u16> = path.iter().copied().take_while(|unit| *unit != 0).collect();
+        let file_path = PathBuf::from(OsString::from_wide(&units));
+        let file = open_reparse(&file_path, READ_CONTROL | WRITE_DAC)
+            .map_err(|err| KernelError::Restore(format!("{}: {err}", file_path.display())))?;
+        let err = unsafe {
+            SetSecurityInfo(
+                file.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        err
     } else if object_type == SE_KERNEL_OBJECT {
         let name = String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
         let Ok(dir) = open_object_directory(&name) else {
@@ -1062,7 +1082,9 @@ fn same_journal_path(left: &[u16], right: &[u16]) -> bool {
 }
 
 fn file_dacl_journal(record: &acl_journal::Record) -> bool {
-    record.object_type == SE_FILE_OBJECT || record.object_type == FILE_NO_PROPAGATE
+    record.object_type == SE_FILE_OBJECT
+        || record.object_type == FILE_NO_PROPAGATE
+        || record.object_type == FILE_REPARSE_NOFOLLOW
 }
 
 fn other_live_journal_holder(path: &[u16], own: Option<&Path>, ignore_pid: Option<u32>) -> bool {
@@ -3591,7 +3613,41 @@ fn write_deny_directory_budget_does_not_start_the_child() {
 
 #[cfg(test)]
 #[test]
-fn write_deny_reparse_child_does_not_start_the_child() {
+fn write_deny_file_symlink_leaves_the_target_attributes() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let root = tempfile::tempdir().expect("temp");
+    let outside = root.path().join("outside.txt");
+    std::fs::write(&outside, b"out").expect("outside");
+    let link = root.path().join("link.txt");
+    std::os::windows::fs::symlink_file(&outside, &link).expect("symlink");
+    let before = attribute_mask(&outside);
+    let user = current_user_sid().expect("user");
+    let policy = super::process_jail(root.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_windows_backend(crate::WindowsBackend::Token)
+        .with_write_deny(&link)
+        .expect("deny");
+    let guards = grant_write_deny_aces(&policy, user_sid_handle(&user)).expect("apply deny");
+    assert_eq!(
+        attribute_mask(&outside),
+        before,
+        "the target attributes must stay unchanged while the link is denied"
+    );
+    assert_ne!(attribute_mask(&link) & 1, 0, "the link itself is read-only");
+    drop(guards);
+    let script = root.path().join("try.cmd");
+    std::fs::write(&script, "del /f /q link.txt\r\necho replaced> link.txt\r\n").expect("script");
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "try.cmd"]).current_dir(root.path());
+    policy.run_child(cmd).expect("child starts");
+    let meta = std::fs::symlink_metadata(&link).expect("link was deleted");
+    assert!(meta.file_type().is_symlink(), "the child replaced the link");
+    assert_eq!(attribute_mask(&outside), before);
+}
+
+#[cfg(test)]
+#[test]
+fn write_deny_reparse_child_still_starts() {
     let _lock = hold_acl_journal_test_lock().expect("journal lock");
     let root = tempfile::tempdir().expect("temp");
     let denied = root.path().join("denied");
@@ -3600,26 +3656,49 @@ fn write_deny_reparse_child_does_not_start_the_child() {
     std::fs::write(&outside, b"out").expect("outside");
     let link = denied.join("link.txt");
     std::os::windows::fs::symlink_file(&outside, &link).expect("symlink");
-    let user = current_user_sid().expect("user");
-    let before = deny_aces_for_sid(&file_acl_bytes(&denied).expect("before"), &user);
+    let keep = denied.join("keep.txt");
+    std::fs::write(&keep, b"keep").expect("keep");
+    let before = attribute_mask(&outside);
+    let sid = RestrictedSid::isolated(0x6650).expect("sid");
     let policy = super::process_jail(root.path(), std::iter::empty::<&Path>())
         .expect("jail")
+        .with_windows_backend(crate::WindowsBackend::Token)
         .with_write_deny(&denied)
         .expect("deny");
-    let err = match grant_write_deny_aces(&policy, user_sid_handle(&user)) {
-        Err(err) => err,
-        Ok(_) => panic!("a reparse child must fail the grant"),
-    };
-    assert!(
-        err.to_string().contains("reparse point")
-            && err.to_string().contains("child was not started"),
-        "{err}"
-    );
-    assert!(outside.is_file(), "the symlink target stays");
+    let guards =
+        grant_write_deny_aces(&policy, sid.0).expect("a reparse child must not cancel the grant");
     assert_eq!(
-        deny_aces_for_sid(&file_acl_bytes(&denied).expect("after"), &user),
-        before
+        attribute_mask(&outside),
+        before,
+        "the outside file attributes must stay unchanged"
     );
+    assert_ne!(
+        attribute_mask(&keep) & 1,
+        0,
+        "the ordinary file is write-denied"
+    );
+    assert_ne!(
+        attribute_mask(&link) & 1,
+        0,
+        "the symlink name is not writable"
+    );
+    drop(guards);
+    let script = denied.join("try.cmd");
+    std::fs::write(
+        &script,
+        "echo nope> keep.txt\r\ndel /f /q link.txt\r\necho replaced> link.txt\r\n",
+    )
+    .expect("script");
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "try.cmd"]).current_dir(&denied);
+    policy.run_child(cmd).expect("child starts");
+    assert_eq!(std::fs::read(&keep).expect("keep"), b"keep");
+    let meta = std::fs::symlink_metadata(&link).expect("symlink was deleted");
+    assert!(
+        meta.file_type().is_symlink(),
+        "the child replaced the symlink"
+    );
+    assert_eq!(attribute_mask(&outside), before);
 }
 
 #[cfg(test)]
@@ -12415,6 +12494,12 @@ fn set_file_attributes(wide: &[u16], attributes: u32) -> Result<(), KernelError>
             return Err(win32_error("SetFileAttributesW", code));
         }
     }
+    let units: Vec<u16> = wide.iter().copied().take_while(|unit| *unit != 0).collect();
+    let path = PathBuf::from(OsString::from_wide(&units));
+    // `SetFileAttributesW` follows a symlink and would stamp the target.
+    if path_is_reparse(&path).unwrap_or(false) {
+        return set_reparse_attributes(&path, attributes);
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32;
@@ -12436,27 +12521,19 @@ fn set_file_attributes_path(path: &Path, attributes: u32) -> Result<(), KernelEr
 /// Returns the previous attributes when this call set the read-only bit.
 /// A file that was already read-only is left alone so restore does not clear it.
 fn mark_readonly_file(path: &Path) -> Result<Option<u32>, KernelError> {
-    use std::os::windows::ffi::OsStrExt;
     const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
-    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileAttributesW(name: *const u16) -> u32;
-    }
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    if attributes == INVALID_FILE_ATTRIBUTES {
-        return Err(last_error("GetFileAttributesW"));
-    }
+    let attributes = read_file_attributes(path)?;
     if attributes & FILE_ATTRIBUTE_READONLY != 0 {
         return Ok(None);
     }
-    set_file_attributes(&wide, attributes | FILE_ATTRIBUTE_READONLY)?;
+    set_file_attributes_path(path, attributes | FILE_ATTRIBUTE_READONLY)?;
     Ok(Some(attributes))
 }
 
 fn read_file_attributes(path: &Path) -> Result<u32, KernelError> {
+    if path_is_reparse(path).unwrap_or(false) {
+        return reparse_attributes(path);
+    }
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -12468,6 +12545,85 @@ fn read_file_attributes(path: &Path) -> Result<u32, KernelError> {
         return Err(last_error("GetFileAttributesW"));
     }
     Ok(attributes)
+}
+
+fn open_reparse(path: &Path, access: Dword) -> Result<CloseOnDrop, KernelError> {
+    let wide = wide_path(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_ALL,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(last_error("open reparse point"));
+    }
+    Ok(CloseOnDrop(handle))
+}
+
+fn reparse_attributes(path: &Path) -> Result<u32, KernelError> {
+    let file = open_reparse(path, FILE_READ_ATTRIBUTES)?;
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_low: 0,
+        creation_high: 0,
+        access_low: 0,
+        access_high: 0,
+        write_low: 0,
+        write_high: 0,
+        volume_serial: 0,
+        size_high: 0,
+        size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    let ok = unsafe { GetFileInformationByHandle(file.0, &mut info) };
+    if ok == 0 {
+        return Err(last_error("GetFileInformationByHandle"));
+    }
+    Ok(info.file_attributes)
+}
+
+fn set_reparse_attributes(path: &Path, attributes: u32) -> Result<(), KernelError> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(file: Handle, class: i32, info: *const u8, size: u32) -> i32;
+    }
+    #[repr(C)]
+    struct FileBasicInfo {
+        creation: i64,
+        access: i64,
+        write: i64,
+        change: i64,
+        attributes: u32,
+    }
+    const FILE_WRITE_ATTRIBUTES: Dword = 0x0100;
+    let file = open_reparse(path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
+    let info = FileBasicInfo {
+        creation: 0,
+        access: 0,
+        write: 0,
+        change: 0,
+        attributes,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.0,
+            0,
+            (&raw const info).cast(),
+            std::mem::size_of::<FileBasicInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("SetFileInformationByHandle"));
+    }
+    Ok(())
 }
 
 /// Attributes saved by a live journal for `path`, if one has a trailer.
@@ -12534,22 +12690,15 @@ fn write_deny_tree(
             )));
         }
     };
-    if !top {
-        match path_is_reparse(path) {
-            Ok(true) => {
-                return Err(KernelError::Apply(format!(
-                    "write deny {} is a reparse point; child was not started",
-                    path.display()
-                )));
-            }
-            Ok(false) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(KernelError::Apply(format!(
-                    "write deny {}: {err}",
-                    path.display()
-                )));
-            }
+    match path_is_reparse(path) {
+        Ok(true) => return push_file_write_deny(path, sid, guards),
+        Ok(false) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(KernelError::Apply(format!(
+                "write deny {}: {err}",
+                path.display()
+            )));
         }
     }
     if meta.is_dir() {
@@ -12935,6 +13084,90 @@ fn set_named_ace(
     )
 }
 
+fn set_reparse_aces(
+    path: &Path,
+    sid: Handle,
+    entries: &[(Dword, u32, Dword)],
+    attributes: Option<u32>,
+) -> Result<AclRestore, KernelError> {
+    let wide = wide_path(path);
+    let file = open_reparse(path, READ_CONTROL | WRITE_DAC)?;
+    let mut dacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let got = unsafe {
+        GetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if got != 0 {
+        return Err(win32_error("GetSecurityInfo", got));
+    }
+    let current_sd = LocalMem(sd);
+    let mut raw: Vec<ExplicitAccessW> = entries
+        .iter()
+        .map(|(permissions, mode, inheritance)| ExplicitAccessW {
+            grf_access_permissions: *permissions,
+            grf_access_mode: *mode,
+            grf_inheritance: *inheritance,
+            trustee: TrusteeW {
+                p_multiple_trustee: ptr::null_mut(),
+                multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                ptstr_name: sid,
+            },
+        })
+        .collect();
+    let mut new_acl = ptr::null_mut();
+    let set = unsafe { SetEntriesInAclW(raw.len() as u32, raw.as_mut_ptr(), dacl, &mut new_acl) };
+    if set != 0 {
+        return Err(win32_error("SetEntriesInAclW", set));
+    }
+    let new_acl = LocalMem(new_acl);
+    let (restore_sd, restore_dacl) = if let Some(bytes) = earliest_live_saved_sd(&wide) {
+        let mem = sd_local(&bytes)?;
+        let saved = dacl_from_mem(&mem)?;
+        (mem, saved)
+    } else {
+        let saved = dacl_from_mem(&current_sd)?;
+        (current_sd, saved)
+    };
+    let journal = journal_saved_dacl(&wide, FILE_REPARSE_NOFOLLOW, restore_sd.0, attributes)?;
+    let applied = unsafe {
+        SetSecurityInfo(
+            file.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_acl.0,
+            ptr::null_mut(),
+        )
+    };
+    if applied != 0 {
+        if let Some(path) = &journal {
+            acl_journal::forget(path);
+        }
+        return Err(win32_error("SetSecurityInfo", applied));
+    }
+    Ok(AclRestore {
+        path: wide,
+        object_type: FILE_REPARSE_NOFOLLOW,
+        _sd: restore_sd,
+        dacl: restore_dacl,
+        restored: false,
+        restore_attributes: None,
+        journal,
+    })
+}
+
 fn set_security_aces(
     wide: &[u16],
     object_type: u32,
@@ -12943,6 +13176,13 @@ fn set_security_aces(
     propagate: bool,
     attributes: Option<u32>,
 ) -> Result<AclRestore, KernelError> {
+    if object_type == SE_FILE_OBJECT {
+        let units: Vec<u16> = wide.iter().copied().take_while(|unit| *unit != 0).collect();
+        let path = PathBuf::from(OsString::from_wide(&units));
+        if path_is_reparse(&path).unwrap_or(false) {
+            return set_reparse_aces(&path, sid, entries, attributes);
+        }
+    }
     // Another jail may be editing this DACL. The get then returns 122
     // (`ERROR_INSUFFICIENT_BUFFER`) and the same arguments succeed.
     const ERROR_INSUFFICIENT_BUFFER: Dword = 122;

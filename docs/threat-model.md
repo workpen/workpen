@@ -137,10 +137,13 @@ The parent is trusted. The child is not.
   bit, and a later jail on that path copies the trailer instead of
   dropping it. `repair_abandoned_acl_journals`, and a restore that could
   not write the attribute, put those attributes back. A file that was
-  already read-only stays read-only. A directory deny does not set the
-  attribute. It denies a new name and delete-child. The process
-  container also lists the path read-only. The token jail denies write
-  on that path. On Linux, `with_write_deny` follows a symlink while
+  already read-only stays read-only. A symlink file is denied as the
+  reparse point. The target's attributes are not changed. A reparse
+  point under a denied directory does not cancel the child. A directory
+  deny does not set the attribute. It denies a new name and
+  delete-child. The process container also lists the path read-only.
+  The token jail denies write on that path. On Linux, `with_write_deny`
+  follows a symlink while
   each hop stays inside a read-write grant and the final target is a
   regular file or directory. A symlink whose target is another symlink
   inside the grant still starts the child, and the denied name stays
@@ -510,10 +513,12 @@ The parent is trusted. The child is not.
   `with_write_deny` sets the read-only attribute on a file before the
   write deny, so a parent delete-child grant cannot remove that file.
   The journal restores the previous attributes when the last jail exits.
-  A file that was already read-only stays read-only. A directory deny
-  does not set the attribute. It denies a new name and delete-child.
-  The process container also lists the path read-only. The token jail
-  denies write on that path. It is not a secret deny. `.git`
+  A file that was already read-only stays read-only. A symlink file is
+  denied as the reparse point. The target's attributes are not changed.
+  A reparse point under a denied directory does not cancel the child.
+  A directory deny does not set the attribute. It denies a new name and
+  delete-child. The process container also lists the path read-only.
+  The token jail denies write on that path. It is not a secret deny. `.git`
   stays out of the default secret list.
 - A macOS jail denies container sockets, those CLIs, Docker Mach
   services, and Docker shared-memory names in every network mode.
