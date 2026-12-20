@@ -3677,6 +3677,45 @@ fn two_directory_write_denies_drop_the_first_deny_ace() {
 
 #[cfg(test)]
 #[test]
+fn write_deny_blocks_a_new_file_under_an_existing_subdirectory() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let root = tempfile::tempdir().expect("temp");
+    let denied = root.path().join("root");
+    let sub = denied.join("sub");
+    std::fs::create_dir_all(&sub).expect("sub");
+    let existing = sub.join("keep.txt");
+    std::fs::write(&existing, b"keep").expect("keep");
+    // The current-user deny includes FILE_WRITE_ATTRIBUTES, so the
+    // grant cannot set this bit after that ACE is on the file.
+    mark_readonly_file(&existing).expect("readonly");
+    let policy = super::process_jail(root.path(), std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_write_deny(&denied)
+        .expect("deny");
+    let user = current_user_sid().expect("user");
+    let _guards = grant_write_deny_aces(&policy, user_sid_handle(&user)).expect("aces");
+    let sub_acl = file_acl_bytes(&sub).expect("sub acl");
+    assert!(
+        direct_deny_aces_for_sid(&sub_acl, &user) > 0,
+        "an existing subdirectory needs its own deny ACE"
+    );
+    let created = sub.join("new.txt");
+    let err = std::fs::write(&created, b"no").expect_err("root\\sub\\new.txt must fail");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "root\\sub\\new.txt must be access denied, got {err}"
+    );
+    assert!(!created.exists(), "root\\sub\\new.txt must not be created");
+    assert_eq!(
+        std::fs::read(&existing).expect("read keep.txt"),
+        b"keep",
+        "an existing file under sub stays readable"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn replace_stamp_revoke_keeps_a_file_read_execute_ace() {
     let dir = tempfile::tempdir().expect("temp");
     let file = dir.path().join("f0");
@@ -3786,6 +3825,34 @@ fn deny_aces_for_sid(acl: &[u8], sid: &[u8]) -> usize {
         }
         let ace = &acl[offset..offset + ace_size];
         if ace[0] == ACCESS_DENIED_ACE_TYPE && ace_has_sid(ace, sid) {
+            denies += 1;
+        }
+        offset += ace_size;
+    }
+    denies
+}
+
+#[cfg(test)]
+fn direct_deny_aces_for_sid(acl: &[u8], sid: &[u8]) -> usize {
+    const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
+    const INHERITED_ACE: u8 = 0x10;
+    if acl.len() < 8 {
+        return 0;
+    }
+    let count = u16::from_le_bytes([acl[4], acl[5]]) as usize;
+    let mut offset = 8usize;
+    let mut denies = 0usize;
+    for _ in 0..count {
+        if offset + 8 > acl.len() {
+            break;
+        }
+        let ace_size = u16::from_le_bytes([acl[offset + 2], acl[offset + 3]]) as usize;
+        if ace_size < 8 || offset + ace_size > acl.len() {
+            break;
+        }
+        let ace = &acl[offset..offset + ace_size];
+        if ace[0] == ACCESS_DENIED_ACE_TYPE && ace[1] & INHERITED_ACE == 0 && ace_has_sid(ace, sid)
+        {
             denies += 1;
         }
         offset += ace_size;
@@ -12400,9 +12467,9 @@ fn write_deny_tree(
         }
     }
     if meta.is_dir() {
-        if top {
-            push_directory_write_deny(path, sid, guards)?;
-        }
+        // `NO_INHERITANCE` does not update a directory that already
+        // exists, so each directory in the walk needs its own deny.
+        push_directory_write_deny(path, sid, guards)?;
         return walk_write_deny_children(path, sid, guards, depth, seen);
     }
     push_file_write_deny(path, sid, guards)
