@@ -75,6 +75,13 @@ struct Prepared {
 
 static POOL: Mutex<Pool> = Mutex::new(Pool { specs: Vec::new() });
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
+
+/// True only after the x64 prologues were patched.
+/// ARM64 `install` returns Ok so the native container can start, and
+/// this stays false because those patches were not applied.
+pub(super) fn pool_hooks_patched() -> bool {
+    HOOKS.get().is_some()
+}
 /// Cave address the `CreateProcessW` jump lands on after `install`.
 static PROCESS_HOOK_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -142,7 +149,13 @@ impl MxcArm {
     /// exists and before the suspended child is created. Doing it earlier
     /// makes `CreateProcessSecurityEnvironment` fail with access denied.
     pub(super) fn enter(paths: Vec<PathBuf>) -> Result<Self, KernelError> {
-        finish_enter(install(), paths)
+        install()?;
+        if cfg!(target_arch = "aarch64") && pool_hooks_patched() {
+            return Err(KernelError::Apply(
+                "ARM64 reported x64 hooks that were not patched".into(),
+            ));
+        }
+        finish_enter(Ok(()), paths)
     }
 }
 
@@ -880,6 +893,7 @@ mod tests {
     #[test]
     fn arm64_pool_hook_skips_the_x64_patch() {
         super::install().expect("arm64 pool skip");
+        assert!(!super::pool_hooks_patched());
     }
 
     #[cfg(target_arch = "x86_64")]
