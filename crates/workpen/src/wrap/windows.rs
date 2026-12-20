@@ -7407,6 +7407,7 @@ fn ensure_descendant_create_prologue(export: *const u8) -> Result<(), KernelErro
     }
 }
 
+#[cfg(feature = "mxc")]
 static DESCENDANT_HOOK_PATCHED: AtomicBool = AtomicBool::new(false);
 
 /// True only after an x64 descendant cave was written.
