@@ -1667,6 +1667,9 @@ fn command_string_scan_allows_a_drive_relative_env() {
     deny_named("git show C:foo:.env", ".env");
     deny_named(r"set D=C:\.env", ".env");
     deny_named("set D=C:/.env", ".env");
+    // Windows folds `C:.ssh\config` onto `.ssh\config`. Other hosts keep
+    // the drive letter in that segment, and argv does not chop it.
+    #[cfg(windows)]
     deny_named(r"set D=C:.ssh\config", ".ssh");
 }
 
