@@ -1341,6 +1341,18 @@ fn is_single_drive_letter(text: &str) -> bool {
     bytes.len() == 1 && bytes[0].is_ascii_alphabetic()
 }
 
+/// `C:.env`: one drive letter, then a relative name with no slash.
+///
+/// Not a filesystem dest. Classifying it canonicalizes to the drive
+/// cwd's `.env` on Windows. Argv returns before that classify.
+fn is_drive_relative_name(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return false;
+    }
+    !token[2..].contains(['\\', '/'])
+}
+
 fn check_filesystem_dest(
     token: &str,
     root: &Path,
@@ -4352,17 +4364,25 @@ fn candidate_is_denied(candidate: &str, policy: &DenyPolicy) -> bool {
             continue;
         }
         // Classify the value only. Do not colon-split `FOO=https://...`.
+        // `D=C:.env` is the same drive-relative residual as `type C:.env`.
         if let Some(value) = assignment_dest_value(peeled) {
-            if !is_http_url(value) && is_path_denied(Path::new(value), policy) {
+            if !is_http_url(value)
+                && !is_drive_relative_name(value)
+                && is_path_denied(Path::new(value), policy)
+            {
                 return true;
             }
             continue;
         }
-        if is_path_denied(Path::new(peeled), policy) {
+        // Skip a one-letter drive plus a relative name (`C:.env`).
+        // `C:\.env`, `file://`, and `C:.ssh\config` are still classified.
+        // `HEAD:.env` falls through to the suffix.
+        if !is_drive_relative_name(peeled) && is_path_denied(Path::new(peeled), policy) {
             return true;
         }
         // `HEAD:.env` and `file://` still split. An https URL does not.
-        if let Some((_, after)) = peeled.rsplit_once(':') {
+        // `C:.env` keeps the drive letter and is not split.
+        if let Some(after) = non_drive_colon_suffix(peeled) {
             let after = peel_shell_meta(after);
             if !after.is_empty()
                 && !after.starts_with('-')

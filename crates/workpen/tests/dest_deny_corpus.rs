@@ -1641,6 +1641,39 @@ fn windows_trailing_dot_space_and_data_stream_match_secret_globs() {
 }
 
 #[test]
+fn command_string_scan_allows_a_drive_relative_env() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let policy = DenyPolicy::default();
+    reject_command_secret_path_tokens("type C:.env", &policy)
+        .expect("type C:.env is drive-relative, not .env");
+    reject_command_secret_path_tokens("type c:.env", &policy)
+        .expect("type c:.env is the same drive-relative name");
+    reject_command_secret_path_tokens("type .env", &policy).expect_err("type .env stays denied");
+    check_command_argv(&["type", "C:.env"], root, &policy).expect("argv C:.env stays allowed");
+    check_command_argv(&["git", "show", "HEAD:.env"], root, &policy)
+        .expect_err("git show HEAD:.env stays denied");
+    let deny_named = |command: &str, needle: &str| {
+        let err = reject_command_secret_path_tokens(command, &policy).expect_err(command);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(needle),
+            "{command} must name {needle}, got {msg}"
+        );
+    };
+    deny_named("git show HEAD:.env", ".env");
+    deny_named(r"type C:\.env", ".env");
+    deny_named("type C:/.env", ".env");
+    deny_named("git show C:foo:.env", ".env");
+    deny_named(r"set D=C:\.env", ".env");
+    deny_named("set D=C:/.env", ".env");
+    // Windows folds `C:.ssh\config` onto `.ssh\config`. Other hosts keep
+    // the drive letter in that segment, and argv does not chop it.
+    #[cfg(windows)]
+    deny_named(r"set D=C:.ssh\config", ".ssh");
+}
+
+#[test]
 fn dest_deny_glob_regex_bare_double_star_matches_files_under_the_prefix() {
     assert!(path_matches_deny_glob("**", "file"));
     assert!(path_matches_deny_glob("**", "a/b"));
