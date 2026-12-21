@@ -5845,9 +5845,13 @@ fn join_link_text(link: &Path, raw: &Path) -> PathBuf {
 }
 
 /// Stat each component of the joined link text before `..` is popped.
-/// A symlink with a later name or `..` is a hop even outside a grant.
-/// The final component is the next hop only when it is inside a grant
-/// and the text has no `..`. A missing component refuses the hop.
+/// A symlink followed by `..` is a hop, including one outside a grant,
+/// because a lexical pop would apply to the link path. A symlink inside
+/// a grant followed by another name is a hop. A symlink outside the
+/// grant followed only by normal names is a directory prefix (`/var` on
+/// macOS) and is not a hop. The final component is the next hop only
+/// when it is inside a grant and the text has no `..`. A missing
+/// component refuses the hop.
 #[cfg(any(test, target_os = "linux"))]
 fn link_text_has_symlink(joined: &Path, grants: &[PathBuf]) -> std::io::Result<bool> {
     let components: Vec<std::path::Component<'_>> = joined.components().collect();
@@ -5873,18 +5877,25 @@ fn link_text_has_symlink(joined: &Path, grants: &[PathBuf]) -> std::io::Result<b
             },
             std::path::Component::Normal(name) => {
                 current.push(name);
-                let more = components[index + 1..].iter().any(|next| {
-                    matches!(
-                        next,
-                        std::path::Component::Normal(_) | std::path::Component::ParentDir
-                    )
-                });
+                let rest = &components[index + 1..];
+                let later_parent = rest
+                    .iter()
+                    .any(|next| matches!(next, std::path::Component::ParentDir));
+                let more_normal = rest
+                    .iter()
+                    .any(|next| matches!(next, std::path::Component::Normal(_)));
                 match std::fs::symlink_metadata(&current) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         let inside_grant =
                             grants.iter().any(|grant| deny_path_inside(&current, grant));
-                        let next_hop = !more && inside_grant && !has_parent;
-                        if !next_hop {
+                        // `..` after a symlink is the wrong inode if it is
+                        // popped lexically. A name after an in-grant symlink
+                        // can leave the grant (`alias/ext.txt`). A prefix
+                        // such as `/var` is outside the grant and has no `..`.
+                        if later_parent || (more_normal && inside_grant) {
+                            return Ok(true);
+                        }
+                        if !more_normal && (!inside_grant || has_parent) {
                             return Ok(true);
                         }
                     }
@@ -5986,10 +5997,8 @@ fn write_deny_mount_plan(
         let raw = std::fs::read_link(&current).map_err(|_| refuse_symlink_hop())?;
         let joined = join_link_text(&current, &raw);
         // `jump/../secret.txt` must stat `jump` before `..` pops it.
-        // A symlink outside the grant is still a hop when another
-        // component follows, so `..` is not applied to the link path.
-        // The final component is the next hop only inside a grant
-        // when the text has no `..`.
+        // `..` after a symlink is still a hop outside the grant.
+        // A directory prefix outside the grant, such as `/var`, is not.
         if link_text_has_symlink(&joined, grants).map_err(|_| refuse_symlink_hop())? {
             return Err(refuse_symlink_hop());
         }
