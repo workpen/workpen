@@ -62,7 +62,11 @@
 //!   a workspace root, agrees with [`crate::check_command_argv`] on cmd
 //!   caret normalization, PowerShell `-EncodedCommand` (including an
 //!   invalid payload), `pwsh -File -` and `-Command -`, a Windows 8.3
-//!   short name, and a hardlink of a denied name. Dest-deny globs accept brace
+//!   short name, and a hardlink of a denied name. Bash `$'...'` and
+//!   `$"..."` are peeled before that check, including a `\xNN` byte
+//!   inside the quoted word. A base64 argument or a chr argument whose
+//!   decoded bytes are a secret dest is denied. A visible
+//!   `'...' + '...'` join stays allowed. Dest-deny globs accept brace
 //!   alternation and backslash escapes, with the same meaning in the
 //!   Seatbelt regex and the in-process matcher. `.` and `..` and empty
 //!   segments stay rejected. `.env` stays denied. On Windows, `C:foo`
