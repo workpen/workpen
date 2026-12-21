@@ -1842,10 +1842,26 @@ fn policy_prints_jail_without_secret_bytes() {
         .args(["--", ".env"])
         .output()
         .expect("spawn");
-    assert_eq!(would.status.code(), Some(0));
+    assert_eq!(
+        would.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&would.stderr)
+    );
     let text = String::from_utf8_lossy(&would.stdout);
     assert!(text.contains("would-deny"), "{text}");
     assert!(!text.contains("SECRET"));
+    let run = workpen()
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", ".env"])
+        .output()
+        .expect("spawn");
+    assert_eq!(
+        would.status.code(),
+        run.status.code(),
+        "policy would-deny must exit with the same status as run"
+    );
 }
 
 #[cfg(unix)]
@@ -1934,7 +1950,7 @@ fn policy_json_formats_a_dest_deny() {
         .expect("spawn");
     assert_eq!(
         out.status.code(),
-        Some(0),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1950,6 +1966,17 @@ fn policy_json_formats_a_dest_deny() {
             && line.contains("\"matched\":\"**/.env\""),
         "{line}"
     );
+    let run = workpen()
+        .args(["run", "--json", "--root"])
+        .arg(dir.path())
+        .args(["--", ".env"])
+        .output()
+        .expect("spawn");
+    assert_eq!(
+        out.status.code(),
+        run.status.code(),
+        "policy --json must exit with the same status as run --json"
+    );
 }
 
 #[test]
@@ -1963,7 +1990,7 @@ fn policy_json_names_an_invalid_encoded_command() {
         .expect("spawn");
     assert_eq!(
         out.status.code(),
-        Some(0),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1975,6 +2002,17 @@ fn policy_json_names_an_invalid_encoded_command() {
             && line.contains("\"kind\":\"encoded_command\"")
             && !line.contains("\"kind\":\"path_guard\""),
         "{line}"
+    );
+    let run = workpen()
+        .args(["run", "--json", "--root"])
+        .arg(dir.path())
+        .args(["--", "pwsh", "-EncodedCommand", "!!!not-base64!!!"])
+        .output()
+        .expect("spawn");
+    assert_eq!(
+        out.status.code(),
+        run.status.code(),
+        "policy --json must exit with the same status as run --json"
     );
 }
 
