@@ -46,6 +46,14 @@ fn command_string_scan_allows_drive_relative_env_when_cwd_has_env() {
     let ours = std::fs::canonicalize(dir.path().join(".env")).expect("our .env");
     let via_drive = std::fs::canonicalize("C:.env").expect("C:.env in the drive cwd");
     assert_eq!(via_drive, ours, "C:.env must be the cwd .env");
+    reject_command_secret_path_tokens("cmd /c if exist C:.env", dir.path(), &DenyPolicy::default())
+        .expect("cmd /c if exist C:.env stays allowed when the drive cwd has .env");
+    check_command_argv(
+        &["cmd", "/c", "if exist C:.env"],
+        dir.path(),
+        &DenyPolicy::default(),
+    )
+    .expect("argv if exist C:.env stays allowed when the drive cwd has .env");
 
     let policy = DenyPolicy::default();
     let root = dir.path();

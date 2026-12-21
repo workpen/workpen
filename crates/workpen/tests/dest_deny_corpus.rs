@@ -411,9 +411,22 @@ fn argv_shell_meta_bash_c_interpreter_function_call_and_git_colon() {
         &policy,
     )
     .expect_err("function-call quoted path");
+    let CheckDestError::DestDeny(DestDenyError::Denied(deny)) = &err else {
+        panic!("function-call close paren must deny the peeled path .env, got: {err}");
+    };
     assert!(
-        err.to_string().contains(".env"),
-        "function-call close paren must keep quoted .env, got: {err}"
+        matches!(deny.display.as_str(), ".env" | "./.env" | r".\.env"),
+        "function-call close paren must keep the peeled path .env, got: {err}"
+    );
+    assert_eq!(
+        deny.kind,
+        DestDenyKind::DenyGlob,
+        "function-call close paren must keep the peeled path .env, got: {err}"
+    );
+    let text = err.to_string();
+    assert!(
+        names_deny_glob_token(&text, "**/.env") && text.ends_with(&format!(": {}", deny.display)),
+        "function-call close paren must keep the peeled path .env, got: {text}"
     );
     reject_command_secret_path_tokens("git show HEAD:.env", std::path::Path::new("."), &policy)
         .expect_err("git colon pathspec");
