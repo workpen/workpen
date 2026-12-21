@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.18.5](https://github.com/workpen/workpen/compare/v0.18.4...v0.18.5) (2026-12-21)
+
+
+### Bug Fixes
+
+* exit 3 when policy would refuse a command ([#673](https://github.com/workpen/workpen/issues/673)) ([83be537](https://github.com/workpen/workpen/commit/83be537b898d2aa1df32682614cfad136a4d6e2a))
+* peel bash dollar quotes and decoded Python secret paths ([#671](https://github.com/workpen/workpen/issues/671)) ([4604d19](https://github.com/workpen/workpen/commit/4604d1934db11dc0b5bca80b164ac23987d523f1))
+* say when Windows none leaves the host network ([#674](https://github.com/workpen/workpen/issues/674)) ([5a3ba9a](https://github.com/workpen/workpen/commit/5a3ba9a54e634b569256cada08895f3f4c07f50d))
+
 ## [0.18.4](https://github.com/workpen/workpen/compare/v0.18.3...v0.18.4) (2026-12-21)
 
 
