@@ -322,28 +322,44 @@ fn windows_same_inode_sibling_of_env_is_denied() {
 #[test]
 fn argv_cat_env_and_plain_echo() {
     let policy = DenyPolicy::default();
-    let err =
-        reject_command_secret_path_tokens("cat .env", &policy).expect_err("cat .env must deny");
+    let err = reject_command_secret_path_tokens("cat .env", std::path::Path::new("."), &policy)
+        .expect_err("cat .env must deny");
     match err {
-        DestDenyError::CommandToken { token } => {
-            assert!(token.contains(".env"), "{token}");
+        CheckDestError::DestDeny(DestDenyError::Denied(deny)) => {
+            assert_eq!(deny.kind, DestDenyKind::DenyGlob);
+            assert!(
+                deny.display.contains(".env") || deny.message().contains(".env"),
+                "{deny:?}"
+            );
         }
-        other => panic!("expected CommandToken, got {other}"),
+        other => panic!("expected deny glob, got {other}"),
     }
-    reject_command_secret_path_tokens("echo hello", &policy).expect("plain echo ok");
-    reject_command_secret_path_tokens("ls -la", &policy).expect("flags pass");
+    reject_command_secret_path_tokens("echo hello", std::path::Path::new("."), &policy)
+        .expect("plain echo ok");
+    reject_command_secret_path_tokens("ls -la", std::path::Path::new("."), &policy)
+        .expect("flags pass");
 }
 
 #[test]
 fn argv_denies_pairing_and_auth_tokens() {
     let policy = DenyPolicy::default();
-    reject_command_secret_path_tokens("cat gateway/pairing.json", &policy)
-        .expect_err("relative pairing");
-    reject_command_secret_path_tokens("cat /tmp/bline/gateway/pairing.json", &policy)
-        .expect_err("absolute pairing");
-    reject_command_secret_path_tokens("cat auth.json", &policy).expect_err("auth.json");
-    reject_command_secret_path_tokens("cat auth-work.json", &policy).expect_err("auth-*.json");
-    reject_command_secret_path_tokens("cat pairing.json", &policy)
+    reject_command_secret_path_tokens(
+        "cat gateway/pairing.json",
+        std::path::Path::new("."),
+        &policy,
+    )
+    .expect_err("relative pairing");
+    reject_command_secret_path_tokens(
+        "cat /tmp/bline/gateway/pairing.json",
+        std::path::Path::new("."),
+        &policy,
+    )
+    .expect_err("absolute pairing");
+    reject_command_secret_path_tokens("cat auth.json", std::path::Path::new("."), &policy)
+        .expect_err("auth.json");
+    reject_command_secret_path_tokens("cat auth-work.json", std::path::Path::new("."), &policy)
+        .expect_err("auth-*.json");
+    reject_command_secret_path_tokens("cat pairing.json", std::path::Path::new("."), &policy)
         .expect("bare pairing.json is not **/gateway/pairing.json");
 }
 
@@ -356,41 +372,72 @@ fn argv_denies_hardlink_and_symlink_tokens() {
     std::fs::hard_link(&env, &sibling).expect("hardlink");
     let policy = DenyPolicy::default();
     let cmd = format!("cat {}", sibling.display());
-    reject_command_secret_path_tokens(&cmd, &policy)
+    reject_command_secret_path_tokens(&cmd, dir.path(), &policy)
         .expect_err("argv must dest-deny hardlink sibling token");
     #[cfg(unix)]
     {
         let alias = dir.path().join("config");
         std::os::unix::fs::symlink(&env, &alias).expect("symlink");
         let cmd = format!("cat {}", alias.display());
-        reject_command_secret_path_tokens(&cmd, &policy)
+        reject_command_secret_path_tokens(&cmd, dir.path(), &policy)
             .expect_err("argv must dest-deny symlink token to .env");
     }
-    reject_command_secret_path_tokens("ls -la", &policy).expect("flags still pass");
-    reject_command_secret_path_tokens("echo hello", &policy).expect("plain words still pass");
-    reject_command_secret_path_tokens("cat .env.example", &policy).expect("template still allowed");
+    reject_command_secret_path_tokens("ls -la", std::path::Path::new("."), &policy)
+        .expect("flags still pass");
+    reject_command_secret_path_tokens("echo hello", std::path::Path::new("."), &policy)
+        .expect("plain words still pass");
+    reject_command_secret_path_tokens("cat .env.example", std::path::Path::new("."), &policy)
+        .expect("template still allowed");
 }
 
 #[test]
 fn argv_shell_meta_bash_c_interpreter_function_call_and_git_colon() {
     let policy = DenyPolicy::default();
-    reject_command_secret_path_tokens("cat .env;", &policy).expect_err("trailing semicolon");
-    reject_command_secret_path_tokens("cat .env)", &policy).expect_err("trailing paren");
-    reject_command_secret_path_tokens("bash -c 'cat .env'", &policy).expect_err("quoted bash -c");
-    reject_command_secret_path_tokens("python3 -c \"print(open('.env').read())\"", &policy)
-        .expect_err("interpreter quoted path");
-    let err = reject_command_secret_path_tokens("python3 -c open('.env')", &policy)
-        .expect_err("function-call quoted path");
+    reject_command_secret_path_tokens("cat .env;", std::path::Path::new("."), &policy)
+        .expect_err("trailing semicolon");
+    reject_command_secret_path_tokens("cat .env)", std::path::Path::new("."), &policy)
+        .expect_err("trailing paren");
+    reject_command_secret_path_tokens("bash -c 'cat .env'", std::path::Path::new("."), &policy)
+        .expect_err("quoted bash -c");
+    reject_command_secret_path_tokens(
+        "python3 -c \"print(open('.env').read())\"",
+        std::path::Path::new("."),
+        &policy,
+    )
+    .expect_err("interpreter quoted path");
+    let err = reject_command_secret_path_tokens(
+        "python3 -c open('.env')",
+        std::path::Path::new("."),
+        &policy,
+    )
+    .expect_err("function-call quoted path");
+    let CheckDestError::DestDeny(DestDenyError::Denied(deny)) = &err else {
+        panic!("function-call close paren must deny the peeled path .env, got: {err}");
+    };
     assert!(
-        err.to_string().contains("open('.env')"),
-        "function-call close paren must keep quoted .env, got: {err}"
+        matches!(deny.display.as_str(), ".env" | "./.env" | r".\.env"),
+        "function-call close paren must keep the peeled path .env, got: {err}"
     );
-    reject_command_secret_path_tokens("git show HEAD:.env", &policy)
+    assert_eq!(
+        deny.kind,
+        DestDenyKind::DenyGlob,
+        "function-call close paren must keep the peeled path .env, got: {err}"
+    );
+    let text = err.to_string();
+    assert!(
+        names_deny_glob_token(&text, "**/.env") && text.ends_with(&format!(": {}", deny.display)),
+        "function-call close paren must keep the peeled path .env, got: {text}"
+    );
+    reject_command_secret_path_tokens("git show HEAD:.env", std::path::Path::new("."), &policy)
         .expect_err("git colon pathspec");
-    reject_command_secret_path_tokens("cat .env.example", &policy)
+    reject_command_secret_path_tokens("cat .env.example", std::path::Path::new("."), &policy)
         .expect("template exception still allowed");
-    reject_command_secret_path_tokens("git show HEAD:src/main.rs", &policy)
-        .expect("non-secret pathspec ok");
+    reject_command_secret_path_tokens(
+        "git show HEAD:src/main.rs",
+        std::path::Path::new("."),
+        &policy,
+    )
+    .expect("non-secret pathspec ok");
 }
 
 #[test]
@@ -664,15 +711,17 @@ fn check_command_argv_denies_assignment_values() {
         }
         other => panic!("expected DestDeny DenyGlob, got {other:?}"),
     }
-    reject_command_secret_path_tokens("FOO=.env", &policy).expect_err("FOO=.env token must deny");
-    reject_command_secret_path_tokens("bash -c 'FOO=\".env\"'", &policy)
+    reject_command_secret_path_tokens("FOO=.env", std::path::Path::new("."), &policy)
+        .expect_err("FOO=.env token must deny");
+    reject_command_secret_path_tokens("bash -c 'FOO=\".env\"'", std::path::Path::new("."), &policy)
         .expect_err("quoted assignment value must deny");
 
     check_command_argv(&["env", "FOO=readme.md", "bash"], root, &policy)
         .expect("FOO=readme.md stays allowed");
     check_command_argv(&["env", "FOO=1", "bash"], root, &policy).expect("FOO=1 stays allowed");
-    reject_command_secret_path_tokens("echo FOO=bar", &policy).expect("FOO=bar stays allowed");
-    reject_command_secret_path_tokens("cat .env.example", &policy)
+    reject_command_secret_path_tokens("echo FOO=bar", std::path::Path::new("."), &policy)
+        .expect("FOO=bar stays allowed");
+    reject_command_secret_path_tokens("cat .env.example", std::path::Path::new("."), &policy)
         .expect(".env.example stays allowed");
     let err = check_command_argv(&["env", "-S", "BASH_ENV=.env", "bash"], root, &policy)
         .expect_err("env -S BASH_ENV=.env must still dest-deny");
@@ -1645,11 +1694,12 @@ fn command_string_scan_allows_a_drive_relative_env() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     let policy = DenyPolicy::default();
-    reject_command_secret_path_tokens("type C:.env", &policy)
+    reject_command_secret_path_tokens("type C:.env", root, &policy)
         .expect("type C:.env is drive-relative, not .env");
-    reject_command_secret_path_tokens("type c:.env", &policy)
+    reject_command_secret_path_tokens("type c:.env", root, &policy)
         .expect("type c:.env is the same drive-relative name");
-    reject_command_secret_path_tokens("type .env", &policy).expect_err("type .env stays denied");
+    reject_command_secret_path_tokens("type .env", root, &policy)
+        .expect_err("type .env stays denied");
     check_command_argv(&["type", "C:.env"], root, &policy).expect("argv C:.env stays allowed");
     check_command_argv(&["mode", "COM1:9600"], root, &DenyPolicy::default())
         .expect("COM1:9600 is not a secret prefix");
@@ -1681,7 +1731,7 @@ fn command_string_scan_allows_a_drive_relative_env() {
     deny_command("type .env::$DATA", ".env");
     deny_command("type .env:", ".env");
     let deny_named = |command: &str, needle: &str| {
-        let err = reject_command_secret_path_tokens(command, &policy).expect_err(command);
+        let err = reject_command_secret_path_tokens(command, root, &policy).expect_err(command);
         let msg = err.to_string();
         assert!(
             msg.contains(needle),
@@ -1721,13 +1771,13 @@ fn command_string_scan_denies_colon_suffix_on_flags_and_assignments() {
     let deny_command = |command: &str| {
         let err = check_command_dests(command, root, &policy).expect_err(command);
         deny_msg(command, err.to_string());
-        let err = reject_command_secret_path_tokens(command, &policy).expect_err(command);
+        let err = reject_command_secret_path_tokens(command, root, &policy).expect_err(command);
         deny_msg(command, err.to_string());
     };
     let allow_command = |command: &str| {
         check_command_dests(command, root, &policy)
             .unwrap_or_else(|err| panic!("{command} must be allowed, got {err}"));
-        reject_command_secret_path_tokens(command, &policy)
+        reject_command_secret_path_tokens(command, root, &policy)
             .unwrap_or_else(|err| panic!("{command} token scan must be allowed, got {err}"));
     };
 
@@ -3713,10 +3763,15 @@ fn a_pattern_colon_is_not_a_drive() {
 fn a_url_is_not_a_workspace_secret() {
     run_corpus_tag("url");
     let policy = DenyPolicy::default();
-    reject_command_secret_path_tokens("curl https://example.com/.env", &policy)
-        .expect("https url is not a command secret");
-    let err = reject_command_secret_path_tokens("git show HEAD:.env", &policy)
-        .expect_err("HEAD:.env stays denied");
+    reject_command_secret_path_tokens(
+        "curl https://example.com/.env",
+        std::path::Path::new("."),
+        &policy,
+    )
+    .expect("https url is not a command secret");
+    let err =
+        reject_command_secret_path_tokens("git show HEAD:.env", std::path::Path::new("."), &policy)
+            .expect_err("HEAD:.env stays denied");
     assert!(
         err.to_string().contains(".env"),
         "HEAD:.env must still be the command-token deny, got {err}"

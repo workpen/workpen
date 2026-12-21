@@ -1105,17 +1105,16 @@ pub fn deny_patch_dests_with_display(
     Ok(())
 }
 
-/// Argv / command token scan. Does not parse a full shell.
+/// The command-string scan, given a workspace root, agrees with
+/// [`check_command_argv`] on cmd caret normalization, PowerShell
+/// `-EncodedCommand` (including an invalid payload), `pwsh -File -` and
+/// `-Command -`, a Windows 8.3 short name, and a hardlink of a denied name.
 pub fn reject_command_secret_path_tokens(
     command: &str,
+    root: &Path,
     policy: &DenyPolicy,
-) -> Result<(), DestDenyError> {
-    for (display, candidate) in command_path_tokens(command) {
-        if candidate_is_denied(&candidate, policy) {
-            return Err(DestDenyError::CommandToken { token: display });
-        }
-    }
-    Ok(())
+) -> Result<(), CheckDestError> {
+    check_command_dests(command, root, policy)
 }
 
 /// Join a relative dest to `root`. Absolute dests stay as given.
@@ -4547,37 +4546,6 @@ fn peel_shell_parts(s: &str) -> impl Iterator<Item = &str> {
         .filter(|p| !p.is_empty())
 }
 
-fn candidate_is_denied(candidate: &str, policy: &DenyPolicy) -> bool {
-    for peeled in peel_shell_parts(candidate) {
-        // Same text as `check_argv_token`: flag value, assignment value,
-        // or the token. A comparison is not a path.
-        let Some(text) = argv_dest_text(peeled) else {
-            continue;
-        };
-        if is_http_url(text) {
-            continue;
-        }
-        // Skip a one-letter drive plus a relative name (`C:.env`).
-        // `C:\.env`, `file://`, and `C:.ssh\config` are still classified.
-        // `HEAD:.env` and `FOO=HEAD:.env` fall through to the suffix.
-        if !is_drive_relative_name(text) && is_path_denied(Path::new(text), policy) {
-            return true;
-        }
-        // `HEAD:.env` and `file://` still split. An https URL does not.
-        // `C:.env` keeps the drive letter and is not split.
-        if let Some(after) = non_drive_colon_suffix(text) {
-            let after = peel_shell_meta(after);
-            if !after.is_empty()
-                && !after.starts_with('-')
-                && is_path_denied(Path::new(after), policy)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn command_path_tokens(command: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     collect_function_calls(command, &mut out);
@@ -5090,5 +5058,212 @@ mod glob_atom_tests {
         assert_eq!(defaults, vec![(".ssh".into(), true)]);
         assert!(dest_deny_occupy_names("**/.env.*").is_empty());
         assert!(dest_deny_occupy_names("**/*.pem").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod command_string_scan_tests {
+    use super::{
+        CheckDestError, DenyPolicy, DestDenyError, DestDenyKind, check_command_argv,
+        reject_command_secret_path_tokens,
+    };
+    use std::path::Path;
+
+    fn scan_class(err: &CheckDestError) -> &'static str {
+        match err {
+            CheckDestError::DestDeny(DestDenyError::Denied(deny)) => match deny.kind {
+                DestDenyKind::DenyGlob => "deny_glob",
+                DestDenyKind::HardlinkSibling => "hardlink",
+            },
+            CheckDestError::DestDeny(DestDenyError::EncodedCommand) => "invalid_payload",
+            CheckDestError::DestDeny(DestDenyError::StdinScript) => "stdin_script",
+            CheckDestError::DestDeny(DestDenyError::CommandToken { .. }) => "command_token",
+            _ => "other",
+        }
+    }
+
+    fn utf16le_base64(text: &str) -> String {
+        const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes: Vec<u8> = text
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let mut out = String::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let b0 = bytes[index];
+            let b1 = bytes.get(index + 1).copied().unwrap_or(0);
+            let b2 = bytes.get(index + 2).copied().unwrap_or(0);
+            let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | b2 as u32;
+            out.push(ALPHA[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(ALPHA[((triple >> 12) & 0x3f) as usize] as char);
+            if index + 1 < bytes.len() {
+                out.push(ALPHA[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if index + 2 < bytes.len() {
+                out.push(ALPHA[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            index += 3;
+        }
+        out
+    }
+
+    #[cfg(windows)]
+    fn short_basename(path: &Path) -> String {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, size: u32) -> u32;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buf = vec![0u16; 512];
+        let wrote = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        assert!(
+            wrote > 0 && (wrote as usize) < buf.len(),
+            "GetShortPathNameW failed for {}",
+            path.display()
+        );
+        let text = std::ffi::OsString::from_wide(&buf[..wrote as usize]);
+        let text = text.to_string_lossy().into_owned();
+        let base = text.rsplit(['\\', '/']).next().unwrap_or(&text).to_string();
+        assert!(
+            base.contains('~'),
+            "8.3 short name missing for {}: {text}",
+            path.display()
+        );
+        base
+    }
+
+    fn assert_row(command: &str, argv: &[&str], root: &Path, policy: &DenyPolicy, deny: bool) {
+        let argv_result = check_command_argv(argv, root, policy);
+        let scan_result = reject_command_secret_path_tokens(command, root, policy);
+        if deny {
+            let argv_err = argv_result.expect_err(&format!("{command} argv must deny"));
+            let scan_err = scan_result.expect_err(&format!(
+                "{command} string scan must deny like argv ({argv_err})"
+            ));
+            assert_eq!(
+                scan_class(&argv_err),
+                scan_class(&scan_err),
+                "{command} argv={argv_err} scan={scan_err}"
+            );
+        } else {
+            argv_result.unwrap_or_else(|err| panic!("{command} argv must allow, got {err}"));
+            scan_result.unwrap_or_else(|err| panic!("{command} string scan must allow, got {err}"));
+        }
+    }
+
+    #[test]
+    fn command_string_scan_matches_rooted_command_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = dir.path().join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect(".env");
+        let notes = dir.path().join("notes.txt");
+        std::fs::hard_link(&env, &notes).expect("hardlink");
+        let payload = utf16le_base64("Get-Content .env");
+        assert_eq!(payload, "RwBlAHQALQBDAG8AbgB0AGUAbgB0ACAALgBlAG4AdgA=");
+        let policy = DenyPolicy::default();
+        let root = dir.path();
+        let base: Vec<(String, Vec<String>)> = vec![
+            row("cmd /c FOO^=.env", &["cmd", "/c", "FOO^=.env"]),
+            row("cmd /c set FOO^=.env", &["cmd", "/c", "set FOO^=.env"]),
+            row(
+                "cmd /c set a=.e^nv& type %a%",
+                &["cmd", "/c", "set a=.e^nv& type %a%"],
+            ),
+            row("cmd /c set a=.en^v", &["cmd", "/c", "set a=.en^v"]),
+            row(
+                "bash --noprofile --norc -c \"cmd /c set a=.e^nv& type %a%\"",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "cmd /c set a=.e^nv& type %a%",
+                ],
+            ),
+            row("type notes.txt", &["type", "notes.txt"]),
+            row("cmd /c type notes.txt", &["cmd", "/c", "type notes.txt"]),
+            row(
+                &format!("powershell -EncodedCommand {payload}"),
+                &["powershell", "-EncodedCommand", &payload],
+            ),
+            row(
+                &format!("pwsh -EncodedCommand {payload}"),
+                &["pwsh", "-EncodedCommand", &payload],
+            ),
+            row(
+                "powershell -EncodedCommand !!!",
+                &["powershell", "-EncodedCommand", "!!!"],
+            ),
+            row("pwsh -File -", &["pwsh", "-File", "-"]),
+            row("pwsh -Command -", &["pwsh", "-Command", "-"]),
+        ];
+        // Short names exist only on Windows, so the extra rows stay out of the Linux vec.
+        #[cfg(windows)]
+        let deny = {
+            let mut deny = base;
+            let short = short_basename(&env);
+            deny.push(row(&format!("type {short}"), &["type", &short]));
+            deny.push(row(
+                &format!("cmd /c type {short}"),
+                &["cmd", "/c", &format!("type {short}")],
+            ));
+            deny
+        };
+        #[cfg(not(windows))]
+        let deny = base;
+        for (command, argv) in &deny {
+            let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+            assert_row(command, &argv_ref, root, &policy, true);
+        }
+        let allow = [
+            row("type C:.env", &["type", "C:.env"]),
+            row("cmd /c if exist C:.env", &["cmd", "/c", "if exist C:.env"]),
+            row(
+                "python -c \"open('.' + 'env')\"",
+                &["python", "-c", "open('.' + 'env')"],
+            ),
+            row(
+                "pwsh -Command \"Get-Content ('.' + 'env')\"",
+                &["pwsh", "-Command", "Get-Content ('.' + 'env')"],
+            ),
+            row(
+                "node -e \"fs.readFileSync('.'+'env')\"",
+                &["node", "-e", "fs.readFileSync('.'+'env')"],
+            ),
+            row(
+                "cmd /c if r!=.env echo no",
+                &["cmd", "/c", "if r!=.env echo no"],
+            ),
+            row(
+                r#"cmd /c if r!=C:\outside\.env echo no"#,
+                &["cmd", "/c", r"if r!=C:\outside\.env echo no"],
+            ),
+            row(
+                r#"cmd /c type .e".env""#,
+                &["cmd", "/c", r#"type .e".env""#],
+            ),
+            row("cmd /c type .e*", &["cmd", "/c", "type .e*"]),
+        ];
+        for (command, argv) in &allow {
+            let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+            assert_row(command, &argv_ref, root, &policy, false);
+        }
+    }
+
+    fn row(command: &str, argv: &[&str]) -> (String, Vec<String>) {
+        (
+            command.to_string(),
+            argv.iter().map(|part| (*part).to_string()).collect(),
+        )
     }
 }

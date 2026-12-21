@@ -58,7 +58,11 @@
 //!   does not provide`. A directory grant, and a one-file grant whose
 //!   ancestors are already covered, do not use this ruleset.
 //! * **Userspace dest-deny** refuses secret dests in argv and
-//!   [`crate::check_dest`] before spawn. Dest-deny globs accept brace
+//!   [`crate::check_dest`] before spawn. The command-string scan, given
+//!   a workspace root, agrees with [`crate::check_command_argv`] on cmd
+//!   caret normalization, PowerShell `-EncodedCommand` (including an
+//!   invalid payload), `pwsh -File -` and `-Command -`, a Windows 8.3
+//!   short name, and a hardlink of a denied name. Dest-deny globs accept brace
 //!   alternation and backslash escapes, with the same meaning in the
 //!   Seatbelt regex and the in-process matcher. `.` and `..` and empty
 //!   segments stay rejected. `.env` stays denied. On Windows, `C:foo`
@@ -75,15 +79,21 @@
 //!   and refuses writes on macOS, including `file-write-create`. On
 //!   macOS, a directory is a subpath deny. Any other path, including
 //!   one that does not exist yet, is a literal deny. On Linux,
-//!   `with_write_deny` follows one symlink hop when the target is a
-//!   regular file or directory inside a read-write grant, and
-//!   bind-mounts that target read-only. A file symlink name is pinned
-//!   with a read-only mount of that file. A directory symlink name is
-//!   not a mount point. The directory target stays read-only and the
-//!   child starts. A symlink component in the link text is refused
-//!   before `..` is popped when it sits inside the grant. A missing
-//!   component in that text does not start the child. A loop, a second
-//!   symlink, a symlink ancestor inside the grant, a missing target, or
+//!   `with_write_deny` follows a symlink while each hop stays inside a
+//!   read-write grant and the final target is a regular file or
+//!   directory. A symlink whose target is another symlink inside the
+//!   grant still starts the child, and the denied name stays
+//!   unwritable. A symlink to a directory inside the grant pins that
+//!   name as well as the directory. The name is an empty file mount,
+//!   so a read through it does not see the directory. The directory
+//!   inode stays a separate read-only bind. A file symlink name is
+//!   pinned with a read-only mount of that file. A symlink with a
+//!   later name or `..` is refused even outside the grant, so `..`
+//!   is not collapsed across a symlink that was not followed. The
+//!   final component is the next hop only when that symlink is inside
+//!   a grant and the text has no `..`. A missing component in that
+//!   text does not start the child.
+//!   A loop, a symlink ancestor inside the grant, a missing target, or
 //!   a target outside the grant does not start the child. A lexical
 //!   inside check is not a containment proof. A missing write-deny
 //!   path is skipped and is not
@@ -95,9 +105,17 @@
 //!   write deny, so a parent delete-child grant cannot remove that file.
 //!   The journal restores the previous attributes when the last jail
 //!   exits. A file that was already read-only stays read-only. A
-//!   directory deny does not set the attribute. It denies a new name and
-//!   delete-child. The process container also lists the path read-only.
-//!   The token jail denies write on that path.
+//!   symlink file is denied as the reparse point. The target's
+//!   attributes are not changed, and a follow of the name cannot
+//!   change the target bytes. The denied name cannot be renamed or
+//!   deleted. A directory reparse whose target is outside the denied
+//!   tree is not a way to write or create there. A directory reparse
+//!   whose target is inside that tree stamps the children the walk
+//!   would have stamped. A reparse point under a denied directory
+//!   does not cancel the child. A directory deny does not
+//!   set the attribute. It denies a new name and delete-child. The
+//!   process container also lists the path read-only. The token jail
+//!   denies write on that path.
 //!
 //! # What `KernelApply::Applied` does not mean
 //!
@@ -183,21 +201,33 @@
 //!   bit, and a later jail on that path copies the trailer instead of
 //!   dropping it. `repair_abandoned_acl_journals`, and a restore that
 //!   could not write the attribute, put those attributes back. A file
-//!   that was already read-only stays read-only. A directory deny does
-//!   not set the attribute. It denies a new name and delete-child. The
-//!   process container also lists the path read-only. The token jail
-//!   denies write on that path. On Linux, `with_write_deny` follows one
-//!   symlink hop when the target is a regular file or directory inside a
-//!   read-write grant, and bind-mounts that target read-only. A file
-//!   symlink name is pinned with a read-only mount of that file. A
-//!   directory symlink name is not a mount point. The directory target
-//!   stays read-only and the child starts. A symlink component in the
-//!   link text is refused before `..` is popped when it sits inside the
-//!   grant. A missing component in that text does not start the child.
-//!   A loop, a second symlink, a symlink ancestor inside the grant, a
-//!   missing target, or a target outside the grant does not start the
-//!   child. A lexical inside check is not a containment proof. A
-//!   missing write-deny path is skipped
+//!   that was already read-only stays read-only. A symlink file is
+//!   denied as the reparse point. The target's attributes are not
+//!   changed, and a follow of the name cannot change the target bytes.
+//!   The denied name cannot be renamed or deleted. A directory reparse
+//!   whose target is outside the denied tree is not a way to write or
+//!   create there. A directory reparse whose target is inside that tree
+//!   stamps the children the walk would have stamped. A reparse point
+//!   under a denied directory does not cancel the child. A directory deny does not set the attribute. It denies
+//!   a new name and delete-child. The process container also lists the
+//!   path read-only. The token jail denies write on that path. On
+//!   Linux, `with_write_deny` follows a
+//!   symlink while each hop stays inside a read-write grant and the
+//!   final target is a regular file or directory. A symlink whose
+//!   target is another symlink inside the grant still starts the child,
+//!   and the denied name stays unwritable. A symlink to a directory
+//!   inside the grant pins that name as well as the directory. The name
+//!   is an empty file mount, so a read through it does not see the
+//!   directory. The directory inode stays a separate read-only bind. A
+//!   file symlink name is pinned with a read-only mount of that file. A
+//!   symlink with a later name or `..` is refused even outside the
+//!   grant, so `..` is not collapsed across a symlink that was not
+//!   followed. The final component is the next hop only when that
+//!   symlink is inside a grant and the text has no `..`. A missing
+//!   component in that text does not start the child. A loop, a symlink ancestor inside
+//!   the grant, a missing target, or a target outside the grant does
+//!   not start the child. A lexical inside check is not a containment
+//!   proof. A missing write-deny path is skipped
 //!   and is not created. No private mount namespace returns
 //!   [`crate::FileGrantReason::Unsupported`] and does not start the
 //!   child. A dest-deny path, including the symlink path itself, stays
