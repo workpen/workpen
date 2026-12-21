@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.4](https://github.com/workpen/workpen/compare/v0.18.3...v0.18.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* pin write-deny symlinks and root the command-string scan ([#667](https://github.com/workpen/workpen/issues/667)) ([68a60ff](https://github.com/workpen/workpen/commit/68a60ff4a75be22f0f8f7bd0f3bdd576db920310))
+
 ## [0.18.3](https://github.com/workpen/workpen/compare/v0.18.2...v0.18.3) (2026-12-20)
 
 
