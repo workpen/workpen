@@ -8640,10 +8640,26 @@ mod write_file_grant_tests {
         );
         #[cfg(target_os = "linux")]
         {
-            assert!(
-                super::linux::write_deny_namespace_available(),
-                "skip is not a pass: write-deny namespace is unavailable"
-            );
+            // ubuntu-latest cannot enter a private mount namespace. The plan
+            // assertion above still runs. The child proof runs only when the
+            // probe succeeds, and a missing namespace must refuse the child.
+            if !super::linux::write_deny_namespace_available() {
+                let err = process_jail(&grant, std::iter::empty::<&std::path::Path>())
+                    .expect("jail")
+                    .with_write_deny(&link)
+                    .expect_err("a host without a mount namespace must not start the child");
+                assert!(
+                    matches!(
+                        err,
+                        super::KernelError::FileGrant {
+                            reason: super::FileGrantReason::Unsupported,
+                            ..
+                        }
+                    ),
+                    "{err}"
+                );
+                return;
+            }
             let policy = process_jail(&grant, std::iter::empty::<&std::path::Path>())
                 .expect("jail")
                 .with_write_deny(&link)
@@ -8723,10 +8739,25 @@ mod write_file_grant_tests {
         );
         #[cfg(target_os = "linux")]
         {
-            assert!(
-                super::linux::write_deny_namespace_available(),
-                "skip is not a pass: write-deny namespace is unavailable"
-            );
+            // Same host limit as the second-hop test. The plan assertion
+            // above still runs.
+            if !super::linux::write_deny_namespace_available() {
+                let err = process_jail(&grant, std::iter::empty::<&std::path::Path>())
+                    .expect("jail")
+                    .with_write_deny(&link)
+                    .expect_err("a host without a mount namespace must not start the child");
+                assert!(
+                    matches!(
+                        err,
+                        super::KernelError::FileGrant {
+                            reason: super::FileGrantReason::Unsupported,
+                            ..
+                        }
+                    ),
+                    "{err}"
+                );
+                return;
+            }
             let policy = process_jail(&grant, std::iter::empty::<&std::path::Path>())
                 .expect("jail")
                 .with_write_deny(&link)
