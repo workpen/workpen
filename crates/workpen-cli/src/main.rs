@@ -34,7 +34,7 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor> ...
   init [--root DIR]
   doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
 
-The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root and --write are read-write, so a write outside the workspace needs --extra-root or --write. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. --windows-backend token selects the ACL journal.
+The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root and --write are read-write, so a write outside the workspace needs --extra-root or --write. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. On Windows, policy with --windows-backend none prints network: not applied, because that run keeps the host network. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
 run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto uses a process container when the host reports one.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
@@ -368,14 +368,14 @@ const RUN_HELP: &str = "\
 usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] \
 [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
-The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux bind-mounts the path read-only when a private mount namespace is available, and does not start the child when it is not. Windows accepts it when the path sits inside a read-write root. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. It exits 3 when that command would be refused. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, and on Windows also SystemRoot, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
+The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux bind-mounts the path read-only when a private mount namespace is available, and does not start the child when it is not. Windows accepts it when the path sits inside a read-write root. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. It exits 3 when that command would be refused. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, and on Windows also SystemRoot, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 const POLICY_USAGE: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]";
 
 const POLICY_HELP: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]
-Prints the jail and does not start the child. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json formats a refusal, and its exit field is that same status. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
+Prints the jail and does not start the child. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json formats a refusal, and its exit field is that same status. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let (valued, switches): (&[&str], &[&str]) = if force_report {
@@ -885,7 +885,9 @@ fn print_policy(jail: &workpen::KernelPolicy, policy: &DenyPolicy) {
         };
         println!("{access}: {}", grant.path.display());
     }
-    let network = if let Some(port) = jail.network_proxy_port() {
+    let network = if cfg!(windows) && jail.windows_backend() == workpen::WindowsBackend::None {
+        "not applied".to_string()
+    } else if let Some(port) = jail.network_proxy_port() {
         format!("proxy-only localhost:{port}")
     } else if jail.network_blocked() {
         "blocked".to_string()
@@ -1540,6 +1542,7 @@ mod policy_usage_tests {
             TOP_USAGE.contains("The network is blocked unless --net is set."),
             "{TOP_USAGE}"
         );
+        assert!(TOP_USAGE.contains("network: not applied"), "{TOP_USAGE}");
         assert!(
             !TOP_USAGE.contains("cannot use the network"),
             "top usage still says the network cannot be opened"

@@ -11,6 +11,33 @@ fn workpen() -> Command {
     Command::new(env!("CARGO_BIN_EXE_workpen"))
 }
 
+/// Network line for a policy that did not name `--windows-backend`.
+///
+/// On Windows the automatic backend is `none` when no process container
+/// is available. That run keeps the host network, so the line is
+/// `network: not applied` even with `--net`. A jail still prints
+/// `blocked` or `allowed`.
+fn assert_auto_network_line(stdout: &str, opened: bool) {
+    #[cfg(windows)]
+    {
+        let doctor = workpen().arg("doctor").output().expect("doctor");
+        let doc = String::from_utf8_lossy(&doctor.stdout);
+        if doc.lines().any(|line| line == "windows-backend: none") {
+            assert!(
+                stdout.lines().any(|line| line == "network: not applied"),
+                "auto backend is none: {stdout}"
+            );
+            return;
+        }
+    }
+    let expected = if opened {
+        "network: allowed"
+    } else {
+        "network: blocked"
+    };
+    assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+}
+
 #[test]
 fn init_names_an_existing_lock_and_a_new_file() {
     let ws = tempfile::tempdir().expect("workspace");
@@ -788,6 +815,26 @@ fn windows_backend_wslc_run_does_not_start() {
 
 #[cfg(windows)]
 #[test]
+fn policy_windows_backend_none_names_host_network() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["policy", "--windows-backend", "none", "--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("network: not applied"), "{stdout}");
+    assert!(!stdout.contains("network: blocked"), "{stdout}");
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_backend_wslc_policy_does_not_start() {
     let dir = TempDir::new().expect("workspace");
     let marker = dir.path().join("wslc-ran.txt");
@@ -805,7 +852,10 @@ fn windows_backend_wslc_policy_does_not_start() {
         Some(0),
         "stdout={stdout} stderr={stderr}"
     );
-    assert!(stdout.contains("network: blocked"), "{stdout}");
+    assert!(
+        stdout.lines().any(|line| line == "network: blocked"),
+        "{stdout}"
+    );
     assert!(stdout.contains("wslc-network: blocked"), "{stdout}");
     assert!(stdout.contains("wslc-env: image"), "{stdout}");
     assert!(stdout.contains("wslc-program: refused"), "{stdout}");
@@ -1825,7 +1875,7 @@ fn policy_prints_jail_without_secret_bytes() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("network: blocked"), "{stdout}");
+    assert_auto_network_line(&stdout, false);
     assert!(stdout.contains("read-write:"), "{stdout}");
     assert!(stdout.contains("read:"), "{stdout}");
     assert!(stdout.contains("deny: **/.env"), "{stdout}");
@@ -1955,7 +2005,7 @@ fn policy_json_formats_a_dest_deny() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("network: blocked"), "{stdout}");
+    assert_auto_network_line(&stdout, false);
     assert!(!stdout.contains("would-deny:"), "{stdout}");
     assert!(!stdout.contains("SECRET"), "{stdout}");
     let line = stdout.lines().last().expect("refusal line");
@@ -2151,7 +2201,7 @@ fn policy_net_is_allowed_and_dashdash_net_is_the_child() {
         .output()
         .expect("spawn");
     let stdout = String::from_utf8_lossy(&allowed.stdout);
-    assert!(stdout.contains("network: allowed"), "{stdout}");
+    assert_auto_network_line(&stdout, true);
     #[cfg(unix)]
     {
         let child = workpen()
