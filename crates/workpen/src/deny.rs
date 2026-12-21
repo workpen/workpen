@@ -5172,7 +5172,7 @@ mod command_string_scan_tests {
         assert_eq!(payload, "RwBlAHQALQBDAG8AbgB0AGUAbgB0ACAALgBlAG4AdgA=");
         let policy = DenyPolicy::default();
         let root = dir.path();
-        let mut deny: Vec<(String, Vec<String>)> = vec![
+        let base: Vec<(String, Vec<String>)> = vec![
             row("cmd /c FOO^=.env", &["cmd", "/c", "FOO^=.env"]),
             row("cmd /c set FOO^=.env", &["cmd", "/c", "set FOO^=.env"]),
             row(
@@ -5207,15 +5207,20 @@ mod command_string_scan_tests {
             row("pwsh -File -", &["pwsh", "-File", "-"]),
             row("pwsh -Command -", &["pwsh", "-Command", "-"]),
         ];
+        // Short names exist only on Windows, so the extra rows stay out of the Linux vec.
         #[cfg(windows)]
-        {
+        let deny = {
+            let mut deny = base;
             let short = short_basename(&env);
             deny.push(row(&format!("type {short}"), &["type", &short]));
             deny.push(row(
                 &format!("cmd /c type {short}"),
                 &["cmd", "/c", &format!("type {short}")],
             ));
-        }
+            deny
+        };
+        #[cfg(not(windows))]
+        let deny = base;
         for (command, argv) in &deny {
             let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
             assert_row(command, &argv_ref, root, &policy, true);
