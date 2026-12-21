@@ -788,6 +788,26 @@ fn windows_backend_wslc_run_does_not_start() {
 
 #[cfg(windows)]
 #[test]
+fn policy_windows_backend_none_names_host_network() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["policy", "--windows-backend", "none", "--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("network: not applied"), "{stdout}");
+    assert!(!stdout.contains("network: blocked"), "{stdout}");
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_backend_wslc_policy_does_not_start() {
     let dir = TempDir::new().expect("workspace");
     let marker = dir.path().join("wslc-ran.txt");
