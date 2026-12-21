@@ -106,8 +106,13 @@
 //!   The journal restores the previous attributes when the last jail
 //!   exits. A file that was already read-only stays read-only. A
 //!   symlink file is denied as the reparse point. The target's
-//!   attributes are not changed. A reparse point under a denied
-//!   directory does not cancel the child. A directory deny does not
+//!   attributes are not changed, and a follow of the name cannot
+//!   change the target bytes. The denied name cannot be renamed or
+//!   deleted. A directory reparse whose target is outside the denied
+//!   tree is not a way to write or create there. A directory reparse
+//!   whose target is inside that tree stamps the children the walk
+//!   would have stamped. A reparse point under a denied directory
+//!   does not cancel the child. A directory deny does not
 //!   set the attribute. It denies a new name and delete-child. The
 //!   process container also lists the path read-only. The token jail
 //!   denies write on that path.
@@ -198,8 +203,12 @@
 //!   could not write the attribute, put those attributes back. A file
 //!   that was already read-only stays read-only. A symlink file is
 //!   denied as the reparse point. The target's attributes are not
-//!   changed. A reparse point under a denied directory does not cancel
-//!   the child. A directory deny does not set the attribute. It denies
+//!   changed, and a follow of the name cannot change the target bytes.
+//!   The denied name cannot be renamed or deleted. A directory reparse
+//!   whose target is outside the denied tree is not a way to write or
+//!   create there. A directory reparse whose target is inside that tree
+//!   stamps the children the walk would have stamped. A reparse point
+//!   under a denied directory does not cancel the child. A directory deny does not set the attribute. It denies
 //!   a new name and delete-child. The process container also lists the
 //!   path read-only. The token jail denies write on that path. On
 //!   Linux, `with_write_deny` follows a
