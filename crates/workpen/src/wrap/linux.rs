@@ -359,8 +359,9 @@ fn bind_target_onto_link(source: &Path, link: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A directory mount on a symlink returns EINVAL. Pin the name with a
-/// file mount, then drop the host path. The mount keeps the inode.
+/// A directory mount on a symlink returns EINVAL. Pin the name with an
+/// empty file, then drop the host path. The mount keeps that inode, so
+/// a read through the denied name sees the empty file, not the directory.
 fn pin_directory_symlink_names(links: &[PathBuf]) -> io::Result<()> {
     let root = unique_hide_root().map_err(|err| {
         io::Error::other(format!(

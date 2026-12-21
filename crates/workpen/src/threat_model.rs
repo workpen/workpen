@@ -84,10 +84,15 @@
 //!   directory. A symlink whose target is another symlink inside the
 //!   grant still starts the child, and the denied name stays
 //!   unwritable. A symlink to a directory inside the grant pins that
-//!   name as well as the directory. A file symlink name is pinned with
-//!   a read-only mount of that file. A symlink component in the link
-//!   text is refused before `..` is popped when it sits inside the
-//!   grant. A missing component in that text does not start the child.
+//!   name as well as the directory. The name is an empty file mount,
+//!   so a read through it does not see the directory. The directory
+//!   inode stays a separate read-only bind. A file symlink name is
+//!   pinned with a read-only mount of that file. A symlink with a
+//!   later name or `..` is refused even outside the grant, so `..`
+//!   is not collapsed across a symlink that was not followed. The
+//!   final component is the next hop only when that symlink is inside
+//!   a grant and the text has no `..`. A missing component in that
+//!   text does not start the child.
 //!   A loop, a symlink ancestor inside the grant, a missing target, or
 //!   a target outside the grant does not start the child. A lexical
 //!   inside check is not a containment proof. A missing write-deny
@@ -202,11 +207,15 @@
 //!   final target is a regular file or directory. A symlink whose
 //!   target is another symlink inside the grant still starts the child,
 //!   and the denied name stays unwritable. A symlink to a directory
-//!   inside the grant pins that name as well as the directory. A file
-//!   symlink name is pinned with a read-only mount of that file. A
-//!   symlink component in the link text is refused before `..` is
-//!   popped when it sits inside the grant. A missing component in that
-//!   text does not start the child. A loop, a symlink ancestor inside
+//!   inside the grant pins that name as well as the directory. The name
+//!   is an empty file mount, so a read through it does not see the
+//!   directory. The directory inode stays a separate read-only bind. A
+//!   file symlink name is pinned with a read-only mount of that file. A
+//!   symlink with a later name or `..` is refused even outside the
+//!   grant, so `..` is not collapsed across a symlink that was not
+//!   followed. The final component is the next hop only when that
+//!   symlink is inside a grant and the text has no `..`. A missing
+//!   component in that text does not start the child. A loop, a symlink ancestor inside
 //!   the grant, a missing target, or a target outside the grant does
 //!   not start the child. A lexical inside check is not a containment
 //!   proof. A missing write-deny path is skipped
