@@ -1109,6 +1109,10 @@ pub fn deny_patch_dests_with_display(
 /// [`check_command_argv`] on cmd caret normalization, PowerShell
 /// `-EncodedCommand` (including an invalid payload), `pwsh -File -` and
 /// `-Command -`, a Windows 8.3 short name, and a hardlink of a denied name.
+/// Bash `$'...'` and `$"..."` are peeled before that check, including a
+/// `\xNN` byte inside the quoted word. A base64 argument or a chr
+/// argument whose decoded bytes are a secret dest is denied. A visible
+/// `'...' + '...'` join stays allowed.
 pub fn reject_command_secret_path_tokens(
     command: &str,
     root: &Path,
@@ -2636,29 +2640,247 @@ fn check_command_string_env_dests(
     // `cmd /c` with no command, so `(set E!=.env::$DATA)` is never a set.
     let raw = command_string_tokens(command);
     for (i, token) in raw.iter().enumerate() {
-        if is_cmd_program(token) || is_powershell_program(token) {
-            check_cmd_powershell_remaining_dests(token, &raw[i + 1..], root, policy)?;
+        if is_cmd_program(token.text) || is_powershell_program(token.text) {
+            check_cmd_powershell_remaining_dests(token.text, &raw[i + 1..], root, policy)?;
         }
     }
+    // `command_string_tokens` stops at the first ordinary quote, and
+    // `peel_shell_parts` cuts `;` inside `$ '...'`. The operand walker
+    // sees the raw `-c` word. A top-level argv body has no `-c` word.
+    scan_shell_c_operands(command, root, policy)?;
     for part in peel_shell_parts(command) {
         let tokens = command_string_tokens(part);
-        for (i, token) in tokens.iter().enumerate() {
-            if is_env_program(*token) {
-                check_env_flag_dests(&tokens[i + 1..], root, policy)?;
-            }
-            if let Some(body) = shell_c_body(token, tokens.get(i + 1).copied()) {
+        check_shell_word_scripts(&tokens, root, policy)?;
+    }
+    Ok(())
+}
+
+/// `-c` inside a script, plus cmd / pwsh on the same words.
+///
+/// A quoted `-c` operand is script text (`"$'cat .env'"` is one command
+/// name). An unquoted `$'...'` operand is expanded, then scanned as a script.
+fn check_shell_word_scripts(
+    tokens: &[ShellWord<'_>],
+    root: &Path,
+    policy: &DenyPolicy,
+) -> Result<(), CheckDestError> {
+    for (i, token) in tokens.iter().enumerate() {
+        if is_env_program(token.text) {
+            check_env_flag_dests(&tokens[i + 1..], root, policy)?;
+        }
+        let next = tokens.get(i + 1).map(|word| word.text);
+        if let Some(body) = shell_c_body(token.text, next) {
+            let quoted =
+                shell_c_takes_next(token.text) && tokens.get(i + 1).is_some_and(|word| word.quoted);
+            if quoted {
+                check_command_dests(body, root, policy)?;
+            } else if contains_dollar_quote(body.as_bytes()) {
+                // Glued quotes (`$'cat .env'''`, `$'cat '$'.env'`) are still
+                // one operand. A pure `$'cat .env'` argv body never reaches
+                // this branch: it is the script, not an operand inside one.
+                let operand = cut_unquoted_meta(body);
+                if let Some(decoded) = decode_bash_dollar_word(operand) {
+                    check_command_dests(&decoded, root, policy)?;
+                }
+            } else {
                 check_command_string_env_dests(body, root, policy)?;
             }
-            if is_cmd_program(token) || is_powershell_program(token) {
-                check_cmd_powershell_remaining_dests(token, &tokens[i + 1..], root, policy)?;
-            }
+        }
+        if is_cmd_program(token.text) || is_powershell_program(token.text) {
+            check_cmd_powershell_remaining_dests(token.text, &tokens[i + 1..], root, policy)?;
         }
     }
     Ok(())
 }
 
+/// One bash word: quotes and `$ '...'` stay inside it, and `\;` is not a split.
+fn bash_c_word_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        let join = bash_line_join(bytes, i);
+        if join > 0 {
+            i += join;
+            continue;
+        }
+        // `\;` stays in the word. A continuation is the arm above, not two bytes.
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if matches!(bytes[i], b';' | b'|' | b'&' | b'<' | b'>') {
+            break;
+        }
+        if let Some(end) = dollar_quote_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\''
+            && let Some(end) = single_quote_end(bytes, i + 1)
+        {
+            i = end;
+            continue;
+        } else if bytes[i] == b'"'
+            && let Some(end) = quoted_section_end(bytes, i + 1, b'"')
+        {
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Bytes of a deleted bash line join at `i`, or 0.
+///
+/// `\` plus LF, `\` plus CR LF, or `\` plus a lone CR. The letter n is not LF.
+fn bash_line_join(bytes: &[u8], i: usize) -> usize {
+    if bytes.get(i) != Some(&b'\\') {
+        return 0;
+    }
+    if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+        return 3;
+    }
+    if bytes.get(i + 1) == Some(&b'\n') || bytes.get(i + 1) == Some(&b'\r') {
+        return 2;
+    }
+    0
+}
+
+/// Quote removal for one `-c` word.
+///
+/// A backslash outside quotes is the shell escape, so `\;` is a semicolon
+/// in the script. `$ '...'` inside double quotes stays literal text.
+fn shell_c_operand_script(word: &str) -> Option<String> {
+    let bytes = word.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let join = bash_line_join(bytes, i);
+            if join > 0 {
+                i += join;
+                continue;
+            }
+            out.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$'
+            && let Some(&quote) = bytes.get(i + 1)
+            && (quote == b'\'' || quote == b'"')
+        {
+            i = if quote == b'\'' {
+                decode_ansi_c_quote(bytes, i + 2, &mut out)?
+            } else {
+                decode_dollar_double_quote(bytes, i + 2, &mut out)?
+            };
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                let join = bash_line_join(bytes, i);
+                if join > 0 {
+                    i += join;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i = copy_double_quoted(bytes, i + 1, &mut out)?;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn scan_shell_c_operands(
+    command: &str,
+    root: &Path,
+    policy: &DenyPolicy,
+) -> Result<(), CheckDestError> {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b';' | b'|' | b'&' | b'<' | b'>') {
+            i += 1;
+            continue;
+        }
+        let end = bash_c_word_end(bytes, i);
+        if end <= i {
+            i += 1;
+            continue;
+        }
+        let word = &command[i..end];
+        if shell_c_takes_next(word) {
+            let mut j = end;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && !matches!(bytes[j], b';' | b'|' | b'&' | b'<' | b'>') {
+                let op_end = bash_c_word_end(bytes, j);
+                if op_end > j
+                    && let Some(script) = shell_c_operand_script(&command[j..op_end])
+                    && !script.is_empty()
+                {
+                    check_command_dests(&script, root, policy)?;
+                }
+                i = op_end.max(j + 1);
+                continue;
+            }
+        }
+        i = end;
+    }
+    Ok(())
+}
+
+fn shell_c_takes_next(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    if is_shell_c_cluster(rest) {
+        return true;
+    }
+    let Some(c_at) = rest.find('c') else {
+        return false;
+    };
+    let Some(prefix) = rest.get(..=c_at) else {
+        return false;
+    };
+    is_shell_c_cluster(prefix) && rest.len() == c_at + 1
+}
+
+#[derive(Clone, Copy)]
+struct ShellWord<'a> {
+    text: &'a str,
+    /// This word was one quoted string. The text is the script or
+    /// argument with those quotes removed, not a pre-expanded `$ '...'`.
+    quoted: bool,
+}
+
+impl AsRef<str> for ShellWord<'_> {
+    fn as_ref(&self) -> &str {
+        self.text
+    }
+}
+
 /// Whitespace words; matching quotes yield the inner string as one token.
-fn command_string_tokens(command: &str) -> Vec<&str> {
+///
+/// `$'...'` and `$"..."` stay one word, including a space inside the
+/// quotes, so `$'cat .env'` is not two tokens. The path check decodes
+/// that word.
+fn command_string_tokens(command: &str) -> Vec<ShellWord<'_>> {
     let bytes = command.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -2674,19 +2896,361 @@ fn command_string_tokens(command: &str) -> Vec<&str> {
             while i < bytes.len() && bytes[i] != q {
                 i += 1;
             }
-            out.push(&command[start..i]);
+            out.push(ShellWord {
+                text: &command[start..i],
+                quoted: true,
+            });
             if i < bytes.len() {
                 i += 1;
             }
             continue;
         }
         let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        out.push(&command[start..i]);
+        i = end_of_shell_word(bytes, i);
+        out.push(ShellWord {
+            text: &command[start..i],
+            quoted: false,
+        });
     }
     out
+}
+
+/// End of one whitespace-delimited word.
+///
+/// `$'...'` and `$"..."` are one word, including spaces inside the
+/// quotes, so `$'cat .env'` is not two tokens.
+fn end_of_shell_word(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        let join = bash_line_join(bytes, i);
+        if join > 0 {
+            i += join;
+            continue;
+        }
+        if let Some(end) = dollar_quote_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn dollar_quote_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'$') {
+        return None;
+    }
+    let quote = *bytes.get(i + 1)?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    quoted_section_end(bytes, i + 2, quote)
+}
+
+fn quoted_section_end(bytes: &[u8], mut i: usize, quote: u8) -> Option<usize> {
+    while i < bytes.len() {
+        let join = bash_line_join(bytes, i);
+        if join > 0 {
+            i += join;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_dollar_quote(bytes: &[u8]) -> bool {
+    bytes
+        .windows(2)
+        .any(|pair| pair[0] == b'$' && (pair[1] == b'\'' || pair[1] == b'"'))
+}
+
+/// Operand text up to an unquoted `;`, `|`, `&`, `<`, or `>`.
+fn cut_unquoted_meta(word: &str) -> &str {
+    let bytes = word.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b';' | b'|' | b'&' | b'<' | b'>') {
+            break;
+        }
+        if let Some(end) = dollar_quote_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\''
+            && let Some(end) = single_quote_end(bytes, i + 1)
+        {
+            i = end;
+            continue;
+        } else if bytes[i] == b'"'
+            && let Some(end) = quoted_section_end(bytes, i + 1, b'"')
+        {
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    &word[..i]
+}
+
+fn bash_word_end(bytes: &[u8], mut i: usize) -> usize {
+    let start = i;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        let join = bash_line_join(bytes, i);
+        if join > 0 {
+            i += join;
+            continue;
+        }
+        if let Some(end) = dollar_quote_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\''
+            && let Some(end) = single_quote_end(bytes, i + 1)
+        {
+            i = end;
+            continue;
+        } else if bytes[i] == b'"'
+            && let Some(end) = quoted_section_end(bytes, i + 1, b'"')
+        {
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if i == start && i < bytes.len() {
+        i + 1
+    } else {
+        i
+    }
+}
+
+fn single_quote_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Expand `$'...'` and `$"..."` inside one already-split word.
+///
+/// Adjacent `'...'` and `"..."` are bash quote removal, so `$'.en''v'`
+/// is `.env`. A `$ '...'` inside `"..."` stays literal. The result is
+/// one string. `$'cat .env'` is a command name, not a script, unless
+/// the caller is expanding an unquoted `-c` operand.
+fn decode_bash_dollar_word(word: &str) -> Option<String> {
+    let bytes = word.as_bytes();
+    if !contains_dollar_quote(bytes) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && let Some(&quote) = bytes.get(i + 1)
+            && (quote == b'\'' || quote == b'"')
+        {
+            i = if quote == b'\'' {
+                decode_ansi_c_quote(bytes, i + 2, &mut out)?
+            } else {
+                decode_dollar_double_quote(bytes, i + 2, &mut out)?
+            };
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                let join = bash_line_join(bytes, i);
+                if join > 0 {
+                    i += join;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            // ANSI-C is not expanded inside double quotes.
+            i = copy_double_quoted(bytes, i + 1, &mut out)?;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // `\377` is a byte. Dropping the word would skip `.env` after it.
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn copy_double_quoted(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> Option<usize> {
+    while i < bytes.len() && bytes[i] != b'"' {
+        let join = bash_line_join(bytes, i);
+        if join > 0 {
+            i += join;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if matches!(next, b'$' | b'`' | b'"' | b'\\') {
+                out.push(next);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    Some(i + 1)
+}
+
+fn decode_ansi_c_quote(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> Option<usize> {
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let esc = bytes[i + 1];
+            // `\e` is ESC, not the letter e. `\q` keeps the backslash.
+            // The letter n is the `\n` arm, not a line join.
+            let join = bash_line_join(bytes, i);
+            if join > 0 {
+                i += join;
+                continue;
+            }
+            match esc {
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'e' | b'E' => out.push(0x1b),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'v' => out.push(0x0b),
+                b'\\' | b'\'' | b'"' | b'?' => out.push(esc),
+                b'x' => {
+                    let mut hex_at = i + 2;
+                    if hex_val(bytes.get(hex_at).copied().unwrap_or(0)).is_none() {
+                        out.push(b'\\');
+                        out.push(b'x');
+                    } else {
+                        let mut value = 0u32;
+                        let mut digits = 0u8;
+                        while digits < 2
+                            && hex_val(bytes.get(hex_at).copied().unwrap_or(0)).is_some()
+                        {
+                            value = value * 16 + hex_val(bytes[hex_at]).unwrap_or(0);
+                            hex_at += 1;
+                            digits += 1;
+                        }
+                        out.push(value as u8);
+                        i = hex_at;
+                        continue;
+                    }
+                }
+                b'u' | b'U' => {
+                    let limit: u8 = if esc == b'u' { 4 } else { 8 };
+                    let mut hex_at = i + 2;
+                    if hex_val(bytes.get(hex_at).copied().unwrap_or(0)).is_none() {
+                        out.push(b'\\');
+                        out.push(esc);
+                    } else {
+                        let mut value = 0u32;
+                        let mut digits = 0u8;
+                        while digits < limit
+                            && hex_val(bytes.get(hex_at).copied().unwrap_or(0)).is_some()
+                        {
+                            value = value * 16 + hex_val(bytes[hex_at]).unwrap_or(0);
+                            hex_at += 1;
+                            digits += 1;
+                        }
+                        if let Some(ch) = char::from_u32(value) {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        } else {
+                            out.push(b'\\');
+                            out.push(esc);
+                            out.extend_from_slice(&bytes[i + 2..hex_at]);
+                        }
+                        i = hex_at;
+                        continue;
+                    }
+                }
+                b'0'..=b'7' => {
+                    let mut value = u32::from(esc - b'0');
+                    let mut oct_at = i + 2;
+                    let mut digits = 1u8;
+                    while digits < 3 && matches!(bytes.get(oct_at).copied(), Some(b'0'..=b'7')) {
+                        value = value * 8 + u32::from(bytes[oct_at] - b'0');
+                        oct_at += 1;
+                        digits += 1;
+                    }
+                    out.push((value & 0xff) as u8);
+                    i = oct_at;
+                    continue;
+                }
+                _ => {
+                    out.push(b'\\');
+                    out.push(esc);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            return Some(i + 1);
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    None
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
+    }
+}
+
+fn decode_dollar_double_quote(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> Option<usize> {
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            // `\n` and `\x` stay literal in `$"..."`. A real newline join does not.
+            let join = bash_line_join(bytes, i);
+            if join > 0 {
+                i += join;
+                continue;
+            }
+            out.push(b'\\');
+            out.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i + 1);
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    None
 }
 
 /// Committed dotenv templates, not live env files.
@@ -4559,6 +5123,9 @@ fn collect_function_calls(s: &str, out: &mut Vec<(String, String)>) {
         out.push((display, path));
         pos = end;
     }
+    // Quote-only `+` is not decoded. `chr(46)+'env'` is.
+    collect_chr_joins(s, out);
+    collect_b64_calls(s, out);
 }
 
 fn next_function_call(s: &str, from: usize) -> Option<(usize, String, String)> {
@@ -4617,6 +5184,637 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn collect_b64_calls(s: &str, out: &mut Vec<(String, String)>) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((name_end, urlsafe)) = b64_name_at(bytes, i)
+            && let Some((end, path)) = parse_b64_call(s, name_end, urlsafe)
+        {
+            out.push((s[i..end].to_string(), path));
+            i = end.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn b64_name_at(bytes: &[u8], i: usize) -> Option<(usize, bool)> {
+    if i > 0 && is_ident_cont(bytes[i - 1]) {
+        return None;
+    }
+    let rest = bytes.get(i..)?;
+    let (name, urlsafe): (&[u8], bool) = if rest.starts_with(b"urlsafe_b64decode") {
+        (b"urlsafe_b64decode", true)
+    } else if rest.starts_with(b"standard_b64decode") {
+        (b"standard_b64decode", false)
+    } else if rest.starts_with(b"b64decode") {
+        (b"b64decode", false)
+    } else {
+        return None;
+    };
+    let end = i + name.len();
+    if bytes.get(end).is_some_and(|b| is_ident_cont(*b)) {
+        return None;
+    }
+    Some((end, urlsafe))
+}
+
+/// First string argument of a base64 decode call. Python drops
+/// non-alphabet bytes. A `b` prefix and later arguments stay on that call.
+fn parse_b64_call(s: &str, name_end: usize, urlsafe: bool) -> Option<(usize, String)> {
+    let bytes = s.as_bytes();
+    let mut j = skip_py_gap(bytes, name_end);
+    if bytes.get(j) != Some(&b'(') {
+        return None;
+    }
+    j = skip_py_gap(bytes, j + 1);
+    let (j, text) = parse_py_concat(s, j)?;
+    let path = python_b64_path(&text, urlsafe)?;
+    Some((j, path))
+}
+
+/// One Python string, including a prefix and a triple quote.
+///
+/// A raw prefix keeps the source bytes. Other prefixes use the same
+/// escapes as a `chr` term. `\N{name}` is not a name lookup.
+fn parse_py_string(s: &str, i: usize) -> Option<(usize, String)> {
+    let bytes = s.as_bytes();
+    let prefix = py_string_prefix_len(bytes, i);
+    let raw = bytes[i..i + prefix]
+        .iter()
+        .any(|b| *b == b'r' || *b == b'R');
+    let mut j = i + prefix;
+    let quote = *bytes.get(j)?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    j += 1;
+    let triple = bytes.get(j) == Some(&quote) && bytes.get(j + 1) == Some(&quote);
+    if triple {
+        j += 2;
+    }
+    let start = j;
+    if triple {
+        while j + 2 < bytes.len()
+            && !(bytes[j] == quote && bytes[j + 1] == quote && bytes[j + 2] == quote)
+        {
+            j += 1;
+        }
+        if j + 2 >= bytes.len() {
+            return None;
+        }
+        j += 3;
+    } else {
+        while j < bytes.len() && bytes[j] != quote {
+            if !raw {
+                let join = bash_line_join(bytes, j);
+                if join > 0 {
+                    j += join;
+                    continue;
+                }
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            return None;
+        }
+        j += 1;
+    }
+    let inner = &s[start..j - if triple { 3 } else { 1 }];
+    let text = if raw {
+        inner.to_string()
+    } else {
+        unescape_python_string(inner)
+    };
+    Some((j, text))
+}
+
+/// One literal, or parentheses around a `+` of literals.
+fn parse_py_grouped(s: &str, i: usize) -> Option<(usize, String)> {
+    let bytes = s.as_bytes();
+    let mut j = i;
+    let mut wraps = 0usize;
+    while bytes.get(j) == Some(&b'(') {
+        wraps += 1;
+        j = skip_py_gap(bytes, j + 1);
+    }
+    if wraps == 0 {
+        return parse_py_string(s, i);
+    }
+    let (mut end, text) = parse_py_concat(s, j)?;
+    for _ in 0..wraps {
+        end = skip_py_gap(bytes, end);
+        if bytes.get(end) != Some(&b')') {
+            return None;
+        }
+        end += 1;
+    }
+    Some((end, text))
+}
+
+/// Adjacent literals and a `+` of literals. A `+` may cross grouping parentheses.
+///
+/// Stops at a non-string. A backslash-newline between pieces is skipped by `skip_ascii_ws`.
+fn parse_py_concat(s: &str, i: usize) -> Option<(usize, String)> {
+    let bytes = s.as_bytes();
+    let (mut j, mut text) = parse_py_grouped(s, skip_py_gap(bytes, i))?;
+    loop {
+        let k = skip_py_gap(bytes, j);
+        if bytes.get(k) == Some(&b'+') {
+            let next = skip_py_gap(bytes, k + 1);
+            if let Some((end, piece)) = parse_py_grouped(s, next)
+                && end > j
+            {
+                text.push_str(&piece);
+                j = end;
+                continue;
+            }
+            break;
+        }
+        if let Some((end, piece)) = parse_py_string(s, k)
+            && end > j
+        {
+            text.push_str(&piece);
+            j = end;
+            continue;
+        }
+        break;
+    }
+    Some((j, text))
+}
+
+/// `r`, `b`, `f`, `u`, and those letters combined, only when a quote follows.
+fn py_string_prefix_len(bytes: &[u8], j: usize) -> usize {
+    let is_prefix = |b: u8| matches!(b, b'r' | b'R' | b'u' | b'U' | b'b' | b'B' | b'f' | b'F');
+    for n in [2usize, 1] {
+        if j + n <= bytes.len()
+            && bytes[j..j + n].iter().copied().all(is_prefix)
+            && matches!(bytes.get(j + n), Some(b'\'' | b'"'))
+        {
+            return n;
+        }
+    }
+    0
+}
+
+fn python_b64_path(text: &str, urlsafe: bool) -> Option<String> {
+    let mut filtered = Vec::new();
+    for byte in text.bytes() {
+        let byte = if urlsafe && byte == b'-' {
+            b'+'
+        } else if urlsafe && byte == b'_' {
+            b'/'
+        } else {
+            byte
+        };
+        if matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=') {
+            filtered.push(byte);
+        }
+    }
+    while filtered.len() % 4 != 0 {
+        if filtered.len() % 4 == 1 {
+            return None;
+        }
+        filtered.push(b'=');
+    }
+    let bytes = decode_rfc4648_base64(&filtered)?;
+    let path = String::from_utf8(bytes).ok()?;
+    if path.is_empty() { None } else { Some(path) }
+}
+
+fn collect_chr_joins(s: &str, out: &mut Vec<(String, String)>) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if chr_call_at(bytes, i) {
+            let start = plus_chain_start(bytes, chr_term_origin(bytes, i));
+            if let Some((end, path)) = parse_chr_plus_chain(s, start)
+                && end > i
+            {
+                out.push((s[start..end].to_string(), path));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn chr_call_at(bytes: &[u8], i: usize) -> bool {
+    if i > 0 && is_ident_cont(bytes[i - 1]) {
+        return false;
+    }
+    let Some(rest) = bytes.get(i..i + 3) else {
+        return false;
+    };
+    if rest != b"chr" {
+        return false;
+    }
+    let after_name = i + 3;
+    if bytes.get(after_name).is_some_and(|b| is_ident_cont(*b)) {
+        return false;
+    }
+    let paren = skip_py_gap(bytes, after_name);
+    bytes.get(paren) == Some(&b'(')
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        if bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+            i += 1;
+            continue;
+        }
+        let join = bash_line_join(bytes, i);
+        if join > 0 {
+            i += join;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// Whitespace, a deleted `\` newline, or a `#` comment through LF, CR LF, or a lone CR.
+///
+/// Used before the first literal and between literals. A `#` inside quotes never reaches this.
+fn skip_py_gap(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        i = skip_ascii_ws(bytes, i);
+        if bytes.get(i) != Some(&b'#') {
+            return i;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            i += 1;
+        }
+    }
+}
+
+/// Same gaps as [`skip_py_gap`], walking toward the start of the chain.
+fn skip_py_gap_left(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        let ws = skip_ascii_ws_left(bytes, i);
+        let comment = comment_hash_left(bytes, ws);
+        if comment == ws {
+            return ws;
+        }
+        i = comment;
+    }
+}
+
+/// Index of a `#` whose comment ends at the newline under `i`, when that `#` is not inside quotes.
+fn comment_hash_left(bytes: &[u8], i: usize) -> usize {
+    let nl = if i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+        i
+    } else {
+        return i;
+    };
+    let mut j = nl;
+    while j > 0 && bytes[j - 1] != b'#' && bytes[j - 1] != b'\n' && bytes[j - 1] != b'\r' {
+        j -= 1;
+    }
+    if j == 0 || bytes[j - 1] != b'#' || hash_inside_quotes(bytes, j - 1) {
+        return i;
+    }
+    j - 1
+}
+
+fn hash_inside_quotes(bytes: &[u8], hash: usize) -> bool {
+    let mut i = hash;
+    while i > 0 && bytes[i - 1] != b'\n' && bytes[i - 1] != b'\r' {
+        i -= 1;
+    }
+    let mut quote = 0u8;
+    while i < hash {
+        if bytes[i] == b'\\' && i + 1 < hash {
+            i += 2;
+            continue;
+        }
+        if quote == 0 && (bytes[i] == b'\'' || bytes[i] == b'"') {
+            quote = bytes[i];
+        } else if quote != 0 && bytes[i] == quote {
+            quote = 0;
+        }
+        i += 1;
+    }
+    quote != 0
+}
+
+fn skip_ascii_ws_left(bytes: &[u8], mut i: usize) -> usize {
+    while i > 0 {
+        // The cursor sits after the join, so the helper is tried at the backslash.
+        if i >= 3 && bash_line_join(bytes, i - 3) == 3 {
+            i -= 3;
+            continue;
+        }
+        if i >= 2 && bash_line_join(bytes, i - 2) == 2 {
+            i -= 2;
+            continue;
+        }
+        if bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// Start of a `+` chain that contains the `chr` call at `chr_at`.
+///
+/// A quoted literal on either side is part of the chain. A `+` of two
+/// quotes with no `chr` never starts here.
+fn plus_chain_start(bytes: &[u8], chr_at: usize) -> usize {
+    let mut start = chr_at;
+    loop {
+        let mut j = skip_py_gap_left(bytes, start);
+        if j == 0 || bytes[j - 1] != b'+' {
+            return start;
+        }
+        j = skip_py_gap_left(bytes, j - 1);
+        let Some(term_at) = plus_term_ending_at(bytes, j) else {
+            return start;
+        };
+        if term_at >= start {
+            return start;
+        }
+        start = term_at;
+    }
+}
+
+fn plus_term_ending_at(bytes: &[u8], end: usize) -> Option<usize> {
+    if end == 0 {
+        return None;
+    }
+    match bytes[end - 1] {
+        quote @ (b'\'' | b'"') => bytes[..end - 1].iter().rposition(|b| *b == quote),
+        b')' => chr_call_ending_at(bytes, end),
+        _ => None,
+    }
+}
+
+fn chr_call_ending_at(bytes: &[u8], end: usize) -> Option<usize> {
+    let open = bytes[..end - 1].iter().rposition(|b| *b == b'(')?;
+    let name_end = skip_py_gap_left(bytes, open);
+    if name_end < 3 || &bytes[name_end - 3..name_end] != b"chr" {
+        return None;
+    }
+    let name_at = name_end - 3;
+    if name_at > 0 && is_ident_cont(bytes[name_at - 1]) {
+        return None;
+    }
+    Some(name_at)
+}
+
+fn parse_chr_plus_chain(s: &str, start: usize) -> Option<(usize, String)> {
+    let bytes = s.as_bytes();
+    let mut i = skip_py_gap(bytes, start);
+    let mut path = String::new();
+    let mut terms = 0usize;
+    let mut saw_chr = false;
+    while let Some((next, piece, is_chr)) = parse_plus_term(s, i) {
+        path.push_str(&piece);
+        saw_chr |= is_chr;
+        terms += 1;
+        i = next;
+        let after = skip_py_gap(bytes, i);
+        if bytes.get(after) != Some(&b'+') {
+            break;
+        }
+        let next_term = skip_py_gap(bytes, after + 1);
+        if parse_plus_term(s, next_term).is_none() {
+            break;
+        }
+        i = next_term;
+    }
+    if saw_chr && terms >= 2 && !path.is_empty() {
+        Some((i, path))
+    } else {
+        None
+    }
+}
+
+fn chr_term_origin(bytes: &[u8], chr_at: usize) -> usize {
+    let mut origin = chr_at;
+    loop {
+        let before = skip_py_gap_left(bytes, origin);
+        if before == 0 || bytes[before - 1] != b'(' {
+            return origin;
+        }
+        let pre = skip_py_gap_left(bytes, before - 1);
+        if pre > 0 && is_ident_cont(bytes[pre - 1]) {
+            return origin;
+        }
+        origin = before - 1;
+    }
+}
+
+fn parse_plus_term(s: &str, i: usize) -> Option<(usize, String, bool)> {
+    let bytes = s.as_bytes();
+    let mut j = i;
+    let mut wraps = 0usize;
+    while bytes.get(j) == Some(&b'(') {
+        wraps += 1;
+        j = skip_py_gap(bytes, j + 1);
+    }
+    if let Some((mut end, piece)) = parse_chr_term(s, j) {
+        let gap = skip_py_gap(bytes, end);
+        // `(chr(46) # comment` then `+` is still the chain. The paren closes after it.
+        if wraps > 0 && bytes.get(gap) == Some(&b'+') {
+            return Some((end, piece, true));
+        }
+        for _ in 0..wraps {
+            end = skip_py_gap(bytes, end);
+            if bytes.get(end) != Some(&b')') {
+                return None;
+            }
+            end += 1;
+        }
+        return Some((end, piece, true));
+    }
+    // `('env')` is a literal. Grouping parens are not a failed `chr` term.
+    parse_py_concat(s, i).map(|(end, piece)| (end, piece, false))
+}
+
+fn parse_chr_term(s: &str, i: usize) -> Option<(usize, String)> {
+    let bytes = s.as_bytes();
+    if !chr_call_at(bytes, i) {
+        return None;
+    }
+    let mut j = skip_py_gap(bytes, i + 3);
+    if bytes.get(j) != Some(&b'(') {
+        return None;
+    }
+    j = skip_py_gap(bytes, j + 1);
+    if bytes.get(j) == Some(&b'+') {
+        j = skip_py_gap(bytes, j + 1);
+    }
+    let (mut j, code) = parse_python_int(bytes, j)?;
+    j = skip_py_gap(bytes, j);
+    if bytes.get(j) != Some(&b')') {
+        return None;
+    }
+    let ch = char::from_u32(code)?;
+    Some((j + 1, ch.to_string()))
+}
+
+/// Decimal, `0x`, `0o`, `0b`, and underscores. A bad literal is `None`, not a panic.
+fn parse_python_int(bytes: &[u8], i: usize) -> Option<(usize, u32)> {
+    if i >= bytes.len() {
+        return None;
+    }
+    let (radix, mut i) = if bytes[i] == b'0' {
+        match bytes.get(i + 1).copied() {
+            Some(b'x' | b'X') => (16u32, i + 2),
+            Some(b'o' | b'O') => (8, i + 2),
+            Some(b'b' | b'B') => (2, i + 2),
+            _ => (10, i),
+        }
+    } else {
+        (10, i)
+    };
+    let mut value = 0u32;
+    let mut any = false;
+    let mut prev_underscore = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'_' {
+            if !any || prev_underscore {
+                return None;
+            }
+            prev_underscore = true;
+            i += 1;
+            continue;
+        }
+        let Some(digit) = (match radix {
+            16 => hex_val(byte),
+            8 if (b'0'..=b'7').contains(&byte) => Some(u32::from(byte - b'0')),
+            2 if byte == b'0' || byte == b'1' => Some(u32::from(byte - b'0')),
+            10 if byte.is_ascii_digit() => Some(u32::from(byte - b'0')),
+            _ => None,
+        }) else {
+            break;
+        };
+        prev_underscore = false;
+        any = true;
+        value = value.checked_mul(radix)?.checked_add(digit)?;
+        i += 1;
+    }
+    if !any || prev_underscore {
+        return None;
+    }
+    Some((i, value))
+}
+
+/// Python literal escapes inside a `chr` or base64 string. A chain with no `chr` never calls this, and a quote that is not a base64 argument never calls this.
+fn unescape_python_string(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        // A real newline after `\` is a deleted line join. The letter n is the `\n` escape below.
+        let join = bash_line_join(bytes, i);
+        if join > 0 {
+            i += join;
+            continue;
+        }
+        let esc = bytes[i + 1];
+        match esc {
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'v' => out.push(0x0b),
+            b'\\' | b'\'' | b'"' => out.push(esc),
+            b'x' | b'u' | b'U' => {
+                let limit: u8 = if esc == b'x' {
+                    2
+                } else if esc == b'u' {
+                    4
+                } else {
+                    8
+                };
+                let mut hex_at = i + 2;
+                if hex_val(bytes.get(hex_at).copied().unwrap_or(0)).is_none() {
+                    out.push(b'\\');
+                    out.push(esc);
+                } else {
+                    let mut value = 0u32;
+                    let mut digits = 0u8;
+                    while digits < limit
+                        && hex_val(bytes.get(hex_at).copied().unwrap_or(0)).is_some()
+                    {
+                        value = value * 16 + hex_val(bytes[hex_at]).unwrap_or(0);
+                        hex_at += 1;
+                        digits += 1;
+                    }
+                    if esc == b'x' {
+                        out.push(value as u8);
+                    } else if let Some(ch) = char::from_u32(value) {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    } else {
+                        out.push(b'\\');
+                        out.push(esc);
+                        out.extend_from_slice(&bytes[i + 2..hex_at]);
+                    }
+                    i = hex_at;
+                    continue;
+                }
+            }
+            b'0'..=b'7' => {
+                let mut value = u32::from(esc - b'0');
+                let mut oct_at = i + 2;
+                let mut digits = 1u8;
+                while digits < 3 && matches!(bytes.get(oct_at).copied(), Some(b'0'..=b'7')) {
+                    value = value * 8 + u32::from(bytes[oct_at] - b'0');
+                    oct_at += 1;
+                    digits += 1;
+                }
+                out.push((value & 0xff) as u8);
+                i = oct_at;
+                continue;
+            }
+            _ => {
+                out.push(b'\\');
+                out.push(esc);
+            }
+        }
+        i += 2;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn push_command_token(out: &mut Vec<(String, String)>, raw: &str, token: &str) {
+    out.push((raw.to_string(), token.to_string()));
+    // Flag values are classified on their own. The suffix of
+    // `--file=https://example.com/.env` is `//example.com/.env`.
+    // A comparison or an assignment does not push that suffix.
+    // `check_argv_token` classifies the value.
+    let suffix_from = attached_flag_dest(token).unwrap_or(token);
+    if is_comparison(suffix_from) || assignment_dest_value(suffix_from).is_some() {
+        return;
+    }
+    if let Some((_, after)) = suffix_from.rsplit_once(':')
+        && is_filesystem_dest(suffix_from)
+        && is_filesystem_dest(after)
+    {
+        out.push((raw.to_string(), after.to_string()));
+    }
+}
+
 fn collect_quoted_and_words(s: &str, out: &mut Vec<(String, String)>) {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -4624,6 +5822,19 @@ fn collect_quoted_and_words(s: &str, out: &mut Vec<(String, String)>) {
         if bytes[i].is_ascii_whitespace() {
             i += 1;
             continue;
+        }
+        let word_end = bash_word_end(bytes, i);
+        let raw_word = &s[i..word_end];
+        if contains_dollar_quote(raw_word.as_bytes()) {
+            let peeled = peel_shell_meta(raw_word);
+            // A word with `$ '...'` joins adjacent quotes. `"$'.env'"` stays
+            // literal because the dollar quote is inside double quotes.
+            // `$'cat .env'` is one path, not a new script.
+            if let Some(decoded) = decode_bash_dollar_word(peeled) {
+                push_command_token(out, raw_word, &decoded);
+                i = word_end;
+                continue;
+            }
         }
         if bytes[i] == b'\'' || bytes[i] == b'"' {
             let q = bytes[i];
@@ -4642,26 +5853,12 @@ fn collect_quoted_and_words(s: &str, out: &mut Vec<(String, String)>) {
             continue;
         }
         let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = end_of_shell_word(bytes, i);
         let raw = &s[start..i];
         let peeled = peel_shell_meta(raw);
-        out.push((raw.to_string(), peeled.to_string()));
-        // Flag values are classified on their own. The suffix of
-        // `--file=https://example.com/.env` is `//example.com/.env`.
-        // A comparison or an assignment does not push that suffix.
-        // `check_argv_token` classifies the value.
-        let suffix_from = attached_flag_dest(peeled).unwrap_or(peeled);
-        if is_comparison(suffix_from) || assignment_dest_value(suffix_from).is_some() {
-            continue;
-        }
-        if let Some((_, after)) = suffix_from.rsplit_once(':')
-            && is_filesystem_dest(suffix_from)
-            && is_filesystem_dest(after)
-        {
-            out.push((raw.to_string(), after.to_string()));
-        }
+        let decoded = decode_bash_dollar_word(peeled);
+        let token = decoded.as_deref().unwrap_or(peeled);
+        push_command_token(out, raw, token);
     }
 }
 
@@ -5206,6 +6403,695 @@ mod command_string_scan_tests {
             ),
             row("pwsh -File -", &["pwsh", "-File", "-"]),
             row("pwsh -Command -", &["pwsh", "-Command", "-"]),
+            row("cat .env", &["cat", ".env"]),
+            row(
+                r#"bash --noprofile --norc -c "cat $'.env'""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat $'.env'"],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "cat $'.e\x6ev'""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat $'.e\x6ev'"],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "cat .e$'\x6e'v""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat .e$'\x6e'v"],
+            ),
+            row(
+                r#"bash --noprofile --norc -c 'cat $".env"'"#,
+                &["bash", "--noprofile", "--norc", "-c", r#"cat $".env""#],
+            ),
+            row(
+                r#"python -c "import base64; print(open(base64.b64decode('LmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"import base64; print(open(base64.b64decode('LmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(chr(46)+'env').read())""#,
+                &["python", "-c", r"print(open(chr(46)+'env').read())"],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "cat $'.e\156v'""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat $'.e\156v'"],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "cat $'.e\u006ev'""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat $'.e\u006ev'"],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "cat $'.e\x6Ev'""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat $'.e\x6Ev'"],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "cat $'.en''v'""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat $'.en''v'"],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "cat '.en'$'v'""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat '.en'$'v'"],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "bash --noprofile --norc -c $'cat .env'""#,
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $'cat .env'",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c 'bash --noprofile --norc -c $\"cat .env\"'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $\"cat .env\"",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c \"FOO=$'.env'; cat \\\"$FOO\\\"\"",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "FOO=$'.env'; cat \"$FOO\"",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(b'LmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(b'LmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode('Lm Vudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode('Lm Vudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode('Lm.Vudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode('Lm.Vudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode('LmVudg==', None)).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode('LmVudg==', None)).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.standard_b64decode('LmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.standard_b64decode('LmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.urlsafe_b64decode('LmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.urlsafe_b64decode('LmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(chr(0x2e)+'env').read())""#,
+                &["python", "-c", r"print(open(chr(0x2e)+'env').read())"],
+            ),
+            row(
+                r#"python -c "print(open(chr(0o56)+'env').read())""#,
+                &["python", "-c", r"print(open(chr(0o56)+'env').read())"],
+            ),
+            row(
+                r#"python -c "print(open(chr(0b101110)+'env').read())""#,
+                &["python", "-c", r"print(open(chr(0b101110)+'env').read())"],
+            ),
+            row(
+                r#"python -c "print(open(chr(4_6)+'env').read())""#,
+                &["python", "-c", r"print(open(chr(4_6)+'env').read())"],
+            ),
+            row(
+                r#"python -c "print(open(chr(46) + 'env').read())""#,
+                &["python", "-c", r"print(open(chr(46) + 'env').read())"],
+            ),
+            // Glued quotes are still one unquoted `-c` operand. The decoded
+            // text is the script `cat .env`, not one path token.
+            row(
+                r#"bash --noprofile --norc -c "bash --noprofile --norc -c $'cat .env'''""#,
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r"bash --noprofile --norc -c $'cat .env'''",
+                ],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "bash --noprofile --norc -c $'cat '$'.env'""#,
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r"bash --noprofile --norc -c $'cat '$'.env'",
+                ],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "bash --noprofile --norc -c $'cat .e'$'nv'""#,
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r"bash --noprofile --norc -c $'cat .e'$'nv'",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c $'cat .env'\"\"",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $'cat .env'\"\"",
+                ],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "bash --noprofile --norc -c $'cat .e''nv'""#,
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r"bash --noprofile --norc -c $'cat .e''nv'",
+                ],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "bash --noprofile --norc -c $'cat '.env""#,
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r"bash --noprofile --norc -c $'cat '.env",
+                ],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "bash --noprofile --norc -c $'cat .env'; true""#,
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $'cat .env'; true",
+                ],
+            ),
+            // `\377` is byte 0xFF. The script after it still has `.env`.
+            row(
+                r"bash --noprofile --norc -c $'cat \377 .env'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r"bash --noprofile --norc -c $'cat \377 .env'",
+                ],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "cat $'.e\U0000006ev'""#,
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r"cat $'.e\U0000006ev'",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(chr(46)+'\x65nv').read())""#,
+                &["python", "-c", r"print(open(chr(46)+'\x65nv').read())"],
+            ),
+            row(
+                r#"python -c "print(open(chr(0x2e)+'\u0065nv').read())""#,
+                &["python", "-c", r"print(open(chr(0x2e)+'\u0065nv').read())"],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(r'LmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(r'LmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(rb'LmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(rb'LmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(br'LmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(br'LmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(f'LmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(f'LmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode('''LmVudg==''')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode('''LmVudg==''')).read())",
+                ],
+            ),
+            row(
+                r#"python -c 'print(open(base64.b64decode(b"""LmVudg==""")).read())'"#,
+                &[
+                    "python",
+                    "-c",
+                    r#"print(open(base64.b64decode(b"""LmVudg==""")).read())"#,
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(B'LmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(B'LmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open((chr(46))+'env').read())""#,
+                &["python", "-c", r"print(open((chr(46))+'env').read())"],
+            ),
+            row(
+                r#"python -c "print(open(chr(+46)+'env').read())""#,
+                &["python", "-c", r"print(open(chr(+46)+'env').read())"],
+            ),
+            row(
+                "bash --noprofile --norc -c 'cat '$'.env'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c 'cat '$'.env'",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c 'cat .e''nv'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c 'cat .e''nv'",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c ''$'cat .env'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c ''$'cat .env'",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c \"\"$'cat .env'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c \"\"$'cat .env'",
+                ],
+            ),
+            row(
+                r"bash --noprofile --norc -c $'cat .env'\;true",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r"bash --noprofile --norc -c $'cat .env'\;true",
+                ],
+            ),
+            row(
+                r"bash --noprofile --norc -c $'cat .env;true'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r"bash --noprofile --norc -c $'cat .env;true'",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode('\x4cmVudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode('\x4cmVudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode('\114\155Vudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode('\114\155Vudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode('LmVu''dg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode('LmVu''dg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode('Lm'+'Vudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode('Lm'+'Vudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(chr(46)+'en''v').read())""#,
+                &["python", "-c", r"print(open(chr(46)+'en''v').read())"],
+            ),
+            row(
+                r#"python -c "print(open(chr(46)+r'env').read())""#,
+                &["python", "-c", r"print(open(chr(46)+r'env').read())"],
+            ),
+            row(
+                r#"python -c "print(open(chr(46)+'''env''').read())""#,
+                &["python", "-c", r"print(open(chr(46)+'''env''').read())"],
+            ),
+            row(
+                r#"python -c "print(open(chr(46)+'\U00000065nv').read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(chr(46)+'\U00000065nv').read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(chr(46)+'\145nv').read())""#,
+                &["python", "-c", r"print(open(chr(46)+'\145nv').read())"],
+            ),
+            // Backslash-newline is a deleted continuation, so the operand is `cat .env`.
+            row(
+                "bash --noprofile --norc -c $'cat .e'\\\n'nv'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $'cat .e'\\\n'nv'",
+                ],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+\\\n'env').read())\"",
+                &["python", "-c", "print(open(chr(46)+\\\n'env').read())"],
+            ),
+            row(
+                "python -c \"print(open(base64.b64decode('Lm'+\\\n'Vudg==')).read())\"",
+                &[
+                    "python",
+                    "-c",
+                    "print(open(base64.b64decode('Lm'+\\\n'Vudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(('LmVudg=='))).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(('LmVudg=='))).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(('Lm'+'Vudg=='))).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(('Lm'+'Vudg=='))).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(chr(46)+('env')).read())""#,
+                &["python", "-c", r"print(open(chr(46)+('env')).read())"],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode('Lm'+('Vudg=='))).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode('Lm'+('Vudg=='))).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(('Lm')+'Vudg==')).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(('Lm')+'Vudg==')).read())",
+                ],
+            ),
+            row(
+                r#"python -c "print(open(base64.b64decode(('Lm')+('Vudg=='))).read())""#,
+                &[
+                    "python",
+                    "-c",
+                    r"print(open(base64.b64decode(('Lm')+('Vudg=='))).read())",
+                ],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+'en'\\\n'v').read())\"",
+                &["python", "-c", "print(open(chr(46)+'en'\\\n'v').read())"],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+\\\r\n'env').read())\"",
+                &["python", "-c", "print(open(chr(46)+\\\r\n'env').read())"],
+            ),
+            row(
+                "bash --noprofile --norc -c 'cat .e\\\nnv'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c 'cat .e\\\nnv'",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c $\"cat .e\\\nnv\"",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $\"cat .e\\\nnv\"",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c $'cat .e\\\nnv'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $'cat .e\\\nnv'",
+                ],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+'en'\\\r'v').read())\"",
+                &["python", "-c", "print(open(chr(46)+'en'\\\r'v').read())"],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+'en\\\rv').read())\"",
+                &["python", "-c", "print(open(chr(46)+'en\\\rv').read())"],
+            ),
+            row(
+                "python -c \"print(open(base64.b64decode('Lm'\\\r'Vudg==')).read())\"",
+                &[
+                    "python",
+                    "-c",
+                    "print(open(base64.b64decode('Lm'\\\r'Vudg==')).read())",
+                ],
+            ),
+            row(
+                "python -c \"print(open('.'\\\n+chr(101)+'nv').read())\"",
+                &["python", "-c", "print(open('.'\\\n+chr(101)+'nv').read())"],
+            ),
+            row(
+                "python -c \"print(open(base64.b64decode('Lm'#x\n'Vudg==')).read())\"",
+                &[
+                    "python",
+                    "-c",
+                    "print(open(base64.b64decode('Lm'#x\n'Vudg==')).read())",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c 'cat .e\\\r\nnv'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c 'cat .e\\\r\nnv'",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c $\"cat .e\\\r\nnv\"",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $\"cat .e\\\r\nnv\"",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c $'cat .e\\\r\nnv'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $'cat .e\\\r\nnv'",
+                ],
+            ),
+            row(
+                "python -c \"print(open(base64.b64decode('Lm'#x\r'Vudg==')).read())\"",
+                &[
+                    "python",
+                    "-c",
+                    "print(open(base64.b64decode('Lm'#x\r'Vudg==')).read())",
+                ],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+'en'#z\r'v').read())\"",
+                &["python", "-c", "print(open(chr(46)+'en'#z\r'v').read())"],
+            ),
+            row(
+                "python -c \"print(open(base64.b64decode(#x\n'LmVudg==')).read())\"",
+                &[
+                    "python",
+                    "-c",
+                    "print(open(base64.b64decode(#x\n'LmVudg==')).read())",
+                ],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+(#x\n'env')).read())\"",
+                &["python", "-c", "print(open(chr(46)+(#x\n'env')).read())"],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+'en\\\nv').read())\"",
+                &["python", "-c", "print(open(chr(46)+'en\\\nv').read())"],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+'en\\\r\nv').read())\"",
+                &["python", "-c", "print(open(chr(46)+'en\\\r\nv').read())"],
+            ),
+            row(
+                "bash --noprofile --norc -c \"cat .e\\\r\nnv\"",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c \"cat .e\\\r\nnv\"",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c 'cat .e\\\rnv'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c 'cat .e\\\rnv'",
+                ],
+            ),
+            row(
+                "python -c \"print(open(chr(46)#x\n+'env').read())\"",
+                &["python", "-c", "print(open(chr(46)#x\n+'env').read())"],
+            ),
+            row(
+                "python -c \"print(open(chr(46)+#x\n'env').read())\"",
+                &["python", "-c", "print(open(chr(46)+#x\n'env').read())"],
+            ),
+            row(
+                "python -c \"print(open((chr(46) #x\n+ 'env')).read())\"",
+                &["python", "-c", "print(open((chr(46) #x\n+ 'env')).read())"],
+            ),
+            row(
+                "python -c \"print(open('.' #x\n+chr(101)+'nv').read())\"",
+                &["python", "-c", "print(open('.' #x\n+chr(101)+'nv').read())"],
+            ),
+            row(
+                "bash --noprofile --norc -c $'cat .e'\\\r\nnv",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c $'cat .e'\\\r\nnv",
+                ],
+            ),
+            row(
+                "python -c \"print(open(chr(46#x\n)+'env').read())\"",
+                &["python", "-c", "print(open(chr(46#x\n)+'env').read())"],
+            ),
+            row(
+                "python -c \"print(open(chr(#x\n46)+'env').read())\"",
+                &["python", "-c", "print(open(chr(#x\n46)+'env').read())"],
+            ),
+            row(
+                "python -c \"print(open(chr(+#x\n46)+'env').read())\"",
+                &["python", "-c", "print(open(chr(+#x\n46)+'env').read())"],
+            ),
+            row(
+                "python -c \"print(open(chr #x\n(46)+'env').read())\"",
+                &["python", "-c", "print(open(chr #x\n(46)+'env').read())"],
+            ),
+            row(
+                "python -c \"print(open(( #x\nchr(46))+'env').read())\"",
+                &["python", "-c", "print(open(( #x\nchr(46))+'env').read())"],
+            ),
         ];
         // Short names exist only on Windows, so the extra rows stay out of the Linux vec.
         #[cfg(windows)]
@@ -5231,6 +7117,51 @@ mod command_string_scan_tests {
             row(
                 "python -c \"open('.' + 'env')\"",
                 &["python", "-c", "open('.' + 'env')"],
+            ),
+            // `$'cat .env'` is the command name `cat .env`, not the path `.env`.
+            row(
+                r#"bash --noprofile --norc -c "$'cat .env'""#,
+                &["bash", "--noprofile", "--norc", "-c", "$'cat .env'"],
+            ),
+            // Glued `""` is still that command name. Bash exits 127.
+            row(
+                r#"bash --noprofile --norc -c "$'cat .env'""""#,
+                &["bash", "--noprofile", "--norc", "-c", "$'cat .env'\"\""],
+            ),
+            row(
+                r#"bash --noprofile --norc -c "cat $'.\env'""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat $'.\env'"],
+            ),
+            // `\q` is not an ANSI-C escape. Dropping the backslash would spell `.env`.
+            row(
+                r#"bash --noprofile --norc -c "cat $'.en\qv'""#,
+                &["bash", "--noprofile", "--norc", "-c", r"cat $'.en\qv'"],
+            ),
+            // Quote closes before the backslash. The next line's `nv'` is not a script.
+            row(
+                "bash --noprofile --norc -c 'cat .e'\\\nnv'",
+                &[
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "bash --noprofile --norc -c 'cat .e'\\\nnv'",
+                ],
+            ),
+            row(
+                "bash --noprofile --norc -c 'cat $\".e\\x6ev\"'",
+                &["bash", "--noprofile", "--norc", "-c", "cat $\".e\\x6ev\""],
+            ),
+            // exec does not expand a raw argv word.
+            row(r#"cat "$'.env'""#, &["cat", "$'.env'"]),
+            row(
+                r#"python -c "print(chr('no')+'env')""#,
+                &["python", "-c", r"print(chr('no')+'env')"],
+            ),
+            // `#` inside the quotes is part of the text, not a comment.
+            row(
+                r#"python -c "print(chr(46)+'#env')""#,
+                &["python", "-c", "print(chr(46)+'#env')"],
             ),
             row(
                 "pwsh -Command \"Get-Content ('.' + 'env')\"",
