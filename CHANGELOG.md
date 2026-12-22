@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.19.0](https://github.com/workpen/workpen/compare/v0.18.5...v0.19.0) (2026-12-22)
+
+
+### Features
+
+* report jail enforcement and probe one child ([#679](https://github.com/workpen/workpen/issues/679)) ([8ceb921](https://github.com/workpen/workpen/commit/8ceb921aabe1eaf29399fdd1387e5716cf4528fa))
+
+
+### Bug Fixes
+
+* install the MXC pool hook once ([#676](https://github.com/workpen/workpen/issues/676)) ([a16de8d](https://github.com/workpen/workpen/commit/a16de8d8847d5ecea57beac81ca80b5b651cc7dd))
+
 ## [0.18.5](https://github.com/workpen/workpen/compare/v0.18.4...v0.18.5) (2026-12-21)
 
 
