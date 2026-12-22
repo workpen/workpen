@@ -365,8 +365,12 @@ fn install() -> Result<(), KernelError> {
     // `write_code` makes the export writable, copies a jump, then restores
     // the old protection. A second writer in that window faults the
     // process (0xc0000005). The second caller waits, then sees the hooks.
+    #[cfg(test)]
+    tests::note_install_arrival();
     static INSTALL: Mutex<()> = Mutex::new(());
     let _guard = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
+    #[cfg(test)]
+    tests::hold_install_overlap();
     if HOOKS.get().is_some() {
         return Ok(());
     }
@@ -882,6 +886,50 @@ mod tests {
     use super::super::KernelError;
     use super::{DEST_FRAMES, MXC_DEPTH, finish_enter};
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static INSTALL_OVERLAP_THREAD: Cell<bool> = const { Cell::new(false) };
+    }
+    static INSTALL_OVERLAP_HOLD: AtomicBool = AtomicBool::new(false);
+    static INSTALL_OVERLAP_ARRIVED: AtomicUsize = AtomicUsize::new(0);
+    static INSTALL_OVERLAP_INSIDE: AtomicUsize = AtomicUsize::new(0);
+    static INSTALL_OVERLAP_MAX: AtomicUsize = AtomicUsize::new(0);
+
+    fn mark_install_overlap_thread() {
+        INSTALL_OVERLAP_THREAD.with(|flag| flag.set(true));
+    }
+
+    pub(super) fn note_install_arrival() {
+        if INSTALL_OVERLAP_THREAD.with(|flag| flag.get()) {
+            INSTALL_OVERLAP_ARRIVED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The first marked caller waits inside the install lock.
+    /// A second caller that enters before that wait ends sets the max above 1.
+    pub(super) fn hold_install_overlap() {
+        if !INSTALL_OVERLAP_THREAD.with(|flag| flag.get()) {
+            return;
+        }
+        if !INSTALL_OVERLAP_HOLD.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = INSTALL_OVERLAP_INSIDE.fetch_add(1, Ordering::SeqCst) + 1;
+        INSTALL_OVERLAP_MAX.fetch_max(now, Ordering::SeqCst);
+        while INSTALL_OVERLAP_HOLD.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        INSTALL_OVERLAP_INSIDE.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    struct ClearInstallOverlapHold;
+    impl Drop for ClearInstallOverlapHold {
+        fn drop(&mut self) {
+            INSTALL_OVERLAP_HOLD.store(false, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn close_security_environment_accepts_the_null_check_and_the_frame() {
@@ -909,6 +957,49 @@ mod tests {
         if left.is_ok() {
             assert!(super::HOOKS.get().is_some());
         }
+    }
+
+    /// Deleting the install mutex lets the second caller into the hold.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn two_threads_hold_the_install_lock() {
+        INSTALL_OVERLAP_ARRIVED.store(0, Ordering::SeqCst);
+        INSTALL_OVERLAP_INSIDE.store(0, Ordering::SeqCst);
+        INSTALL_OVERLAP_MAX.store(0, Ordering::SeqCst);
+        INSTALL_OVERLAP_HOLD.store(true, Ordering::SeqCst);
+        let _clear = ClearInstallOverlapHold;
+        let left = std::thread::spawn(|| {
+            mark_install_overlap_thread();
+            super::install()
+        });
+        let right = std::thread::spawn(|| {
+            mark_install_overlap_thread();
+            super::install()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while INSTALL_OVERLAP_ARRIVED.load(Ordering::SeqCst) < 2 {
+            if Instant::now() > deadline {
+                INSTALL_OVERLAP_HOLD.store(false, Ordering::SeqCst);
+                panic!("both install calls did not arrive");
+            }
+            std::thread::yield_now();
+        }
+        let overlap = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < overlap {
+            if INSTALL_OVERLAP_MAX.load(Ordering::SeqCst) > 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            INSTALL_OVERLAP_MAX.load(Ordering::SeqCst),
+            1,
+            "two install calls were inside the lock"
+        );
+        INSTALL_OVERLAP_HOLD.store(false, Ordering::SeqCst);
+        let left = left.join().expect("left thread");
+        let right = right.join().expect("right thread");
+        assert_eq!(left.is_ok(), right.is_ok(), "{left:?} {right:?}");
     }
 
     #[cfg(target_arch = "aarch64")]
