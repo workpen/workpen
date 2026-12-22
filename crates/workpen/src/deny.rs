@@ -1111,7 +1111,8 @@ pub fn deny_patch_dests_with_display(
 /// `-Command -`, a Windows 8.3 short name, and a hardlink of a denied name.
 /// Bash `$'...'` and `$"..."` are peeled before that check, including a
 /// `\xNN` byte inside the quoted word. A base64 argument or a chr
-/// argument whose decoded bytes are a secret dest is denied. A visible
+/// argument whose decoded bytes are a secret dest is denied. A quoted
+/// secret path stays denied when that call has another argument. A visible
 /// `'...' + '...'` join stays allowed.
 pub fn reject_command_secret_path_tokens(
     command: &str,
@@ -1279,6 +1280,8 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// A relative token that is a symlink out of the workspace is refused,
 /// the same way `why` refuses it. Absolute tokens stay on dest-deny
 /// only, so `/bin/cat` and `/etc/passwd` are unchanged.
+/// A quoted secret path stays denied when that call has another argument
+/// (`open('.env','r')`, `readFileSync('.env','utf8')`, `File.read('.env', 100)`).
 pub fn check_command_argv(
     cmd: &[impl AsRef<str>],
     root: &Path,
@@ -5160,8 +5163,11 @@ fn next_function_call(s: &str, from: usize) -> Option<(usize, String, String)> {
                         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                             i += 1;
                         }
-                        if i < bytes.len() && bytes[i] == b')' {
-                            i += 1;
+                        // A comma is another argument. The quoted path is still a dest.
+                        if i < bytes.len() && (bytes[i] == b')' || bytes[i] == b',') {
+                            if bytes[i] == b')' {
+                                i += 1;
+                            }
                             let display = s[start..i].to_string();
                             return Some((i, display, path));
                         }
@@ -7188,6 +7194,30 @@ mod command_string_scan_tests {
         for (command, argv) in &allow {
             let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
             assert_row(command, &argv_ref, root, &policy, false);
+        }
+    }
+
+    #[test]
+    fn second_call_argument_does_not_hide_a_secret_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect(".env");
+        let policy = DenyPolicy::default();
+        let root = dir.path();
+        let deny = [
+            r#"python -c "print(open('.env','r').read())""#,
+            r#"python -c "print(open('.env', encoding='utf-8').read())""#,
+            r#"node -e "require('fs').readFileSync('.env','utf8')""#,
+            r#"node -e "require('fs').readFileSync('.env', 'utf8')""#,
+            r#"bun -e "require('fs').readFileSync('.env','utf8')""#,
+            r#"ruby -e "puts File.read('.env', 100)""#,
+            r#"python -c "print(open('.env').read())""#,
+            r#"node -e "require('fs').readFileSync('.env')""#,
+            r#"ruby -e "puts File.read('.env')""#,
+            r#"python -c "print(Path('.env').read_text(encoding='utf-8'))""#,
+        ];
+        for command in deny {
+            let argv = ["bash", "--noprofile", "--norc", "-c", command];
+            assert_row(command, &argv, root, &policy, true);
         }
     }
 
