@@ -38,7 +38,7 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor|probe> ...
 The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root and --write are read-write, so a write outside the workspace needs --extra-root or --write. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. On Windows, policy with --windows-backend none prints network: not applied, because that run keeps the host network. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
 run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto uses a process container when the host reports one.
-probe reports the same verdict as probe_policy. The child is the program after --. The policy is that command's KernelPolicy. doctor does not.
+probe calls probe_policy. The child is the program after --. The policy is that command's KernelPolicy. doctor does not.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
 Exit status 0 is success. 1 is a why denial or a failed doctor probe. 2 is usage or a setup failure. 3 is a policy refusal before the child starts. 4 means descendants were not fully stopped. 124 is a timeout. 127 means the program was not found. The child status is passed through, including 2, 3, and 127.";
 
@@ -932,7 +932,7 @@ fn print_policy(jail: &workpen::KernelPolicy, policy: &DenyPolicy) {
 
 const PROBE_USAGE: &str = "\
 usage: workpen probe [--windows-backend none|mxc|wslc|docker|token] [-- CMD...]
-Starts one child. Library hosts call probe_policy. The child is the program after --. When -- is omitted, the child reads one file outside the workspace.
+Starts one child. Calls probe_policy. The child is the program after --. When -- is omitted, the child reads one file outside the workspace.
 The policy is the caller's KernelPolicy (grants, write-denies, network, and Windows backend). This command builds that policy for a private workspace and applies --windows-backend when it is set.
 probe: hidden means that open failed. Exit 0.
 probe: visible means the child opened the file. Exit 1.
@@ -992,21 +992,11 @@ fn cmd_probe(args: &[String]) -> Result<ExitCode, String> {
     } else {
         probe_reader(&sentinel)
     };
-    match jail.run_child_output(child) {
-        Ok((_, output)) => {
-            let verdict = workpen::probe_stdout_verdict(&output.stdout);
-            println!("probe: {}", verdict.as_str());
-            if verdict == workpen::ProbeVerdict::Visible {
-                Ok(ExitCode::from(1))
-            } else {
-                Ok(ExitCode::SUCCESS)
-            }
-        }
-        Err(err) => {
-            eprintln!("workpen: {err}");
-            println!("probe: not-started");
-            Ok(ExitCode::from(1))
-        }
+    let verdict = workpen::probe_policy(&jail, child);
+    println!("probe: {}", verdict.as_str());
+    match verdict {
+        workpen::ProbeVerdict::Hidden => Ok(ExitCode::SUCCESS),
+        workpen::ProbeVerdict::Visible | workpen::ProbeVerdict::NotStarted => Ok(ExitCode::from(1)),
     }
 }
 
