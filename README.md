@@ -156,6 +156,7 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
 
 ## Limits
 
+- A directory over the dest-deny walk cap still starts the child. A hardlink of a secret name in that directory is still denied.
 - On Linux, if the kernel cannot hide secret names, `workpen run`
   does not start the child. Library `run_child` still starts the child
   (`RemountSkipped`) unless you opt into `with_require_dest_hide`.

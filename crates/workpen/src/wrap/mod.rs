@@ -4570,17 +4570,16 @@ const DEST_DENY_CACHE_DIR_NAMES: &[&str] =
     &["target", "node_modules", ".venv", "dist", "__pycache__"];
 
 /// Existing dest-deny files and glob directories under `workspace`,
-/// including hardlink siblings in a directory that is not larger than
-/// the entry cap. Each directory is read once per call, not once per
-/// hardlinked name.
+/// including hardlink siblings. Each directory is read once per call,
+/// not once per hardlinked name.
 ///
 /// Does not apply the jail. Does not follow directory symlinks. Does
 /// not descend `.git`. Cache directories stay on the glob-only walk.
 /// Ordinary files that are not dest-deny names do not consume the cap.
-/// A directory with more entries than the cap uses that same glob-only
-/// walk, so scanning every hardlink sibling past the cap does not
-/// refuse the jail. Walk failure, or a cap exhausted by dest-deny
-/// matches, is [`KernelError::Root`].
+/// A directory with more entries than the cap uses that glob-only walk,
+/// then records a hardlink of a secret name from file ids. That id pass
+/// is not charged to the cap, so the jail still starts. Walk failure,
+/// or a cap exhausted by dest-deny matches, is [`KernelError::Root`].
 pub fn collect_workspace_dest_denies(
     workspace: &Path,
     policy: &DenyPolicy,
@@ -4755,13 +4754,16 @@ fn walk_dest_denies(
         }
     }
     // One huge ordinary directory must not refuse the jail. Glob names
-    // still match. Hardlink siblings in that directory are not scanned.
+    // still match. A hardlink of a secret name is recorded from file ids
+    // and is not charged to the cap.
     let visited = entries
         .iter()
         .filter(|ent| !is_git_dir_name(entry_file_name(&ent.path())))
         .count();
     if visited > walk.limit {
-        return walk_cache_dest_denies(dir, policy, out, remaining, walk.limit, walk.missing);
+        walk_cache_dest_denies(dir, policy, out, remaining, walk.limit, walk.missing)?;
+        append_unwalked_aliases(dir, out)?;
+        return Ok(());
     }
     for ent in entries {
         let path = ent.path();
@@ -7399,6 +7401,42 @@ mod dest_deny_walk_tests {
                 .iter()
                 .all(|deny| deny.path.extension().is_none_or(|ext| ext != "txt")),
             "ordinary notes must not be dest-deny names: {found:?}"
+        );
+    }
+
+    #[test]
+    fn hardlink_sibling_past_the_walk_cap_is_denied() {
+        let dir = tempfile::tempdir().expect("temp");
+        let env = dir.path().join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect(".env");
+        let notes = dir.path().join("notes.txt");
+        std::fs::hard_link(&env, &notes).expect("hardlink");
+        for index in 0..5 {
+            std::fs::write(dir.path().join(format!("plain-{index}.txt")), b"ok\n").expect("plain");
+        }
+        let policy = DenyPolicy::default();
+        let over = collect_workspace_dest_denies_limited(dir.path(), &policy, 2)
+            .expect("over-cap walk must still return");
+        assert!(
+            over.iter().any(|deny| deny.path == env),
+            ".env must be denied past the cap: {over:?}"
+        );
+        assert!(
+            over.iter().any(|deny| deny.path == notes),
+            "hardlink notes.txt must be denied past the cap: {over:?}"
+        );
+        assert!(
+            over.iter().all(|deny| deny
+                .path
+                .file_name()
+                .is_none_or(|name| name != "plain-0.txt")),
+            "ordinary files stay off the deny list: {over:?}"
+        );
+        let under = collect_workspace_dest_denies_limited(dir.path(), &policy, 100)
+            .expect("under-cap walk");
+        assert!(
+            under.iter().any(|deny| deny.path == notes),
+            "hardlink under the cap must stay denied: {under:?}"
         );
     }
 }
