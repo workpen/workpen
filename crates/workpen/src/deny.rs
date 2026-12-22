@@ -1464,7 +1464,7 @@ fn argv_slot_is_parsed_script(cmd: &[impl AsRef<str>], index: usize) -> bool {
 }
 
 /// `node` / `ruby` / `perl` / `bun` `-e` script. Not `grep -e` or `sed -e`.
-fn interpreter_e_body<'a>(cmd: &'a [impl AsRef<str>], flag_at: usize) -> Option<&'a str> {
+fn interpreter_e_body(cmd: &[impl AsRef<str>], flag_at: usize) -> Option<&str> {
     let body_at = interpreter_e_body_index(cmd, flag_at)?;
     Some(cmd.get(body_at)?.as_ref())
 }
@@ -7470,9 +7470,8 @@ mod command_string_scan_tests {
                 ],
             ),
         ];
-        for (command, argv) in deny {
-            let argv_ref: Vec<&str> = argv.iter().copied().collect();
-            assert_row(command, &argv_ref, root, &policy, true);
+        for (command, argv) in &deny {
+            assert_row(command, argv, root, &policy, true);
         }
         assert_row(
             r#"python -c "open('.' + 'env')""#,
