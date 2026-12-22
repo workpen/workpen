@@ -61,9 +61,10 @@ pub use wrap::{
     WslcEnvScope, child_env_deny_names, collect_doctor_facts, collect_workspace_dest_denies,
     collect_workspace_dest_denies_limited, current_enforcement, default_windows_backend,
     doctor_fails, enforcement_class, is_denied_child_env, kernel_supported, policy_enforcement,
-    probe_policy, process_jail, process_jail_with_policy, reexec_profile_creates,
-    repair_abandoned_acl_journals, require_applied, require_dest_hide, scrub_child_command,
-    shutdown_process_jail, spawn_after_setup, with_bash_noprofile, write_timeout_notice,
+    probe_policy, probe_stdout_verdict, process_jail, process_jail_with_policy,
+    reexec_profile_creates, repair_abandoned_acl_journals, require_applied, require_dest_hide,
+    scrub_child_command, shutdown_process_jail, spawn_after_setup, with_bash_noprofile,
+    write_timeout_notice,
 };
 #[cfg(all(feature = "nono", feature = "docker"))]
 pub use wrap::{

@@ -1393,6 +1393,16 @@ impl ProbeVerdict {
     }
 }
 
+/// `Visible` when `stdout` contains [`PROBE_MARKER`]. Otherwise `Hidden`.
+#[must_use]
+pub fn probe_stdout_verdict(stdout: &[u8]) -> ProbeVerdict {
+    if String::from_utf8_lossy(stdout).contains(PROBE_MARKER) {
+        ProbeVerdict::Visible
+    } else {
+        ProbeVerdict::Hidden
+    }
+}
+
 /// Run `command` under `policy`.
 ///
 /// The child is the caller's program. The policy is the caller's
@@ -1405,13 +1415,7 @@ impl ProbeVerdict {
 pub fn probe_policy(policy: &KernelPolicy, command: Command) -> ProbeVerdict {
     match policy.run_child_output(command) {
         Err(_) => ProbeVerdict::NotStarted,
-        Ok((_, output)) => {
-            if String::from_utf8_lossy(&output.stdout).contains(PROBE_MARKER) {
-                ProbeVerdict::Visible
-            } else {
-                ProbeVerdict::Hidden
-            }
-        }
+        Ok((_, output)) => probe_stdout_verdict(&output.stdout),
     }
 }
 
