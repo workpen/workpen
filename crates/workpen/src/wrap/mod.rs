@@ -1286,6 +1286,89 @@ pub fn doctor_fails(facts: DoctorFacts) -> bool {
     !facts.kernel_supported || facts.setup_failed || facts.remount_available == Some(false)
 }
 
+/// Whether the selected jail is the one a host can keep.
+///
+/// `partial` is no OS jail, the Windows ACL token, a Landlock ABI below
+/// V6, or a probe that cannot hide secret names. `doctor` still exits 0
+/// when Windows WFP is skipped. The host reads this class and decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enforcement {
+    Full,
+    Partial,
+}
+
+impl Enforcement {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partial => "partial",
+        }
+    }
+}
+
+/// `platform_windows` is `cfg!(windows)` at the call site so tests can
+/// cover both branches. `landlock_full` is ignored on Windows.
+#[must_use]
+pub fn enforcement_class(
+    facts: DoctorFacts,
+    backend: crate::WindowsBackend,
+    platform_windows: bool,
+    landlock_full: bool,
+) -> Enforcement {
+    if !facts.kernel_supported || facts.setup_failed || facts.remount_available == Some(false) {
+        return Enforcement::Partial;
+    }
+    if platform_windows {
+        return match backend {
+            crate::WindowsBackend::None | crate::WindowsBackend::Token => Enforcement::Partial,
+            crate::WindowsBackend::Mxc
+            | crate::WindowsBackend::Wslc
+            | crate::WindowsBackend::Docker => Enforcement::Full,
+        };
+    }
+    if backend == crate::WindowsBackend::Docker {
+        return Enforcement::Full;
+    }
+    if landlock_full {
+        Enforcement::Full
+    } else {
+        Enforcement::Partial
+    }
+}
+
+/// Enforcement for this machine and the backend `run` would use.
+#[must_use]
+pub fn current_enforcement(facts: DoctorFacts, backend: crate::WindowsBackend) -> Enforcement {
+    enforcement_class(facts, backend, cfg!(windows), current_landlock_full())
+}
+
+/// Enforcement for a policy print. Does not probe Windows WFP and does not start a child.
+#[must_use]
+pub fn policy_enforcement(backend: crate::WindowsBackend) -> Enforcement {
+    let facts = DoctorFacts {
+        kernel_supported: kernel_supported(),
+        #[cfg(target_os = "linux")]
+        remount_available: Some(linux::dest_remount_available()),
+        #[cfg(not(target_os = "linux"))]
+        remount_available: None,
+        wfp_skipped: None,
+        setup_failed: false,
+    };
+    current_enforcement(facts, backend)
+}
+
+fn current_landlock_full() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_landlock::landlock_is_full()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Probe this machine. Uses a private temp directory, not the user
 /// workspace, and does not plant `.env` or start a user command.
 pub fn collect_doctor_facts() -> DoctorFacts {
@@ -7290,7 +7373,8 @@ mod dest_deny_walk_tests {
 
 #[cfg(test)]
 mod doctor_facts_tests {
-    use super::{DoctorFacts, doctor_fails};
+    use super::{DoctorFacts, Enforcement, doctor_fails, enforcement_class};
+    use crate::WindowsBackend;
 
     fn facts(
         kernel_supported: bool,
@@ -7334,6 +7418,59 @@ mod doctor_facts_tests {
     #[test]
     fn setup_failure_fails() {
         assert!(doctor_fails(facts(true, None, None, true)));
+    }
+
+    #[test]
+    fn windows_none_and_token_are_partial() {
+        let ready = facts(true, None, Some(false), false);
+        assert_eq!(
+            enforcement_class(ready, WindowsBackend::None, true, true),
+            Enforcement::Partial
+        );
+        assert_eq!(
+            enforcement_class(ready, WindowsBackend::Token, true, true),
+            Enforcement::Partial
+        );
+    }
+
+    #[test]
+    fn windows_mxc_stays_full_when_wfp_is_skipped() {
+        let skipped = facts(true, None, Some(true), false);
+        assert!(!doctor_fails(skipped));
+        assert_eq!(
+            enforcement_class(skipped, WindowsBackend::Mxc, true, true),
+            Enforcement::Full
+        );
+        assert_eq!(
+            enforcement_class(skipped, WindowsBackend::Token, true, true),
+            Enforcement::Partial
+        );
+    }
+
+    #[test]
+    fn landlock_below_v6_is_partial_and_v6_is_full() {
+        let ready = facts(true, Some(true), None, false);
+        assert_eq!(
+            enforcement_class(ready, WindowsBackend::None, false, false),
+            Enforcement::Partial
+        );
+        assert_eq!(
+            enforcement_class(ready, WindowsBackend::None, false, true),
+            Enforcement::Full
+        );
+    }
+
+    #[test]
+    fn missing_kernel_is_partial_even_for_mxc() {
+        assert_eq!(
+            enforcement_class(
+                facts(false, None, None, false),
+                WindowsBackend::Mxc,
+                true,
+                true
+            ),
+            Enforcement::Partial
+        );
     }
 }
 

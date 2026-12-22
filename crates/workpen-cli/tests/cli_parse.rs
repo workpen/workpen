@@ -831,6 +831,10 @@ fn policy_windows_backend_none_names_host_network() {
     );
     assert!(stdout.contains("network: not applied"), "{stdout}");
     assert!(!stdout.contains("network: blocked"), "{stdout}");
+    assert!(
+        stdout.lines().any(|line| line == "enforcement: partial"),
+        "{stdout}"
+    );
 }
 
 #[cfg(windows)]
@@ -2641,6 +2645,7 @@ fn doctor_help_names_the_command() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("workpen doctor"), "{stdout}");
     assert!(stdout.contains("Does not start a command"), "{stdout}");
+    assert!(stdout.contains("enforcement: full or partial"), "{stdout}");
     assert!(
         stdout.contains("[--windows-backend docker|wslc]"),
         "{stdout}"
@@ -2648,6 +2653,57 @@ fn doctor_help_names_the_command() {
     assert!(stdout.contains("[--wslc-image NAME]"), "{stdout}");
     assert!(stdout.contains("wslc sdk is not linked"), "{stdout}");
     assert!(!stdout.contains("none|mxc"), "{stdout}");
+}
+
+#[test]
+fn probe_help_says_it_starts_a_child() {
+    let out = workpen().args(["probe", "--help"]).output().expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Starts one child"), "{stdout}");
+    assert!(
+        stdout.contains("doctor does not start this child"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn probe_starts_a_child_and_keeps_the_verdict() {
+    let out = workpen()
+        .args(["probe", "--windows-backend", "none"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "enforcement: full" || line == "enforcement: partial"),
+        "{stdout} {stderr}"
+    );
+    assert!(
+        stdout.lines().any(|line| {
+            line == "probe: visible" || line == "probe: hidden" || line == "probe: not-started"
+        }),
+        "{stdout} {stderr}"
+    );
+    assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");
+    #[cfg(windows)]
+    {
+        assert!(
+            stdout.lines().any(|line| line == "enforcement: partial"),
+            "{stdout} {stderr}"
+        );
+        assert!(
+            stdout.lines().any(|line| line == "probe: visible"),
+            "backend none must let the child open the outside file: {stdout} {stderr}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{stdout} {stderr}");
+    }
 }
 
 #[test]
@@ -2755,6 +2811,13 @@ fn doctor_live_reports_this_machine() {
     assert!(!stdout.contains("SECRET"));
     assert!(!stdout.contains("docker:"), "{stdout}");
     assert!(!env_path.exists(), "doctor must not plant .env");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "enforcement: full" || line == "enforcement: partial"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("probe:"), "{stdout}");
     assert!(
         !stdout.contains("network: open") && !stdout.contains("network: allowed"),
         "{stdout}"

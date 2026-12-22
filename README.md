@@ -106,7 +106,7 @@ ordinary file.
 returns. A startup that never reaches apply still ends at that limit.
 The process exits 124. Units are `s`, `m`, `h`, and `d`.
 
-Commands: `why`, `run`, `policy`, `gc`, `init`, `doctor`. `workpen --help` prints usage. `workpen doctor` reports whether this machine can jail a child and does not start one.
+Commands: `why`, `run`, `policy`, `gc`, `init`, `doctor`, `probe`. `workpen --help` prints usage. `workpen doctor` reports whether this machine can jail a child and does not start one. It prints `enforcement: full` or `enforcement: partial`. `partial` is no OS jail, the Windows ACL token, or a Landlock ABI below V6. `workpen probe` starts one child and prints whether that child could open a file outside the workspace.
 
 `workpen gc --max-age 7d` looks under `.workpen-worktrees`. A registered worktree from `git worktree add` that lives outside that directory is left alone. `--dry-run` prints what it would remove and does not delete. It does not clean `target/`.
 

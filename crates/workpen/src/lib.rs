@@ -56,11 +56,12 @@ pub use why::{Why, explain};
 pub use windows_backend::WindowsBackend;
 #[cfg(feature = "nono")]
 pub use wrap::{
-    CreateFiles, DoctorFacts, FileGrantAttempt, FileGrantReason, KernelAccess, KernelApply,
-    KernelError, KernelGrant, KernelPolicy, PreExecReport, WslcEnvScope, child_env_deny_names,
-    collect_doctor_facts, collect_workspace_dest_denies, collect_workspace_dest_denies_limited,
-    default_windows_backend, doctor_fails, is_denied_child_env, kernel_supported, process_jail,
-    process_jail_with_policy, reexec_profile_creates, repair_abandoned_acl_journals,
+    CreateFiles, DoctorFacts, Enforcement, FileGrantAttempt, FileGrantReason, KernelAccess,
+    KernelApply, KernelError, KernelGrant, KernelPolicy, PreExecReport, WslcEnvScope,
+    child_env_deny_names, collect_doctor_facts, collect_workspace_dest_denies,
+    collect_workspace_dest_denies_limited, current_enforcement, default_windows_backend,
+    doctor_fails, enforcement_class, is_denied_child_env, kernel_supported, policy_enforcement,
+    process_jail, process_jail_with_policy, reexec_profile_creates, repair_abandoned_acl_journals,
     require_applied, require_dest_hide, scrub_child_command, shutdown_process_jail,
     spawn_after_setup, with_bash_noprofile, write_timeout_notice,
 };

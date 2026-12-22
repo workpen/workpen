@@ -136,7 +136,11 @@ jobs:
             exit 1
           fi
           set +e
-          pool=$(cargo test -p workpen --locked --features gc,nono,mxc,docker --lib wrap::psec_pool::tests::two_threads_install_the_pool_once -- --exact 2>&1)
+          pool=$(cargo test -p workpen --locked --features gc,nono,mxc,docker --lib -- --exact \
+            wrap::psec_pool::tests::two_threads_install_the_pool_once \
+            wrap::psec_pool::tests::two_threads_hold_the_install_lock \
+            wrap::psec_pool::tests::create_security_environment_accepts_both_x64_prologues \
+            wrap::psec_pool::tests::x64_pool_hook_still_checks_the_prologue 2>&1)
           pool_code=$?
           set -e
           printf '%s\n' "$pool"
@@ -144,6 +148,13 @@ jobs:
             exit "$pool_code"
           fi
           grep -q "test wrap::psec_pool::tests::two_threads_install_the_pool_once ... ok" <<<"$pool"
+          grep -q "test wrap::psec_pool::tests::two_threads_hold_the_install_lock ... ok" <<<"$pool"
+          grep -q "test wrap::psec_pool::tests::create_security_environment_accepts_both_x64_prologues ... ok" <<<"$pool"
+          grep -q "test wrap::psec_pool::tests::x64_pool_hook_still_checks_the_prologue ... ok" <<<"$pool"
+          if grep -q "running 0 tests" <<<"$pool"; then
+            echo "filter matched nothing"
+            exit 1
+          fi
           cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
           cargo check -p workpen-cli --locked --features wslc --tests
 
