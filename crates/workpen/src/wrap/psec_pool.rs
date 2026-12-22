@@ -361,6 +361,12 @@ fn install() -> Result<(), KernelError> {
 
 #[cfg(not(target_arch = "aarch64"))]
 fn install() -> Result<(), KernelError> {
+    // Two containers in one process both reach this on the first command.
+    // `write_code` makes the export writable, copies a jump, then restores
+    // the old protection. A second writer in that window faults the
+    // process (0xc0000005). The second caller waits, then sees the hooks.
+    static INSTALL: Mutex<()> = Mutex::new(());
+    let _guard = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
     if HOOKS.get().is_some() {
         return Ok(());
     }
@@ -887,6 +893,19 @@ mod tests {
             super::close_hook_bytes(&[0x90, 0x90, 0x90, 0x90, 0x90]),
             None
         );
+    }
+
+    /// The first two containers must not patch `CreateProcessW` together.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn two_threads_install_the_pool_once() {
+        let left = std::thread::spawn(super::install);
+        let right = std::thread::spawn(super::install);
+        let left = left.join().expect("left install");
+        let right = right.join().expect("right install");
+        left.expect("left install");
+        right.expect("right install");
+        assert!(super::HOOKS.get().is_some());
     }
 
     #[cfg(target_arch = "aarch64")]
