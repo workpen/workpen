@@ -135,6 +135,15 @@ jobs:
             echo "filter matched nothing"
             exit 1
           fi
+          set +e
+          pool=$(cargo test -p workpen --locked --features gc,nono,mxc,docker --lib wrap::psec_pool::tests::two_threads_install_the_pool_once -- --exact 2>&1)
+          pool_code=$?
+          set -e
+          printf '%s\n' "$pool"
+          if [[ "$pool_code" -ne 0 ]]; then
+            exit "$pool_code"
+          fi
+          grep -q "test wrap::psec_pool::tests::two_threads_install_the_pool_once ... ok" <<<"$pool"
           cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
           cargo check -p workpen-cli --locked --features wslc --tests
 
