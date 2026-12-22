@@ -31,6 +31,14 @@ use landlock::{
 
 use super::KernelError;
 
+/// Signal scope needs Landlock ABI V6. An older kernel is partial enforcement.
+pub(super) fn landlock_is_full() -> bool {
+    match nono::detect_abi() {
+        Ok(detected) => detected.enforced_abi() >= landlock::ABI::V6,
+        Err(_) => false,
+    }
+}
+
 pub(super) fn apply_landlock_with_ancestors(
     caps: &nono::CapabilitySet,
     ancestors: &[std::path::PathBuf],
