@@ -1277,6 +1277,8 @@ pub struct DoctorFacts {
     pub wfp_skipped: Option<bool>,
     /// Probe setup failed, so a child would not start.
     pub setup_failed: bool,
+    /// `docker` doctor probe failed. Does not start a container.
+    pub docker_doctor_failed: bool,
 }
 
 /// Exit 1 when the kernel is missing, Linux remount is unavailable, or
@@ -1289,7 +1291,8 @@ pub fn doctor_fails(facts: DoctorFacts) -> bool {
 /// Whether the selected jail is the one a host can keep.
 ///
 /// `partial` is no OS jail, the Windows ACL token, a Landlock ABI below
-/// V6, or a probe that cannot hide secret names. `doctor` still exits 0
+/// V6, a probe that cannot hide secret names, or a named `wslc` or
+/// `docker` backend whose doctor probe fails. `doctor` still exits 0
 /// when Windows WFP is skipped. The host reads this class and decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enforcement {
@@ -1317,6 +1320,12 @@ pub fn enforcement_class(
     landlock_full: bool,
 ) -> Enforcement {
     if !facts.kernel_supported || facts.setup_failed || facts.remount_available == Some(false) {
+        return Enforcement::Partial;
+    }
+    if backend == crate::WindowsBackend::Wslc && wslc_doctor_lines("alpine:latest").1 {
+        return Enforcement::Partial;
+    }
+    if backend == crate::WindowsBackend::Docker && facts.docker_doctor_failed {
         return Enforcement::Partial;
     }
     if platform_windows {
@@ -1354,6 +1363,7 @@ pub fn policy_enforcement(backend: crate::WindowsBackend) -> Enforcement {
         remount_available: None,
         wfp_skipped: None,
         setup_failed: false,
+        docker_doctor_failed: false,
     };
     current_enforcement(facts, backend)
 }
@@ -1398,7 +1408,29 @@ pub fn collect_doctor_facts() -> DoctorFacts {
         remount_available,
         wfp_skipped,
         setup_failed,
+        docker_doctor_failed: false,
     }
+}
+
+/// Doctor lines when this build has no Windows WSLC SDK.
+///
+/// Feature `mxc` on Windows uses the real probe. Every other build
+/// fails closed so `enforcement_class` does not report `full`.
+#[cfg(not(all(windows, feature = "mxc")))]
+pub fn wslc_doctor_lines(image: &str) -> (Vec<String>, bool) {
+    let error = if cfg!(windows) {
+        "wslc backend is not compiled"
+    } else {
+        "wslc sdk is not linked"
+    };
+    (
+        vec![
+            format!("wslc-image: {image}"),
+            "wslc-pull: never".into(),
+            format!("wslc-error: {error}"),
+        ],
+        true,
+    )
 }
 
 fn private_probe_dir() -> std::io::Result<PathBuf> {
@@ -7387,6 +7419,7 @@ mod doctor_facts_tests {
             remount_available,
             wfp_skipped,
             setup_failed,
+            docker_doctor_failed: false,
         }
     }
 
@@ -7470,6 +7503,36 @@ mod doctor_facts_tests {
                 true
             ),
             Enforcement::Partial
+        );
+    }
+
+    #[test]
+    fn enforcement_follows_wslc_doctor() {
+        let ready = facts(true, None, Some(false), false);
+        let (_lines, failed) = super::wslc_doctor_lines("alpine:latest");
+        let class = enforcement_class(ready, WindowsBackend::Wslc, true, true);
+        if failed {
+            assert_eq!(class, Enforcement::Partial);
+        } else {
+            assert_eq!(class, Enforcement::Full);
+        }
+        let mut docker_down = ready;
+        docker_down.docker_doctor_failed = true;
+        assert_eq!(
+            enforcement_class(docker_down, WindowsBackend::Docker, true, true),
+            Enforcement::Partial
+        );
+        assert_eq!(
+            enforcement_class(docker_down, WindowsBackend::Docker, false, true),
+            Enforcement::Partial
+        );
+        assert_eq!(
+            enforcement_class(ready, WindowsBackend::Docker, true, true),
+            Enforcement::Full
+        );
+        assert_eq!(
+            enforcement_class(ready, WindowsBackend::Mxc, true, true),
+            Enforcement::Full
         );
     }
 }

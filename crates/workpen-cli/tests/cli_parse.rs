@@ -2707,6 +2707,28 @@ fn probe_starts_a_child_and_keeps_the_verdict() {
 }
 
 #[test]
+fn doctor_wslc_enforcement_follows_the_probe() {
+    let out = workpen()
+        .args(["doctor", "--windows-backend", "wslc"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stdout.contains("wslc-error:") {
+        assert!(
+            stdout.lines().any(|line| line == "enforcement: partial"),
+            "{stdout} {stderr}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{stdout} {stderr}");
+    } else {
+        assert!(
+            stdout.lines().any(|line| line == "enforcement: full"),
+            "{stdout} {stderr}"
+        );
+    }
+}
+
+#[test]
 fn doctor_rejects_arguments() {
     let out = workpen()
         .args(["doctor", "--root"])

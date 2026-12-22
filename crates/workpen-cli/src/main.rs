@@ -75,7 +75,7 @@ const INIT_USAGE: &str = "usage: workpen init [--root DIR]";
 
 const DOCTOR_USAGE: &str = "\
 usage: workpen doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
-Prints the kernel probe and enforcement: full or partial. partial is no OS jail, the Windows ACL token, or a Landlock ABI below V6. Does not start a command.
+Prints the kernel probe and enforcement: full or partial. partial is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named wslc or docker backend whose doctor probe fails. The enforcement line follows that probe. Does not start a command.
 Exit 0 means the kernel probe succeeded, including when Windows WFP is skipped.
 On Windows that probe is the write-restricted token (kernel: supported), not the automatic backend.
 Exit 1 when that probe fails, setup fails, or on Linux when secret names cannot be hidden.
@@ -144,7 +144,7 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
             "doctor: --windows-backend {raw} is not probed. Only --windows-backend docker or --windows-backend wslc changes this report."
         );
     }
-    let facts = workpen::collect_doctor_facts();
+    let mut facts = workpen::collect_doctor_facts();
     println!("os: {}", std::env::consts::OS);
     println!("version: {}", workpen::VERSION);
     #[cfg(windows)]
@@ -186,13 +186,19 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
     } else {
         workpen::default_windows_backend()
     };
+    let docker_report = if docker_effective {
+        let image = docker_image.unwrap_or_else(|| "ubuntu:24.04".to_string());
+        let report = workpen::collect_docker_doctor(&image).map_err(|err| err.to_string())?;
+        facts.docker_doctor_failed = workpen::docker_doctor_fails(&report);
+        Some(report)
+    } else {
+        None
+    };
     println!(
         "enforcement: {}",
         workpen::current_enforcement(facts, report_backend).as_str()
     );
-    if docker_effective {
-        let image = docker_image.unwrap_or_else(|| "ubuntu:24.04".to_string());
-        let report = workpen::collect_docker_doctor(&image).map_err(|err| err.to_string())?;
+    if let Some(report) = docker_report {
         for line in workpen::docker_doctor_lines(&report) {
             println!("{line}");
         }
@@ -389,7 +395,7 @@ usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR]
 
 const POLICY_HELP: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]
-Prints the jail and does not start the child. enforcement is full or partial. partial is no OS jail, the Windows ACL token, or a Landlock ABI below V6. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json formats a refusal, and its exit field is that same status. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
+Prints the jail and does not start the child. enforcement is full or partial. partial is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named wslc or docker backend whose doctor probe fails. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json formats a refusal, and its exit field is that same status. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let (valued, switches): (&[&str], &[&str]) = if force_report {
