@@ -1368,6 +1368,53 @@ pub fn policy_enforcement(backend: crate::WindowsBackend) -> Enforcement {
     current_enforcement(facts, backend)
 }
 
+/// Marker a probe child prints when it reads the outside file.
+pub const PROBE_MARKER: &str = "workpen-probe-marker";
+
+/// Whether [`probe_policy`] saw the outside file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeVerdict {
+    /// The child ran and did not print [`PROBE_MARKER`].
+    Hidden,
+    /// The child ran and printed [`PROBE_MARKER`].
+    Visible,
+    /// The child did not run.
+    NotStarted,
+}
+
+impl ProbeVerdict {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Visible => "visible",
+            Self::NotStarted => "not-started",
+        }
+    }
+}
+
+/// Run `command` under `policy`.
+///
+/// The child is the caller's program. The policy is the caller's
+/// [`KernelPolicy`]: grants, write-denies, network, and Windows backend.
+/// [`ProbeVerdict::Visible`] means stdout contained [`PROBE_MARKER`].
+/// [`ProbeVerdict::Hidden`] means the child ran without that marker.
+/// [`ProbeVerdict::NotStarted`] means the child did not run. This does
+/// not spawn the `workpen` binary.
+#[must_use]
+pub fn probe_policy(policy: &KernelPolicy, command: Command) -> ProbeVerdict {
+    match policy.run_child_output(command) {
+        Err(_) => ProbeVerdict::NotStarted,
+        Ok((_, output)) => {
+            if String::from_utf8_lossy(&output.stdout).contains(PROBE_MARKER) {
+                ProbeVerdict::Visible
+            } else {
+                ProbeVerdict::Hidden
+            }
+        }
+    }
+}
+
 fn current_landlock_full() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -7437,6 +7484,36 @@ mod dest_deny_walk_tests {
         assert!(
             under.iter().any(|deny| deny.path == notes),
             "hardlink under the cap must stay denied: {under:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod probe_policy_tests {
+    use std::process::Command;
+
+    use super::{ProbeVerdict, probe_policy, process_jail};
+
+    #[test]
+    fn probe_verdict_is_public() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::None);
+        let command = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/d", "/c", "exit"]);
+            cmd
+        } else {
+            Command::new("/bin/true")
+        };
+        let verdict = probe_policy(&policy, command);
+        assert!(
+            matches!(
+                verdict,
+                ProbeVerdict::Hidden | ProbeVerdict::Visible | ProbeVerdict::NotStarted
+            ),
+            "{verdict:?}"
         );
     }
 }
