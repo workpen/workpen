@@ -1157,10 +1157,53 @@ pub(super) fn docker_host_override_from_env() -> Result<(), KernelError> {
     Ok(())
 }
 
+/// Why a found `docker` did not yield a status.
+///
+/// `None` when the CLI is absent, when `--version` ran, and for every
+/// later verdict. `Spawn` is create-process and the setup before the
+/// wait. `Wait` is `try_wait` or a Windows wait/status read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DockerCliStart {
+    Spawn(String),
+    Wait(String),
+}
+
+impl DockerCliStart {
+    /// Doctor stdout for this failure. No trailing newline.
+    pub fn doctor_line(&self) -> String {
+        let (phase, detail) = match self {
+            Self::Spawn(detail) => ("spawn", detail.as_str()),
+            Self::Wait(detail) => ("wait", detail.as_str()),
+        };
+        let detail = one_line(detail);
+        if detail.is_empty() {
+            format!("docker: {phase} failed")
+        } else {
+            format!("docker: {phase} failed: {detail}")
+        }
+    }
+}
+
+fn one_line(detail: &str) -> String {
+    detail
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|piece| !piece.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn one_line_start(start: DockerCliStart) -> DockerCliStart {
+    match start {
+        DockerCliStart::Spawn(detail) => DockerCliStart::Spawn(one_line(&detail)),
+        DockerCliStart::Wait(detail) => DockerCliStart::Wait(one_line(&detail)),
+    }
+}
+
 /// Result of one allowlisted `docker` invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DockerCliOutput {
-    /// The program could not be started.
+    /// A runner never located `docker`. Production probes do not set this.
     pub not_found: bool,
     /// Exit status was zero.
     pub status_ok: bool,
@@ -1170,6 +1213,8 @@ pub(super) struct DockerCliOutput {
     pub stdout: String,
     /// Captured stderr.
     pub stderr: String,
+    /// Set when create-process or the wait did not yield a status.
+    pub start: Option<DockerCliStart>,
 }
 
 /// Probe and cleanup runner. `run` is not a legal first argument.
@@ -1193,25 +1238,45 @@ pub(super) fn interpret_docker_probe(
     if version.timed_out {
         return Ok(ProbeVerdict::DaemonDown);
     }
+    if let Some(start) = version.start {
+        return Ok(ProbeVerdict::StartFailed(start));
+    }
     if version.not_found || !version.status_ok {
         return Ok(ProbeVerdict::CliMissing);
     }
     let info = cli.run(&["info", "--format", "{{.ServerVersion}}"], timeout)?;
-    if info.timed_out || !info.status_ok || info.stdout.trim().is_empty() {
+    if info.timed_out {
+        return Ok(ProbeVerdict::DaemonDown);
+    }
+    if let Some(start) = info.start {
+        return Ok(ProbeVerdict::StartFailed(start));
+    }
+    if !info.status_ok || info.stdout.trim().is_empty() {
         return Ok(ProbeVerdict::DaemonDown);
     }
     let inspected = cli.run(&["image", "inspect", "--format", "{{.Id}}", image], timeout)?;
-    if inspected.timed_out || !inspected.status_ok || inspected.stdout.trim().is_empty() {
+    if inspected.timed_out {
+        return Ok(ProbeVerdict::ImageMissing);
+    }
+    if let Some(start) = inspected.start {
+        return Ok(ProbeVerdict::StartFailed(start));
+    }
+    if !inspected.status_ok || inspected.stdout.trim().is_empty() {
         return Ok(ProbeVerdict::ImageMissing);
     }
     Ok(ProbeVerdict::Ready)
 }
 
 /// Why a probe stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProbeVerdict {
-    /// `docker` was not found, or `--version` failed.
+    /// `--version` started and exited nonzero, or a runner set `not_found`.
+    /// A production PATH miss does not use this variant. It returns first.
+    /// `report_from_verdict` keeps `cli_present: false`. A spawn or wait
+    /// error is `StartFailed`, not this.
     CliMissing,
+    /// A found `docker` did not yield a status.
+    StartFailed(DockerCliStart),
     /// `DOCKER_HOST` or another host override is set.
     HostOverride,
     /// `docker info` failed, timed out, or returned a blank version.
@@ -1226,10 +1291,11 @@ impl ProbeVerdict {
     #[cfg_attr(not(windows), allow(dead_code))]
     fn spawn_error(self) -> Option<KernelError> {
         let detail = match self {
-            Self::CliMissing => "docker cli is missing",
-            Self::HostOverride => "docker host override is not used",
-            Self::DaemonDown => "docker daemon is down",
-            Self::ImageMissing => "docker image is missing",
+            Self::CliMissing => "docker cli is missing".to_string(),
+            Self::StartFailed(err) => err.doctor_line(),
+            Self::HostOverride => "docker host override is not used".to_string(),
+            Self::DaemonDown => "docker daemon is down".to_string(),
+            Self::ImageMissing => "docker image is missing".to_string(),
             Self::Ready => return None,
         };
         Some(backend(detail))
@@ -1249,12 +1315,18 @@ pub struct DockerDoctorReport {
     pub image: String,
     /// `docker image inspect` returned an id.
     pub image_present: bool,
+    /// `Some` only after `docker` was found and a probe command did not
+    /// return a status. Empty detail is allowed; the line function trims it.
+    pub cli_start: Option<DockerCliStart>,
 }
 
-/// The five doctor line shapes. Missing CLI wins over a host override.
+/// Doctor lines. A missing CLI wins over a start failure and a host override.
 pub fn docker_doctor_lines(report: &DockerDoctorReport) -> Vec<String> {
     if !report.cli_present {
         return vec!["docker: cli missing".to_string()];
+    }
+    if let Some(start) = &report.cli_start {
+        return vec![start.doctor_line()];
     }
     if report.host_override {
         return vec!["docker: host override is not used".to_string()];
@@ -1274,9 +1346,13 @@ pub fn docker_doctor_lines(report: &DockerDoctorReport) -> Vec<String> {
     ]
 }
 
-/// True for a missing CLI, a host override, a down daemon, or a missing image.
+/// True for a missing CLI, a start failure, a host override, a down daemon, or a missing image.
 pub fn docker_doctor_fails(report: &DockerDoctorReport) -> bool {
-    !report.cli_present || report.host_override || !report.daemon_up || !report.image_present
+    !report.cli_present
+        || report.cli_start.is_some()
+        || report.host_override
+        || !report.daemon_up
+        || !report.image_present
 }
 
 /// Probe the local engine. Verdicts are `Ok`. An unusable image is `Err`.
@@ -1293,6 +1369,7 @@ pub fn collect_docker_doctor(image: &str) -> Result<DockerDoctorReport, KernelEr
             daemon_up: false,
             image,
             image_present: false,
+            cli_start: None,
         });
     }
     let Some(program) = find_docker_cli() else {
@@ -1302,6 +1379,7 @@ pub fn collect_docker_doctor(image: &str) -> Result<DockerDoctorReport, KernelEr
             daemon_up: false,
             image,
             image_present: false,
+            cli_start: None,
         });
     };
     let runner = ProcessDockerCli {
@@ -1321,6 +1399,15 @@ fn report_from_verdict(verdict: ProbeVerdict, image: String) -> DockerDoctorRepo
             daemon_up: false,
             image,
             image_present: false,
+            cli_start: None,
+        },
+        ProbeVerdict::StartFailed(err) => DockerDoctorReport {
+            cli_present: true,
+            host_override: false,
+            daemon_up: false,
+            image,
+            image_present: false,
+            cli_start: Some(err),
         },
         ProbeVerdict::HostOverride => DockerDoctorReport {
             cli_present: true,
@@ -1328,6 +1415,7 @@ fn report_from_verdict(verdict: ProbeVerdict, image: String) -> DockerDoctorRepo
             daemon_up: false,
             image,
             image_present: false,
+            cli_start: None,
         },
         ProbeVerdict::DaemonDown => DockerDoctorReport {
             cli_present: true,
@@ -1335,6 +1423,7 @@ fn report_from_verdict(verdict: ProbeVerdict, image: String) -> DockerDoctorRepo
             daemon_up: false,
             image,
             image_present: false,
+            cli_start: None,
         },
         ProbeVerdict::ImageMissing => DockerDoctorReport {
             cli_present: true,
@@ -1342,6 +1431,7 @@ fn report_from_verdict(verdict: ProbeVerdict, image: String) -> DockerDoctorRepo
             daemon_up: true,
             image,
             image_present: false,
+            cli_start: None,
         },
         ProbeVerdict::Ready => DockerDoctorReport {
             cli_present: true,
@@ -1349,6 +1439,7 @@ fn report_from_verdict(verdict: ProbeVerdict, image: String) -> DockerDoctorRepo
             daemon_up: true,
             image,
             image_present: true,
+            cli_start: None,
         },
     }
 }
@@ -1564,6 +1655,7 @@ fn guest_artifacts(
         cwd: cwd.to_path_buf(),
     };
     let output = runner.run(&["info", "--format", "{{.Architecture}}"], timeout)?;
+    refuse_start(&output)?;
     if !output.status_ok {
         return Err(backend("docker guest arch is not usable"));
     }
@@ -1712,6 +1804,7 @@ fn remove_container(prepared: &DockerPrepared) -> Result<(), KernelError> {
         &["rm", "-f", "--", prepared.name.as_str()],
         Duration::from_secs(5),
     )?;
+    refuse_start(&output)?;
     if output.status_ok
         || output
             .stderr
@@ -1721,6 +1814,13 @@ fn remove_container(prepared: &DockerPrepared) -> Result<(), KernelError> {
         return Ok(());
     }
     Err(backend("docker container was not removed"))
+}
+
+fn refuse_start(output: &DockerCliOutput) -> Result<(), KernelError> {
+    match &output.start {
+        Some(start) => Err(backend(start.doctor_line())),
+        None => Ok(()),
+    }
 }
 
 fn execute_docker(
@@ -1747,7 +1847,7 @@ fn execute_docker(
             super::windows::StdioCapture::Collect,
         ) {
             Ok(ran) => Ok(output_from_status(ran.timed_out, ran.output)),
-            Err(_) => Ok(missing_cli()),
+            Err(err) => Ok(classify_userspace_error(&err)),
         }
     }
     #[cfg(not(windows))]
@@ -1756,14 +1856,61 @@ fn execute_docker(
     }
 }
 
-fn missing_cli() -> DockerCliOutput {
+fn start_output(start: DockerCliStart) -> DockerCliOutput {
     DockerCliOutput {
-        not_found: true,
+        not_found: false,
         status_ok: false,
         timed_out: false,
         stdout: String::new(),
         stderr: String::new(),
+        start: Some(one_line_start(start)),
     }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+enum DockerCliStartPhase {
+    Spawn,
+    Wait,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn classify_io_error(phase: DockerCliStartPhase, err: &std::io::Error) -> DockerCliOutput {
+    // PATH absence is find_docker_cli. ErrorKind::NotFound is still a start failure.
+    let start = match phase {
+        DockerCliStartPhase::Spawn => DockerCliStart::Spawn(err.to_string()),
+        DockerCliStartPhase::Wait => DockerCliStart::Wait(err.to_string()),
+    };
+    start_output(start)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_userspace_error(err: &KernelError) -> DockerCliOutput {
+    if matches!(err, KernelError::Timeout) {
+        return DockerCliOutput {
+            not_found: false,
+            status_ok: false,
+            timed_out: true,
+            stdout: String::new(),
+            stderr: String::new(),
+            start: None,
+        };
+    }
+    let detail = match err {
+        KernelError::Apply(msg) => msg.clone(),
+        other => other.to_string(),
+    };
+    let start = if is_wait_detail(&detail) {
+        DockerCliStart::Wait(detail)
+    } else {
+        DockerCliStart::Spawn(detail)
+    };
+    start_output(start)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_wait_detail(detail: &str) -> bool {
+    // Apply text, not Display. A path can contain these words later.
+    detail.starts_with("WaitForSingleObject ") || detail.starts_with("GetExitCodeProcess ")
 }
 
 /// Probe runner for hosts that are not Windows. `run_child` does not call this.
@@ -1792,7 +1939,7 @@ fn execute_docker_command(
     cmd.stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(_) => return Ok(missing_cli()),
+        Err(err) => return Ok(classify_io_error(DockerCliStartPhase::Spawn, &err)),
     };
     let started = Instant::now();
     loop {
@@ -1812,6 +1959,7 @@ fn execute_docker_command(
                     timed_out: false,
                     stdout,
                     stderr,
+                    start: None,
                 });
             }
             Ok(None) if started.elapsed() >= timeout => {
@@ -1823,10 +1971,15 @@ fn execute_docker_command(
                     timed_out: true,
                     stdout: String::new(),
                     stderr: String::new(),
+                    start: None,
                 });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return Ok(missing_cli()),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(classify_io_error(DockerCliStartPhase::Wait, &err));
+            }
         }
     }
 }
@@ -1840,6 +1993,7 @@ fn output_from_status(timed_out: bool, output: Option<std::process::Output>) -> 
             timed_out,
             stdout: String::new(),
             stderr: String::new(),
+            start: None,
         };
     };
     DockerCliOutput {
@@ -1848,6 +2002,7 @@ fn output_from_status(timed_out: bool, output: Option<std::process::Output>) -> 
         timed_out,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        start: None,
     }
 }
 
@@ -1861,12 +2016,14 @@ mod tests {
     use std::ffi::OsString;
 
     use super::{
-        DockerCli, DockerCliOutput, DockerDaemonHook, DockerDoctorReport, DockerExclusion,
-        DockerExclusionKind, DockerRunArgs, ProbeVerdict, confirmed_docker_argv, docker_child_argv,
-        docker_child_program, docker_doctor_fails, docker_doctor_lines,
-        docker_host_override_from_pairs, docker_mount_plan, docker_preflight_error,
-        docker_run_args, docker_run_args_limited, host_tool_path, interpret_docker_probe,
-        set_docker_daemon_hook,
+        DockerCli, DockerCliOutput, DockerCliStart, DockerCliStartPhase, DockerDaemonHook,
+        DockerDoctorReport, DockerExclusion, DockerExclusionKind, DockerPrepared, DockerRunArgs,
+        ProbeVerdict, classify_io_error, classify_userspace_error, cli_env_from_parent,
+        collect_docker_doctor, confirmed_docker_argv, docker_child_argv, docker_child_program,
+        docker_doctor_fails, docker_doctor_lines, docker_host_override_from_pairs,
+        docker_mount_plan, docker_preflight_error, docker_run_args, docker_run_args_limited,
+        guest_artifacts, host_tool_path, interpret_docker_probe, prepare_docker_run, refuse_start,
+        remove_container, report_from_verdict, set_docker_daemon_hook,
     };
     use crate::process_jail;
     use crate::wrap::KernelError;
@@ -2978,6 +3135,7 @@ mod tests {
                 timed_out: false,
                 stdout,
                 stderr: String::new(),
+                start: None,
             })
         }
     }
@@ -3039,6 +3197,139 @@ mod tests {
                 .expect("image"),
             ProbeVerdict::ImageMissing
         );
+
+        let denied = DockerCliStart::Spawn("Access is denied (os error 5)".to_string());
+        assert_eq!(
+            probe_scripted(
+                scripted_output(false, false, false, "", Some(denied.clone())),
+                scripted_output(false, false, false, "", None),
+                scripted_output(false, false, false, "", None),
+            ),
+            ProbeVerdict::StartFailed(denied)
+        );
+        assert_eq!(
+            probe_scripted(
+                scripted_output(true, false, false, "", None),
+                scripted_output(false, false, false, "", None),
+                scripted_output(false, false, false, "", None),
+            ),
+            ProbeVerdict::CliMissing
+        );
+        // `status_ok` is true, so only the `not_found` operand can select CliMissing.
+        assert_eq!(
+            probe_scripted(
+                scripted_output(true, true, false, "Docker version 27", None),
+                scripted_output(false, true, false, "27.0.0", None),
+                scripted_output(false, true, false, "sha256:ready", None),
+            ),
+            ProbeVerdict::CliMissing
+        );
+        let waited = DockerCliStart::Wait("try_wait failed".to_string());
+        assert_eq!(
+            probe_scripted(
+                scripted_output(false, true, false, "ok", None),
+                scripted_output(false, false, false, "", Some(waited.clone())),
+                scripted_output(false, false, false, "", None),
+            ),
+            ProbeVerdict::StartFailed(waited)
+        );
+        let image_start = DockerCliStart::Spawn("inspect failed".to_string());
+        assert_eq!(
+            probe_scripted(
+                scripted_output(false, true, false, "ok", None),
+                scripted_output(false, true, false, "27", None),
+                scripted_output(false, false, false, "", Some(image_start.clone())),
+            ),
+            ProbeVerdict::StartFailed(image_start)
+        );
+        assert_eq!(
+            probe_scripted(
+                scripted_output(false, false, true, "", None),
+                scripted_output(false, false, false, "", None),
+                scripted_output(false, false, false, "", None),
+            ),
+            ProbeVerdict::DaemonDown
+        );
+        // Timeout is checked before `start`. Both flags must not become StartFailed.
+        assert_eq!(
+            probe_scripted(
+                scripted_output(
+                    false,
+                    false,
+                    true,
+                    "",
+                    Some(DockerCliStart::Spawn(
+                        "Access is denied (os error 5)".to_string(),
+                    )),
+                ),
+                scripted_output(false, true, false, "27.0.0", None),
+                scripted_output(false, true, false, "sha256:ready", None),
+            ),
+            ProbeVerdict::DaemonDown
+        );
+    }
+
+    struct StartCli {
+        calls: Mutex<Vec<Vec<String>>>,
+        version: DockerCliOutput,
+        info: DockerCliOutput,
+        image: DockerCliOutput,
+    }
+
+    impl DockerCli for StartCli {
+        fn run(&self, args: &[&str], _timeout: Duration) -> Result<DockerCliOutput, KernelError> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(args.iter().map(|arg| (*arg).to_string()).collect());
+            let first = args.first().copied().unwrap_or("");
+            let output = match first {
+                "--version" => self.version.clone(),
+                "info" => self.info.clone(),
+                "image" => self.image.clone(),
+                _ => scripted_output(false, false, false, "", None),
+            };
+            Ok(output)
+        }
+    }
+
+    fn scripted_output(
+        not_found: bool,
+        status_ok: bool,
+        timed_out: bool,
+        stdout: &str,
+        start: Option<DockerCliStart>,
+    ) -> DockerCliOutput {
+        DockerCliOutput {
+            not_found,
+            status_ok,
+            timed_out,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            start,
+        }
+    }
+
+    fn probe_scripted(
+        version: DockerCliOutput,
+        info: DockerCliOutput,
+        image: DockerCliOutput,
+    ) -> ProbeVerdict {
+        let fake = StartCli {
+            calls: Mutex::new(Vec::new()),
+            version,
+            info,
+            image,
+        };
+        let verdict = interpret_docker_probe(&fake, "ubuntu:24.04", Duration::from_secs(5), false)
+            .expect("probe");
+        let calls = fake.calls.lock().expect("calls");
+        assert!(
+            calls
+                .iter()
+                .all(|argv| argv.first().map(String::as_str) != Some("run"))
+        );
+        verdict
     }
 
     #[test]
@@ -3049,6 +3340,7 @@ mod tests {
             daemon_up: false,
             image: "ubuntu:24.04".to_string(),
             image_present: false,
+            cli_start: None,
         };
         assert_eq!(docker_doctor_lines(&missing), vec!["docker: cli missing"]);
         assert!(docker_doctor_fails(&missing));
@@ -3058,6 +3350,7 @@ mod tests {
             daemon_up: false,
             image: "ubuntu:24.04".to_string(),
             image_present: false,
+            cli_start: None,
         };
         assert_eq!(
             docker_doctor_lines(&host),
@@ -3069,6 +3362,7 @@ mod tests {
             daemon_up: false,
             image: "ubuntu:24.04".to_string(),
             image_present: false,
+            cli_start: None,
         };
         assert_eq!(docker_doctor_lines(&down), vec!["docker: daemon down"]);
         let no_image = DockerDoctorReport {
@@ -3077,6 +3371,7 @@ mod tests {
             daemon_up: true,
             image: "ubuntu:24.04".to_string(),
             image_present: false,
+            cli_start: None,
         };
         assert_eq!(
             docker_doctor_lines(&no_image),
@@ -3088,12 +3383,509 @@ mod tests {
             daemon_up: true,
             image: "ubuntu:24.04".to_string(),
             image_present: true,
+            cli_start: None,
         };
         assert_eq!(
             docker_doctor_lines(&ready),
             vec!["docker: daemon up", "docker image: ubuntu:24.04"]
         );
         assert!(!docker_doctor_fails(&ready));
+
+        let spawn = DockerDoctorReport {
+            cli_present: true,
+            host_override: false,
+            daemon_up: false,
+            image: "ubuntu:24.04".to_string(),
+            image_present: false,
+            cli_start: Some(DockerCliStart::Spawn(
+                "Access is denied (os error 5)".to_string(),
+            )),
+        };
+        let spawn_lines = docker_doctor_lines(&spawn);
+        assert_eq!(
+            spawn_lines,
+            vec!["docker: spawn failed: Access is denied (os error 5)"]
+        );
+        assert!(docker_doctor_fails(&spawn));
+        assert!(spawn_lines.iter().all(|line| !line.contains("cli missing")));
+        let wait = DockerDoctorReport {
+            cli_present: true,
+            host_override: false,
+            daemon_up: false,
+            image: "ubuntu:24.04".to_string(),
+            image_present: false,
+            cli_start: Some(DockerCliStart::Wait(
+                "The handle is invalid (os error 6)".to_string(),
+            )),
+        };
+        assert_eq!(
+            docker_doctor_lines(&wait),
+            vec!["docker: wait failed: The handle is invalid (os error 6)"]
+        );
+        let missing_wins = DockerDoctorReport {
+            cli_present: false,
+            host_override: false,
+            daemon_up: false,
+            image: "ubuntu:24.04".to_string(),
+            image_present: false,
+            cli_start: Some(DockerCliStart::Spawn("x".to_string())),
+        };
+        assert_eq!(
+            docker_doctor_lines(&missing_wins),
+            vec!["docker: cli missing"]
+        );
+        for detail in ["", "  \n"] {
+            let blank = DockerDoctorReport {
+                cli_present: true,
+                host_override: false,
+                daemon_up: false,
+                image: "ubuntu:24.04".to_string(),
+                image_present: false,
+                cli_start: Some(DockerCliStart::Spawn(detail.to_string())),
+            };
+            let lines = docker_doctor_lines(&blank);
+            assert_eq!(
+                lines,
+                vec!["docker: spawn failed".to_string()],
+                "{detail:?}"
+            );
+            assert!(!lines[0].ends_with(':'), "{detail:?}");
+        }
+        for detail in ["", "  \n"] {
+            let blank = DockerDoctorReport {
+                cli_present: true,
+                host_override: false,
+                daemon_up: false,
+                image: "ubuntu:24.04".to_string(),
+                image_present: false,
+                cli_start: Some(DockerCliStart::Wait(detail.to_string())),
+            };
+            let lines = docker_doctor_lines(&blank);
+            assert_eq!(lines, vec!["docker: wait failed".to_string()], "{detail:?}");
+            assert!(!lines[0].ends_with(':'), "{detail:?}");
+        }
+        let named_when_ready = DockerDoctorReport {
+            cli_present: true,
+            host_override: false,
+            daemon_up: true,
+            image: "ubuntu:24.04".to_string(),
+            image_present: true,
+            cli_start: Some(DockerCliStart::Spawn("busy".to_string())),
+        };
+        assert!(docker_doctor_fails(&named_when_ready));
+        assert_eq!(
+            docker_doctor_lines(&named_when_ready),
+            vec!["docker: spawn failed: busy"]
+        );
+        let start_over_host = DockerDoctorReport {
+            cli_present: true,
+            host_override: true,
+            daemon_up: false,
+            image: "ubuntu:24.04".to_string(),
+            image_present: false,
+            cli_start: Some(DockerCliStart::Wait("try_wait".to_string())),
+        };
+        assert_eq!(
+            docker_doctor_lines(&start_over_host),
+            vec!["docker: wait failed: try_wait"]
+        );
+    }
+
+    #[test]
+    fn start_failure_is_not_a_missing_cli() {
+        let gone = classify_io_error(
+            DockerCliStartPhase::Spawn,
+            &std::io::Error::new(std::io::ErrorKind::NotFound, "gone"),
+        );
+        assert_phase(&gone, DockerCliStart::Spawn("gone".to_string()));
+
+        let denied = classify_io_error(
+            DockerCliStartPhase::Spawn,
+            &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied"),
+        );
+        assert_phase(
+            &denied,
+            DockerCliStart::Spawn("Access is denied".to_string()),
+        );
+
+        // `ErrorKind::Uncategorized` is unstable (`io_error_uncategorized`).
+        // The phase argument decides Wait. The kind is not parsed.
+        let waited = classify_io_error(
+            DockerCliStartPhase::Wait,
+            &std::io::Error::new(std::io::ErrorKind::InvalidData, "try_wait"),
+        );
+        assert_phase(&waited, DockerCliStart::Wait("try_wait".to_string()));
+
+        let timed = classify_userspace_error(&KernelError::Timeout);
+        assert!(timed.timed_out);
+        assert!(!timed.not_found);
+        assert!(timed.start.is_none());
+
+        let created = classify_userspace_error(&KernelError::Apply(
+            "CreateProcessW failed (win32 5)".into(),
+        ));
+        assert_phase(
+            &created,
+            DockerCliStart::Spawn("CreateProcessW failed (win32 5)".to_string()),
+        );
+        assert_eq!(
+            created.start.as_ref().expect("start").doctor_line(),
+            "docker: spawn failed: CreateProcessW failed (win32 5)"
+        );
+
+        for detail in [
+            "WaitForSingleObject failed (win32 6)",
+            "GetExitCodeProcess failed",
+        ] {
+            let output = classify_userspace_error(&KernelError::Apply(detail.into()));
+            assert_phase(&output, DockerCliStart::Wait(detail.to_string()));
+        }
+        for detail in [
+            "ResumeThread failed (win32 5)",
+            "AssignProcessToJobObject failed (win32 5)",
+            "CreatePipe failed (win32 5)",
+        ] {
+            let output = classify_userspace_error(&KernelError::Apply(detail.into()));
+            assert_phase(&output, DockerCliStart::Spawn(detail.to_string()));
+        }
+
+        let disappeared = classify_userspace_error(&KernelError::Apply(
+            r"C:\Program Files\Docker\docker.exe: not found".into(),
+        ));
+        assert_phase(
+            &disappeared,
+            DockerCliStart::Spawn(r"C:\Program Files\Docker\docker.exe: not found".to_string()),
+        );
+        assert_eq!(
+            disappeared.start,
+            Some(DockerCliStart::Spawn(
+                r"C:\Program Files\Docker\docker.exe: not found".to_string()
+            ))
+        );
+        let disappeared_line = disappeared.start.expect("start").doctor_line();
+        assert_ne!(disappeared_line, "docker: cli missing");
+        assert!(
+            !disappeared_line.contains("cli missing"),
+            "{disappeared_line}"
+        );
+
+        let wrapped = classify_userspace_error(&KernelError::Apply(
+            "CreateProcessW failed\r\n(win32 5)".into(),
+        ));
+        assert_phase(
+            &wrapped,
+            DockerCliStart::Spawn("CreateProcessW failed (win32 5)".to_string()),
+        );
+        let waited_wrap = classify_userspace_error(&KernelError::Apply(
+            "WaitForSingleObject failed\r\n(win32 6)".into(),
+        ));
+        assert_phase(
+            &waited_wrap,
+            DockerCliStart::Wait("WaitForSingleObject failed (win32 6)".to_string()),
+        );
+        assert_eq!(
+            waited_wrap.start.as_ref().expect("start").doctor_line(),
+            "docker: wait failed: WaitForSingleObject failed (win32 6)"
+        );
+
+        match ProbeVerdict::StartFailed(DockerCliStart::Spawn(
+            "Access is denied (os error 5)".to_string(),
+        ))
+        .spawn_error()
+        {
+            Some(KernelError::WindowsBackend(detail)) => {
+                assert_eq!(
+                    detail,
+                    "docker: spawn failed: Access is denied (os error 5)"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match ProbeVerdict::CliMissing.spawn_error() {
+            Some(KernelError::WindowsBackend(detail)) => {
+                assert_eq!(detail, "docker cli is missing");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let started = scripted_output(
+            false,
+            false,
+            false,
+            "",
+            Some(DockerCliStart::Spawn(
+                "Access is denied (os error 5)".to_string(),
+            )),
+        );
+        match refuse_start(&started) {
+            Err(KernelError::WindowsBackend(detail)) => {
+                assert_eq!(
+                    detail,
+                    "docker: spawn failed: Access is denied (os error 5)"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(refuse_start(&scripted_output(false, false, false, "", None)).is_ok());
+
+        let named = report_from_verdict(
+            ProbeVerdict::StartFailed(DockerCliStart::Spawn(
+                "Access is denied (os error 5)".to_string(),
+            )),
+            "ubuntu:24.04".to_string(),
+        );
+        assert!(named.cli_present);
+        assert_eq!(
+            docker_doctor_lines(&named),
+            vec!["docker: spawn failed: Access is denied (os error 5)"]
+        );
+        let missing = report_from_verdict(ProbeVerdict::CliMissing, "ubuntu:24.04".to_string());
+        assert!(!missing.cli_present);
+        assert!(missing.cli_start.is_none());
+        assert_eq!(
+            docker_doctor_lines(&missing),
+            vec!["docker: cli missing".to_string()]
+        );
+    }
+
+    fn assert_phase(output: &DockerCliOutput, expected: DockerCliStart) {
+        assert!(!output.not_found, "{expected:?}");
+        assert!(!output.status_ok, "{expected:?}");
+        assert!(!output.timed_out, "{expected:?}");
+        assert_eq!(output.start.as_ref(), Some(&expected));
+    }
+
+    fn backend_detail<T>(result: Result<T, KernelError>) -> String {
+        match result {
+            Err(KernelError::WindowsBackend(detail)) => detail,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("expected WindowsBackend"),
+        }
+    }
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    struct RestoreEnv {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl RestoreEnv {
+        fn capture(names: &[&'static str]) -> Self {
+            Self {
+                saved: names
+                    .iter()
+                    .map(|name| (*name, std::env::var_os(name)))
+                    .collect(),
+            }
+        }
+    }
+
+    impl RestoreEnv {
+        fn restore_name(&self, name: &str) {
+            let Some((_, value)) = self.saved.iter().find(|(saved, _)| *saved == name) else {
+                return;
+            };
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (name, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(name, value) },
+                    None => unsafe { std::env::remove_var(name) },
+                }
+            }
+        }
+    }
+
+    const DOCKER_ENV: &[&str] = &[
+        "PATH",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "DOCKER_CERT_PATH",
+    ];
+
+    fn clear_docker_host_env() {
+        for name in [
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_CERT_PATH",
+        ] {
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+
+    fn prepared_for(cli: PathBuf, workspace: &Path) -> DockerPrepared {
+        DockerPrepared {
+            args: Vec::new(),
+            name: "workpen-probe".to_string(),
+            hide_dir: workspace.join("hide"),
+            workspace: workspace.to_path_buf(),
+            cli,
+            cli_env: cli_env_from_parent(),
+        }
+    }
+
+    /// `resolve_program` rejects a missing absolute path before `CreateProcessW`.
+    fn missing_program_line(path: &Path) -> String {
+        #[cfg(windows)]
+        {
+            format!("docker: spawn failed: {}: not found", path.display())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            "docker: spawn failed: No such file or directory (os error 2)".to_string()
+        }
+    }
+
+    fn write_nonzero_cli(dir: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join("fail-docker.cmd");
+            std::fs::write(&path, "@echo off\r\nexit /b 1\r\n").expect("cmd");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("fail-docker");
+            std::fs::write(&path, "#!/bin/sh\nexit 1\n").expect("sh");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            path
+        }
+    }
+
+    fn write_unrunnable_docker(dir: &Path) {
+        let body = b"not a docker executable\n";
+        std::fs::write(dir.join("docker.exe"), body).expect("docker.exe");
+        std::fs::write(dir.join("docker"), body).expect("docker");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(dir.join("docker.exe"), mode.clone()).expect("mode");
+            std::fs::set_permissions(dir.join("docker"), mode).expect("mode");
+        }
+    }
+
+    fn assert_preflight_spawn(detail: &str) {
+        #[cfg(windows)]
+        {
+            assert!(
+                detail.starts_with("docker: spawn failed: CreateProcessW failed (win32 "),
+                "{detail}"
+            );
+            assert_ne!(detail, "docker cli is missing");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                detail,
+                "docker: spawn failed: Permission denied (os error 13)"
+            );
+        }
+    }
+
+    fn hide_dir_names() -> Vec<String> {
+        let mut names = Vec::new();
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return names;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.starts_with("workpen-docker-hide-") {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn callers_keep_spawn_and_nonzero_status_apart() {
+        let dir = tempfile::tempdir().expect("temp");
+        let missing = dir.path().join("missing-docker.exe");
+        let env = cli_env_from_parent();
+        let timeout = Duration::from_secs(5);
+        let missing_line = missing_program_line(&missing);
+
+        // The publish cache is process-wide. A later success must not hide this failure.
+        let detail = backend_detail(guest_artifacts(&missing, &env, dir.path(), timeout));
+        assert_eq!(detail, missing_line);
+        assert_ne!(detail, "docker guest arch is not usable");
+
+        let detail = backend_detail(remove_container(&prepared_for(missing, dir.path())));
+        assert_eq!(detail, missing_line);
+        assert_ne!(detail, "docker container was not removed");
+
+        let failing = write_nonzero_cli(dir.path());
+        let detail = backend_detail(guest_artifacts(&failing, &env, dir.path(), timeout));
+        assert_eq!(detail, "docker guest arch is not usable");
+        let detail = backend_detail(remove_container(&prepared_for(failing, dir.path())));
+        assert_eq!(detail, "docker container was not removed");
+    }
+
+    #[test]
+    fn empty_path_is_cli_missing_and_found_cli_spawn_is_named() {
+        let _hook = hook_lock();
+        let _reset = ResetHook;
+        set_docker_daemon_hook(DockerDaemonHook::NotChecked);
+        let _env = env_lock();
+        let restore = RestoreEnv::capture(DOCKER_ENV);
+        clear_docker_host_env();
+
+        let empty = tempfile::tempdir().expect("empty path");
+        let ws = tempfile::tempdir().expect("workspace");
+        let policy = process_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
+        let mut cmd = Command::new("bash");
+        cmd.args(["-lc", "true"]);
+        let bin = tempfile::tempdir().expect("fake docker");
+        write_unrunnable_docker(bin.path());
+
+        unsafe { std::env::set_var("PATH", empty.path()) };
+        let report = collect_docker_doctor("ubuntu:24.04").expect("doctor");
+        assert!(!report.cli_present);
+        assert!(report.cli_start.is_none());
+        assert_eq!(
+            docker_doctor_lines(&report),
+            vec!["docker: cli missing".to_string()]
+        );
+        let detail = backend_detail(prepare_docker_run(
+            &policy,
+            &cmd,
+            Some(Duration::from_secs(5)),
+        ));
+        assert_eq!(detail, "docker cli is missing");
+        restore.restore_name("PATH");
+
+        let before = hide_dir_names();
+        unsafe { std::env::set_var("PATH", bin.path()) };
+        set_docker_daemon_hook(DockerDaemonHook::NotChecked);
+        let detail = backend_detail(prepare_docker_run(
+            &policy,
+            &cmd,
+            Some(Duration::from_secs(5)),
+        ));
+        restore.restore_name("PATH");
+        assert_preflight_spawn(&detail);
+        assert_eq!(
+            hide_dir_names(),
+            before,
+            "spawn failure must return before the hide directory is created"
+        );
     }
 
     #[test]
