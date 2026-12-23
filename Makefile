@@ -11,7 +11,8 @@ check: ## fmt, clippy, test, deny, trigger lock
 	}
 	cargo fmt --check
 	RUSTFLAGS="-D warnings" cargo clippy --locked --workspace --all-targets --features gc,nono -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --features gc,nono
+	# -j 1: the workpen library and the workpen binary share doc/workpen (cargo#6313).
+	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --features gc,nono -j 1
 	RUSTFLAGS="-D warnings" cargo test --locked --workspace --features gc,nono
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker --lib windows_docker::
 	RUSTFLAGS="-D warnings" cargo clippy -p workpen --locked --all-targets --features nono,docker,jail-corpus -- -D warnings
