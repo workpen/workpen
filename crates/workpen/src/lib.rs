@@ -68,8 +68,8 @@ pub use wrap::{
 };
 #[cfg(all(feature = "nono", feature = "docker"))]
 pub use wrap::{
-    DockerDoctorReport, collect_docker_doctor, docker_doctor_fails, docker_doctor_lines,
-    docker_policy_lines,
+    DockerDoctorReport, collect_docker_doctor, docker_child_program, docker_doctor_fails,
+    docker_doctor_lines, docker_policy_lines,
 };
 #[cfg(all(feature = "nono", windows))]
 pub use wrap::{

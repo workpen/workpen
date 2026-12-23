@@ -604,6 +604,14 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     if report {
         print_policy(&jail, &policy);
         if docker_effective {
+            if !cmd.is_empty() {
+                let args: Vec<&str> = cmd[1..].iter().map(String::as_str).collect();
+                // Same program check `run` uses. A host path must not look allowed.
+                if let Err(err) = workpen::docker_child_program(&cmd[0], &args) {
+                    println!("docker: {err}");
+                    return Ok(ExitCode::from(3));
+                }
+            }
             match workpen::docker_policy_lines(&jail) {
                 Ok(lines) => {
                     for line in lines {
