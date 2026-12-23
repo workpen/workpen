@@ -85,6 +85,7 @@ Passing --windows-backend none, mxc, or token does not probe that backend.
 Only docker or wslc changes the report.
 --windows-backend docker prints docker lines and exits 1 when that probe fails.
 It does not start a container. A missing CLI is not exit 2.
+A spawn or wait error after docker is found prints docker: spawn failed or docker: wait failed and is also exit 1.
 --windows-backend wslc on Windows prints the feature, DLL, and component lines.
 On other platforms it prints wslc-error: wslc sdk is not linked and exits 1.
 It does not open a session and does not pull an image.";
@@ -1944,6 +1945,12 @@ mod spawn_failure_tests {
             DOCTOR_USAGE.contains("does not apply an OS jail"),
             "{DOCTOR_USAGE}"
         );
+        assert!(
+            DOCTOR_USAGE.contains(
+                "A spawn or wait error after docker is found prints docker: spawn failed or docker: wait failed and is also exit 1."
+            ),
+            "{DOCTOR_USAGE}"
+        );
     }
 }
 
@@ -2012,6 +2019,7 @@ mod doctor_probe_exit_tests {
             daemon_up: probe_ok,
             image: "ubuntu:24.04".into(),
             image_present: probe_ok,
+            cli_start: None,
         }
     }
 
