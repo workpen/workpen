@@ -1400,10 +1400,12 @@ fn check_dest_json(code: u8, err: &CheckDestError) -> String {
         CheckDestError::PathGuard(PathGuardError::Canonicalize { path, .. }) => {
             json_line("denied", code, Some(path), None, Some("canonicalize"))
         }
-        CheckDestError::Nul
-        | CheckDestError::Directory { .. }
-        | CheckDestError::Io(_)
-        | CheckDestError::NonUtf8 => json_line("denied", code, None, None, None),
+        CheckDestError::Nul => json_line("denied", code, None, None, Some("nul")),
+        CheckDestError::Directory { path } => {
+            json_line("denied", code, Some(path), None, Some("directory"))
+        }
+        CheckDestError::Io(message) => json_line("denied", code, Some(message), None, Some("io")),
+        CheckDestError::NonUtf8 => json_line("denied", code, None, None, Some("non_utf8")),
     }
 }
 
@@ -1897,6 +1899,48 @@ mod spawn_failure_tests {
         assert!(
             DOCTOR_USAGE.contains("does not apply an OS jail"),
             "{DOCTOR_USAGE}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod check_dest_json_tests {
+    use super::check_dest_json;
+    use workpen::CheckDestError;
+
+    #[test]
+    fn directory_and_io_keep_kind_and_path() {
+        let directory = check_dest_json(
+            3,
+            &CheckDestError::Directory {
+                path: "notes/secret".into(),
+            },
+        );
+        assert_eq!(
+            directory,
+            r#"{"result":"denied","exit":3,"path":"notes/secret","matched":null,"kind":"directory"}"#
+        );
+        assert!(!directory.contains("\"path\":null"), "{directory}");
+        assert!(!directory.contains("\"kind\":null"), "{directory}");
+
+        let io = check_dest_json(3, &CheckDestError::Io("permission denied".into()));
+        assert_eq!(
+            io,
+            r#"{"result":"denied","exit":3,"path":"permission denied","matched":null,"kind":"io"}"#
+        );
+        assert!(!io.contains("\"path\":null"), "{io}");
+        assert!(!io.contains("\"kind\":null"), "{io}");
+    }
+
+    #[test]
+    fn nul_and_non_utf8_keep_a_kind() {
+        assert_eq!(
+            check_dest_json(3, &CheckDestError::Nul),
+            r#"{"result":"denied","exit":3,"path":null,"matched":null,"kind":"nul"}"#
+        );
+        assert_eq!(
+            check_dest_json(3, &CheckDestError::NonUtf8),
+            r#"{"result":"denied","exit":3,"path":null,"matched":null,"kind":"non_utf8"}"#
         );
     }
 }
