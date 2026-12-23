@@ -202,10 +202,7 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
         for line in workpen::docker_doctor_lines(&report) {
             println!("{line}");
         }
-        if workpen::docker_doctor_fails(&report) {
-            return Ok(ExitCode::from(1));
-        }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(docker_doctor_exit(facts, &report));
     }
     if wslc_effective {
         let image = wslc_image.unwrap_or_else(|| "alpine:latest".to_string());
@@ -215,10 +212,7 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
             for line in lines {
                 println!("{line}");
             }
-            if failed {
-                return Ok(ExitCode::from(1));
-            }
-            return Ok(ExitCode::SUCCESS);
+            return Ok(wslc_doctor_exit(facts, failed));
         }
         #[cfg(not(windows))]
         {
@@ -232,6 +226,26 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
         Ok(ExitCode::from(1))
     } else {
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn docker_doctor_exit(
+    facts: workpen::DoctorFacts,
+    report: &workpen::DockerDoctorReport,
+) -> ExitCode {
+    if workpen::docker_doctor_fails(report) || workpen::doctor_fails(facts) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(any(windows, test))]
+fn wslc_doctor_exit(facts: workpen::DoctorFacts, probe_failed: bool) -> ExitCode {
+    if probe_failed || workpen::doctor_fails(facts) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -1950,5 +1964,87 @@ mod check_dest_json_tests {
             check_dest_json(3, &CheckDestError::NonUtf8),
             r#"{"result":"denied","exit":3,"path":null,"matched":null,"kind":"non_utf8"}"#
         );
+    }
+}
+
+#[cfg(test)]
+mod doctor_probe_exit_tests {
+    use super::{docker_doctor_exit, wslc_doctor_exit};
+    use std::process::ExitCode;
+    use workpen::{DockerDoctorReport, DoctorFacts};
+
+    fn facts(kernel_supported: bool) -> DoctorFacts {
+        DoctorFacts {
+            kernel_supported,
+            remount_available: Some(true),
+            wfp_skipped: Some(true),
+            setup_failed: false,
+            docker_doctor_failed: false,
+        }
+    }
+
+    fn report(probe_ok: bool) -> DockerDoctorReport {
+        DockerDoctorReport {
+            cli_present: probe_ok,
+            host_override: false,
+            daemon_up: probe_ok,
+            image: "ubuntu:24.04".into(),
+            image_present: probe_ok,
+        }
+    }
+
+    #[test]
+    fn successful_probe_does_not_hide_kernel_facts() {
+        let src = include_str!("main.rs");
+        assert_eq!(
+            src.matches("docker_doctor_exit(facts, &report)").count(),
+            2,
+            "docker return must call docker_doctor_exit"
+        );
+        assert_eq!(
+            src.matches("wslc_doctor_exit(facts, failed)").count(),
+            2,
+            "wslc return must call wslc_doctor_exit"
+        );
+        let unlinked = src
+            .split("println!(\"wslc-error: wslc sdk is not linked\");")
+            .nth(1)
+            .expect("unlinked wslc");
+        let unlinked = unlinked
+            .split("fn docker_doctor_exit")
+            .next()
+            .expect("tail");
+        assert!(
+            unlinked.contains("return Ok(ExitCode::from(1));"),
+            "{unlinked}"
+        );
+
+        assert_eq!(
+            docker_doctor_exit(facts(false), &report(true)),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            docker_doctor_exit(facts(true), &report(false)),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            docker_doctor_exit(facts(true), &report(true)),
+            ExitCode::SUCCESS
+        );
+        let mut remount_down = facts(true);
+        remount_down.remount_available = Some(false);
+        assert_eq!(
+            docker_doctor_exit(remount_down, &report(true)),
+            ExitCode::from(1)
+        );
+        let mut setup_down = facts(true);
+        setup_down.setup_failed = true;
+        assert_eq!(
+            docker_doctor_exit(setup_down, &report(true)),
+            ExitCode::from(1)
+        );
+        assert_eq!(wslc_doctor_exit(facts(false), false), ExitCode::from(1));
+        assert_eq!(wslc_doctor_exit(facts(true), true), ExitCode::from(1));
+        assert_eq!(wslc_doctor_exit(facts(true), false), ExitCode::SUCCESS);
     }
 }
