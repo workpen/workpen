@@ -2725,12 +2725,47 @@ fn probe_runs_the_caller_command() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");
+    #[cfg(windows)]
     assert!(
-        stdout.lines().any(|line| {
-            line == "probe: hidden" || line == "probe: visible" || line == "probe: not-started"
-        }),
+        stdout.lines().any(|line| line == "probe: hidden"),
         "{stdout} {stderr}"
     );
+    #[cfg(not(windows))]
+    {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "probe: hidden" || line == "probe: not-started"),
+            "{stdout} {stderr}"
+        );
+        assert!(
+            !stdout.lines().any(|line| line == "probe: visible"),
+            "{stdout} {stderr}"
+        );
+    }
+}
+
+#[test]
+fn probe_prints_not_started_and_the_start_error() {
+    #[cfg(windows)]
+    let args = [
+        "probe",
+        "--windows-backend",
+        "none",
+        "--",
+        "workpen-missing-probe-bin",
+    ];
+    #[cfg(not(windows))]
+    let args = ["probe", "--", "workpen-missing-probe-bin"];
+    let out = workpen().args(args).output().expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.lines().any(|line| line == "probe: not-started"),
+        "{stdout} {stderr}"
+    );
+    assert!(stderr.contains("workpen:"), "{stdout} {stderr}");
+    assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");
 }
 
 #[test]

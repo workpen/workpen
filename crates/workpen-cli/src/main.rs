@@ -936,7 +936,7 @@ Starts one child. Calls probe_policy. The child is the program after --. When --
 The policy is the caller's KernelPolicy (grants, write-denies, network, and Windows backend). This command builds that policy for a private workspace and applies --windows-backend when it is set.
 probe: hidden means that open failed. Exit 0.
 probe: visible means the child opened the file. Exit 1.
-probe: not-started means the child did not run. Exit 1.
+probe: not-started means the child did not run. The start error is on stderr. Exit 1.
 enforcement is the same full or partial class as policy.
 doctor does not start this child.";
 
@@ -992,7 +992,10 @@ fn cmd_probe(args: &[String]) -> Result<ExitCode, String> {
     } else {
         probe_reader(&sentinel)
     };
-    let verdict = workpen::probe_policy(&jail, child);
+    let (verdict, start_error) = workpen::probe_policy(&jail, child);
+    if let Some(err) = start_error {
+        eprintln!("workpen: {err}");
+    }
     println!("probe: {}", verdict.as_str());
     match verdict {
         workpen::ProbeVerdict::Hidden => Ok(ExitCode::SUCCESS),

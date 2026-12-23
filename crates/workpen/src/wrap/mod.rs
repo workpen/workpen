@@ -1267,7 +1267,9 @@ fn finish_copies(
     forced
 }
 
-/// Inputs for [`doctor_fails`]. Remount is Linux-only. WFP is Windows-only.
+/// Inputs for [`doctor_fails`] and [`enforcement_class`].
+/// Remount is Linux-only. WFP is Windows-only.
+/// [`doctor_fails`] does not read `docker_doctor_failed` or `wfp_skipped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DoctorFacts {
     pub kernel_supported: bool,
@@ -1409,13 +1411,14 @@ pub fn probe_stdout_verdict(stdout: &[u8]) -> ProbeVerdict {
 /// [`KernelPolicy`]: grants, write-denies, network, and Windows backend.
 /// [`ProbeVerdict::Visible`] means stdout contained [`PROBE_MARKER`].
 /// [`ProbeVerdict::Hidden`] means the child ran without that marker.
-/// [`ProbeVerdict::NotStarted`] means the child did not run. This does
-/// not spawn the `workpen` binary.
+/// [`ProbeVerdict::NotStarted`] means the child did not run. The second
+/// value is the start error when the child did not run, and `None`
+/// when the child ran. This does not spawn the `workpen` binary.
 #[must_use]
-pub fn probe_policy(policy: &KernelPolicy, command: Command) -> ProbeVerdict {
+pub fn probe_policy(policy: &KernelPolicy, command: Command) -> (ProbeVerdict, Option<String>) {
     match policy.run_child_output(command) {
-        Err(_) => ProbeVerdict::NotStarted,
-        Ok((_, output)) => probe_stdout_verdict(&output.stdout),
+        Err(err) => (ProbeVerdict::NotStarted, Some(err.to_string())),
+        Ok((_, output)) => (probe_stdout_verdict(&output.stdout), None),
     }
 }
 
@@ -7504,6 +7507,17 @@ mod probe_policy_tests {
         let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::None);
+        let (missing, missing_err) =
+            probe_policy(&policy, Command::new("workpen-missing-probe-bin"));
+        assert_eq!(
+            missing,
+            ProbeVerdict::NotStarted,
+            "{missing:?} {missing_err:?}"
+        );
+        assert!(
+            missing_err.as_ref().is_some_and(|err| !err.is_empty()),
+            "{missing_err:?}"
+        );
         let command = if cfg!(windows) {
             let mut cmd = Command::new("cmd");
             cmd.args(["/d", "/c", "exit"]);
@@ -7511,14 +7525,25 @@ mod probe_policy_tests {
         } else {
             Command::new("/bin/true")
         };
-        let verdict = probe_policy(&policy, command);
-        assert!(
-            matches!(
-                verdict,
-                ProbeVerdict::Hidden | ProbeVerdict::Visible | ProbeVerdict::NotStarted
-            ),
-            "{verdict:?}"
+        let (verdict, start_error) = probe_policy(&policy, command);
+        assert_ne!(
+            verdict,
+            ProbeVerdict::Visible,
+            "{verdict:?} {start_error:?}"
         );
+        #[cfg(windows)]
+        {
+            assert_eq!(verdict, ProbeVerdict::Hidden, "{verdict:?}");
+            assert!(start_error.is_none(), "{start_error:?}");
+        }
+        #[cfg(not(windows))]
+        {
+            if verdict == ProbeVerdict::NotStarted {
+                assert!(start_error.is_some(), "{start_error:?}");
+            } else {
+                assert!(start_error.is_none(), "{verdict:?} {start_error:?}");
+            }
+        }
     }
 }
 
