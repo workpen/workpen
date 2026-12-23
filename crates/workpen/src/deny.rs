@@ -4838,6 +4838,211 @@ pub(crate) struct UnwalkedIds {
     pub entries: Vec<(PathBuf, u64, u128)>,
 }
 
+/// File identity from the parent directory listing.
+///
+/// `CreateFileW` on the file can fail while a scanner holds it without
+/// sharing. The parent listing still carries the 128-bit id, which is
+/// the same id `FileIdInfo` returns for an open handle.
+#[cfg(windows)]
+#[cfg_attr(not(any(test, feature = "mxc")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectoryListedId {
+    pub volume: u64,
+    pub file_id: u128,
+    pub is_file: bool,
+    pub reparse: bool,
+}
+
+/// One directory entry, queried by name. Does not open the file.
+#[cfg(windows)]
+#[cfg_attr(not(any(test, feature = "mxc")), allow(dead_code))]
+pub(crate) fn directory_listed_identity(path: &Path) -> Option<DirectoryListedId> {
+    use std::os::windows::ffi::OsStrExt;
+
+    type Handle = *mut core::ffi::c_void;
+    type Dword = u32;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const FILE_LIST_DIRECTORY: Dword = 0x0001;
+    const FILE_SHARE_READ: Dword = 0x0001;
+    const FILE_SHARE_WRITE: Dword = 0x0002;
+    const FILE_SHARE_DELETE: Dword = 0x0004;
+    const OPEN_EXISTING: Dword = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: Dword = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: Dword = 0x400;
+    const FILE_ID_EXTD: Dword = 60;
+    const FILE_ID_INFO: i32 = 18;
+    const STATUS_SUCCESS: u32 = 0;
+    const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+
+    #[repr(C)]
+    struct IoStatus {
+        status: usize,
+        information: usize,
+    }
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct FileIdInfo {
+        volume: u64,
+        file_id: [u8; 16],
+    }
+    const _: () = assert!(std::mem::offset_of!(UnicodeString, buffer) == 8);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: Dword,
+            share: Dword,
+            security: *mut core::ffi::c_void,
+            disposition: Dword,
+            flags: Dword,
+            template: Handle,
+        ) -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: Handle,
+            class: i32,
+            buffer: *mut core::ffi::c_void,
+            size: Dword,
+        ) -> i32;
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryDirectoryFile(
+            handle: Handle,
+            event: Handle,
+            apc: *mut core::ffi::c_void,
+            apc_ctx: *mut core::ffi::c_void,
+            io: *mut core::ffi::c_void,
+            buffer: *mut u8,
+            length: Dword,
+            class: Dword,
+            single: u8,
+            file_name: *mut core::ffi::c_void,
+            restart: u8,
+        ) -> i32;
+    }
+
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    let mut wide_name: Vec<u16> = name.encode_wide().collect();
+    if wide_name.is_empty() || wide_name.len() > (u16::MAX as usize) / 2 {
+        return None;
+    }
+    let wide_dir: Vec<u16> = parent
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide_dir.as_ptr(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            core::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    struct CloseDir(Handle);
+    impl Drop for CloseDir {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let dir = CloseDir(handle);
+    let mut id_info = std::mem::MaybeUninit::<FileIdInfo>::uninit();
+    let volume_ok = unsafe {
+        GetFileInformationByHandleEx(
+            dir.0,
+            FILE_ID_INFO,
+            id_info.as_mut_ptr().cast(),
+            std::mem::size_of::<FileIdInfo>() as Dword,
+        )
+    };
+    if volume_ok == 0 {
+        return None;
+    }
+    let volume = unsafe { id_info.assume_init() }.volume;
+    let mut query_name = UnicodeString {
+        length: (wide_name.len() * 2) as u16,
+        maximum_length: (wide_name.len() * 2) as u16,
+        buffer: wide_name.as_mut_ptr(),
+    };
+    let mut raw = vec![0u8; 4096];
+    let mut io = IoStatus {
+        status: 0,
+        information: 0,
+    };
+    let status = unsafe {
+        NtQueryDirectoryFile(
+            dir.0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            (&mut io as *mut IoStatus).cast(),
+            raw.as_mut_ptr(),
+            raw.len() as Dword,
+            FILE_ID_EXTD,
+            1,
+            (&mut query_name as *mut UnicodeString).cast(),
+            1,
+        )
+    };
+    let bits = status as u32;
+    if bits != STATUS_SUCCESS && bits != STATUS_BUFFER_OVERFLOW {
+        return None;
+    }
+    let valid = io.information.min(raw.len());
+    if valid < 88 {
+        return None;
+    }
+    let bytes = &raw[..valid];
+    let attrs = u32::from_le_bytes(bytes[56..60].try_into().ok()?);
+    let mut file_id = [0u8; 16];
+    file_id.copy_from_slice(bytes.get(72..88)?);
+    let id = u128::from_le_bytes(file_id);
+    if id == 0 {
+        return None;
+    }
+    Some(DirectoryListedId {
+        volume,
+        file_id: id,
+        is_file: attrs & FILE_ATTRIBUTE_DIRECTORY == 0,
+        reparse: attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+    })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn directory_listing_tells_two_files_apart() {
+    let dir = tempfile::tempdir().expect("temp");
+    let left = dir.path().join("cacert.pem");
+    let right = dir.path().join("allsans.pem");
+    std::fs::write(&left, b"left").expect("left");
+    std::fs::write(&right, b"right").expect("right");
+    let left_id = directory_listed_identity(&left).expect("left id");
+    let right_id = directory_listed_identity(&right).expect("right id");
+    assert_ne!(
+        (left_id.volume, left_id.file_id),
+        (right_id.volume, right_id.file_id)
+    );
+    assert!(left_id.is_file && right_id.is_file);
+    assert!(!left_id.reparse && !right_id.reparse);
+}
+
 /// Ordinary files are not opened with `CreateFileW`.
 #[cfg(any(unix, windows))]
 pub(crate) fn unwalked_file_ids(root: &Path) -> Result<UnwalkedIds, String> {
@@ -4959,7 +5164,7 @@ fn unwalked_file_ids_dir(
             event: Handle,
             apc: *mut core::ffi::c_void,
             apc_ctx: *mut core::ffi::c_void,
-            io: *mut IoStatus,
+            io: *mut core::ffi::c_void,
             buffer: *mut u8,
             length: Dword,
             class: Dword,
@@ -5044,7 +5249,7 @@ fn unwalked_file_ids_dir(
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
-                &mut io,
+                (&mut io as *mut IoStatus).cast(),
                 raw.as_mut_ptr().cast(),
                 (raw.len() * 8) as Dword,
                 class_id,

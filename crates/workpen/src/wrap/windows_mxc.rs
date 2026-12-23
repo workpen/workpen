@@ -1521,6 +1521,18 @@ fn list_volume_children(root: &std::path::Path) -> Result<Vec<String>, super::Ke
 }
 
 #[cfg(windows)]
+fn lookup_from_directory(path: &std::path::Path, reparse: bool) -> Option<MxcLookup> {
+    let listed = crate::deny::directory_listed_identity(path)?;
+    Some(MxcLookup::Known(MxcKnown {
+        object_id: Some((listed.volume, listed.file_id)),
+        nt_final: None,
+        nlink: 0,
+        is_file: listed.is_file,
+        reparse: reparse || listed.reparse,
+    }))
+}
+
+#[cfg(windows)]
 fn lookup_mxc_path(path: &std::path::Path) -> MxcLookup {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
@@ -1590,6 +1602,12 @@ fn lookup_mxc_path(path: &std::path::Path) -> MxcLookup {
         let code = unsafe { GetLastError() };
         if meta_missing && (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
             return MxcLookup::Absent;
+        }
+        // A scanner can hold the file without sharing. The parent
+        // directory still lists the 128-bit id, so two certificate
+        // names stay distinct and the launch is not cancelled.
+        if let Some(found) = lookup_from_directory(path, reparse) {
+            return found;
         }
         return MxcLookup::Unresolved { reparse };
     }
@@ -1661,6 +1679,9 @@ fn lookup_mxc_path(path: &std::path::Path) -> MxcLookup {
         nt_final = Some(nt_final_key(&text));
     }
     if object_id.is_none() && nt_final.is_none() {
+        if let Some(found) = lookup_from_directory(path, reparse) {
+            return found;
+        }
         return MxcLookup::Unresolved { reparse };
     }
     MxcLookup::Known(MxcKnown {
@@ -3525,6 +3546,130 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         assert!(shown.contains("cacert.pem"), "{shown}");
         assert!(shown.contains("allsans.pem"), "{shown}");
         assert!(shown.contains("child was not started"), "{shown}");
+    }
+
+    /// An exclusive reader blocks `CreateFileW` on the file. The parent
+    /// directory listing still has the 128-bit id, and two certificate
+    /// names stay different objects.
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_open_still_tells_certificate_names_apart() {
+        let dir = tempfile::tempdir().expect("temp");
+        let left = dir.path().join("cacert.pem");
+        let right = dir.path().join("allsans.pem");
+        std::fs::write(&left, b"left-cert").expect("left");
+        std::fs::write(&right, b"right-cert").expect("right");
+        let open_id = listed_id(&left);
+        let _hold_left = exclusive_read(&left);
+        let _hold_right = exclusive_read(&right);
+        let left_id = lookup_id(&left);
+        let right_id = lookup_id(&right);
+        assert_eq!(left_id, open_id, "directory id must match FileIdInfo");
+        assert_ne!(left_id, right_id);
+        let work = dir.path().join("ws");
+        std::fs::create_dir(&work).expect("ws");
+        let (readwrite, _, denied) = super::prepare_mxc_filesystem(
+            &[work.display().to_string()],
+            &[],
+            &[left.display().to_string(), right.display().to_string()],
+            |_| false,
+            |_| panic!("list_children"),
+            |path| super::lookup_mxc_path(std::path::Path::new(path)),
+        )
+        .expect("distinct certificate files must not cancel the launch");
+        assert_eq!(readwrite, vec![work.display().to_string()]);
+        assert_eq!(
+            denied,
+            vec![left.display().to_string(), right.display().to_string()]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_open_keeps_one_hard_link_id() {
+        let dir = tempfile::tempdir().expect("temp");
+        let secret = dir.path().join(".env");
+        let alias = dir.path().join("alias.pem");
+        std::fs::write(&secret, b"SECRET=1\n").expect("secret");
+        if std::fs::hard_link(&secret, &alias).is_err() {
+            return;
+        }
+        let before = listed_id(&secret);
+        let _hold = exclusive_read(&secret);
+        assert_eq!(lookup_id(&secret), before);
+        assert_eq!(lookup_id(&alias), before);
+    }
+
+    #[cfg(windows)]
+    fn listed_id(path: &std::path::Path) -> (u64, u128) {
+        let listed = crate::deny::directory_listed_identity(path).expect("directory id");
+        (listed.volume, listed.file_id)
+    }
+
+    #[cfg(windows)]
+    fn lookup_id(path: &std::path::Path) -> (u64, u128) {
+        match super::lookup_mxc_path(path) {
+            super::MxcLookup::Known(info) => info.object_id.expect("object id"),
+            other => panic!("lookup {other:?} for {}", path.display()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn exclusive_read(path: &std::path::Path) -> ExclusiveFile {
+        use std::os::windows::ffi::OsStrExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const OPEN_EXISTING: u32 = 3;
+        unsafe extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut core::ffi::c_void,
+                disposition: u32,
+                flags: u32,
+                template: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn GetLastError() -> u32;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                0,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        let invalid = handle.is_null() || (handle as isize) == -1;
+        assert!(
+            !invalid,
+            "exclusive open {} err {}",
+            path.display(),
+            unsafe { GetLastError() }
+        );
+        ExclusiveFile(handle)
+    }
+
+    #[cfg(windows)]
+    struct ExclusiveFile(*mut core::ffi::c_void);
+
+    #[cfg(windows)]
+    impl Drop for ExclusiveFile {
+        fn drop(&mut self) {
+            unsafe extern "system" {
+                fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+            }
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
     }
 
     #[test]
