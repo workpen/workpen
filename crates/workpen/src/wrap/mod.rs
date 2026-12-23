@@ -4336,20 +4336,27 @@ fn env_key_eq(left: &OsStr, right: &OsStr) -> bool {
         .eq_ignore_ascii_case(&right.to_string_lossy())
 }
 
-/// Insert `--noprofile` and `--norc` after argv0 when the program is bash.
+/// Insert quiet startup flags after the shell token.
+///
+/// Bash gets `--noprofile` and `--norc`. zsh gets `-f`, and fish gets
+/// `--no-config`, in front of the existing arguments.
 ///
 /// When argv0 is `env`/`env.exe`, drop `NAME=value` assignments whose name
 /// is on the child-env denylist, including leftover tokens inside a `-S` /
 /// `--split-string` operand, then insert after the first non-flag operand
-/// that is bash. Walks clustered shorts (`-iC /tmp`) and value flags
-/// (`-u NAME`, `-f FILE`, `--file FILE`). Attached forms stay one token.
+/// that is bash, zsh, or fish. The inserted flags are that shell's flags,
+/// not always `--noprofile` and `--norc`. Walks clustered shorts
+/// (`-iC /tmp`) and value flags (`-u NAME`, `-f FILE`, `--file FILE`).
+/// Attached forms stay one token.
 ///
 /// When argv0 is `timeout`/`nohup`/`nice`/`time`/`stdbuf` (or `.exe`),
 /// skip wrapper flags plus the timeout duration or `nice -n N`. If the
 /// remaining argv starts with env, drop denylist assignments on that env
-/// argv, then insert after the first bash operand (wrapper bash or env
-/// bash). An `env`/`env.exe` token after any other prefix is walked the
-/// same way. Non-bash commands (`timeout 30 echo hi`) stay unchanged.
+/// argv, then insert after the first bash, zsh, or fish operand (wrapper
+/// shell or env shell). The inserted flags are that shell's flags, not
+/// always `--noprofile` and `--norc`. An `env`/`env.exe` token after any
+/// other prefix is walked the same way. Commands that are not bash, zsh,
+/// or fish (`timeout 30 echo hi`) stay unchanged.
 #[must_use]
 pub fn with_bash_noprofile(
     program: impl AsRef<OsStr>,
@@ -4365,20 +4372,20 @@ pub fn with_bash_noprofile(
     } else if let Some(i) = first_env_arg(&args) {
         drop_denied_env_assignments(&mut args, i + 1);
     }
-    if is_bash_argv0(&program) {
-        insert_bash_noprofile(&mut args, 0);
+    if let Some(shell) = quiet_shell(&program) {
+        insert_quiet_flags(shell, &mut args, 0);
     } else if is_env_argv0(&program)
-        && let Some(idx) = first_env_bash_operand(&args)
+        && let Some((idx, shell)) = first_env_shell_operand(&args)
     {
-        insert_bash_noprofile(&mut args, idx + 1);
+        insert_quiet_flags(shell, &mut args, idx + 1);
     } else if let Some(kind) = cmd_wrapper(&program)
-        && let Some(idx) = first_wrapper_bash_operand(kind, &args)
+        && let Some((idx, shell)) = first_wrapper_shell_operand(kind, &args)
     {
-        insert_bash_noprofile(&mut args, idx + 1);
+        insert_quiet_flags(shell, &mut args, idx + 1);
     } else if let Some(env_i) = first_env_arg(&args)
-        && let Some(idx) = first_env_bash_operand(&args[env_i + 1..])
+        && let Some((idx, shell)) = first_env_shell_operand(&args[env_i + 1..])
     {
-        insert_bash_noprofile(&mut args, env_i + 1 + idx + 1);
+        insert_quiet_flags(shell, &mut args, env_i + 1 + idx + 1);
     }
     (program, args)
 }
@@ -4508,10 +4515,205 @@ fn insert_bash_noprofile(args: &mut Vec<OsString>, at: usize) {
     }
 }
 
-fn is_bash_argv0(program: &OsStr) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuietShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+fn quiet_shell(program: &OsStr) -> Option<QuietShell> {
     let raw = program.to_string_lossy();
     let name = raw.rsplit(['/', '\\']).next().unwrap_or(raw.as_ref());
-    name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("bash.exe")
+    if name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("bash.exe") {
+        Some(QuietShell::Bash)
+    } else if name.eq_ignore_ascii_case("zsh") || name.eq_ignore_ascii_case("zsh.exe") {
+        Some(QuietShell::Zsh)
+    } else if name.eq_ignore_ascii_case("fish") || name.eq_ignore_ascii_case("fish.exe") {
+        Some(QuietShell::Fish)
+    } else {
+        None
+    }
+}
+
+fn insert_quiet_flags(shell: QuietShell, args: &mut Vec<OsString>, at: usize) {
+    match shell {
+        QuietShell::Bash => insert_bash_noprofile(args, at),
+        QuietShell::Zsh => insert_zsh_f(args, at),
+        QuietShell::Fish => insert_exact_flag(args, at, "--no-config"),
+    }
+}
+
+fn insert_exact_flag(args: &mut Vec<OsString>, at: usize, flag: &str) {
+    if args[at..].iter().any(|a| a == flag) {
+        return;
+    }
+    args.insert(at, OsString::from(flag));
+}
+
+fn zsh_arg_is(args: &[OsString], index: usize, flag: &str) -> bool {
+    args.get(index).is_some_and(|arg| arg == flag)
+}
+
+struct ZshOptScan {
+    reenable_end: Option<usize>,
+    c_at: Option<usize>,
+    operand_at: Option<usize>,
+    f_after_reenable: bool,
+    f_in_region: bool,
+}
+
+fn zsh_plus_f_cluster(arg: &OsString) -> bool {
+    let raw = arg.to_string_lossy();
+    let Some(rest) = raw.strip_prefix('+') else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.chars().all(|ch| ch.is_ascii_alphabetic())
+        && rest.contains('f')
+        && !rest.contains('o')
+}
+
+fn zsh_reenable_word(arg: &OsString) -> bool {
+    arg == "--rcs"
+        || arg == "-oRCS"
+        || arg == "+oNO_RCS"
+        || arg == "+ono_rcs"
+        || zsh_plus_f_cluster(arg)
+}
+
+fn zsh_c_cluster(arg: &OsString) -> bool {
+    let raw = arg.to_string_lossy();
+    let Some(rest) = raw.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') || rest.eq_ignore_ascii_case("cwa") {
+        return false;
+    }
+    (1..=4).contains(&rest.len())
+        && rest.contains('c')
+        && rest.chars().all(|ch| ch.is_ascii_alphabetic())
+}
+
+fn zsh_is_option(arg: &OsString) -> bool {
+    let raw = arg.to_string_lossy();
+    raw != "-" && raw != "+" && (raw.starts_with('-') || raw.starts_with('+'))
+}
+
+fn zsh_mark_reenable(scan: &mut ZshOptScan, end: usize) {
+    scan.reenable_end = Some(end);
+    scan.f_after_reenable = false;
+}
+
+/// Options end at the command word, at `--`, or at the end. `-o`, `+o`, and
+/// `--emulate` consume one operand. A re-enable after the command word is an argument.
+fn scan_zsh_options(args: &[OsString], at: usize) -> ZshOptScan {
+    let mut scan = ZshOptScan {
+        reenable_end: None,
+        c_at: None,
+        operand_at: None,
+        f_after_reenable: false,
+        f_in_region: false,
+    };
+    let mut i = at;
+    while i < args.len() {
+        if zsh_arg_is(args, i, "--") {
+            break;
+        }
+        if zsh_arg_is(args, i, "--emulate") {
+            i += 1;
+            if i < args.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if zsh_reenable_word(&args[i]) {
+            i += 1;
+            zsh_mark_reenable(&mut scan, i);
+            continue;
+        }
+        if zsh_arg_is(args, i, "-o") || zsh_arg_is(args, i, "+o") {
+            let plus = zsh_arg_is(args, i, "+o");
+            i += 1;
+            if i < args.len() {
+                let name_reenable = if plus {
+                    zsh_arg_is(args, i, "NO_RCS") || zsh_arg_is(args, i, "no_rcs")
+                } else {
+                    zsh_arg_is(args, i, "RCS") || zsh_arg_is(args, i, "rcs")
+                };
+                i += 1;
+                if name_reenable {
+                    zsh_mark_reenable(&mut scan, i);
+                }
+            }
+            continue;
+        }
+        if zsh_c_cluster(&args[i]) {
+            if scan.c_at.is_none() {
+                scan.c_at = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        if zsh_arg_is(args, i, "-f") {
+            scan.f_in_region = true;
+            if scan.reenable_end.is_some() {
+                scan.f_after_reenable = true;
+            }
+            i += 1;
+            continue;
+        }
+        if zsh_is_option(&args[i]) {
+            i += 1;
+            continue;
+        }
+        scan.operand_at = Some(i);
+        break;
+    }
+    scan
+}
+
+fn insert_zsh_f(args: &mut Vec<OsString>, at: usize) {
+    let scan = scan_zsh_options(args, at);
+    if let Some(mut after) = scan.reenable_end {
+        let mut operand_at = scan.operand_at;
+        let move_c = scan
+            .c_at
+            .is_some_and(|c| operand_at.is_some_and(|op| after > c && op > c));
+        if move_c {
+            let c = scan.c_at.expect("c cluster");
+            let cluster = args.remove(c);
+            if after > c {
+                after -= 1;
+            }
+            if let Some(op) = operand_at.as_mut()
+                && *op > c
+            {
+                *op -= 1;
+            }
+            if !scan.f_after_reenable {
+                args.insert(after, OsString::from("-f"));
+                if let Some(op) = operand_at.as_mut()
+                    && *op >= after
+                {
+                    *op += 1;
+                }
+            }
+            if let Some(op) = operand_at {
+                args.insert(op, cluster);
+            }
+            return;
+        }
+        if !scan.f_after_reenable {
+            args.insert(after, OsString::from("-f"));
+        }
+        return;
+    }
+    // An `-f` after a script name is an argument. An `-f` after a `-c` operand still suppresses.
+    if scan.f_in_region || (scan.c_at.is_some() && args[at..].iter().any(|arg| arg == "-f")) {
+        return;
+    }
+    args.insert(at, OsString::from("-f"));
 }
 
 fn is_env_argv0(program: &OsStr) -> bool {
@@ -4522,15 +4724,15 @@ fn first_env_arg(args: &[OsString]) -> Option<usize> {
     args.iter().position(|a| is_env_argv0(a.as_os_str()))
 }
 
-fn first_env_bash_operand(args: &[OsString]) -> Option<usize> {
+fn first_env_shell_operand(args: &[OsString]) -> Option<(usize, QuietShell)> {
     let mut i = 0;
     while i < args.len() {
         let raw = args[i].to_string_lossy();
         if raw == "--" {
             return args
                 .get(i + 1)
-                .filter(|a| is_bash_argv0(a.as_os_str()))
-                .map(|_| i + 1);
+                .and_then(|a| quiet_shell(a.as_os_str()))
+                .map(|shell| (i + 1, shell));
         }
         if let Some(skip) = env_flag_skip(&raw) {
             i = i.saturating_add(skip);
@@ -4540,8 +4742,8 @@ fn first_env_bash_operand(args: &[OsString]) -> Option<usize> {
             i += 1;
             continue;
         }
-        if is_bash_argv0(args[i].as_os_str()) {
-            return Some(i);
+        if let Some(shell) = quiet_shell(args[i].as_os_str()) {
+            return Some((i, shell));
         }
         return None;
     }
@@ -4560,14 +4762,17 @@ fn skip_wrapper_os(kind: crate::deny::CmdWrapper, args: &[OsString]) -> usize {
     crate::deny::skip_wrapper_prefix(kind, &raws)
 }
 
-fn first_wrapper_bash_operand(kind: crate::deny::CmdWrapper, args: &[OsString]) -> Option<usize> {
+fn first_wrapper_shell_operand(
+    kind: crate::deny::CmdWrapper,
+    args: &[OsString],
+) -> Option<(usize, QuietShell)> {
     let start = skip_wrapper_os(kind, args);
     let rest = args.get(start..)?;
-    if rest.first().is_some_and(|a| is_bash_argv0(a.as_os_str())) {
-        return Some(start);
+    if let Some(shell) = rest.first().and_then(|a| quiet_shell(a.as_os_str())) {
+        return Some((start, shell));
     }
     if rest.first().is_some_and(|a| is_env_argv0(a.as_os_str())) {
-        return first_env_bash_operand(&rest[1..]).map(|i| start + 1 + i);
+        return first_env_shell_operand(&rest[1..]).map(|(i, shell)| (start + 1 + i, shell));
     }
     None
 }
@@ -7154,6 +7359,308 @@ mod child_env_pairs_tests {
 #[cfg(test)]
 mod noprofile_tests {
     use super::with_bash_noprofile;
+
+    #[test]
+    fn with_bash_noprofile_quiets_zsh_and_fish() {
+        let (got, args) = with_bash_noprofile("zsh", ["-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("/bin/zsh", ["-o", "NO_NOMATCH", "-c", "echo"]);
+        assert_eq!(got, "/bin/zsh");
+        assert_eq!(args, ["-f", "-o", "NO_NOMATCH", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("fish", ["-c", "echo"]);
+        assert_eq!(got, "fish");
+        assert_eq!(args, ["--no-config", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("bash", ["-c", "echo"]);
+        assert_eq!(got, "bash");
+        assert_eq!(args, ["--noprofile", "--norc", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", [] as [&str; 0]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f"]);
+        let (got, args) = with_bash_noprofile("fish", [] as [&str; 0]);
+        assert_eq!(got, "fish");
+        assert_eq!(args, ["--no-config"]);
+        let (got, args) = with_bash_noprofile("bash", [] as [&str; 0]);
+        assert_eq!(got, "bash");
+        assert_eq!(args, ["--noprofile", "--norc"]);
+    }
+
+    #[test]
+    fn with_bash_noprofile_quiets_shell_paths_and_exe() {
+        let (got, args) = with_bash_noprofile("/usr/local/bin/fish", ["-c", "echo"]);
+        assert_eq!(got, "/usr/local/bin/fish");
+        assert_eq!(args, ["--no-config", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("ZSH.EXE", ["-c", "echo"]);
+        assert_eq!(got, "ZSH.EXE");
+        assert_eq!(args, ["-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("FISH.EXE", ["-c", "echo"]);
+        assert_eq!(got, "FISH.EXE");
+        assert_eq!(args, ["--no-config", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile(r"C:\msys64\usr\bin\zsh.exe", ["-c", "echo"]);
+        assert_eq!(got, r"C:\msys64\usr\bin\zsh.exe");
+        assert_eq!(args, ["-f", "-c", "echo"]);
+    }
+
+    #[test]
+    fn with_bash_noprofile_quiets_shell_after_env_and_wrappers() {
+        let (got, args) = with_bash_noprofile("env", ["zsh", "-o", "NO_NOMATCH", "-c", "echo"]);
+        assert_eq!(got, "env");
+        assert_eq!(args, ["zsh", "-f", "-o", "NO_NOMATCH", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("env", ["fish", "-c", "echo"]);
+        assert_eq!(got, "env");
+        assert_eq!(args, ["fish", "--no-config", "-c", "echo"]);
+
+        let (got, args) =
+            with_bash_noprofile("/usr/bin/env", ["-i", "-u", "FOO", "zsh", "-c", "echo"]);
+        assert_eq!(got, "/usr/bin/env");
+        assert_eq!(args, ["-i", "-u", "FOO", "zsh", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("env", ["-f", "dotenv", "zsh", "-c", "echo"]);
+        assert_eq!(got, "env");
+        assert_eq!(args, ["-f", "dotenv", "zsh", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("env", ["BASH_ENV=.env", "zsh", "-c", "echo"]);
+        assert_eq!(got, "env");
+        assert_eq!(args, ["zsh", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("time", ["zsh", "-c", "echo"]);
+        assert_eq!(got, "time");
+        assert_eq!(args, ["zsh", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("stdbuf", ["-o0", "fish", "-c", "echo"]);
+        assert_eq!(got, "stdbuf");
+        assert_eq!(args, ["-o0", "fish", "--no-config", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("timeout", ["30", "zsh", "-c", "echo"]);
+        assert_eq!(got, "timeout");
+        assert_eq!(args, ["30", "zsh", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("nice", ["-n", "10", "fish", "-c", "echo"]);
+        assert_eq!(got, "nice");
+        assert_eq!(args, ["-n", "10", "fish", "--no-config", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("nohup", ["zsh", "-c", "echo"]);
+        assert_eq!(got, "nohup");
+        assert_eq!(args, ["zsh", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("timeout", ["30", "env", "zsh", "-c", "echo"]);
+        assert_eq!(got, "timeout");
+        assert_eq!(args, ["30", "env", "zsh", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("watch", ["env", "fish", "-c", "echo"]);
+        assert_eq!(got, "watch");
+        assert_eq!(args, ["env", "fish", "--no-config", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("watch", ["zsh", "-c", "echo"]);
+        assert_eq!(got, "watch");
+        assert_eq!(args, ["zsh", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("cmd.exe", ["/C", "zsh", "-c", "echo"]);
+        assert_eq!(got, "cmd.exe");
+        assert_eq!(args, ["/C", "zsh", "-c", "echo"]);
+    }
+
+    #[test]
+    fn with_bash_noprofile_does_not_duplicate_zsh_or_fish_quiet_flag() {
+        let (got, args) = with_bash_noprofile("zsh", ["-f", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("fish", ["--no-config", "-c", "echo"]);
+        assert_eq!(got, "fish");
+        assert_eq!(args, ["--no-config", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["--no-rcs", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "--no-rcs", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("fish", ["-N", "-c", "echo"]);
+        assert_eq!(got, "fish");
+        assert_eq!(args, ["--no-config", "-N", "-c", "echo"]);
+
+        // Exact-token skip is not already quiet on every row. After the
+        // operand, `-f` is `$0` and `.zshenv` runs. `zsh -c -f` takes `-f`
+        // as NO_RCS and errors, so `.zshenv` does not run. fish still honors
+        // `--no-config` after the operand, so `config.fish` does not run.
+        // `fish -c --no-config` uses that token as the command, so it does.
+        let (got, args) = with_bash_noprofile("zsh", ["-c", "echo", "-f"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-c", "echo", "-f"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-c", "-f"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-c", "-f"]);
+
+        let (got, args) = with_bash_noprofile("fish", ["-c", "echo", "--no-config"]);
+        assert_eq!(got, "fish");
+        assert_eq!(args, ["-c", "echo", "--no-config"]);
+
+        let (got, args) = with_bash_noprofile("fish", ["-c", "--no-config"]);
+        assert_eq!(got, "fish");
+        assert_eq!(args, ["-c", "--no-config"]);
+    }
+
+    #[test]
+    fn with_bash_noprofile_puts_zsh_f_after_rcs_reenable() {
+        let (got, args) = with_bash_noprofile("zsh", ["+f", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+f", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["--rcs", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["--rcs", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-o", "RCS", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-o", "RCS", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-oRCS", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-oRCS", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-o", "rcs", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-o", "rcs", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["+o", "NO_RCS", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+o", "NO_RCS", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["+o", "no_rcs", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+o", "no_rcs", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("env", ["zsh", "--rcs", "-c", "echo"]);
+        assert_eq!(got, "env");
+        assert_eq!(args, ["zsh", "--rcs", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-o", "NO_NOMATCH", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "-o", "NO_NOMATCH", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["--rcs", "-f", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["--rcs", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-f", "+f", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "+f", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["--emulate", "sh", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "--emulate", "sh", "-c", "echo"]);
+
+        let (got, args) =
+            with_bash_noprofile("env", ["-f", "dotenv", "zsh", "--rcs", "-c", "echo"]);
+        assert_eq!(got, "env");
+        assert_eq!(args, ["-f", "dotenv", "zsh", "--rcs", "-f", "-c", "echo"]);
+    }
+
+    #[test]
+    fn with_bash_noprofile_stops_zsh_options_at_command() {
+        let (got, args) = with_bash_noprofile("zsh", ["script.zsh", "+f"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "script.zsh", "+f"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["script.zsh", "--rcs"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "script.zsh", "--rcs"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-oRCS", "script.zsh", "+f"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-oRCS", "-f", "script.zsh", "+f"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["./script.sh", "--rcs", "-f"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "./script.sh", "--rcs", "-f"]);
+
+        let (got, args) = with_bash_noprofile("env", ["zsh", "script", "--rcs"]);
+        assert_eq!(got, "env");
+        assert_eq!(args, ["zsh", "-f", "script", "--rcs"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["script.zsh", "+xf"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "script.zsh", "+xf"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["+oNO_RCS", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+oNO_RCS", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["+ono_rcs", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+ono_rcs", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["+xf", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+xf", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["+fx", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+fx", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["+af", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+af", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["+of", "-c", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "+of", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-c", "+f", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+f", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-c", "--rcs", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["--rcs", "-f", "-c", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-lc", "+f", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+f", "-f", "-lc", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-ic", "+f", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+f", "-f", "-ic", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-cl", "+f", "echo"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["+f", "-f", "-cl", "echo"]);
+
+        let (got, args) = with_bash_noprofile("zsh", ["-c", "echo", "+f"]);
+        assert_eq!(got, "zsh");
+        assert_eq!(args, ["-f", "-c", "echo", "+f"]);
+    }
+
+    #[test]
+    fn with_bash_noprofile_leaves_other_shells_unchanged() {
+        for program in [
+            "ksh",
+            "dash",
+            "sh",
+            "csh",
+            "tcsh",
+            "nu",
+            "elvish",
+            "pwsh",
+            "powershell",
+            "rbash",
+            "zsh-5.9",
+            "rzsh",
+            "fishlogin",
+        ] {
+            let (got, args) = with_bash_noprofile(program, ["-c", "echo"]);
+            assert_eq!(got, program, "{program}");
+            assert_eq!(args, ["-c", "echo"], "{program}");
+        }
+    }
 
     #[test]
     fn env_after_unknown_prefix_inserts_after_bash() {
