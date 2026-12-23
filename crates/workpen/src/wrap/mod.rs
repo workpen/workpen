@@ -68,8 +68,8 @@ mod windows_docker;
 pub(crate) use windows_docker::open_docker_argv_uses_host_network;
 #[cfg(feature = "docker")]
 pub use windows_docker::{
-    DockerDoctorReport, collect_docker_doctor, docker_doctor_fails, docker_doctor_lines,
-    docker_policy_lines,
+    DockerDoctorReport, collect_docker_doctor, docker_child_program, docker_doctor_fails,
+    docker_doctor_lines, docker_policy_lines,
 };
 #[cfg(all(windows, feature = "mxc"))]
 #[path = "psec_pool.rs"]

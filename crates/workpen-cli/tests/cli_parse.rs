@@ -2193,6 +2193,32 @@ fn policy_net_proxy_names_the_port_and_rejects_open_net() {
 }
 
 #[test]
+fn policy_docker_host_path_is_refused() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["policy", "--windows-backend", "docker", "--root"])
+        .arg(dir.path())
+        .args(["--", "/opt/homebrew/bin/git", "status"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("docker child program is a host path"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("docker-network:"),
+        "a host path must not print an allow: {stdout}"
+    );
+}
+
+#[test]
 fn policy_docker_net_proxy_is_refused() {
     let dir = TempDir::new().expect("workspace");
     let out = workpen()

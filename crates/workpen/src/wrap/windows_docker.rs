@@ -337,10 +337,8 @@ pub(super) fn docker_child_argv(
     policy: &KernelPolicy,
     cmd: &Command,
 ) -> Result<Vec<String>, KernelError> {
-    if let Some(program) = cmd.get_program().to_str()
-        && host_tool_path(program)
-    {
-        return Err(backend("docker child program is a host path"));
+    if let Some(program) = cmd.get_program().to_str() {
+        refuse_host_tool(program)?;
     }
     let planned = plan_mounts(policy)?;
     let (name, hide_dir) = next_identity();
@@ -354,9 +352,7 @@ pub(super) fn docker_child_argv(
         .get_program()
         .to_str()
         .ok_or_else(|| backend("docker child program is not utf-8"))?;
-    if host_tool_path(program) {
-        return Err(backend("docker child program is a host path"));
-    }
+    refuse_host_tool(program)?;
     let mut owned_args = Vec::new();
     for arg in cmd.get_args() {
         let Some(arg) = arg.to_str() else {
@@ -972,10 +968,23 @@ fn is_daemon_socket_text(text: &str) -> bool {
     is_socket_parent(&norm)
 }
 
-fn container_command(program: &str, args: &[&str]) -> Result<Vec<String>, KernelError> {
+/// Program shape `run` refuses before it starts a container.
+///
+/// Policy uses this so a host path is not reported as allowed.
+pub fn docker_child_program(program: &str, args: &[&str]) -> Result<(), KernelError> {
+    container_command(program, args).map(|_| ())
+}
+
+fn refuse_host_tool(program: &str) -> Result<(), KernelError> {
     if host_tool_path(program) {
-        return Err(backend("docker child program is a host path"));
+        Err(backend("docker child program is a host path"))
+    } else {
+        Ok(())
     }
+}
+
+fn container_command(program: &str, args: &[&str]) -> Result<Vec<String>, KernelError> {
+    refuse_host_tool(program)?;
     if is_cmd_program(program) {
         let script = cmd_script(args)?;
         if script.trim().is_empty() {
@@ -1854,9 +1863,10 @@ mod tests {
     use super::{
         DockerCli, DockerCliOutput, DockerDaemonHook, DockerDoctorReport, DockerExclusion,
         DockerExclusionKind, DockerRunArgs, ProbeVerdict, confirmed_docker_argv, docker_child_argv,
-        docker_doctor_fails, docker_doctor_lines, docker_host_override_from_pairs,
-        docker_mount_plan, docker_preflight_error, docker_run_args, docker_run_args_limited,
-        host_tool_path, interpret_docker_probe, set_docker_daemon_hook,
+        docker_child_program, docker_doctor_fails, docker_doctor_lines,
+        docker_host_override_from_pairs, docker_mount_plan, docker_preflight_error,
+        docker_run_args, docker_run_args_limited, host_tool_path, interpret_docker_probe,
+        set_docker_daemon_hook,
     };
     use crate::process_jail;
     use crate::wrap::KernelError;
@@ -2533,6 +2543,9 @@ mod tests {
         cmd.arg("status");
         let err = docker_child_argv(&policy, &cmd).expect_err("host path");
         assert!(err.to_string().contains("host path"), "{err}");
+        let shared = docker_child_program("/opt/homebrew/bin/git", &["status"])
+            .expect_err("shared host path");
+        assert!(shared.to_string().contains("host path"), "{shared}");
     }
 
     #[test]
@@ -2544,6 +2557,7 @@ mod tests {
         assert!(!host_tool_path("/usr/local/bin/node"));
         assert!(!host_tool_path("/usr/bin/git"));
         assert!(!host_tool_path("git"));
+        docker_child_program("git", &["status"]).expect("guest program");
     }
 
     #[cfg(not(windows))]
