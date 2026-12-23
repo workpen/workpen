@@ -106,7 +106,7 @@ ordinary file.
 returns. A startup that never reaches apply still ends at that limit.
 The process exits 124. Units are `s`, `m`, `h`, and `d`.
 
-Commands: `why`, `run`, `policy`, `gc`, `init`, `doctor`, `probe`. `workpen --help` prints usage. `workpen doctor` reports whether this machine can jail a child and does not start one. It prints `enforcement: full` or `enforcement: partial`. `partial` is no OS jail, the Windows ACL token, or a Landlock ABI below V6. `workpen probe` starts one child and prints whether that child could open a file outside the workspace.
+Commands: `why`, `run`, `policy`, `gc`, `init`, `doctor`, `probe`. `workpen --help` prints usage. `workpen doctor` reports whether this machine can jail a child and does not start one. It prints `enforcement: full` or `enforcement: partial`. `partial` is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named `wslc` or `docker` backend whose doctor probe fails. A quoted secret path stays denied when the call has another argument, such as `open('.env','r')`. Node `String.fromCharCode`, `Buffer.from` with a base64 argument, Ruby `Integer#chr`, and Perl `chr` are denied the same way as Python `chr` and `base64`. A visible plus-join such as `open('.' + 'env')` stays allowed. `workpen probe` calls `probe_policy`. The child is the caller's program. The policy is the caller's `KernelPolicy` (grants, write-denies, network, and Windows backend).
 
 `workpen gc --max-age 7d` looks under `.workpen-worktrees`. A registered worktree from `git worktree add` that lives outside that directory is left alone. `--dry-run` prints what it would remove and does not delete. It does not clean `target/`.
 
@@ -156,6 +156,7 @@ in one page is [docs/threat-model.md](docs/threat-model.md).
 
 ## Limits
 
+- A directory over the dest-deny walk cap still starts the child. A hardlink of a secret name in that directory is still denied.
 - On Linux, if the kernel cannot hide secret names, `workpen run`
   does not start the child. Library `run_child` still starts the child
   (`RemountSkipped`) unless you opt into `with_require_dest_hide`.

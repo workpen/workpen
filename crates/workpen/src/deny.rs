@@ -1111,7 +1111,10 @@ pub fn deny_patch_dests_with_display(
 /// `-Command -`, a Windows 8.3 short name, and a hardlink of a denied name.
 /// Bash `$'...'` and `$"..."` are peeled before that check, including a
 /// `\xNN` byte inside the quoted word. A base64 argument or a chr
-/// argument whose decoded bytes are a secret dest is denied. A visible
+/// argument whose decoded bytes are a secret dest is denied. Node
+/// `String.fromCharCode`, `Buffer.from` with a base64 argument, Ruby
+/// `Integer#chr`, and Perl `chr` are denied the same way. A quoted
+/// secret path stays denied when that call has another argument. A visible
 /// `'...' + '...'` join stays allowed.
 pub fn reject_command_secret_path_tokens(
     command: &str,
@@ -1279,6 +1282,12 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// A relative token that is a symlink out of the workspace is refused,
 /// the same way `why` refuses it. Absolute tokens stay on dest-deny
 /// only, so `/bin/cat` and `/etc/passwd` are unchanged.
+/// A quoted secret path stays denied when that call has another argument
+/// (`open('.env','r')`, `readFileSync('.env','utf8')`, `File.read('.env', 100)`).
+/// Node `String.fromCharCode`, `Buffer.from` with a base64 argument, Ruby
+/// `Integer#chr`, and Perl `chr` are denied the same way as Python `chr`
+/// and `base64`. `node`, `ruby`, `perl`, and `bun` `-e` bodies are scanned
+/// like a shell `-c` body.
 pub fn check_command_argv(
     cmd: &[impl AsRef<str>],
     root: &Path,
@@ -1294,6 +1303,9 @@ pub fn check_command_argv(
             check_argv_token(token, root, policy, guard.as_ref())?;
         }
         if let Some(body) = shell_c_body(token, cmd.get(i + 1).map(|s| s.as_ref())) {
+            check_command_dests(body, root, policy)?;
+        }
+        if let Some(body) = interpreter_e_body(cmd, i) {
             check_command_dests(body, root, policy)?;
         }
         if is_cmd_program(token) || is_powershell_program(token) {
@@ -1436,6 +1448,9 @@ fn argv_slot_is_parsed_script(cmd: &[impl AsRef<str>], index: usize) -> bool {
         if shell_separate_c_body_index(cmd, i) == Some(index) {
             return true;
         }
+        if interpreter_e_body_index(cmd, i) == Some(index) {
+            return true;
+        }
         if is_cmd_program(token) && cmd_separate_body_index(cmd, i) == Some(index) {
             return true;
         }
@@ -1446,6 +1461,31 @@ fn argv_slot_is_parsed_script(cmd: &[impl AsRef<str>], index: usize) -> bool {
         }
     }
     false
+}
+
+/// `node` / `ruby` / `perl` / `bun` `-e` script. Not `grep -e` or `sed -e`.
+fn interpreter_e_body(cmd: &[impl AsRef<str>], flag_at: usize) -> Option<&str> {
+    let body_at = interpreter_e_body_index(cmd, flag_at)?;
+    Some(cmd.get(body_at)?.as_ref())
+}
+
+fn interpreter_e_body_index(cmd: &[impl AsRef<str>], flag_at: usize) -> Option<usize> {
+    if cmd.get(flag_at)?.as_ref() != "-e" {
+        return None;
+    }
+    if !is_dash_e_script_program(cmd.first()?.as_ref()) {
+        return None;
+    }
+    let body_at = flag_at + 1;
+    cmd.get(body_at)?;
+    Some(body_at)
+}
+
+fn is_dash_e_script_program(program: &str) -> bool {
+    let base = program.rsplit(['\\', '/']).next().unwrap_or(program);
+    let base = base.to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(base, "node" | "ruby" | "perl" | "bun")
 }
 
 fn shell_separate_c_body_index(cmd: &[impl AsRef<str>], flag_at: usize) -> Option<usize> {
@@ -5124,8 +5164,11 @@ fn collect_function_calls(s: &str, out: &mut Vec<(String, String)>) {
         pos = end;
     }
     // Quote-only `+` is not decoded. `chr(46)+'env'` is.
+    // Node `fromCharCode`, `Buffer.from` base64, Ruby `Integer#chr`, and Perl `chr.q` are too.
     collect_chr_joins(s, out);
     collect_b64_calls(s, out);
+    collect_buffer_from_b64(s, out);
+    collect_ruby_chr(s, out);
 }
 
 fn next_function_call(s: &str, from: usize) -> Option<(usize, String, String)> {
@@ -5160,8 +5203,11 @@ fn next_function_call(s: &str, from: usize) -> Option<(usize, String, String)> {
                         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                             i += 1;
                         }
-                        if i < bytes.len() && bytes[i] == b')' {
-                            i += 1;
+                        // A comma is another argument. The quoted path is still a dest.
+                        if i < bytes.len() && (bytes[i] == b')' || bytes[i] == b',') {
+                            if bytes[i] == b')' {
+                                i += 1;
+                            }
                             let display = s[start..i].to_string();
                             return Some((i, display, path));
                         }
@@ -5391,8 +5437,13 @@ fn collect_chr_joins(s: &str, out: &mut Vec<(String, String)>) {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if chr_call_at(bytes, i) {
-            let start = plus_chain_start(bytes, chr_term_origin(bytes, i));
+        if chr_call_at(bytes, i) || from_char_code_at(bytes, i) {
+            let origin = if chr_call_at(bytes, i) {
+                chr_term_origin(bytes, i)
+            } else {
+                i
+            };
+            let start = plus_chain_start(bytes, origin);
             if let Some((end, path)) = parse_chr_plus_chain(s, start)
                 && end > i
             {
@@ -5400,9 +5451,31 @@ fn collect_chr_joins(s: &str, out: &mut Vec<(String, String)>) {
                 i = end;
                 continue;
             }
+            if chr_call_at(bytes, i)
+                && let Some((end, path)) = parse_perl_chr_q(s, i)
+            {
+                out.push((s[i..end].to_string(), path));
+                i = end;
+                continue;
+            }
         }
         i += 1;
     }
+}
+
+fn from_char_code_at(bytes: &[u8], i: usize) -> bool {
+    if i > 0 && is_ident_cont(bytes[i - 1]) {
+        return false;
+    }
+    let name = b"fromCharCode";
+    if bytes.get(i..i + name.len()) != Some(name.as_slice()) {
+        return false;
+    }
+    if bytes.get(i + name.len()).is_some_and(|b| is_ident_cont(*b)) {
+        return false;
+    }
+    let paren = skip_py_gap(bytes, i + name.len());
+    bytes.get(paren) == Some(&b'(')
 }
 
 fn chr_call_at(bytes: &[u8], i: usize) -> bool {
@@ -5643,10 +5716,14 @@ fn parse_plus_term(s: &str, i: usize) -> Option<(usize, String, bool)> {
 
 fn parse_chr_term(s: &str, i: usize) -> Option<(usize, String)> {
     let bytes = s.as_bytes();
-    if !chr_call_at(bytes, i) {
+    let name_len = if from_char_code_at(bytes, i) {
+        b"fromCharCode".len()
+    } else if chr_call_at(bytes, i) {
+        3
+    } else {
         return None;
-    }
-    let mut j = skip_py_gap(bytes, i + 3);
+    };
+    let mut j = skip_py_gap(bytes, i + name_len);
     if bytes.get(j) != Some(&b'(') {
         return None;
     }
@@ -5661,6 +5738,140 @@ fn parse_chr_term(s: &str, i: usize) -> Option<(usize, String)> {
     }
     let ch = char::from_u32(code)?;
     Some((j + 1, ch.to_string()))
+}
+
+/// Perl `chr(46).q(env)`. A `+` join stays on the Python walker.
+fn parse_perl_chr_q(s: &str, i: usize) -> Option<(usize, String)> {
+    let bytes = s.as_bytes();
+    let (mut j, ch) = parse_chr_term(s, i)?;
+    j = skip_py_gap(bytes, j);
+    if bytes.get(j) != Some(&b'.') {
+        return None;
+    }
+    j = skip_py_gap(bytes, j + 1);
+    if bytes.get(j) != Some(&b'q') {
+        return None;
+    }
+    if bytes.get(j + 1).is_some_and(|b| is_ident_cont(*b)) {
+        return None;
+    }
+    j = skip_py_gap(bytes, j + 1);
+    if bytes.get(j) != Some(&b'(') {
+        return None;
+    }
+    let start = j + 1;
+    let mut end = start;
+    while end < bytes.len() && bytes[end] != b')' {
+        end += 1;
+    }
+    if end >= bytes.len() {
+        return None;
+    }
+    let mut path = ch;
+    path.push_str(&s[start..end]);
+    if path.is_empty() {
+        None
+    } else {
+        Some((end + 1, path))
+    }
+}
+
+/// Node `Buffer.from('...', 'base64')`. The first string is the payload.
+fn collect_buffer_from_b64(s: &str, out: &mut Vec<(String, String)>) {
+    let bytes = s.as_bytes();
+    let name = b"Buffer.from";
+    let mut i = 0;
+    while i < bytes.len() {
+        if (i == 0 || !is_ident_cont(bytes[i - 1]))
+            && bytes.get(i..i + name.len()) == Some(name)
+            && !bytes
+                .get(i + name.len())
+                .is_some_and(|byte| is_ident_cont(*byte))
+            && let Some((end, path)) = parse_buffer_from_b64(s, i + name.len())
+        {
+            out.push((s[i..end].to_string(), path));
+            i = end.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn parse_buffer_from_b64(s: &str, name_end: usize) -> Option<(usize, String)> {
+    let bytes = s.as_bytes();
+    let mut j = skip_py_gap(bytes, name_end);
+    if bytes.get(j) != Some(&b'(') {
+        return None;
+    }
+    j = skip_py_gap(bytes, j + 1);
+    let (mut j, text) = parse_py_string(s, j)?;
+    j = skip_py_gap(bytes, j);
+    if bytes.get(j) != Some(&b',') {
+        return None;
+    }
+    j = skip_py_gap(bytes, j + 1);
+    let (end, label) = parse_py_string(s, j)?;
+    if label != "base64" {
+        return None;
+    }
+    let path = python_b64_path(&text, false)?;
+    Some((end, path))
+}
+
+/// Ruby `46.chr + 'env'`. A quote-only `+` is not this call.
+fn collect_ruby_chr(s: &str, out: &mut Vec<(String, String)>) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i..i + 4) == Some(b".chr")
+            && !bytes.get(i + 4).is_some_and(|byte| is_ident_cont(*byte))
+            && let Some((start, end, path)) = parse_ruby_chr(s, i)
+        {
+            out.push((s[start..end].to_string(), path));
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn parse_ruby_chr(s: &str, dot: usize) -> Option<(usize, usize, String)> {
+    let bytes = s.as_bytes();
+    if dot == 0 {
+        return None;
+    }
+    let mut start = dot;
+    while start > 0 && bytes[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    if start == dot || (start > 0 && is_ident_cont(bytes[start - 1])) {
+        return None;
+    }
+    let (num_end, code) = parse_python_int(bytes, start)?;
+    if num_end != dot {
+        return None;
+    }
+    let ch = char::from_u32(code)?;
+    let mut j = skip_py_gap(bytes, dot + 4);
+    if bytes.get(j) == Some(&b'(') {
+        j = skip_py_gap(bytes, j + 1);
+        if bytes.get(j) != Some(&b')') {
+            return None;
+        }
+        j = skip_py_gap(bytes, j + 1);
+    }
+    if bytes.get(j) != Some(&b'+') {
+        return None;
+    }
+    j = skip_py_gap(bytes, j + 1);
+    let (end, piece) = parse_py_concat(s, j)?;
+    let mut path = ch.to_string();
+    path.push_str(&piece);
+    if path.is_empty() {
+        None
+    } else {
+        Some((start, end, path))
+    }
 }
 
 /// Decimal, `0x`, `0o`, `0b`, and underscores. A bad literal is `None`, not a panic.
@@ -7189,6 +7400,86 @@ mod command_string_scan_tests {
             let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
             assert_row(command, &argv_ref, root, &policy, false);
         }
+    }
+
+    #[test]
+    fn second_call_argument_does_not_hide_a_secret_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect(".env");
+        let policy = DenyPolicy::default();
+        let root = dir.path();
+        let deny = [
+            r#"python -c "print(open('.env','r').read())""#,
+            r#"python -c "print(open('.env', encoding='utf-8').read())""#,
+            r#"node -e "require('fs').readFileSync('.env','utf8')""#,
+            r#"node -e "require('fs').readFileSync('.env', 'utf8')""#,
+            r#"bun -e "require('fs').readFileSync('.env','utf8')""#,
+            r#"ruby -e "puts File.read('.env', 100)""#,
+            r#"python -c "print(open('.env').read())""#,
+            r#"node -e "require('fs').readFileSync('.env')""#,
+            r#"ruby -e "puts File.read('.env')""#,
+            r#"python -c "print(Path('.env').read_text(encoding='utf-8'))""#,
+        ];
+        for command in deny {
+            let argv = ["bash", "--noprofile", "--norc", "-c", command];
+            assert_row(command, &argv, root, &policy, true);
+        }
+    }
+
+    #[test]
+    fn non_python_path_builders_are_secret_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect(".env");
+        let policy = DenyPolicy::default();
+        let root = dir.path();
+        let deny = [
+            (
+                r#"node -e "require('fs').readFileSync(String.fromCharCode(46)+'env')""#,
+                vec![
+                    "node",
+                    "-e",
+                    "require('fs').readFileSync(String.fromCharCode(46)+'env')",
+                ],
+            ),
+            (
+                r#"node -e "require('fs').readFileSync(Buffer.from('LmVudg==','base64'))""#,
+                vec![
+                    "node",
+                    "-e",
+                    "require('fs').readFileSync(Buffer.from('LmVudg==','base64'))",
+                ],
+            ),
+            (
+                r#"ruby -e "puts File.read(46.chr + 'env')""#,
+                vec!["ruby", "-e", "puts File.read(46.chr + 'env')"],
+            ),
+            (
+                r#"perl -e "open F, chr(46).q(env); print <F>""#,
+                vec!["perl", "-e", "open F, chr(46).q(env); print <F>"],
+            ),
+            (
+                r#"python -c "print(open(chr(46)+'env').read())""#,
+                vec!["python", "-c", "print(open(chr(46)+'env').read())"],
+            ),
+            (
+                r#"python -c "import base64; print(open(base64.b64decode('LmVudg==')).read())""#,
+                vec![
+                    "python",
+                    "-c",
+                    "import base64; print(open(base64.b64decode('LmVudg==')).read())",
+                ],
+            ),
+        ];
+        for (command, argv) in &deny {
+            assert_row(command, argv, root, &policy, true);
+        }
+        assert_row(
+            r#"python -c "open('.' + 'env')""#,
+            &["python", "-c", "open('.' + 'env')"],
+            root,
+            &policy,
+            false,
+        );
     }
 
     fn row(command: &str, argv: &[&str]) -> (String, Vec<String>) {

@@ -65,8 +65,11 @@
 //!   short name, and a hardlink of a denied name. Bash `$'...'` and
 //!   `$"..."` are peeled before that check, including a `\xNN` byte
 //!   inside the quoted word. A base64 argument or a chr argument whose
-//!   decoded bytes are a secret dest is denied. A visible
-//!   `'...' + '...'` join stays allowed. Dest-deny globs accept brace
+//!   decoded bytes are a secret dest is denied. Node `String.fromCharCode`,
+//!   `Buffer.from` with a base64 argument, Ruby `Integer#chr`, and Perl
+//!   `chr` are denied the same way. A quoted secret path stays denied when
+//!   that call has another argument. A visible `'...' + '...'` join stays
+//!   allowed. Dest-deny globs accept brace
 //!   alternation and backslash escapes, with the same meaning in the
 //!   Seatbelt regex and the in-process matcher. `.` and `..` and empty
 //!   segments stay rejected. `.env` stays denied. On Windows, `C:foo`

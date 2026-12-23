@@ -2707,6 +2707,55 @@ fn probe_starts_a_child_and_keeps_the_verdict() {
 }
 
 #[test]
+fn probe_runs_the_caller_command() {
+    #[cfg(windows)]
+    let args = [
+        "probe",
+        "--windows-backend",
+        "none",
+        "--",
+        "cmd",
+        "/d",
+        "/c",
+        "exit",
+    ];
+    #[cfg(not(windows))]
+    let args = ["probe", "--", "/bin/true"];
+    let out = workpen().args(args).output().expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");
+    assert!(
+        stdout.lines().any(|line| {
+            line == "probe: hidden" || line == "probe: visible" || line == "probe: not-started"
+        }),
+        "{stdout} {stderr}"
+    );
+}
+
+#[test]
+fn doctor_wslc_enforcement_follows_the_probe() {
+    let out = workpen()
+        .args(["doctor", "--windows-backend", "wslc"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stdout.contains("wslc-error:") {
+        assert!(
+            stdout.lines().any(|line| line == "enforcement: partial"),
+            "{stdout} {stderr}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{stdout} {stderr}");
+    } else {
+        assert!(
+            stdout.lines().any(|line| line == "enforcement: full"),
+            "{stdout} {stderr}"
+        );
+    }
+}
+
+#[test]
 fn doctor_rejects_arguments() {
     let out = workpen()
         .args(["doctor", "--root"])

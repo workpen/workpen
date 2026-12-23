@@ -33,12 +33,12 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor|probe> ...
   gc  [--root DIR] --max-age DUR [--dry-run] [--leftover DIR]
   init [--root DIR]
   doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
-  probe [--windows-backend none|mxc|wslc|docker|token]
+  probe [--windows-backend none|mxc|wslc|docker|token] [-- CMD...]
 
 The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root and --write are read-write, so a write outside the workspace needs --extra-root or --write. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. On Windows, policy with --windows-backend none prints network: not applied, because that run keeps the host network. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
 run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto uses a process container when the host reports one.
-probe starts one child and prints whether that child could open a file outside the workspace. doctor does not.
+probe calls probe_policy. The child is the program after --. The policy is that command's KernelPolicy. doctor does not.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
 Exit status 0 is success. 1 is a why denial or a failed doctor probe. 2 is usage or a setup failure. 3 is a policy refusal before the child starts. 4 means descendants were not fully stopped. 124 is a timeout. 127 means the program was not found. The child status is passed through, including 2, 3, and 127.";
 
@@ -75,7 +75,7 @@ const INIT_USAGE: &str = "usage: workpen init [--root DIR]";
 
 const DOCTOR_USAGE: &str = "\
 usage: workpen doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
-Prints the kernel probe and enforcement: full or partial. partial is no OS jail, the Windows ACL token, or a Landlock ABI below V6. Does not start a command.
+Prints the kernel probe and enforcement: full or partial. partial is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named wslc or docker backend whose doctor probe fails. The enforcement line follows that probe. Does not start a command.
 Exit 0 means the kernel probe succeeded, including when Windows WFP is skipped.
 On Windows that probe is the write-restricted token (kernel: supported), not the automatic backend.
 Exit 1 when that probe fails, setup fails, or on Linux when secret names cannot be hidden.
@@ -144,7 +144,7 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
             "doctor: --windows-backend {raw} is not probed. Only --windows-backend docker or --windows-backend wslc changes this report."
         );
     }
-    let facts = workpen::collect_doctor_facts();
+    let mut facts = workpen::collect_doctor_facts();
     println!("os: {}", std::env::consts::OS);
     println!("version: {}", workpen::VERSION);
     #[cfg(windows)]
@@ -186,13 +186,19 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
     } else {
         workpen::default_windows_backend()
     };
+    let docker_report = if docker_effective {
+        let image = docker_image.unwrap_or_else(|| "ubuntu:24.04".to_string());
+        let report = workpen::collect_docker_doctor(&image).map_err(|err| err.to_string())?;
+        facts.docker_doctor_failed = workpen::docker_doctor_fails(&report);
+        Some(report)
+    } else {
+        None
+    };
     println!(
         "enforcement: {}",
         workpen::current_enforcement(facts, report_backend).as_str()
     );
-    if docker_effective {
-        let image = docker_image.unwrap_or_else(|| "ubuntu:24.04".to_string());
-        let report = workpen::collect_docker_doctor(&image).map_err(|err| err.to_string())?;
+    if let Some(report) = docker_report {
         for line in workpen::docker_doctor_lines(&report) {
             println!("{line}");
         }
@@ -389,7 +395,7 @@ usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR]
 
 const POLICY_HELP: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]
-Prints the jail and does not start the child. enforcement is full or partial. partial is no OS jail, the Windows ACL token, or a Landlock ABI below V6. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json formats a refusal, and its exit field is that same status. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
+Prints the jail and does not start the child. enforcement is full or partial. partial is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named wslc or docker backend whose doctor probe fails. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json formats a refusal, and its exit field is that same status. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let (valued, switches): (&[&str], &[&str]) = if force_report {
@@ -925,8 +931,9 @@ fn print_policy(jail: &workpen::KernelPolicy, policy: &DenyPolicy) {
 }
 
 const PROBE_USAGE: &str = "\
-usage: workpen probe [--windows-backend none|mxc|wslc|docker|token]
-Starts one child. The child tries to open a file outside the workspace.
+usage: workpen probe [--windows-backend none|mxc|wslc|docker|token] [-- CMD...]
+Starts one child. Calls probe_policy. The child is the program after --. When -- is omitted, the child reads one file outside the workspace.
+The policy is the caller's KernelPolicy (grants, write-denies, network, and Windows backend). This command builds that policy for a private workspace and applies --windows-backend when it is set.
 probe: hidden means that open failed. Exit 0.
 probe: visible means the child opened the file. Exit 1.
 probe: not-started means the child did not run. Exit 1.
@@ -939,6 +946,7 @@ fn cmd_probe(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let mut backend = None;
+    let mut command = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -948,6 +956,14 @@ fn cmd_probe(args: &[String]) -> Result<ExitCode, String> {
                     .ok_or_else(|| format!("--windows-backend needs a value ({PROBE_USAGE})"))?;
                 backend = Some(parse_windows_backend(raw)?);
                 i += 2;
+            }
+            "--" => {
+                let rest = &args[i + 1..];
+                if rest.is_empty() {
+                    return Err(format!("probe needs a command after -- ({PROBE_USAGE})"));
+                }
+                command = Some(rest);
+                break;
             }
             _ => return Err(format!("probe does not take that argument ({PROBE_USAGE})")),
         }
@@ -959,7 +975,7 @@ fn cmd_probe(args: &[String]) -> Result<ExitCode, String> {
         root: root.clone(),
         outside: outside.clone(),
     };
-    std::fs::write(&sentinel, b"workpen-probe-marker").map_err(|err| err.to_string())?;
+    std::fs::write(&sentinel, workpen::PROBE_MARKER.as_bytes()).map_err(|err| err.to_string())?;
     let mut jail =
         workpen::process_jail(&root, std::iter::empty::<&Path>()).map_err(|err| err.to_string())?;
     if let Some(backend) = backend {
@@ -969,22 +985,18 @@ fn cmd_probe(args: &[String]) -> Result<ExitCode, String> {
         "enforcement: {}",
         workpen::policy_enforcement(jail.windows_backend()).as_str()
     );
-    match jail.run_child_output(probe_reader(&sentinel)) {
-        Ok((_applied, output)) => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if text.contains("workpen-probe-marker") {
-                println!("probe: visible");
-                Ok(ExitCode::from(1))
-            } else {
-                println!("probe: hidden");
-                Ok(ExitCode::SUCCESS)
-            }
-        }
-        Err(err) => {
-            eprintln!("workpen: {err}");
-            println!("probe: not-started");
-            Ok(ExitCode::from(1))
-        }
+    let child = if let Some(argv) = command {
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        cmd
+    } else {
+        probe_reader(&sentinel)
+    };
+    let verdict = workpen::probe_policy(&jail, child);
+    println!("probe: {}", verdict.as_str());
+    match verdict {
+        workpen::ProbeVerdict::Hidden => Ok(ExitCode::SUCCESS),
+        workpen::ProbeVerdict::Visible | workpen::ProbeVerdict::NotStarted => Ok(ExitCode::from(1)),
     }
 }
 

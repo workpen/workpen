@@ -1277,6 +1277,8 @@ pub struct DoctorFacts {
     pub wfp_skipped: Option<bool>,
     /// Probe setup failed, so a child would not start.
     pub setup_failed: bool,
+    /// `docker` doctor probe failed. Does not start a container.
+    pub docker_doctor_failed: bool,
 }
 
 /// Exit 1 when the kernel is missing, Linux remount is unavailable, or
@@ -1289,7 +1291,8 @@ pub fn doctor_fails(facts: DoctorFacts) -> bool {
 /// Whether the selected jail is the one a host can keep.
 ///
 /// `partial` is no OS jail, the Windows ACL token, a Landlock ABI below
-/// V6, or a probe that cannot hide secret names. `doctor` still exits 0
+/// V6, a probe that cannot hide secret names, or a named `wslc` or
+/// `docker` backend whose doctor probe fails. `doctor` still exits 0
 /// when Windows WFP is skipped. The host reads this class and decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enforcement {
@@ -1317,6 +1320,12 @@ pub fn enforcement_class(
     landlock_full: bool,
 ) -> Enforcement {
     if !facts.kernel_supported || facts.setup_failed || facts.remount_available == Some(false) {
+        return Enforcement::Partial;
+    }
+    if backend == crate::WindowsBackend::Wslc && wslc_doctor_lines("alpine:latest").1 {
+        return Enforcement::Partial;
+    }
+    if backend == crate::WindowsBackend::Docker && facts.docker_doctor_failed {
         return Enforcement::Partial;
     }
     if platform_windows {
@@ -1354,8 +1363,60 @@ pub fn policy_enforcement(backend: crate::WindowsBackend) -> Enforcement {
         remount_available: None,
         wfp_skipped: None,
         setup_failed: false,
+        docker_doctor_failed: false,
     };
     current_enforcement(facts, backend)
+}
+
+/// Marker a probe child prints when it reads the outside file.
+pub const PROBE_MARKER: &str = "workpen-probe-marker";
+
+/// Whether [`probe_policy`] saw the outside file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeVerdict {
+    /// The child ran and did not print [`PROBE_MARKER`].
+    Hidden,
+    /// The child ran and printed [`PROBE_MARKER`].
+    Visible,
+    /// The child did not run.
+    NotStarted,
+}
+
+impl ProbeVerdict {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Visible => "visible",
+            Self::NotStarted => "not-started",
+        }
+    }
+}
+
+/// `Visible` when `stdout` contains [`PROBE_MARKER`]. Otherwise `Hidden`.
+#[must_use]
+pub fn probe_stdout_verdict(stdout: &[u8]) -> ProbeVerdict {
+    if String::from_utf8_lossy(stdout).contains(PROBE_MARKER) {
+        ProbeVerdict::Visible
+    } else {
+        ProbeVerdict::Hidden
+    }
+}
+
+/// Run `command` under `policy`.
+///
+/// The child is the caller's program. The policy is the caller's
+/// [`KernelPolicy`]: grants, write-denies, network, and Windows backend.
+/// [`ProbeVerdict::Visible`] means stdout contained [`PROBE_MARKER`].
+/// [`ProbeVerdict::Hidden`] means the child ran without that marker.
+/// [`ProbeVerdict::NotStarted`] means the child did not run. This does
+/// not spawn the `workpen` binary.
+#[must_use]
+pub fn probe_policy(policy: &KernelPolicy, command: Command) -> ProbeVerdict {
+    match policy.run_child_output(command) {
+        Err(_) => ProbeVerdict::NotStarted,
+        Ok((_, output)) => probe_stdout_verdict(&output.stdout),
+    }
 }
 
 fn current_landlock_full() -> bool {
@@ -1398,7 +1459,29 @@ pub fn collect_doctor_facts() -> DoctorFacts {
         remount_available,
         wfp_skipped,
         setup_failed,
+        docker_doctor_failed: false,
     }
+}
+
+/// Doctor lines when this build has no Windows WSLC SDK.
+///
+/// Feature `mxc` on Windows uses the real probe. Every other build
+/// fails closed so `enforcement_class` does not report `full`.
+#[cfg(not(all(windows, feature = "mxc")))]
+pub fn wslc_doctor_lines(image: &str) -> (Vec<String>, bool) {
+    let error = if cfg!(windows) {
+        "wslc backend is not compiled"
+    } else {
+        "wslc sdk is not linked"
+    };
+    (
+        vec![
+            format!("wslc-image: {image}"),
+            "wslc-pull: never".into(),
+            format!("wslc-error: {error}"),
+        ],
+        true,
+    )
 }
 
 fn private_probe_dir() -> std::io::Result<PathBuf> {
@@ -4538,17 +4621,16 @@ const DEST_DENY_CACHE_DIR_NAMES: &[&str] =
     &["target", "node_modules", ".venv", "dist", "__pycache__"];
 
 /// Existing dest-deny files and glob directories under `workspace`,
-/// including hardlink siblings in a directory that is not larger than
-/// the entry cap. Each directory is read once per call, not once per
-/// hardlinked name.
+/// including hardlink siblings. Each directory is read once per call,
+/// not once per hardlinked name.
 ///
 /// Does not apply the jail. Does not follow directory symlinks. Does
 /// not descend `.git`. Cache directories stay on the glob-only walk.
 /// Ordinary files that are not dest-deny names do not consume the cap.
-/// A directory with more entries than the cap uses that same glob-only
-/// walk, so scanning every hardlink sibling past the cap does not
-/// refuse the jail. Walk failure, or a cap exhausted by dest-deny
-/// matches, is [`KernelError::Root`].
+/// A directory with more entries than the cap uses that glob-only walk,
+/// then records a hardlink of a secret name from file ids. That id pass
+/// is not charged to the cap, so the jail still starts. Walk failure,
+/// or a cap exhausted by dest-deny matches, is [`KernelError::Root`].
 pub fn collect_workspace_dest_denies(
     workspace: &Path,
     policy: &DenyPolicy,
@@ -4723,13 +4805,16 @@ fn walk_dest_denies(
         }
     }
     // One huge ordinary directory must not refuse the jail. Glob names
-    // still match. Hardlink siblings in that directory are not scanned.
+    // still match. A hardlink of a secret name is recorded from file ids
+    // and is not charged to the cap.
     let visited = entries
         .iter()
         .filter(|ent| !is_git_dir_name(entry_file_name(&ent.path())))
         .count();
     if visited > walk.limit {
-        return walk_cache_dest_denies(dir, policy, out, remaining, walk.limit, walk.missing);
+        walk_cache_dest_denies(dir, policy, out, remaining, walk.limit, walk.missing)?;
+        append_unwalked_aliases(dir, out)?;
+        return Ok(());
     }
     for ent in entries {
         let path = ent.path();
@@ -7369,6 +7454,72 @@ mod dest_deny_walk_tests {
             "ordinary notes must not be dest-deny names: {found:?}"
         );
     }
+
+    #[test]
+    fn hardlink_sibling_past_the_walk_cap_is_denied() {
+        let dir = tempfile::tempdir().expect("temp");
+        let env = dir.path().join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect(".env");
+        let notes = dir.path().join("notes.txt");
+        std::fs::hard_link(&env, &notes).expect("hardlink");
+        for index in 0..5 {
+            std::fs::write(dir.path().join(format!("plain-{index}.txt")), b"ok\n").expect("plain");
+        }
+        let policy = DenyPolicy::default();
+        let over = collect_workspace_dest_denies_limited(dir.path(), &policy, 2)
+            .expect("over-cap walk must still return");
+        assert!(
+            over.iter().any(|deny| deny.path == env),
+            ".env must be denied past the cap: {over:?}"
+        );
+        assert!(
+            over.iter().any(|deny| deny.path == notes),
+            "hardlink notes.txt must be denied past the cap: {over:?}"
+        );
+        assert!(
+            over.iter().all(|deny| deny
+                .path
+                .file_name()
+                .is_none_or(|name| name != "plain-0.txt")),
+            "ordinary files stay off the deny list: {over:?}"
+        );
+        let under = collect_workspace_dest_denies_limited(dir.path(), &policy, 100)
+            .expect("under-cap walk");
+        assert!(
+            under.iter().any(|deny| deny.path == notes),
+            "hardlink under the cap must stay denied: {under:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod probe_policy_tests {
+    use std::process::Command;
+
+    use super::{ProbeVerdict, probe_policy, process_jail};
+
+    #[test]
+    fn probe_verdict_is_public() {
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::None);
+        let command = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/d", "/c", "exit"]);
+            cmd
+        } else {
+            Command::new("/bin/true")
+        };
+        let verdict = probe_policy(&policy, command);
+        assert!(
+            matches!(
+                verdict,
+                ProbeVerdict::Hidden | ProbeVerdict::Visible | ProbeVerdict::NotStarted
+            ),
+            "{verdict:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7387,6 +7538,7 @@ mod doctor_facts_tests {
             remount_available,
             wfp_skipped,
             setup_failed,
+            docker_doctor_failed: false,
         }
     }
 
@@ -7470,6 +7622,36 @@ mod doctor_facts_tests {
                 true
             ),
             Enforcement::Partial
+        );
+    }
+
+    #[test]
+    fn enforcement_follows_wslc_doctor() {
+        let ready = facts(true, None, Some(false), false);
+        let (_lines, failed) = super::wslc_doctor_lines("alpine:latest");
+        let class = enforcement_class(ready, WindowsBackend::Wslc, true, true);
+        if failed {
+            assert_eq!(class, Enforcement::Partial);
+        } else {
+            assert_eq!(class, Enforcement::Full);
+        }
+        let mut docker_down = ready;
+        docker_down.docker_doctor_failed = true;
+        assert_eq!(
+            enforcement_class(docker_down, WindowsBackend::Docker, true, true),
+            Enforcement::Partial
+        );
+        assert_eq!(
+            enforcement_class(docker_down, WindowsBackend::Docker, false, true),
+            Enforcement::Partial
+        );
+        assert_eq!(
+            enforcement_class(ready, WindowsBackend::Docker, true, true),
+            Enforcement::Full
+        );
+        assert_eq!(
+            enforcement_class(ready, WindowsBackend::Mxc, true, true),
+            Enforcement::Full
         );
     }
 }
