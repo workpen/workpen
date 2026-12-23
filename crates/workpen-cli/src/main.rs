@@ -337,23 +337,31 @@ fn cmd_init(args: &[String]) -> Result<ExitCode, String> {
 
 fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
     let (root, extras, rest) = parse_roots(args, &[], &["--json"])?;
-    let json = rest.iter().any(|token| token == "--json");
-    let mut rest: Vec<String> = rest
-        .iter()
-        .filter(|token| token.as_str() != "--json")
-        .cloned()
-        .collect();
     if wants_help(&rest) {
         println!("{WHY_USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
-    // parse_roots keeps a leading `--`. The next token is the path.
-    let mut flag_at = 0;
-    if rest.first().map(String::as_str) == Some("--") {
-        rest.remove(0);
-        flag_at = 1;
-    }
-    if let Some(flag) = rest.iter().skip(flag_at).find(|t| t.starts_with('-')) {
+    // A `--` that starts the path keeps later `--json` tokens. A `--`
+    // after a path is still a flag, same as any other dash token.
+    let split = rest.iter().position(|token| token == "--");
+    let dest_marker = split.is_some_and(|i| rest[..i].iter().all(|token| token == "--json"));
+    let (json, rest, dest_at) = if let Some(i) = split.filter(|_| dest_marker) {
+        let json = rest[..i].iter().any(|token| token == "--json");
+        let kept = rest[i + 1..].to_vec();
+        (json, kept, Some(0))
+    } else {
+        let json = rest.iter().any(|token| token == "--json");
+        let kept: Vec<String> = rest
+            .into_iter()
+            .filter(|token| token.as_str() != "--json")
+            .collect();
+        (json, kept, None)
+    };
+    if let Some((_, flag)) = rest
+        .iter()
+        .enumerate()
+        .find(|(idx, token)| dest_at != Some(*idx) && token.starts_with('-'))
+    {
         let hint = match flag.as_str() {
             "--root" | "--extra-root" | "--json" => "flags go before the path",
             _ => "a path that starts with - goes after --",

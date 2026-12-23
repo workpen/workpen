@@ -1355,6 +1355,96 @@ fn why_dash_path_after_dashdash_is_the_dest() {
 }
 
 #[test]
+fn why_json_after_dashdash_is_the_dest() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["why", "--root"])
+        .arg(dir.path())
+        .args(["--", "--json"])
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "why -- --json must not be usage: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!stderr.contains("unknown flag"), "{stderr}");
+}
+
+#[test]
+fn why_dashdash_after_the_path_is_a_flag() {
+    let dir = TempDir::new().expect("workspace");
+    std::fs::write(dir.path().join("notes.md"), b"ok\n").expect("notes");
+    let out = workpen()
+        .args(["why", "--root"])
+        .arg(dir.path())
+        .args(["notes.md", "--"])
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a -- after the path is usage: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("unknown flag") && stderr.contains("--"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn why_json_before_dashdash_keeps_the_dest() {
+    let dir = TempDir::new().expect("workspace");
+    std::fs::write(dir.path().join("--json"), b"ok\n").expect("dest");
+    let out = workpen()
+        .args(["why", "--json", "--root"])
+        .arg(dir.path())
+        .args(["--", "--json"])
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "why --json -- --json must not be usage: stdout={stdout} stderr={stderr}"
+    );
+    assert!(!stderr.contains("unknown flag"), "{stderr}");
+    assert!(
+        stdout.contains("\"result\""),
+        "json before -- still selects json: {stdout}"
+    );
+}
+
+#[test]
+fn why_json_after_the_dest_is_a_flag() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["why", "--root"])
+        .arg(dir.path())
+        .args(["--", "notes.md", "--json"])
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "json after the dest is usage: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("unknown flag")
+            && stderr.contains("--json")
+            && stderr.contains("flags go before the path"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn run_dashdash_version_is_the_child_program() {
     let dir = TempDir::new().expect("workspace");
     let out = workpen()
