@@ -362,9 +362,15 @@ fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
         .enumerate()
         .find(|(idx, token)| dest_at != Some(*idx) && token.starts_with('-'))
     {
-        let hint = match flag.as_str() {
-            "--root" | "--extra-root" | "--json" => "flags go before the path",
-            _ => "a path that starts with - goes after --",
+        let hint = if flag == "--root" || flag == "--extra-root" || flag == "--json" {
+            "flags go before the path"
+        } else if flag.starts_with("--root=")
+            || flag.starts_with("--extra-root=")
+            || flag.starts_with("--json=")
+        {
+            "use --root DIR or --extra-root DIR"
+        } else {
+            "a path that starts with - goes after --"
         };
         return Err(format!("unknown flag: {flag} ({hint})"));
     }
