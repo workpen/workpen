@@ -338,7 +338,7 @@ fn cmd_init(args: &[String]) -> Result<ExitCode, String> {
 fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
     let (root, extras, rest) = parse_roots(args, &[], &["--json"])?;
     let json = rest.iter().any(|token| token == "--json");
-    let rest: Vec<String> = rest
+    let mut rest: Vec<String> = rest
         .iter()
         .filter(|token| token.as_str() != "--json")
         .cloned()
@@ -347,7 +347,13 @@ fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
         println!("{WHY_USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(flag) = rest.iter().find(|t| t.starts_with('-')) {
+    // parse_roots keeps a leading `--`. The next token is the path.
+    let mut flag_at = 0;
+    if rest.first().map(String::as_str) == Some("--") {
+        rest.remove(0);
+        flag_at = 1;
+    }
+    if let Some(flag) = rest.iter().skip(flag_at).find(|t| t.starts_with('-')) {
         let hint = match flag.as_str() {
             "--root" | "--extra-root" | "--json" => "flags go before the path",
             _ => "a path that starts with - goes after --",

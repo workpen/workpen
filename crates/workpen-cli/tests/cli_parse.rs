@@ -1336,6 +1336,25 @@ fn why_dash_path_goes_after_dashdash() {
 }
 
 #[test]
+fn why_dash_path_after_dashdash_is_the_dest() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["why", "--root"])
+        .arg(dir.path())
+        .args(["--", "--secret"])
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "why -- --secret must not be usage: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!stderr.contains("unknown flag"), "{stderr}");
+}
+
+#[test]
 fn run_dashdash_version_is_the_child_program() {
     let dir = TempDir::new().expect("workspace");
     let out = workpen()
