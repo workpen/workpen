@@ -2065,11 +2065,7 @@ fn spawn_confirmed_docker(
     io: WindowsChildIo,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
     let prepared = windows_docker::prepare_docker_run(policy, cmd, timeout)?;
-    let paths: Vec<PathBuf> = policy
-        .dest_denies()
-        .iter()
-        .map(|deny| deny.path.clone())
-        .collect();
+    let paths = windows::dacl_world_deny_paths(policy);
     let _hide = windows::hold_world_dest_files(&paths)?;
     let capture = match io {
         WindowsChildIo::Inherit => windows::StdioCapture::Inherit,
