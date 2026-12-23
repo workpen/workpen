@@ -905,7 +905,7 @@ fn windows_backend_wslc_policy_does_not_start() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         out.status.code(),
-        Some(0),
+        Some(3),
         "stdout={stdout} stderr={stderr}"
     );
     assert!(

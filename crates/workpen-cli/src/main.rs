@@ -631,12 +631,14 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
                 }
             }
             if !cmd.is_empty() {
-                let program = if wslc_child_is_windows(&cmd[0]) {
-                    "refused"
-                } else {
-                    "guest"
-                };
+                let refused = wslc_child_is_windows(&cmd[0]);
+                let program = if refused { "refused" } else { "guest" };
                 println!("wslc-program: {program}");
+                if refused {
+                    // A Windows program is not a guest. Exit 0 would say it is allowed.
+                    // Run still reports this library error as a spawn failure.
+                    return Ok(ExitCode::from(3));
+                }
             }
         }
         if !cmd.is_empty()
