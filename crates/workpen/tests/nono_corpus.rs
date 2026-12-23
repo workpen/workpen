@@ -4104,6 +4104,48 @@ fn require_applied_userspace_only_is_apply_and_does_not_spawn() {
 }
 
 #[test]
+fn spawn_after_setup_ok_calls_spawn_and_returns_result() {
+    use std::process::ExitStatus;
+
+    fn raw_status(code: u32) -> ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw((code as i32) << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(code)
+        }
+    }
+
+    let status = raw_status(17);
+    let mut spawned = false;
+    let got = spawn_after_setup(Ok("token"), |token| {
+        spawned = true;
+        assert_eq!(token, "token");
+        Ok((KernelApply::Applied, status.clone()))
+    })
+    .expect("Ok setup must return the spawn result");
+    assert!(spawned, "spawn must run after Ok setup");
+    assert_eq!(got, (KernelApply::Applied, status));
+
+    let mut spawned_err = false;
+    let err = spawn_after_setup(Ok("token"), |token| {
+        spawned_err = true;
+        assert_eq!(token, "token");
+        Err::<(KernelApply, ExitStatus), _>(KernelError::Apply("spawn failed".into()))
+    })
+    .expect_err("spawn Err must be returned unchanged");
+    assert!(spawned_err, "spawn must run when it returns Err");
+    match err {
+        KernelError::Apply(msg) => assert_eq!(msg, "spawn failed"),
+        other => panic!("expected Apply, got {other}"),
+    }
+}
+
+#[test]
 fn require_applied_keeps_applied() {
     assert_eq!(
         require_applied(KernelApply::Applied).expect("Applied"),
