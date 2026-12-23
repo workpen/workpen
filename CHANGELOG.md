@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.19.1](https://github.com/workpen/workpen/compare/v0.19.0...v0.19.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* print why a probe child did not start ([#688](https://github.com/workpen/workpen/issues/688)) ([6fc2625](https://github.com/workpen/workpen/commit/6fc262531b924d81f6d18285bca75fa7fe02d2be))
+* read a file id when the file itself cannot be opened ([#687](https://github.com/workpen/workpen/issues/687)) ([d4e7268](https://github.com/workpen/workpen/commit/d4e72685aef1c140507ae6ea8c633425158912b3))
+* secret-path checks, wslc enforcement, walk-cap hardlinks, and caller probe ([#685](https://github.com/workpen/workpen/issues/685)) ([84b2ba0](https://github.com/workpen/workpen/commit/84b2ba06ac1029f0321c4d21769d6733e124d005))
+
 ## [0.19.0](https://github.com/workpen/workpen/compare/v0.18.5...v0.19.0) (2026-12-22)
 
 
