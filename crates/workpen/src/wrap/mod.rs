@@ -1267,7 +1267,9 @@ fn finish_copies(
     forced
 }
 
-/// Inputs for [`doctor_fails`]. Remount is Linux-only. WFP is Windows-only.
+/// Inputs for [`doctor_fails`] and [`enforcement_class`].
+/// Remount is Linux-only. WFP is Windows-only.
+/// [`doctor_fails`] does not read `docker_doctor_failed` or `wfp_skipped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DoctorFacts {
     pub kernel_supported: bool,
