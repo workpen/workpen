@@ -4125,7 +4125,7 @@ fn spawn_after_setup_ok_calls_spawn_and_returns_result() {
     let got = spawn_after_setup(Ok("token"), |token| {
         spawned = true;
         assert_eq!(token, "token");
-        Ok((KernelApply::Applied, status.clone()))
+        Ok((KernelApply::Applied, status))
     })
     .expect("Ok setup must return the spawn result");
     assert!(spawned, "spawn must run after Ok setup");
