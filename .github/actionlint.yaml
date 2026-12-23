@@ -1,0 +1,7 @@
+self-hosted-runner:
+  labels:
+    - workpen-mac
+    - macOS
+    - ARM64
+    - macos
+    - arm64
