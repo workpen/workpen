@@ -258,6 +258,7 @@ jobs:
           cp target/nextest/ci/junit.xml "${out}/default.xml"
           cargo test -p workpen --locked --features nono,docker --lib windows_docker::
           cargo test -p workpen --locked --features nono,docker --test windows_docker
+          cargo test -p workpen --locked --features nono,docker --test unix_docker
           cargo test -p workpen --locked --features nono,jail-corpus --test jail_corpus
           cargo test -p workpen --locked --features nono,docker,jail-corpus --test jail_corpus
       - name: mxc-sdk stays off Unix

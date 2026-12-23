@@ -620,7 +620,59 @@ fn policy_help_names_policy_not_run() {
             stdout.contains("--json"),
             "policy help {args:?} must name --json: {stdout}"
         );
+        assert!(
+            !stdout.contains("docker runs the guest"),
+            "policy help must not say docker runs a guest: {stdout}"
+        );
+        assert!(
+            stdout.contains("does not start a guest"),
+            "policy help must say docker does not start a guest: {stdout}"
+        );
+        assert!(
+            !stdout.contains("docker backend whose doctor probe fails"),
+            "policy help must not claim a docker doctor probe: {stdout}"
+        );
+        assert!(
+            stdout.contains("The enforcement line does not include a docker doctor probe."),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("workpen doctor prints that probe."),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("Windows rejects the flag and does not allow the port."),
+            "{stdout}"
+        );
     }
+}
+
+#[test]
+fn policy_and_run_help_name_the_windows_net_proxy_limit() {
+    for args in [
+        vec!["policy", "--help"],
+        vec!["run", "--help"],
+        vec!["--help"],
+    ] {
+        let out = workpen().args(&args).output().expect("spawn");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "{args:?} stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("allows TCP only to that localhost port")
+                && stdout.contains("Windows rejects the flag and does not allow the port."),
+            "{args:?} must limit --net-proxy on Windows: {stdout}"
+        );
+    }
+    let run = workpen().args(["run", "--help"]).output().expect("spawn");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("docker runs the guest"),
+        "run help must keep the guest sentence: {stdout}"
+    );
 }
 
 #[test]
@@ -853,7 +905,7 @@ fn windows_backend_wslc_policy_does_not_start() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         out.status.code(),
-        Some(0),
+        Some(3),
         "stdout={stdout} stderr={stderr}"
     );
     assert!(
@@ -2138,6 +2190,57 @@ fn policy_net_proxy_names_the_port_and_rejects_open_net() {
     assert_eq!(zero.status.code(), Some(2), "{zero:?}");
     let err = String::from_utf8_lossy(&zero.stderr);
     assert!(err.contains("1 through 65535"), "{err}");
+}
+
+#[test]
+fn policy_docker_net_proxy_is_refused() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args([
+            "policy",
+            "--windows-backend",
+            "docker",
+            "--net-proxy",
+            "9",
+            "--root",
+        ])
+        .arg(dir.path())
+        .args(["--", "true"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !out.status.success(),
+        "a refused plan must not look allowed: stdout={stdout} stderr={stderr}"
+    );
+    #[cfg(windows)]
+    {
+        assert!(
+            stderr.contains("network proxy is not supported on Windows"),
+            "{stderr}"
+        );
+        assert!(
+            !stdout.contains("network:") && !stdout.contains("docker-network:"),
+            "windows proxy refusal must not print an allow: {stdout}"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(
+            stdout.contains("docker backend does not grant a proxy port"),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("docker-network:") && !stdout.contains("network: allowed"),
+            "docker proxy refusal must not print an allow: stdout={stdout} stderr={stderr}"
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -1355,6 +1355,9 @@ pub fn current_enforcement(facts: DoctorFacts, backend: crate::WindowsBackend) -
 }
 
 /// Enforcement for a policy print. Does not probe Windows WFP and does not start a child.
+///
+/// The docker doctor probe shells out, so this leaves `docker_doctor_failed`
+/// false. `workpen doctor` reports that probe.
 #[must_use]
 pub fn policy_enforcement(backend: crate::WindowsBackend) -> Enforcement {
     let facts = DoctorFacts {
