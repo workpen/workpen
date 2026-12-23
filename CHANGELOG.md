@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.19.2](https://github.com/workpen/workpen/compare/v0.19.1...v0.19.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* doctor exit follows kernel facts and why takes a dash path ([#697](https://github.com/workpen/workpen/issues/697)) ([4bbce57](https://github.com/workpen/workpen/commit/4bbce5720e2fbfaa975567a6c100fc379b2f4b93))
+* keep toolchain secrets off the Everyone-deny ACE ([#690](https://github.com/workpen/workpen/issues/690)) ([80a1db2](https://github.com/workpen/workpen/commit/80a1db221b6ca94d88fba6925733d9e6f48b2e66))
+* name docker spawn and wait errors ([#698](https://github.com/workpen/workpen/issues/698)) ([f916468](https://github.com/workpen/workpen/commit/f916468ff01b64bc7fc4b5525b0cbe09f543def2))
+* policy refuses a docker host-path program ([#695](https://github.com/workpen/workpen/issues/695)) ([8c9c9ab](https://github.com/workpen/workpen/commit/8c9c9ab5674472578eb214c8a76a6d45adab713c))
+* quiet zsh and fish in with_bash_noprofile ([#692](https://github.com/workpen/workpen/issues/692)) ([09467cf](https://github.com/workpen/workpen/commit/09467cf2332d9827a1a444fe7bb7b3009dfbefde))
+* report policy refusals and json denial reasons ([#694](https://github.com/workpen/workpen/issues/694)) ([f72a1dc](https://github.com/workpen/workpen/commit/f72a1dcd776a9135097a7a4d34a79d2da95823a8))
+
 ## [0.19.1](https://github.com/workpen/workpen/compare/v0.19.0...v0.19.1) (2026-12-23)
 
 
