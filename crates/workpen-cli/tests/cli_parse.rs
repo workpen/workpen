@@ -2746,6 +2746,29 @@ fn probe_runs_the_caller_command() {
 }
 
 #[test]
+fn probe_prints_not_started_and_the_start_error() {
+    #[cfg(windows)]
+    let args = [
+        "probe",
+        "--windows-backend",
+        "none",
+        "--",
+        "workpen-missing-probe-bin",
+    ];
+    #[cfg(not(windows))]
+    let args = ["probe", "--", "workpen-missing-probe-bin"];
+    let out = workpen().args(args).output().expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.lines().any(|line| line == "probe: not-started"),
+        "{stdout} {stderr}"
+    );
+    assert!(stderr.contains("workpen:"), "{stdout} {stderr}");
+    assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");
+}
+
+#[test]
 fn doctor_wslc_enforcement_follows_the_probe() {
     let out = workpen()
         .args(["doctor", "--windows-backend", "wslc"])
