@@ -7504,6 +7504,8 @@ mod probe_policy_tests {
         let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::None);
+        let missing = probe_policy(&policy, Command::new("workpen-missing-probe-bin"));
+        assert_eq!(missing, ProbeVerdict::NotStarted, "{missing:?}");
         let command = if cfg!(windows) {
             let mut cmd = Command::new("cmd");
             cmd.args(["/d", "/c", "exit"]);
@@ -7512,13 +7514,9 @@ mod probe_policy_tests {
             Command::new("/bin/true")
         };
         let verdict = probe_policy(&policy, command);
-        assert!(
-            matches!(
-                verdict,
-                ProbeVerdict::Hidden | ProbeVerdict::Visible | ProbeVerdict::NotStarted
-            ),
-            "{verdict:?}"
-        );
+        assert_ne!(verdict, ProbeVerdict::Visible, "{verdict:?}");
+        #[cfg(windows)]
+        assert_eq!(verdict, ProbeVerdict::Hidden, "{verdict:?}");
     }
 }
 

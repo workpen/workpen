@@ -2725,12 +2725,24 @@ fn probe_runs_the_caller_command() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");
+    #[cfg(windows)]
     assert!(
-        stdout.lines().any(|line| {
-            line == "probe: hidden" || line == "probe: visible" || line == "probe: not-started"
-        }),
+        stdout.lines().any(|line| line == "probe: hidden"),
         "{stdout} {stderr}"
     );
+    #[cfg(not(windows))]
+    {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "probe: hidden" || line == "probe: not-started"),
+            "{stdout} {stderr}"
+        );
+        assert!(
+            !stdout.lines().any(|line| line == "probe: visible"),
+            "{stdout} {stderr}"
+        );
+    }
 }
 
 #[test]
