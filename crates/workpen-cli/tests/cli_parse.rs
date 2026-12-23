@@ -620,7 +620,59 @@ fn policy_help_names_policy_not_run() {
             stdout.contains("--json"),
             "policy help {args:?} must name --json: {stdout}"
         );
+        assert!(
+            !stdout.contains("docker runs the guest"),
+            "policy help must not say docker runs a guest: {stdout}"
+        );
+        assert!(
+            stdout.contains("does not start a guest"),
+            "policy help must say docker does not start a guest: {stdout}"
+        );
+        assert!(
+            !stdout.contains("docker backend whose doctor probe fails"),
+            "policy help must not claim a docker doctor probe: {stdout}"
+        );
+        assert!(
+            stdout.contains("The enforcement line does not include a docker doctor probe."),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("workpen doctor prints that probe."),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("Windows rejects the flag and does not allow the port."),
+            "{stdout}"
+        );
     }
+}
+
+#[test]
+fn policy_and_run_help_name_the_windows_net_proxy_limit() {
+    for args in [
+        vec!["policy", "--help"],
+        vec!["run", "--help"],
+        vec!["--help"],
+    ] {
+        let out = workpen().args(&args).output().expect("spawn");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "{args:?} stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("allows TCP only to that localhost port")
+                && stdout.contains("Windows rejects the flag and does not allow the port."),
+            "{args:?} must limit --net-proxy on Windows: {stdout}"
+        );
+    }
+    let run = workpen().args(["run", "--help"]).output().expect("spawn");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("docker runs the guest"),
+        "run help must keep the guest sentence: {stdout}"
+    );
 }
 
 #[test]

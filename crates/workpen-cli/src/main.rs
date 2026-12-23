@@ -35,7 +35,7 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor|probe> ...
   doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
   probe [--windows-backend none|mxc|wslc|docker|token] [-- CMD...]
 
-The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. The child may read system paths and write inside the workspace. --extra-root and --write are read-write, so a write outside the workspace needs --extra-root or --write. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. On Windows, policy with --windows-backend none prints network: not applied, because that run keeps the host network. --windows-backend token selects the ACL journal.
+The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. Windows rejects the flag and does not allow the port. The child may read system paths and write inside the workspace. --extra-root and --write are read-write, so a write outside the workspace needs --extra-root or --write. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise does not apply an OS jail. On Windows, policy with --windows-backend none prints network: not applied, because that run keeps the host network. --windows-backend token selects the ACL journal.
 why reports whether one path is dest-denied under the root. It does not spawn.
 run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto uses a process container when the host reports one.
 probe calls probe_policy. The child is the program after --. The policy is that command's KernelPolicy. doctor does not.
@@ -388,14 +388,14 @@ const RUN_HELP: &str = "\
 usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] \
 [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--policy] [--json] \
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
-The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux bind-mounts the path read-only when a private mount namespace is available, and does not start the child when it is not. Windows accepts it when the path sits inside a read-write root. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. It exits 3 when that command would be refused. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, and on Windows also SystemRoot, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
+The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. Windows rejects the flag and does not allow the port. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux bind-mounts the path read-only when a private mount namespace is available, and does not start the child when it is not. Windows accepts it when the path sits inside a read-write root. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. It exits 3 when that command would be refused. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, and on Windows also SystemRoot, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
 
 const POLICY_USAGE: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]";
 
 const POLICY_HELP: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]
-Prints the jail and does not start the child. enforcement is full or partial. partial is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named wslc or docker backend whose doctor probe fails. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json formats a refusal, and its exit field is that same status. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
+Prints the jail and does not start the child. The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. Windows rejects the flag and does not allow the port. enforcement is full or partial. partial is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named wslc backend whose doctor probe fails. The enforcement line does not include a docker doctor probe. workpen doctor prints that probe. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json formats a refusal, and its exit field is that same status. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker prints docker lines and does not start a guest. The other names print one stderr line and still use the Unix jail.";
 
 fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let (valued, switches): (&[&str], &[&str]) = if force_report {
@@ -1659,7 +1659,7 @@ fn parse_roots(
 
 #[cfg(test)]
 mod policy_usage_tests {
-    use super::{POLICY_HELP, POLICY_USAGE, TOP_USAGE};
+    use super::{POLICY_HELP, POLICY_USAGE, RUN_HELP, TOP_USAGE};
 
     #[test]
     fn policy_help_and_top_usage_share_the_policy_line() {
@@ -1684,6 +1684,48 @@ mod policy_usage_tests {
         assert!(
             !TOP_USAGE.contains("cannot use the network"),
             "top usage still says the network cannot be opened"
+        );
+    }
+
+    #[test]
+    fn policy_help_does_not_claim_a_docker_guest_or_probe() {
+        assert!(
+            !POLICY_HELP.contains("docker runs the guest"),
+            "{POLICY_HELP}"
+        );
+        assert!(
+            POLICY_HELP.contains("does not start a guest"),
+            "{POLICY_HELP}"
+        );
+        assert!(
+            !POLICY_HELP.contains("docker backend whose doctor probe fails"),
+            "{POLICY_HELP}"
+        );
+        assert!(
+            POLICY_HELP.contains("a named wslc backend whose doctor probe fails"),
+            "{POLICY_HELP}"
+        );
+        assert!(
+            POLICY_HELP.contains("The enforcement line does not include a docker doctor probe."),
+            "{POLICY_HELP}"
+        );
+        assert!(
+            POLICY_HELP.contains("workpen doctor prints that probe."),
+            "{POLICY_HELP}"
+        );
+        for help in [POLICY_HELP, TOP_USAGE, RUN_HELP] {
+            assert!(
+                help.contains("allows TCP only to that localhost port"),
+                "{help}"
+            );
+            assert!(
+                help.contains("Windows rejects the flag and does not allow the port."),
+                "{help}"
+            );
+        }
+        assert!(
+            RUN_HELP.contains("docker runs the guest"),
+            "run help must keep the guest sentence"
         );
     }
 }
