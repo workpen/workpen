@@ -1312,6 +1312,30 @@ fn why_extra_root_after_the_path_is_not_a_root() {
 }
 
 #[test]
+fn why_dash_path_goes_after_dashdash() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["why", "--root"])
+        .arg(dir.path())
+        .arg("--secret")
+        .output()
+        .expect("spawn");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a dest that starts with - is usage, before the jail: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("unknown flag")
+            && stderr.contains("--secret")
+            && stderr.contains("a path that starts with - goes after --"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn run_dashdash_version_is_the_child_program() {
     let dir = TempDir::new().expect("workspace");
     let out = workpen()

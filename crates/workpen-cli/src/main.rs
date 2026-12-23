@@ -348,9 +348,11 @@ fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(flag) = rest.iter().find(|t| t.starts_with('-')) {
-        return Err(format!(
-            "unknown flag: {flag} (use --root DIR or --extra-root DIR)"
-        ));
+        let hint = match flag.as_str() {
+            "--root" | "--extra-root" | "--json" => "flags go before the path",
+            _ => "a path that starts with - goes after --",
+        };
+        return Err(format!("unknown flag: {flag} ({hint})"));
     }
     if rest.len() > 1 {
         return Err(format!("unexpected argument: {} ({WHY_USAGE})", rest[1]));
