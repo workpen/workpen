@@ -406,11 +406,7 @@ fn run_sdk(
     program: &std::ffi::OsStr,
     leader: Option<&std::path::Path>,
 ) -> ChildRun {
-    let paths: Vec<std::path::PathBuf> = policy
-        .dest_denies()
-        .iter()
-        .map(|deny| deny.path.clone())
-        .collect();
+    let paths = super::windows::dacl_world_deny_paths(policy);
     let request = sdk_container_request(policy, cmd, timeout, containment, program, leader)?;
     let _arm = super::psec_pool::MxcArm::enter(paths)?;
     finish_sdk_run(
@@ -1800,6 +1796,37 @@ fn wslc_request_parts(
 mod tests {
     #[cfg(not(windows))]
     use super::super::KernelError;
+
+    #[cfg(windows)]
+    #[test]
+    fn dacl_world_deny_skips_read_only_toolchain_pem() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join(".env"), b"SECRET=1\n").expect("env");
+        let lib = tempfile::tempdir().expect("lib");
+        let site = lib.path().join("site-packages");
+        std::fs::create_dir_all(&site).expect("site");
+        std::fs::write(site.join("cacert.pem"), b"cert").expect("pem");
+        let policy = process_jail(workspace.path(), std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_read_root_unwalked(lib.path())
+            .expect("lib");
+        let hide = super::super::windows::dacl_world_deny_paths(&policy);
+        assert!(
+            hide.iter().any(|path| path.ends_with(".env")),
+            "workspace secret stays on the ACE: {hide:?}"
+        );
+        assert!(
+            hide.iter().all(|path| !path.ends_with("cacert.pem")),
+            "toolchain pem must stay readable by the next container: {hide:?}"
+        );
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| deny.path.ends_with("cacert.pem")),
+            "the sandbox spec still denies the pem"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

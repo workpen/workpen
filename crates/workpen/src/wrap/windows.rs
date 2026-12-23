@@ -8858,6 +8858,29 @@ impl Drop for DestDenyHold {
     }
 }
 
+/// Dest files that get an Everyone-deny ACE.
+///
+/// The ACE blocks every caller, including `CreateProcessSecurityEnvironment`
+/// in the next jail. That call returns `0x80070005` while the ACE is held.
+/// Read-only toolchain trees stay in the sandbox spec and off this list.
+/// A Python `Lib/**/*.pem` is the shared case: one jail's ACE stops the
+/// next jail from starting. Workspace secrets stay on the list.
+#[cfg(any(feature = "mxc", feature = "docker"))]
+pub(crate) fn dacl_world_deny_paths(policy: &super::KernelPolicy) -> Vec<PathBuf> {
+    let roots: Vec<&Path> = policy
+        .grants()
+        .iter()
+        .filter(|grant| grant.access == super::KernelAccess::ReadWrite)
+        .map(|grant| grant.path.as_path())
+        .collect();
+    policy
+        .dest_denies()
+        .iter()
+        .filter(|deny| roots.iter().any(|root| path_is_under(&deny.path, root)))
+        .map(|deny| deny.path.clone())
+        .collect()
+}
+
 #[cfg(any(feature = "mxc", feature = "docker"))]
 pub(crate) fn hold_world_dest_files(paths: &[PathBuf]) -> Result<DestDenyHold, KernelError> {
     let mut held = Vec::new();
