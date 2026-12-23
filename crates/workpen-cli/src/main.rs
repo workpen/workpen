@@ -610,7 +610,10 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
                         println!("{line}");
                     }
                 }
-                Err(err) => println!("docker: {err}"),
+                Err(err) => {
+                    println!("docker: {err}");
+                    return Ok(ExitCode::from(3));
+                }
             }
         }
         #[cfg(windows)]
@@ -621,7 +624,11 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
                         println!("{line}");
                     }
                 }
-                Err(err) => println!("wslc: {err}"),
+                Err(err) => {
+                    // Run uses this plan. Err means the guest does not start.
+                    println!("wslc: {err}");
+                    return Ok(ExitCode::from(3));
+                }
             }
             if !cmd.is_empty() {
                 let program = if wslc_child_is_windows(&cmd[0]) {

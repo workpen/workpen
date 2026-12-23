@@ -2192,6 +2192,57 @@ fn policy_net_proxy_names_the_port_and_rejects_open_net() {
     assert!(err.contains("1 through 65535"), "{err}");
 }
 
+#[test]
+fn policy_docker_net_proxy_is_refused() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args([
+            "policy",
+            "--windows-backend",
+            "docker",
+            "--net-proxy",
+            "9",
+            "--root",
+        ])
+        .arg(dir.path())
+        .args(["--", "true"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !out.status.success(),
+        "a refused plan must not look allowed: stdout={stdout} stderr={stderr}"
+    );
+    #[cfg(windows)]
+    {
+        assert!(
+            stderr.contains("network proxy is not supported on Windows"),
+            "{stderr}"
+        );
+        assert!(
+            !stdout.contains("network:") && !stdout.contains("docker-network:"),
+            "windows proxy refusal must not print an allow: {stdout}"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(
+            stdout.contains("docker backend does not grant a proxy port"),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("docker-network:") && !stdout.contains("network: allowed"),
+            "docker proxy refusal must not print an allow: stdout={stdout} stderr={stderr}"
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn policy_write_deny_prints_the_path() {
