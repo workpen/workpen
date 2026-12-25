@@ -10521,7 +10521,9 @@ mod unwalked_read_root_tests {
     use super::process_jail;
     use crate::DestDenyKind;
     use crate::KernelAccess;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(windows)]
+    use std::path::PathBuf;
 
     #[test]
     fn unwalked_read_root_records_env_and_does_not_open_ordinary_files() {
