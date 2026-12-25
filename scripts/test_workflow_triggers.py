@@ -109,7 +109,7 @@ class WorkflowTriggerTests(unittest.TestCase):
 
     def test_release_please_uses_app_token(self) -> None:
         text = (WORKFLOWS / "release-please.yml").read_text(encoding="utf-8")
-        pin = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
+        pin = "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e"
         token = "token: ${{ steps.app-token.outputs.token }}"
         self.assertEqual(text.count(pin), 3)
         self.assertEqual(text.count("id: app-token"), 3)
@@ -129,7 +129,7 @@ class WorkflowTriggerTests(unittest.TestCase):
         self.assertNotIn("persist-credentials:", text)
 
     def test_auto_merge_uses_app_token(self) -> None:
-        pin = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc"
+        pin = "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e"
         token = "GH_TOKEN: ${{ steps.app-token.outputs.token }}"
         text = (WORKFLOWS / "auto-approve.yml").read_text(encoding="utf-8")
         self.assertIn(pin, text)
