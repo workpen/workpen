@@ -230,6 +230,10 @@ pub struct KernelPolicy {
     /// `bool` is recursive. Windows only.
     #[cfg(windows)]
     replace_existing: Vec<(PathBuf, bool)>,
+    /// Directories passed to [`Self::with_read_root_unwalked`].
+    /// Token AppContainer apply must not stamp these.
+    #[cfg(windows)]
+    unwalked_reads: Vec<PathBuf>,
     /// Ancestors the child may search, without a read or write of the directory.
     #[cfg(target_os = "macos")]
     search_only: Vec<PathBuf>,
@@ -1636,6 +1640,8 @@ pub fn process_jail_with_policy(
         write_denies: Vec::new(),
         #[cfg(windows)]
         replace_existing: Vec::new(),
+        #[cfg(windows)]
+        unwalked_reads: Vec::new(),
         #[cfg(target_os = "macos")]
         search_only: Vec::new(),
         docker_image: None,
@@ -2530,17 +2536,23 @@ impl KernelPolicy {
     /// are refused the same way as a read-write extra root. Dest-deny for
     /// that tree is recorded after the allow.
     ///
-    /// On Windows, the stamp preflight runs only when the backend
-    /// selected so far is [`crate::WindowsBackend::Token`]. That walk
-    /// has no entry cap. It still fails before the child starts when a
-    /// directory cannot be listed or the depth passes 64. The error
-    /// names the directory. System32 and Program Files are not walked.
-    /// Other backends do not walk the tree to stamp ACEs. Set `Token`
-    /// before this call when the host wants that preflight. A later
-    /// switch to `Token` does not repeat it. Token spawn still stamps
-    /// and still fails closed when the walk cannot finish.
+    /// On Windows, this is the read root that stamp-walks. The preflight
+    /// runs only when the backend selected so far is
+    /// [`crate::WindowsBackend::Token`]. That walk has no entry cap. It
+    /// still fails before the child starts when a directory cannot be
+    /// listed or the depth passes 64. The error names the directory.
+    /// System32 and Program Files are not walked. Other backends do not
+    /// walk the tree to stamp ACEs. Set `Token` before this call when
+    /// the host wants that preflight. A later switch to `Token` does not
+    /// repeat it. Token spawn still stamps and still fails closed when
+    /// the walk cannot finish.
+    /// [`Self::with_read_root_unwalked`] does not stamp.
+    /// This call clears an earlier unwalked mark on the same paths, so
+    /// the last method wins and spawn stamps those paths again.
     pub fn with_read_root(mut self, path: &Path) -> Result<Self, KernelError> {
         add_read_grant(&mut self.grants, path)?;
+        #[cfg(windows)]
+        clear_unwalked_read(&mut self, path);
         #[cfg(windows)]
         if self.windows_backend == crate::WindowsBackend::Token {
             windows::ensure_read_root_stampable(path)?;
@@ -2562,23 +2574,38 @@ impl KernelPolicy {
     /// Read-only root that does not open each file to probe hardlinks.
     ///
     /// Secret basenames stay denied. Another listed name with the same
-    /// file id is denied too. [`Self::with_read_root`] still opens files.
+    /// file id is denied too. Outside file ids are matched on every call,
+    /// including when a later call's outside deny list names a new file id.
+    /// [`Self::with_read_root`] still opens files and is the call that
+    /// stamp-walks on a Windows token jail. This method does not run that
+    /// stamp. On Windows a normal directory fails closed on token
+    /// AppContainer apply instead of writing a per-file ACE, and the child
+    /// is not started. System32 and Program Files are marked and stay
+    /// readable. They are not deny-scanned. A later call lists again when
+    /// a visited directory's file id, write time, or change time differs,
+    /// or when a junction target's file id differs. Each alias target is
+    /// opened again for that comparison.
     pub fn with_read_root_unwalked(mut self, path: &Path) -> Result<Self, KernelError> {
         add_read_grant(&mut self.grants, path)?;
         #[cfg(windows)]
-        if self.windows_backend == crate::WindowsBackend::Token {
-            windows::ensure_read_root_stampable(path)?;
+        mark_unwalked_read(&mut self, path);
+        #[cfg(windows)]
+        if !windows::is_system_root_grant(path) {
+            collect_unwalked_read_denies(path, &self.deny_policy, &mut self.dest_denies)?;
         }
-        let mut remaining = DEST_DENY_WALK_LIMIT;
-        walk_cache_dest_denies(
-            path,
-            &self.deny_policy,
-            &mut self.dest_denies,
-            &mut remaining,
-            DEST_DENY_WALK_LIMIT,
-            MissingDir::Fail,
-        )?;
-        append_unwalked_aliases(path, &mut self.dest_denies)?;
+        #[cfg(not(windows))]
+        {
+            let mut remaining = DEST_DENY_WALK_LIMIT;
+            walk_cache_dest_denies(
+                path,
+                &self.deny_policy,
+                &mut self.dest_denies,
+                &mut remaining,
+                DEST_DENY_WALK_LIMIT,
+                MissingDir::Fail,
+            )?;
+            append_unwalked_aliases(path, &mut self.dest_denies)?;
+        }
         Ok(self)
     }
 
@@ -5936,6 +5963,87 @@ fn append_extra_dest_denies(
             missing: MissingDir::Fail,
         },
     )
+}
+
+#[cfg(windows)]
+fn read_grant_spellings(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(resolved) = canonicalize_dir(path) {
+        if !is_fs_root(path) && path != resolved.as_path() {
+            out.push(path.to_path_buf());
+        }
+        out.push(resolved);
+    } else if !is_fs_root(path) {
+        out.push(path.to_path_buf());
+    }
+    out
+}
+
+#[cfg(windows)]
+fn mark_unwalked_read(policy: &mut KernelPolicy, path: &Path) {
+    for spelling in read_grant_spellings(path) {
+        if !policy
+            .unwalked_reads
+            .iter()
+            .any(|have| windows::normalize_win_path(have) == windows::normalize_win_path(&spelling))
+        {
+            policy.unwalked_reads.push(spelling);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clear_unwalked_read(policy: &mut KernelPolicy, path: &Path) {
+    let spellings = read_grant_spellings(path);
+    policy.unwalked_reads.retain(|have| {
+        !spellings.iter().any(|spelling| {
+            windows::normalize_win_path(have) == windows::normalize_win_path(spelling)
+        })
+    });
+}
+
+#[cfg(windows)]
+fn collect_unwalked_read_denies(
+    path: &Path,
+    policy: &crate::deny::DenyPolicy,
+    dest_denies: &mut Vec<DestDeny>,
+) -> Result<(), KernelError> {
+    let outcome: crate::deny::UnwalkedReadOutcome =
+        crate::deny::unwalked_read_denies(path, policy, dest_denies, DEST_DENY_WALK_LIMIT)
+            .map_err(|err| match err {
+                crate::deny::UnwalkedWalkError::Io { dir, err } => dest_deny_walk_io(&dir, err),
+                crate::deny::UnwalkedWalkError::Cap { dir, .. } => {
+                    dest_deny_walk_cap(&dir, DEST_DENY_WALK_LIMIT)
+                }
+            })?;
+    for row in outcome.rows {
+        let mut spellings = Vec::new();
+        let final_path = crate::deny::lexical_clean(&outcome.root_final.join(&row.relative));
+        spellings.push(final_path);
+        if outcome.lexical_same {
+            let caller = if row.relative.as_os_str().is_empty() {
+                crate::deny::lexical_clean(path)
+            } else {
+                crate::deny::lexical_clean(&path.join(&row.relative))
+            };
+            if caller != spellings[0] {
+                spellings.push(caller);
+            }
+        }
+        for full in spellings {
+            let display = full.display().to_string();
+            push_dest_deny(
+                dest_denies,
+                DestDeny {
+                    kind: row.kind,
+                    path: full,
+                    display,
+                    matched: row.matched.clone(),
+                },
+            );
+        }
+    }
+    Ok(())
 }
 
 fn add_read_grant(grants: &mut Vec<KernelGrant>, path: &Path) -> Result<(), KernelError> {
@@ -10413,7 +10521,7 @@ mod unwalked_read_root_tests {
     use super::process_jail;
     use crate::DestDenyKind;
     use crate::KernelAccess;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn unwalked_read_root_records_env_and_does_not_open_ordinary_files() {
@@ -10527,20 +10635,741 @@ mod unwalked_read_root_tests {
         let env = root.path().join(".env");
         std::fs::write(&env, b"x").expect("env");
         std::fs::write(root.path().join("README"), b"hi").expect("readme");
-        match crate::deny::unwalked_file_ids_forced(root.path(), 60) {
-            Err(err) => assert!(err.contains("status"), "{err}"),
-            Ok(list) => {
-                assert!(list.wide);
-                let listed = list
-                    .entries
+        match crate::deny::unwalked_list_class(root.path(), 60) {
+            Err(err) if err.starts_with("class rejected:") => {
+                eprintln!("skip: {err}");
+            }
+            Err(err) => panic!("class 60 list failed: {err}"),
+            Ok(entries) => {
+                let listed = entries
                     .iter()
-                    .find(|(path, _, _)| path.ends_with(".env"))
+                    .find(|(name, _)| name == std::path::Path::new(".env"))
                     .expect("env listed");
                 let opened = crate::deny::loose_entry_id_extd(&env).expect("file id");
-                assert_eq!((listed.1, listed.2), opened);
-                assert_ne!(listed.2, 0);
+                assert_eq!(listed.1, opened.1, "class 60 file id was truncated");
+                assert_ne!(listed.1, 0);
             }
         }
+    }
+
+    #[cfg(windows)]
+    struct UnpinCache<'a>(&'a std::path::Path);
+
+    #[cfg(windows)]
+    impl Drop for UnpinCache<'_> {
+        fn drop(&mut self) {
+            crate::deny::unpin_unwalked_read_cache(self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn token_and_mxc_unwalked_denies_match() {
+        super::windows::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let encodings = lib.join("encodings");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&encodings).expect("encodings");
+        let ws_env = workspace.join(".env");
+        let env = encodings.join(".env");
+        let readme = lib.join("README");
+        std::fs::write(&ws_env, b"SECRET=1\n").expect("ws env");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        std::fs::write(lib.join("plain.txt"), b"plain").expect("plain");
+        std::fs::hard_link(&ws_env, &readme).expect("alias");
+        let token = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("token");
+        let mxc = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc)
+            .with_read_root_unwalked(&lib)
+            .expect("mxc");
+        assert_eq!(super::windows::read_grant_dir_reads(), 0);
+        assert_eq!(deny_name_kinds(&token), deny_name_kinds(&mxc));
+    }
+
+    #[cfg(windows)]
+    fn deny_name_kinds(policy: &super::KernelPolicy) -> Vec<(DestDenyKind, String)> {
+        let mut names: Vec<_> = policy
+            .dest_denies()
+            .iter()
+            .map(|deny| {
+                (
+                    deny.kind,
+                    deny.path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        names.sort_by(|left, right| {
+            left.1
+                .cmp(&right.1)
+                .then_with(|| format!("{:?}", left.0).cmp(&format!("{:?}", right.0)))
+        });
+        names
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_second_call_does_not_list_the_same_directory() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(lib.join("encodings")).expect("lib");
+        std::fs::write(lib.join("encodings").join(".env"), b"SECRET=1\n").expect("env");
+        crate::deny::pin_unwalked_read_cache(&lib);
+        let _unpin = UnpinCache(&lib);
+        let first = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("first");
+        crate::deny::reset_unwalked_directory_lists();
+        let second = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("second");
+        assert_eq!(crate::deny::unwalked_directory_lists(), 0);
+        assert_eq!(second.dest_denies(), first.dest_denies());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_planted_secret_is_denied_on_the_next_call() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let encodings = lib.join("encodings");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&encodings).expect("encodings");
+        std::fs::write(encodings.join("plain.txt"), b"plain").expect("plain");
+        crate::deny::pin_unwalked_read_cache(&lib);
+        let _unpin = UnpinCache(&lib);
+        process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("first");
+        let before = std::fs::metadata(&lib)
+            .expect("meta")
+            .modified()
+            .expect("write time");
+        let enc_before = std::fs::metadata(&encodings)
+            .expect("enc meta")
+            .modified()
+            .expect("enc write time");
+        let env = encodings.join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect("plant");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let enc_now = std::fs::metadata(&encodings)
+                .expect("enc meta")
+                .modified()
+                .expect("enc write time");
+            if enc_now != enc_before {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("encodings LastWriteTime did not change");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let after = std::fs::metadata(&lib)
+            .expect("meta")
+            .modified()
+            .expect("write time");
+        assert_eq!(before, after, "root LastWriteTime changed");
+        crate::deny::reset_unwalked_directory_lists();
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("second");
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::DenyGlob && deny.path == env }),
+            "planted .env must be DenyGlob: {:?}",
+            policy.dest_denies()
+        );
+        assert!(
+            crate::deny::unwalked_directory_lists() > 0,
+            "a root-key hit hid the planted file"
+        );
+    }
+
+    #[cfg(windows)]
+    fn plant_encodings_env(dir: &Path) {
+        if dir.file_name().is_some_and(|name| name == "encodings") {
+            std::fs::write(dir.join(".env"), b"SECRET=1\n").expect("plant during list");
+        }
+    }
+
+    #[cfg(windows)]
+    struct ClearRecheck;
+
+    #[cfg(windows)]
+    impl Drop for ClearRecheck {
+        fn drop(&mut self) {
+            crate::deny::set_unwalked_before_dir_time_recheck(None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_create_during_list_is_not_cached() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let encodings = lib.join("encodings");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&encodings).expect("encodings");
+        std::fs::write(encodings.join("plain.txt"), b"plain").expect("plain");
+        let env = encodings.join(".env");
+        crate::deny::set_unwalked_before_dir_time_recheck(Some(plant_encodings_env));
+        let _clear = ClearRecheck;
+        let first = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("first");
+        assert!(
+            first.dest_denies().iter().all(|deny| deny.path != env),
+            "the plant was visible to NtQueryDirectoryFile: {:?}",
+            first.dest_denies()
+        );
+        crate::deny::set_unwalked_before_dir_time_recheck(None);
+        crate::deny::reset_unwalked_directory_lists();
+        let second = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("second");
+        assert!(
+            second
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::DenyGlob && deny.path == env }),
+            "the planted .env must be denied on the next call: {:?}",
+            second.dest_denies()
+        );
+        assert!(crate::deny::unwalked_directory_lists() > 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_alias_path_reuses_the_directory_cache() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let encodings = lib.join("encodings");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&encodings).expect("encodings");
+        std::fs::write(encodings.join(".env"), b"SECRET=1\n").expect("env");
+        crate::deny::pin_unwalked_read_cache(&lib);
+        let _unpin = UnpinCache(&lib);
+        process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("first");
+        let alias = lib.join("encodings").join("..");
+        let root_id = crate::deny::loose_entry_id_extd(&lib).expect("root id");
+        let alias_id = crate::deny::loose_entry_id_extd(&alias).expect("alias id");
+        assert_eq!(root_id, alias_id, "encodings/.. is a different directory");
+        crate::deny::reset_unwalked_directory_lists();
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&alias)
+            .expect("alias");
+        assert_eq!(crate::deny::unwalked_directory_lists(), 0);
+        let expected = crate::deny::lexical_clean(&alias.join("encodings").join(".env"));
+        let also = crate::deny::lexical_clean(&lib.join("encodings").join(".env"));
+        assert_eq!(expected, also);
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::DenyGlob && deny.path == expected }),
+            "alias deny path {expected:?} missing from {:?}",
+            policy.dest_denies()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_replaced_directory_does_not_reuse_denies() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir(&lib).expect("lib");
+        std::fs::write(lib.join("plain.txt"), b"plain").expect("plain");
+        process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("first");
+        std::fs::remove_dir_all(&lib).expect("remove");
+        std::fs::create_dir(&lib).expect("recreate");
+        let env = lib.join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("second");
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::DenyGlob && deny.path == env }),
+            "the replaced directory's .env must be denied: {:?}",
+            policy.dest_denies()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_directory_basename_is_a_deny_row() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let ssh = lib.join(".ssh");
+        let env_dir = lib.join(".env");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&ssh).expect("ssh");
+        std::fs::create_dir_all(&env_dir).expect("env dir");
+        std::fs::write(ssh.join("id_rsa"), b"key").expect("key");
+        std::fs::write(env_dir.join("note.txt"), b"n").expect("note");
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::DenyGlob && deny.path == ssh }),
+            ".ssh directory must be DenyGlob: {:?}",
+            policy.dest_denies()
+        );
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::DenyGlob && deny.path == env_dir }),
+            ".env directory must be DenyGlob: {:?}",
+            policy.dest_denies()
+        );
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> Result<(), String> {
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map_err(|err| err.to_string())?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        if text.is_empty() {
+            text = format!("mklink exit {}", output.status);
+        }
+        Err(text)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_second_directory_name_replays_denies() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let source = lib.join("a");
+        let sub = source.join("sub");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&sub).expect("sub");
+        std::fs::write(source.join(".env"), b"SECRET=1\n").expect("env");
+        std::fs::write(sub.join(".env"), b"SECRET=1\n").expect("nested");
+        make_junction(&lib.join("b"), &source).expect("junction b");
+        make_junction(&source.join("loop"), &source).expect("junction loop");
+        let data = lib.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::write(data.join("config.json"), b"{}\n").expect("config");
+        make_junction(&lib.join(".docker"), &data).expect("junction .docker");
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        for path in [
+            source.join(".env"),
+            lib.join("b").join(".env"),
+            lib.join("b").join("sub").join(".env"),
+            source.join("loop").join(".env"),
+            source.join("loop").join("sub").join(".env"),
+            lib.join(".docker").join("config.json"),
+        ] {
+            assert!(
+                policy
+                    .dest_denies()
+                    .iter()
+                    .any(|deny| { deny.kind == DestDenyKind::DenyGlob && deny.path == path }),
+                "missing DenyGlob {}: {:?}",
+                path.display(),
+                policy.dest_denies()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_junction_parent_publishes_the_opened_object() {
+        let root = tempfile::tempdir().expect("temp");
+        let work = root.path().join("work");
+        let vault_lib = work.join("vault").join("Lib");
+        let inner = work.join("vault").join("inner");
+        let decoy = work.join("Lib");
+        std::fs::create_dir_all(vault_lib.join("encodings")).expect("vault");
+        std::fs::create_dir_all(&inner).expect("inner");
+        std::fs::create_dir_all(decoy.join("encodings")).expect("decoy");
+        let secret = vault_lib.join("encodings").join(".env");
+        let decoy_secret = decoy.join("encodings").join(".env");
+        std::fs::write(&secret, b"SECRET=1\n").expect("secret");
+        std::fs::write(&decoy_secret, b"DECOY=1\n").expect("decoy secret");
+        make_junction(&work.join("link"), &work.join("vault")).expect("junction link");
+        // Caller spelling contains `..` after the junction. The opened object is vault\Lib.
+        let caller = work.join("link").join("Lib").join("encodings").join("..");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&caller)
+            .expect("unwalked");
+        let published: Vec<_> = policy
+            .dest_denies()
+            .iter()
+            .filter(|deny| deny.kind == DestDenyKind::DenyGlob)
+            .map(|deny| strip_verbatim(&deny.path))
+            .collect();
+        assert!(
+            published.iter().any(|path| path == &secret),
+            "opened .env missing from {published:?}"
+        );
+        assert!(
+            published.iter().all(|path| path != &decoy_secret),
+            "lexical decoy was published: {published:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    fn strip_verbatim(path: &Path) -> PathBuf {
+        let text = path.to_string_lossy().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        PathBuf::from(text)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_hit_applies_a_new_outside_file_id() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let secret = outside.join(".env");
+        let readme = lib.join("README");
+        std::fs::write(&secret, b"SECRET=1\n").expect("secret");
+        std::fs::hard_link(&secret, &readme).expect("link");
+        crate::deny::pin_unwalked_read_cache(&lib);
+        let _unpin = UnpinCache(&lib);
+        let policy = crate::deny::DenyPolicy::default();
+        crate::deny::unwalked_read_denies(&lib, &policy, &[], 64).expect("cold");
+        crate::deny::reset_unwalked_directory_lists();
+        let outside_deny = crate::DestDeny {
+            kind: DestDenyKind::DenyGlob,
+            path: secret.clone(),
+            display: secret.display().to_string(),
+            matched: Some("**/.env".into()),
+        };
+        let again =
+            crate::deny::unwalked_read_denies(&lib, &policy, &[outside_deny], 64).expect("hit");
+        assert_eq!(crate::deny::unwalked_directory_lists(), 0);
+        assert!(
+            again.rows.iter().any(|row| {
+                row.kind == DestDenyKind::HardlinkSibling && row.relative.as_os_str() == "README"
+            }),
+            "new outside id did not mark README: {:?}",
+            again.rows
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_custom_glob_is_not_a_default_miss() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let ssh = lib.join(".ssh");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&ssh).expect("ssh");
+        let known = ssh.join("known_hosts");
+        let notes = lib.join("notes.txt");
+        std::fs::write(&known, b"host key\n").expect("known");
+        std::fs::write(&notes, b"notes\n").expect("notes");
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("default");
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::DenyGlob && deny.path == known }),
+            "known_hosts missing: {:?}",
+            policy.dest_denies()
+        );
+        let custom = crate::deny::DenyPolicy::with_extra(["**/notes.txt".to_string()]);
+        let custom =
+            super::process_jail_with_policy(&workspace, std::iter::empty::<&Path>(), &custom)
+                .expect("custom jail")
+                .with_read_root_unwalked(&lib)
+                .expect("custom");
+        assert!(
+            custom
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == DestDenyKind::DenyGlob && deny.path == notes }),
+            "notes.txt missing under an extra glob: {:?}",
+            custom.dest_denies()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_cache_evicts_the_oldest_unpinned_root() {
+        let root = tempfile::tempdir().expect("temp");
+        let mut dirs = Vec::new();
+        for index in 0..8 {
+            let dir = root.path().join(format!("root-{index}"));
+            std::fs::create_dir_all(dir.join("child")).expect("dir");
+            std::fs::write(dir.join("child").join(".env"), b"x").expect("env");
+            dirs.push(dir);
+        }
+        // Pin before the publish. The cache is process-wide, and an unpinned
+        // slot can be evicted by another test before a later pin runs.
+        crate::deny::pin_unwalked_read_cache(&dirs[0]);
+        let _unpin = UnpinCache(&dirs[0]);
+        for dir in &dirs {
+            crate::deny::drop_unwalked_read_cache(dir);
+            crate::deny::unwalked_read_denies(dir, &crate::deny::DenyPolicy::default(), &[], 64)
+                .expect("fill");
+        }
+        for index in 8..40 {
+            let dir = root.path().join(format!("root-{index}"));
+            std::fs::create_dir(&dir).expect("extra");
+            crate::deny::unwalked_read_denies(&dir, &crate::deny::DenyPolicy::default(), &[], 64)
+                .expect("evict");
+        }
+        crate::deny::reset_unwalked_directory_lists();
+        let pinned = crate::deny::unwalked_read_denies(
+            &dirs[0],
+            &crate::deny::DenyPolicy::default(),
+            &[],
+            64,
+        )
+        .expect("pinned");
+        assert_eq!(
+            crate::deny::unwalked_directory_lists(),
+            0,
+            "pinned root was evicted"
+        );
+        assert!(
+            pinned.rows.iter().any(|row| {
+                row.kind == DestDenyKind::DenyGlob
+                    && row.relative.as_os_str() == std::ffi::OsStr::new("child\\.env")
+            }),
+            "pinned hit dropped the cached child secret: {:?}",
+            pinned.rows
+        );
+        crate::deny::reset_unwalked_directory_lists();
+        crate::deny::unwalked_read_denies(&dirs[1], &crate::deny::DenyPolicy::default(), &[], 64)
+            .expect("oldest unpinned");
+        assert!(
+            crate::deny::unwalked_directory_lists() > 0,
+            "oldest unpinned root was kept"
+        );
+        let notes = dirs[0].join("notes.txt");
+        std::fs::write(&notes, b"n").expect("notes");
+        let custom = crate::deny::DenyPolicy::new(vec!["**/notes.txt".to_string()]);
+        crate::deny::reset_unwalked_directory_lists();
+        let again = crate::deny::unwalked_read_denies(&dirs[0], &custom, &[], 64).expect("custom");
+        assert!(crate::deny::unwalked_directory_lists() > 0);
+        assert!(
+            again.rows.iter().any(|row| {
+                row.kind == DestDenyKind::DenyGlob && row.relative.as_os_str() == "notes.txt"
+            }),
+            "custom glob reused default rows: {:?}",
+            again.rows
+        );
+        assert!(
+            again
+                .rows
+                .iter()
+                .all(|row| { row.relative.file_name().is_none_or(|name| name != ".env") }),
+            "default .env deny survived the custom policy: {:?}",
+            again.rows
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_missing_root_and_unlistable_child_are_root_errors() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let missing = root.path().join("missing-lib");
+        let missing_err = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&missing)
+            .expect_err("missing");
+        match missing_err {
+            super::KernelError::Root(text) => {
+                assert!(text.contains(&missing.display().to_string()), "{text}");
+            }
+            other => panic!("missing root returned {other}"),
+        }
+        let file = root.path().join("not-a-dir");
+        std::fs::write(&file, b"x").expect("file");
+        let file_err = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&file)
+            .expect_err("file");
+        match file_err {
+            super::KernelError::Root(text) => {
+                assert!(text.contains(&file.display().to_string()), "{text}");
+            }
+            other => panic!("file root returned {other}"),
+        }
+        let lib = root.path().join("Lib");
+        let blocked = lib.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("blocked");
+        std::fs::write(blocked.join(".env"), b"SECRET=1\n").expect("env");
+        let _hold = hold_directory_exclusive(&blocked);
+        assert!(
+            std::fs::read_dir(&blocked).is_err(),
+            "fixture must hide the child"
+        );
+        let child_err = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect_err("unlistable");
+        match child_err {
+            super::KernelError::Root(text) => {
+                assert!(text.contains(&blocked.display().to_string()), "{text}");
+            }
+            other => panic!("unlistable child returned {other}"),
+        }
+    }
+
+    #[cfg(windows)]
+    fn hold_directory_exclusive(dir: &Path) -> std::os::windows::io::OwnedHandle {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        type Handle = *mut core::ffi::c_void;
+        const FILE_LIST_DIRECTORY: u32 = 1;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const INVALID: Handle = -1isize as Handle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut core::ffi::c_void,
+                disposition: u32,
+                flags: u32,
+                template: Handle,
+            ) -> Handle;
+        }
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                0,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(handle != INVALID && !handle.is_null(), "exclusive open");
+        unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_glob_cap_keeps_a_hardlink_sibling_and_a_long_directory_pages() {
+        let root = tempfile::tempdir().expect("temp");
+        let lib = root.path().join("Lib");
+        let sub = lib.join("sub");
+        std::fs::create_dir_all(&sub).expect("sub");
+        let env = lib.join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        std::fs::hard_link(&env, lib.join("README")).expect("readme");
+        std::fs::hard_link(&env, sub.join(".env")).expect("nested env");
+        let capped = match crate::deny::unwalked_read_denies(
+            &lib,
+            &crate::deny::DenyPolicy::default(),
+            &[],
+            1,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("glob cap did not trip"),
+        };
+        match capped {
+            crate::deny::UnwalkedWalkError::Cap { dir, rows } => {
+                assert!(
+                    dir == lib || dir.ends_with("sub") || dir.ends_with("Lib"),
+                    "{}",
+                    dir.display()
+                );
+                assert!(
+                    rows.iter().any(|row| {
+                        row.kind == DestDenyKind::HardlinkSibling
+                            && row.relative.as_os_str() == "README"
+                    }),
+                    "sibling missing at the glob cap: {rows:?}"
+                );
+            }
+            other => panic!("cap returned {other:?}"),
+        }
+        let wide = root.path().join("wide");
+        std::fs::create_dir_all(&wide).expect("wide");
+        for index in 0..900 {
+            std::fs::write(wide.join(format!("f{index:04}.txt")), b"x").expect("file");
+        }
+        crate::deny::drop_unwalked_read_cache(&wide);
+        crate::deny::reset_unwalked_directory_lists();
+        crate::deny::unwalked_read_denies(&wide, &crate::deny::DenyPolicy::default(), &[], 65_536)
+            .expect("page");
+        assert!(
+            crate::deny::unwalked_directory_lists() >= 6,
+            "900 names fit in one page plus the confirm pair: {}",
+            crate::deny::unwalked_directory_lists()
+        );
     }
 
     /// A real interpreter `Lib` is tens of thousands of files. The grant
@@ -10550,16 +11379,25 @@ mod unwalked_read_root_tests {
     #[test]
     fn unwalked_python_lib_on_path_stays_under_the_hang_guard() {
         let Some(lib) = python_lib_on_path() else {
+            eprintln!("skip: python Lib is not on PATH");
             return;
         };
+        let entries = count_tree_entries(&lib, 10_000);
+        if entries < 10_000 {
+            eprintln!("skip: python Lib has {entries} entries");
+            return;
+        }
         let root = tempfile::tempdir().expect("tempdir");
         let workspace = root.path().join("ws");
         std::fs::create_dir_all(&workspace).expect("ws");
+        crate::deny::drop_unwalked_read_cache(&lib);
+        crate::deny::pin_unwalked_read_cache(&lib);
+        crate::deny::reset_unwalked_directory_lists();
+        let _unpin = UnpinCache(&lib);
+        let base = process_jail(&workspace, std::iter::empty::<&Path>()).expect("jail");
         let started = std::time::Instant::now();
-        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
-            .expect("jail")
-            .with_read_root_unwalked(&lib)
-            .expect("unwalked");
+        let policy = base.with_read_root_unwalked(&lib).expect("unwalked");
+        let cold_lists = crate::deny::unwalked_directory_lists();
         let took = started.elapsed();
         assert!(
             policy
@@ -10572,17 +11410,38 @@ mod unwalked_read_root_tests {
             assert!(
                 policy.dest_denies().iter().any(|deny| {
                     deny.path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem"))
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("cacert.pem"))
                 }),
-                "a certificate under Lib must stay denied"
+                "cacert.pem must stay denied"
             );
         }
+        let dirs = count_tree_directories(&lib);
         assert!(
-            took < std::time::Duration::from_secs(15),
+            cold_lists >= dirs,
+            "cold call listed {cold_lists} times for {dirs} directories"
+        );
+        // A small directory is four queries: the name page, STATUS_NO_MORE_FILES,
+        // then that pair again to confirm the page did not grow.
+        assert!(
+            cold_lists
+                < dirs
+                    .saturating_mul(4)
+                    .saturating_add(dirs / 2)
+                    .saturating_add(64),
+            "cold call listed {cold_lists} times for {dirs} directories"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(2),
             "name scan of {} took {took:?}",
             lib.display()
         );
+        crate::deny::reset_unwalked_directory_lists();
+        process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("cached");
+        assert_eq!(crate::deny::unwalked_directory_lists(), 0);
     }
 
     #[cfg(windows)]
@@ -10607,6 +11466,51 @@ mod unwalked_read_root_tests {
             }
         }
         None
+    }
+
+    #[cfg(windows)]
+    fn count_tree_directories(dir: &Path) -> usize {
+        let mut count = 0usize;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            count += 1;
+            let Ok(read) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() && !kind.is_symlink() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        count
+    }
+
+    #[cfg(windows)]
+    fn count_tree_entries(dir: &Path, floor: usize) -> usize {
+        let mut count = 0usize;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                count += 1;
+                if count >= floor {
+                    return count;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() && !kind.is_symlink() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        count
     }
 
     #[cfg(windows)]
