@@ -2029,7 +2029,7 @@ fn read_grant_dir(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
     std::fs::read_dir(dir)
 }
 
-fn read_stamp_revoke_dir(dir: &Path) -> Result<std::fs::ReadDir, KernelError> {
+fn read_stamp_revoke_dir(dir: &Path) -> Result<Option<std::fs::ReadDir>, KernelError> {
     let opened = crate::deny::directory_open_name(dir);
     if !opened.capable {
         return Err(KernelError::Apply(format!(
@@ -2038,7 +2038,12 @@ fn read_stamp_revoke_dir(dir: &Path) -> Result<std::fs::ReadDir, KernelError> {
         )));
     }
     let named = units_to_path(&opened.wide);
-    read_grant_dir(&named).map_err(|err| revoke_incomplete(dir, &format!("cannot list ({err})")))
+    match read_grant_dir(&named) {
+        Ok(entries) => Ok(Some(entries)),
+        // The temp directory is already gone. Its allows went with it.
+        Err(err) if io_missing(&err) => Ok(None),
+        Err(err) => Err(revoke_incomplete(dir, &format!("cannot list ({err})"))),
+    }
 }
 
 #[cfg(test)]
@@ -2933,6 +2938,7 @@ fn revoke_sid_under(
         };
         let mut entries = match read_grant_dir(dir) {
             Ok(entries) => entries,
+            Err(err) if io_missing(&err) => return Ok(()),
             Err(err) => {
                 return Err(revoke_incomplete(dir, &format!("cannot list ({err})")));
             }
@@ -2945,6 +2951,7 @@ fn revoke_sid_under(
     }
     let entries = match read_grant_dir(dir) {
         Ok(entries) => entries,
+        Err(err) if io_missing(&err) => return Ok(()),
         Err(err) => return Err(revoke_incomplete(dir, &format!("cannot list ({err})"))),
     };
     for entry in entries {
@@ -10847,6 +10854,34 @@ fn set_stamp_list_first(name: Option<&'static str>) {
     STAMP_LIST_FIRST.with(|slot| slot.set(name));
 }
 
+#[cfg(test)]
+thread_local! {
+    static STAMP_WIN32_5_NAME: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_stamp_win32_5_name(name: Option<&'static str>) {
+    STAMP_WIN32_5_NAME.with(|slot| slot.set(name));
+}
+
+fn stamp_forced_win32_5(wide: &[u16]) -> bool {
+    #[cfg(test)]
+    {
+        let Some(name) = STAMP_WIN32_5_NAME.with(|slot| slot.get()) else {
+            return false;
+        };
+        return units_to_path(wide)
+            .file_name()
+            .and_then(|file| file.to_str())
+            == Some(name);
+    }
+    #[cfg(not(test))]
+    {
+        let _ = wide;
+        false
+    }
+}
+
 fn stamp_after_list(dir: &Path) {
     #[cfg(test)]
     if let Some(hook) = STAMP_AFTER_LIST.with(|slot| slot.get()) {
@@ -11442,9 +11477,11 @@ fn revoke_stamp_under(
     {
         failed = Some(err);
     }
-    let entries = match read_stamp_revoke_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) => return Err(failed.unwrap_or(err)),
+    let Some(entries) = read_stamp_revoke_dir(dir)? else {
+        return match failed {
+            Some(err) => Err(err),
+            None => Ok(()),
+        };
     };
     for entry in entries {
         let entry = match entry {
@@ -11820,7 +11857,12 @@ fn write_stamp_file_allow(walk: &mut StampWalk<'_>, path: &Path) -> Result<(), K
     if !opened.capable {
         return Err(read_root_incomplete(walk.root, path, "path is not capable"));
     }
-    match set_kernel_read_entries_at(&opened.wide, walk.sid, false, false) {
+    let wrote = if stamp_forced_win32_5(&opened.wide) {
+        Err(win32_error("open create-files directory", 5))
+    } else {
+        set_kernel_read_entries_at(&opened.wide, walk.sid, false, false)
+    };
+    match wrote {
         Ok(Some(mut guard)) => {
             guard.mark_restored();
             Ok(())
@@ -18199,6 +18241,14 @@ mod ace_tests {
         assert!(masks_for(plain, prepared.package).contains(&super::FILE_READ_EXECUTE));
     }
 
+    struct ClearStampWin32_5;
+
+    impl Drop for ClearStampWin32_5 {
+        fn drop(&mut self) {
+            super::set_stamp_win32_5_name(None);
+        }
+    }
+
     #[test]
     fn token_unwalked_write_dac_denied_file_is_not_cached() {
         let root = tempfile::tempdir().expect("temp");
@@ -18210,30 +18260,11 @@ mod ace_tests {
         let locked = lib.join("locked.txt");
         std::fs::write(&plain, b"plain").expect("plain");
         std::fs::write(&locked, b"locked").expect("locked");
-        let user = super::current_user_sid().expect("user");
-        let _user_deny = super::set_acl_entry(
-            &locked,
-            super::user_sid_handle(&user),
-            super::WRITE_DAC,
-            super::DENY_ACCESS,
-            super::NO_INHERITANCE,
-        )
-        .expect("deny WRITE_DAC");
-        // Owner WRITE_DAC survives a deny for the user SID. OWNER RIGHTS
-        // (S-1-3-4) replaces that implicit right when it is present.
-        let mut owner_rights = vec![0u8; 12];
-        owner_rights[0] = 1;
-        owner_rights[1] = 1;
-        owner_rights[7] = 3;
-        owner_rights[8..12].copy_from_slice(&4u32.to_le_bytes());
-        let _owner_rights = super::set_acl_entry(
-            &locked,
-            super::user_sid_handle(&owner_rights),
-            super::FILE_READ_ATTRIBUTES,
-            super::GRANT_ACCESS,
-            super::NO_INHERITANCE,
-        )
-        .expect("limit owner rights");
+        // The file owner can still open with WRITE_DAC on a GitHub runner, so
+        // a DACL deny does not produce win32 5 there. Force the error the
+        // open returns when that right is actually blocked.
+        super::set_stamp_win32_5_name(Some("locked.txt"));
+        let _clear = ClearStampWin32_5;
         let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token)
