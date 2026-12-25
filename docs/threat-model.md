@@ -137,6 +137,8 @@ The parent is trusted. The child is not.
   process. A later call lists again when a visited directory's file
   id, write time, or change time differs, or when a junction target's
   file id differs.
+  A child whose capable open returns `NotFound` is skipped and is not
+  cached. A path past `MAX_PATH` is opened with the verbatim prefix.
   `with_read_root` still opens files and is the read root the token
   jail stamps.
   Overlapping jails, including two OS processes, keep that deny until

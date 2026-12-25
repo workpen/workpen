@@ -5646,10 +5646,14 @@ mod unwalked_win {
     const UNWALKED_DEPTH_LIMIT: usize = 4096;
 
     #[cfg(test)]
+    type OpenErrorHook = fn(&Path) -> Option<std::io::Error>;
+
+    #[cfg(test)]
     thread_local! {
         static UNWALKED_DIRECTORY_LISTS: Cell<usize> = const { Cell::new(0) };
         static UNWALKED_BEFORE_DIR_TIME_RECHECK: Cell<Option<fn(&Path)>> =
             const { Cell::new(None) };
+        static UNWALKED_OPEN_ERROR: Cell<Option<OpenErrorHook>> = const { Cell::new(None) };
     }
 
     fn note_unwalked_directory_list() {
@@ -5683,6 +5687,25 @@ mod unwalked_win {
     #[cfg(test)]
     pub(crate) fn set_unwalked_before_dir_time_recheck(hook: Option<fn(&Path)>) {
         UNWALKED_BEFORE_DIR_TIME_RECHECK.with(|slot| slot.set(hook));
+    }
+
+    /// `Some` replaces `CreateFileW`. `None` opens for real.
+    /// A process-wide hook would leak into other tests on this crate.
+    fn unwalked_forced_open_error(path: &Path) -> Option<std::io::Error> {
+        #[cfg(test)]
+        {
+            UNWALKED_OPEN_ERROR.with(|slot| slot.get().and_then(|hook| hook(path)))
+        }
+        #[cfg(not(test))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn set_unwalked_open_error(hook: Option<OpenErrorHook>) {
+        UNWALKED_OPEN_ERROR.with(|slot| slot.set(hook));
     }
 
     #[derive(Clone, Debug)]
@@ -5985,12 +6008,142 @@ mod unwalked_win {
         ) -> i32;
     }
 
-    fn open_list_dir(path: &Path) -> std::io::Result<OwnedDir> {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
+    /// Wide name passed to `CreateFileW`, including the NUL.
+    /// `capable` is true only when that pointer can name the object.
+    pub(crate) struct DirectoryOpenName {
+        pub(crate) wide: Vec<u16>,
+        pub(crate) capable: bool,
+    }
+
+    /// `MAX_PATH` is 260 UTF-16 units including the NUL.
+    const MAX_PATH_WITHOUT_NUL: usize = 259;
+
+    /// One name for the open and for the `NotFound` skip.
+    /// Do not lexical-clean: `..` across a junction is a different object.
+    pub(crate) fn directory_open_name(path: &Path) -> DirectoryOpenName {
+        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if starts_with_verbatim(&raw) {
+            let capable = !raw.contains(&u16::from(b'/'));
+            return finish_open_name(raw, capable);
+        }
+        let units: Vec<u16> = raw
+            .into_iter()
+            .map(|unit| {
+                if unit == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    unit
+                }
+            })
             .collect();
+        // `//?/` becomes `\\?\` here. Do not add a second prefix.
+        if starts_with_verbatim(&units) {
+            return finish_open_name(units, true);
+        }
+        if units.len() <= MAX_PATH_WITHOUT_NUL {
+            return finish_open_name(units, true);
+        }
+        if (is_drive_absolute(&units) || is_unc_absolute(&units)) && !has_dot_component(&units) {
+            return finish_open_name(prefix_verbatim(&units), true);
+        }
+        finish_open_name(units, false)
+    }
+
+    fn finish_open_name(mut units: Vec<u16>, capable: bool) -> DirectoryOpenName {
+        units.push(0);
+        DirectoryOpenName {
+            wide: units,
+            capable,
+        }
+    }
+
+    fn starts_with_verbatim(units: &[u16]) -> bool {
+        units.len() >= 4
+            && units[0] == u16::from(b'\\')
+            && units[1] == u16::from(b'\\')
+            && units[2] == u16::from(b'?')
+            && units[3] == u16::from(b'\\')
+    }
+
+    fn is_drive_absolute(units: &[u16]) -> bool {
+        let Some(lead) = units
+            .first()
+            .copied()
+            .and_then(|unit| u8::try_from(unit).ok())
+        else {
+            return false;
+        };
+        units.len() >= 3
+            && lead.is_ascii_alphabetic()
+            && units[1] == u16::from(b':')
+            && units[2] == u16::from(b'\\')
+    }
+
+    fn is_unc_absolute(units: &[u16]) -> bool {
+        if units.len() < 5 || units[0] != u16::from(b'\\') || units[1] != u16::from(b'\\') {
+            return false;
+        }
+        if units[2] == u16::from(b'?') || units[2] == u16::from(b'.') {
+            return false;
+        }
+        let rest = &units[2..];
+        let Some(server_end) = rest.iter().position(|unit| *unit == u16::from(b'\\')) else {
+            return false;
+        };
+        if server_end == 0 {
+            return false;
+        }
+        let share = &rest[server_end + 1..];
+        !share.is_empty() && share[0] != u16::from(b'\\')
+    }
+
+    fn has_dot_component(units: &[u16]) -> bool {
+        let mut start = 0usize;
+        for (index, unit) in units.iter().copied().enumerate() {
+            if unit == u16::from(b'\\') {
+                if is_dot_segment(&units[start..index]) {
+                    return true;
+                }
+                start = index + 1;
+            }
+        }
+        is_dot_segment(&units[start..])
+    }
+
+    fn is_dot_segment(segment: &[u16]) -> bool {
+        segment == [u16::from(b'.')] || segment == [u16::from(b'.'), u16::from(b'.')]
+    }
+
+    fn prefix_verbatim(units: &[u16]) -> Vec<u16> {
+        let mut out = Vec::with_capacity(units.len() + 8);
+        if is_unc_absolute(units) {
+            out.extend_from_slice(&[
+                u16::from(b'\\'),
+                u16::from(b'\\'),
+                u16::from(b'?'),
+                u16::from(b'\\'),
+                u16::from(b'U'),
+                u16::from(b'N'),
+                u16::from(b'C'),
+                u16::from(b'\\'),
+            ]);
+            out.extend_from_slice(&units[2..]);
+        } else {
+            out.extend_from_slice(&[
+                u16::from(b'\\'),
+                u16::from(b'\\'),
+                u16::from(b'?'),
+                u16::from(b'\\'),
+            ]);
+            out.extend_from_slice(units);
+        }
+        out
+    }
+
+    fn open_directory_wide(path: &Path, wide: &[u16]) -> std::io::Result<OwnedDir> {
+        if let Some(err) = unwalked_forced_open_error(path) {
+            return Err(err);
+        }
         // No FILE_FLAG_OPEN_REPARSE_POINT: the handle is the target.
         let handle = unsafe {
             CreateFileW(
@@ -6007,6 +6160,11 @@ mod unwalked_win {
             return Err(std::io::Error::last_os_error());
         }
         Ok(OwnedDir(handle))
+    }
+
+    fn open_list_dir(path: &Path) -> std::io::Result<OwnedDir> {
+        let opened = directory_open_name(path);
+        open_directory_wide(path, &opened.wide)
     }
 
     fn read_file_id_info(handle: DirHandle) -> std::io::Result<(u64, u128)> {
@@ -6661,7 +6819,20 @@ mod unwalked_win {
         if depth >= UNWALKED_DEPTH_LIMIT {
             return Err(io_at(path, std::io::Error::other("directory depth limit")));
         }
-        let owned = open_list_dir(path).map_err(|err| io_at(path, err))?;
+        let opened = directory_open_name(path);
+        let owned = match open_directory_wide(path, &opened.wide) {
+            Ok(owned) => owned,
+            Err(err)
+                if !relative.as_os_str().is_empty()
+                    && opened.capable
+                    && err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                // A vanished child is not a full generation. The next call lists.
+                state.publish = false;
+                return Ok(());
+            }
+            Err(err) => return Err(io_at(path, err)),
+        };
         // Listing ids name the reparse. This handle is the opened target.
         let (volume, file_id) = read_file_id_info(owned.0).map_err(|err| io_at(path, err))?;
         let key = (volume, file_id);
@@ -7133,8 +7304,202 @@ mod unwalked_win {
         let cleaned = lexical_clean(Path::new(r"C:\Python\Lib\encodings\..\encodings\.env"));
         assert_eq!(cleaned, PathBuf::from(r"C:\Python\Lib\encodings\.env"));
     }
+
+    #[cfg(test)]
+    fn missing_gone(path: &Path) -> Option<std::io::Error> {
+        if path.file_name().is_some_and(|name| name == "gone") {
+            Some(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn denied_gone(path: &Path) -> Option<std::io::Error> {
+        if path.file_name().is_some_and(|name| name == "gone") {
+            Some(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "gone",
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    struct ClearOpen;
+
+    #[cfg(test)]
+    impl Drop for ClearOpen {
+        fn drop(&mut self) {
+            set_unwalked_open_error(None);
+        }
+    }
+
+    #[cfg(test)]
+    fn row_is(row: &UnwalkedRelativeDeny, kind: DestDenyKind, relative: &str) -> bool {
+        row.kind == kind && row.relative.as_os_str() == std::ffi::OsStr::new(relative)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unwalked_read_skips_a_child_that_disappears() {
+        let root = tempfile::tempdir().expect("temp");
+        let lib = root.path().join("Lib");
+        let gone = lib.join("gone");
+        std::fs::create_dir_all(&gone).expect("gone");
+        std::fs::write(lib.join(".env"), b"SECRET=1\n").expect("env");
+        std::fs::write(gone.join(".env"), b"SECRET=1\n").expect("nested");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let secret = outside.join(".env");
+        std::fs::write(&secret, b"SECRET=1\n").expect("outside env");
+        std::fs::hard_link(&secret, lib.join("keep.txt")).expect("link");
+        let existing = super::DestDeny {
+            kind: DestDenyKind::DenyGlob,
+            path: secret.clone(),
+            display: secret.display().to_string(),
+            matched: Some("**/.env".into()),
+        };
+        set_unwalked_open_error(Some(missing_gone));
+        let _clear = ClearOpen;
+        let policy = super::DenyPolicy::default();
+        let first = unwalked_read_denies(&lib, &policy, std::slice::from_ref(&existing), 64)
+            .expect("first");
+        assert!(
+            first
+                .rows
+                .iter()
+                .any(|row| row_is(row, DestDenyKind::DenyGlob, ".env")),
+            "sibling .env missing: {:?}",
+            first.rows
+        );
+        assert!(
+            first
+                .rows
+                .iter()
+                .all(|row| row.relative.as_os_str() != std::ffi::OsStr::new(r"gone\.env")),
+            "skipped child was recorded: {:?}",
+            first.rows
+        );
+        assert!(
+            first
+                .rows
+                .iter()
+                .any(|row| row_is(row, DestDenyKind::HardlinkSibling, "keep.txt")),
+            "keep.txt hardlink missing: {:?}",
+            first.rows
+        );
+        set_unwalked_open_error(None);
+        reset_unwalked_directory_lists();
+        let second = unwalked_read_denies(&lib, &policy, std::slice::from_ref(&existing), 64)
+            .expect("second");
+        assert!(
+            unwalked_directory_lists() > 0,
+            "a published skip hid the child"
+        );
+        assert!(
+            second
+                .rows
+                .iter()
+                .any(|row| row_is(row, DestDenyKind::DenyGlob, r"gone\.env")),
+            "gone\\.env missing on the second list: {:?}",
+            second.rows
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unwalked_read_access_denied_child_fails() {
+        let root = tempfile::tempdir().expect("temp");
+        let lib = root.path().join("Lib");
+        let gone = lib.join("gone");
+        std::fs::create_dir_all(&gone).expect("gone");
+        std::fs::write(lib.join(".env"), b"SECRET=1\n").expect("env");
+        set_unwalked_open_error(Some(denied_gone));
+        let _clear = ClearOpen;
+        let err = match unwalked_read_denies(&lib, &super::DenyPolicy::default(), &[], 64) {
+            Err(err) => err,
+            Ok(_) => panic!("access denied child returned Ok"),
+        };
+        match err {
+            UnwalkedWalkError::Io { dir, .. } => {
+                assert!(dir.ends_with("gone"), "error names {dir:?}");
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unwalked_read_missing_root_names_that_root() {
+        let root = tempfile::tempdir().expect("temp");
+        let missing = root.path().join("never-created");
+        let err = match unwalked_read_denies(&missing, &super::DenyPolicy::default(), &[], 64) {
+            Err(err) => err,
+            Ok(_) => panic!("missing root returned Ok"),
+        };
+        match err {
+            UnwalkedWalkError::Io { dir, .. } => assert_eq!(dir, missing),
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unwalked_read_denies_a_file_past_max_path() {
+        let root = tempfile::tempdir().expect("temp");
+        let mut dir = root.path().to_path_buf();
+        let segment = "d".repeat(40);
+        while dir.as_os_str().encode_wide().count() <= MAX_PATH_WITHOUT_NUL {
+            dir.push(&segment);
+            std::fs::create_dir(&dir).expect("nested");
+        }
+        let env = dir.join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        assert!(
+            dir.components()
+                .all(|component| { component.as_os_str().encode_wide().count() <= 255 }),
+            "a component is longer than 255"
+        );
+        let opened = directory_open_name(&dir);
+        assert!(opened.capable, "long drive path was not capable");
+        assert!(
+            starts_with_verbatim(&opened.wide),
+            "long directory was not prefixed"
+        );
+        let file_opened = directory_open_name(&env);
+        assert!(file_opened.capable);
+        assert!(starts_with_verbatim(&file_opened.wide));
+        let with_parent = dir.join("..");
+        let parent_opened = directory_open_name(&with_parent);
+        assert!(!parent_opened.capable, "a long path with .. was capable");
+        assert!(
+            !starts_with_verbatim(&parent_opened.wide),
+            "an incapable path was prefixed"
+        );
+        let short_parent = directory_open_name(Path::new(r"C:\Windows\..\Windows"));
+        assert!(short_parent.capable);
+        assert!(
+            !starts_with_verbatim(&short_parent.wide),
+            "a short path with .. was prefixed"
+        );
+        let outcome = unwalked_read_denies(root.path(), &super::DenyPolicy::default(), &[], 64)
+            .expect("walk");
+        assert!(
+            outcome.rows.iter().any(|row| {
+                row.kind == DestDenyKind::DenyGlob
+                    && row.relative.file_name().is_some_and(|name| name == ".env")
+            }),
+            "long .env missing: {:?}",
+            outcome.rows
+        );
+    }
 }
 
+#[cfg(windows)]
+#[allow(unused_imports)]
+pub(crate) use unwalked_win::{DirectoryOpenName, directory_open_name};
 #[cfg(windows)]
 pub(crate) use unwalked_win::{
     UnwalkedReadOutcome, UnwalkedWalkError, lexical_clean, unwalked_read_denies,
