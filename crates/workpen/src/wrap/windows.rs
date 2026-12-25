@@ -10799,7 +10799,6 @@ struct StampOutcome {
 struct PendingStampFile {
     path: PathBuf,
     id: Option<(u64, u128)>,
-    parent: String,
 }
 
 struct StampWalk<'a> {
@@ -10814,11 +10813,9 @@ struct StampWalk<'a> {
     /// File ids of dest denies and of secrets found while walking.
     secret_ids: HashMap<(u64, u128), ()>,
     pending: Vec<PendingStampFile>,
-    /// Normalized directory whose child directory open returned NotFound.
-    /// Files in that directory are not granted. A sibling directory is not
-    /// in this set.
-    blocked_parents: HashSet<String>,
-    listing_parent: Option<String>,
+    /// A capable directory open returned NotFound. No file allow is written
+    /// anywhere under the unwalked root, and the hold is not cached.
+    block_files: bool,
     guards: Vec<AclRestore>,
     directories: Vec<StampDir>,
     publish: bool,
@@ -11203,6 +11200,12 @@ fn identity_from_handle(file: Handle) -> Result<StampIdentity, KernelError> {
 
 fn stamp_identity(path: &Path) -> Result<StampIdentity, KernelError> {
     let opened: crate::deny::DirectoryOpenName = crate::deny::directory_open_name(path);
+    if !opened.capable {
+        return Err(KernelError::Apply(format!(
+            "directory open path is not capable: {}",
+            path.display()
+        )));
+    }
     let file = open_stamp_dir(&opened.wide)?;
     identity_from_handle(file.raw())
 }
@@ -11230,6 +11233,9 @@ fn final_path_from_handle(file: Handle) -> Option<PathBuf> {
 
 fn normalized_final_path(path: &Path) -> Option<String> {
     let opened = crate::deny::directory_open_name(path);
+    if !opened.capable {
+        return None;
+    }
     let file = open_stamp_dir(&opened.wide).ok()?;
     let final_path = final_path_from_handle(file.raw())?;
     Some(normalize_win_path(&final_path))
@@ -11517,6 +11523,12 @@ fn stamp_tree_revoke_guard(
 
 fn stamp_meta(path: &Path) -> Result<std::fs::Metadata, StampMeta> {
     let opened = crate::deny::directory_open_name(path);
+    if !opened.capable {
+        return Err(StampMeta::Fail(std::io::Error::other(format!(
+            "directory open path is not capable: {}",
+            path.display()
+        ))));
+    }
     let named = units_to_path(&opened.wide);
     match std::fs::symlink_metadata(&named) {
         Ok(meta) => Ok(meta),
@@ -11547,6 +11559,13 @@ fn stamp_level(
         return Err(read_root_incomplete(walk.root, dir, "depth limit"));
     }
     let opened = crate::deny::directory_open_name(dir);
+    if !opened.capable {
+        return Err(read_root_incomplete(
+            walk.root,
+            dir,
+            "directory open path is not capable",
+        ));
+    }
     let file = match open_stamp_dir(&opened.wide) {
         Ok(file) => file,
         Err(err) if depth > 0 && opened.capable && win32_missing(&err) => {
@@ -11594,8 +11613,6 @@ fn stamp_level(
     } else {
         walk.publish = false;
     }
-    let saved_parent = walk.listing_parent.clone();
-    walk.listing_parent = Some(normalize_win_path(dir));
     let mut child_err = None;
     for entry in listed {
         let entry = match entry {
@@ -11626,7 +11643,6 @@ fn stamp_level(
             }
         }
     }
-    walk.listing_parent = saved_parent;
     match child_err {
         Some(err) => Err(err),
         None => Ok(()),
@@ -11635,9 +11651,7 @@ fn stamp_level(
 
 fn note_vanished_child(walk: &mut StampWalk<'_>) {
     walk.publish = false;
-    if let Some(parent) = walk.listing_parent.clone() {
-        walk.blocked_parents.insert(parent);
-    }
+    walk.block_files = true;
 }
 
 fn stamp_file_id(path: &Path) -> Option<(u64, u128)> {
@@ -11704,19 +11718,18 @@ fn write_stamp_file_allow(walk: &mut StampWalk<'_>, path: &Path) -> Result<(), K
 
 fn grant_pending_files(walk: &mut StampWalk<'_>) -> Result<(), KernelError> {
     let pending = std::mem::take(&mut walk.pending);
+    // A missing directory can hide a secret whose only remaining name is
+    // elsewhere in this root. Grant no file in the root.
+    if walk.block_files {
+        return Ok(());
+    }
     for file in &pending {
-        if walk.blocked_parents.contains(&file.parent) {
-            continue;
-        }
         let known = file.id.is_some_and(|id| walk.secret_ids.contains_key(&id));
         if known || stamp_secret_path(&file.path, walk) {
             note_stamp_secret(&file.path, walk);
         }
     }
     for file in &pending {
-        if walk.blocked_parents.contains(&file.parent) {
-            continue;
-        }
         let known = file.id.is_some_and(|id| walk.secret_ids.contains_key(&id));
         if known || stamp_secret_path(&file.path, walk) {
             continue;
@@ -11726,8 +11739,8 @@ fn grant_pending_files(walk: &mut StampWalk<'_>) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// `Ok(true)` is this path missing. A missing file does not block its parent.
-/// A missing directory does: the caller skips file allows in that parent.
+/// `Ok(true)` means this listed path is missing.
+/// A missing directory blocks every file allow in the unwalked root.
 fn stamp_child(
     path: &Path,
     relative: &Path,
@@ -11753,7 +11766,24 @@ fn stamp_child(
         }
     };
     if meta_is_reparse(&meta) {
-        return Ok(false);
+        // `Metadata::is_dir` is false for a junction: Rust reports it as a
+        // symlink. Follow the open. NotFound is a vanished child. A live
+        // reparse is not walked.
+        if !opened.capable {
+            return Err(read_root_incomplete(
+                walk.root,
+                path,
+                "directory open path is not capable",
+            ));
+        }
+        match open_stamp_dir(&opened.wide) {
+            Ok(_) => return Ok(false),
+            Err(err) if win32_missing(&err) => {
+                note_vanished_child(walk);
+                return Ok(false);
+            }
+            Err(err) => return Err(read_root_incomplete(walk.root, path, &err.to_string())),
+        }
     }
     let is_dir = meta.is_dir();
     if !is_dir && !meta.is_file() {
@@ -11769,7 +11799,6 @@ fn stamp_child(
         walk.pending.push(PendingStampFile {
             path: path.to_path_buf(),
             id,
-            parent: walk.listing_parent.clone().unwrap_or_default(),
         });
         return Ok(false);
     }
@@ -11827,8 +11856,7 @@ fn stamp_unwalked(
         deny_policy: &policy.deny_policy,
         secret_ids,
         pending: Vec::new(),
-        blocked_parents: HashSet::new(),
-        listing_parent: None,
+        block_files: false,
         guards: vec![tree],
         directories: Vec::new(),
         publish: true,
@@ -11927,6 +11955,16 @@ fn grant_package_read(
     // grant, and files already in it must stay readable. A later
     // directory is walked, except System32 and Program Files.
     // `SetNamedSecurityInfo` is not used for that walk.
+    if !is_system_path(path) && unwalked_read_marked(policy, path) {
+        let opened = crate::deny::directory_open_name(path);
+        if !opened.capable {
+            return Err(read_root_incomplete(
+                path,
+                path,
+                "directory open path is not capable",
+            ));
+        }
+    }
     if path.is_dir() && !is_system_path(path) && unwalked_read_marked(policy, path) {
         if unwalked_is_profile(path) || unwalked_inside_read_write(policy, path) {
             return Err(unwalked_package_read_unsupported(path));
@@ -14197,13 +14235,10 @@ fn dest_deny_paths(policy: &KernelPolicy) -> Vec<PathBuf> {
 fn dest_deny_present(path: &Path) -> Result<bool, KernelError> {
     let opened = crate::deny::directory_open_name(path);
     if !opened.capable {
-        if path.exists() {
-            return Err(KernelError::Apply(format!(
-                "dest deny path is not capable: {}",
-                path.display()
-            )));
-        }
-        return Ok(false);
+        return Err(KernelError::Apply(format!(
+            "dest deny path is not capable: {}",
+            path.display()
+        )));
     }
     Ok(std::fs::symlink_metadata(units_to_path(&opened.wide)).is_ok())
 }
@@ -18363,10 +18398,169 @@ mod ace_tests {
             "notes.txt received FILE_READ_EXECUTE"
         );
         assert!(
-            masks_for(&kept_file, sid.0).contains(&super::FILE_READ_EXECUTE),
-            "a fully walked sibling directory was not granted"
+            !masks_for(&kept_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "a vanished child still granted a file in a sibling directory"
         );
         assert!(!super::read_stamp_cached(&lib));
+        drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_vanished_child_grants_no_file_in_the_root() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let parent = root.path().join("parent");
+        let lib = parent.join("Lib");
+        let kept = lib.join("kept");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&kept).expect("kept");
+        let kept_plain = kept.join("plain.txt");
+        std::fs::write(&kept_plain, b"kept").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&parent)
+            .expect("unwalked");
+        let hide = lib.join("hide");
+        std::fs::create_dir(&hide).expect("hide");
+        let secret = hide.join(".env");
+        std::fs::write(&secret, b"SECRET=1\n").expect("hide env");
+        let kept_notes = kept.join("notes.txt");
+        let parent_notes = parent.join("notes.txt");
+        std::fs::hard_link(&secret, &kept_notes).expect("kept notes");
+        std::fs::hard_link(&secret, &parent_notes).expect("parent notes");
+        super::set_stamp_after_list(Some(delete_listed_hide));
+        let _clear = ClearStampListHook;
+        super::pin_read_stamp_cache(&parent);
+        let _drop = DropStamp(&parent);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &parent, sid.0, &mut guards).expect("stamp");
+        assert!(
+            !masks_for(&kept_notes, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "kept\\notes.txt received FILE_READ_EXECUTE"
+        );
+        assert!(
+            !masks_for(&parent_notes, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "parent of Lib received FILE_READ_EXECUTE"
+        );
+        assert!(
+            !masks_for(&kept_plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "a vanished child still granted kept\\plain.txt"
+        );
+        assert!(!super::read_stamp_cached(&parent));
+        drop(guards);
+    }
+
+    fn delete_listed_junction_target(dir: &Path) {
+        if dir.file_name().is_some_and(|name| name == "Lib") {
+            let target = dir.parent().expect("lib parent").join("target");
+            std::fs::remove_dir_all(&target)
+                .unwrap_or_else(|err| panic!("remove {target:?}: {err}"));
+        }
+    }
+
+    fn make_dir_junction(link: &Path, target: &Path) {
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("mklink");
+        assert!(
+            output.status.success(),
+            "mklink failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn token_unwalked_dangling_junction_grants_no_file_allow() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let parent = root.path().join("parent");
+        let lib = parent.join("Lib");
+        let target = parent.join("target");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        std::fs::create_dir_all(&target).expect("target");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("plain");
+        make_dir_junction(&lib.join("door"), &target);
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        let secret = target.join(".env");
+        std::fs::write(&secret, b"SECRET=1\n").expect("env");
+        let notes = lib.join("notes.txt");
+        std::fs::hard_link(&secret, &notes).expect("notes");
+        super::set_stamp_after_list(Some(delete_listed_junction_target));
+        let _clear = ClearStampListHook;
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("stamp");
+        assert!(
+            !masks_for(&notes, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "dangling junction still granted notes.txt"
+        );
+        assert!(
+            !masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "dangling junction still granted plain.txt"
+        );
+        assert!(!super::read_stamp_cached(&lib));
+        drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_mixed_root_does_not_stamp_the_stripped_directory() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let anchor = root.path().join("anchor");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir(&anchor).expect("anchor");
+        let stripped = anchor.join("d");
+        let dotted = anchor.join("d.");
+        std::fs::create_dir(&stripped).expect("d");
+        create_verbatim_dir(&dotted);
+        let stripped_file = stripped.join("plain.txt");
+        let dotted_file = dotted.join("plain.txt");
+        write_verbatim(&stripped_file, b"stripped");
+        write_verbatim(&dotted_file, b"real");
+        let mixed = anchor.join("..").join("anchor").join("d.");
+        assert!(
+            !crate::deny::directory_open_name(&mixed).capable,
+            "mixed root was capable"
+        );
+        let mut policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        super::super::push_unwalked_read_for_test(&mut policy, &mixed);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        let err =
+            super::grant_package_read(&policy, &mixed, sid.0, &mut guards).expect_err("mixed root");
+        let text = match err {
+            super::KernelError::Apply(text) => text,
+            other => panic!("expected Apply, got {other}"),
+        };
+        assert!(
+            text.contains(&mixed.display().to_string()),
+            "mixed path missing: {text}"
+        );
+        assert!(text.contains("not capable"), "{text}");
+        assert!(
+            !masks_for(&stripped_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "anchor\\d\\plain.txt was stamped"
+        );
+        assert!(
+            !masks_for(&dotted_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "anchor\\d.\\plain.txt was stamped"
+        );
+        assert!(!super::read_stamp_cached(&mixed));
         drop(guards);
     }
 

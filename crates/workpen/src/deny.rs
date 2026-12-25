@@ -6177,14 +6177,22 @@ mod unwalked_win {
         out
     }
 
-    fn open_directory_wide(path: &Path, wide: &[u16]) -> std::io::Result<OwnedDir> {
+    fn open_directory_wide(path: &Path, opened: &DirectoryOpenName) -> std::io::Result<OwnedDir> {
+        // An unprefixed `..\d.` resolves `..` and strips the dot, so CreateFileW
+        // would bind a different directory. Fail before that open.
+        if !opened.capable {
+            return Err(std::io::Error::other(format!(
+                "directory open path is not capable: {}",
+                path.display()
+            )));
+        }
         if let Some(err) = unwalked_forced_open_error(path) {
             return Err(err);
         }
         // No FILE_FLAG_OPEN_REPARSE_POINT: the handle is the target.
         let handle = unsafe {
             CreateFileW(
-                wide.as_ptr(),
+                opened.wide.as_ptr(),
                 FILE_LIST_DIRECTORY,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null_mut(),
@@ -6201,7 +6209,7 @@ mod unwalked_win {
 
     fn open_list_dir(path: &Path) -> std::io::Result<OwnedDir> {
         let opened = directory_open_name(path);
-        open_directory_wide(path, &opened.wide)
+        open_directory_wide(path, &opened)
     }
 
     fn read_file_id_info(handle: DirHandle) -> std::io::Result<(u64, u128)> {
@@ -6892,7 +6900,7 @@ mod unwalked_win {
             return Err(io_at(path, std::io::Error::other("directory depth limit")));
         }
         let opened = directory_open_name(path);
-        let owned = match open_directory_wide(path, &opened.wide) {
+        let owned = match open_directory_wide(path, &opened) {
             Ok(owned) => owned,
             Err(err)
                 if !relative.as_os_str().is_empty()
@@ -7720,6 +7728,42 @@ mod unwalked_win {
             "notes.txt hardlink missing: {:?}",
             outcome.rows
         );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unwalked_read_mixed_dot_root_does_not_open_the_stripped_directory() {
+        let root = tempfile::tempdir().expect("temp");
+        let anchor = root.path().join("anchor");
+        std::fs::create_dir(&anchor).expect("anchor");
+        let stripped = anchor.join("d");
+        create_dir_capable(&stripped);
+        write_file_capable(&stripped.join(".env"), b"STRIPPED=1\n");
+        write_file_capable(&stripped.join("plain.txt"), b"stripped");
+        let dotted = anchor.join("d.");
+        create_dir_capable(&dotted);
+        write_file_capable(&dotted.join(".env"), b"REAL=1\n");
+        let mixed = anchor.join("..").join("anchor").join("d.");
+        assert!(
+            !directory_open_name(&mixed).capable,
+            "mixed root was capable"
+        );
+        let err = match unwalked_read_denies(&mixed, &super::DenyPolicy::default(), &[], 64) {
+            Err(err) => err,
+            Ok(outcome) => panic!("mixed root listed a directory: {:?}", outcome.rows),
+        };
+        match err {
+            UnwalkedWalkError::Io { dir, err } => {
+                assert_eq!(dir, mixed);
+                let text = err.to_string();
+                assert!(text.contains("not capable"), "open was attempted: {text}");
+                assert!(
+                    text.contains(&mixed.display().to_string()),
+                    "mixed path missing: {text}"
+                );
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
     }
 
     #[cfg(test)]
