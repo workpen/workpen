@@ -10852,6 +10852,10 @@ fn stamp_after_list(dir: &Path) {
     if let Some(hook) = STAMP_AFTER_LIST.with(|slot| slot.get()) {
         hook(dir);
     }
+    // The argument is only read by the test hook. A library build still
+    // has to accept it, or `-D unused-variables` fails the Windows jobs.
+    #[cfg(not(test))]
+    let _ = dir;
 }
 
 fn order_stamp_list(entries: &mut [std::io::Result<std::fs::DirEntry>]) {
