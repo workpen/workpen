@@ -11658,6 +11658,78 @@ fn stamp_level(
     }
 }
 
+/// List through a live reparse and record secret file ids. Do not write
+/// `FILE_READ_EXECUTE` on the target. Revoke does not follow the junction.
+fn record_reparse_secrets(
+    dir: &Path,
+    depth: usize,
+    walk: &mut StampWalk<'_>,
+) -> Result<(), KernelError> {
+    if depth >= READ_GRANT_DEPTH_LIMIT {
+        return Err(read_root_incomplete(walk.root, dir, "depth limit"));
+    }
+    let opened = crate::deny::directory_open_name(dir);
+    if !opened.capable {
+        note_vanished_child(walk);
+        return Ok(());
+    }
+    let file = match open_stamp_dir(&opened.wide) {
+        Ok(file) => file,
+        Err(err) if win32_missing(&err) => {
+            note_vanished_child(walk);
+            return Ok(());
+        }
+        Err(err) => return Err(read_root_incomplete(walk.root, dir, &err.to_string())),
+    };
+    let ident = identity_from_handle(file.raw())
+        .map_err(|err| read_root_incomplete(walk.root, dir, &err.to_string()))?;
+    if !walk.seen.insert((ident.volume, ident.file_id)) {
+        return Ok(());
+    }
+    drop(file);
+    let list_at = units_to_path(&opened.wide);
+    let entries = read_grant_dir(&list_at)
+        .map_err(|err| read_root_incomplete(walk.root, dir, &format!("cannot list ({err})")))?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if io_missing(&err) => {
+                walk.publish = false;
+                continue;
+            }
+            Err(err) => {
+                return Err(read_root_incomplete(
+                    walk.root,
+                    dir,
+                    &format!("cannot list ({err})"),
+                ));
+            }
+        };
+        let name = entry.file_name();
+        let child = list_at.join(&name);
+        if stamp_secret_path(&child, walk) {
+            note_stamp_secret(&child, walk);
+        }
+        let kind = entry.file_type().ok();
+        let symlink = kind.as_ref().is_some_and(|kind| kind.is_symlink());
+        let directory = kind.as_ref().is_some_and(|kind| kind.is_dir());
+        if directory && !symlink {
+            record_reparse_secrets(&child, depth + 1, walk)?;
+            continue;
+        }
+        if !symlink {
+            continue;
+        }
+        match std::fs::metadata(&child) {
+            Ok(meta) if meta.is_dir() => record_reparse_secrets(&child, depth + 1, walk)?,
+            Ok(_) => {}
+            Err(err) if io_missing(&err) => note_vanished_child(walk),
+            Err(err) => return Err(read_root_incomplete(walk.root, &child, &err.to_string())),
+        }
+    }
+    Ok(())
+}
+
 fn note_vanished_child(walk: &mut StampWalk<'_>) {
     walk.publish = false;
     walk.block_files = true;
@@ -11776,8 +11848,8 @@ fn stamp_child(
     };
     if meta_is_reparse(&meta) {
         // `Metadata::is_dir` is false for a junction: Rust reports it as a
-        // symlink. Follow the open. NotFound is a vanished child. A live
-        // directory target is classified like any other child.
+        // symlink. Follow the open. NotFound blocks file allows. A live
+        // directory is not stamped; only secret file ids are recorded.
         if !opened.capable {
             return Err(read_root_incomplete(
                 walk.root,
@@ -11811,7 +11883,7 @@ fn stamp_child(
                 if walk.seen.contains(&(ident.volume, ident.file_id)) {
                     return Ok(false);
                 }
-                stamp_level(path, relative, depth, walk)?;
+                record_reparse_secrets(path, depth, walk)?;
                 return Ok(false);
             }
             Err(err) if win32_missing(&err) => {
@@ -18612,6 +18684,8 @@ mod ace_tests {
         std::fs::create_dir_all(&target).expect("target");
         let plain = lib.join("plain.txt");
         std::fs::write(&plain, b"plain").expect("plain");
+        let target_plain = target.join("plain.txt");
+        std::fs::write(&target_plain, b"outside").expect("target plain");
         make_dir_junction(&lib.join("door"), &target);
         let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
@@ -18636,8 +18710,17 @@ mod ace_tests {
             "live junction .env was granted"
         );
         assert!(
+            !masks_for(&target_plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "junction target plain.txt was stamped"
+        );
+        assert!(
             masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
             "plain.txt was not stamped"
+        );
+        super::drop_read_stamp_cache(&lib);
+        assert!(
+            !masks_for(&target_plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "drop left FILE_READ_EXECUTE on the junction target"
         );
         drop(guards);
     }
