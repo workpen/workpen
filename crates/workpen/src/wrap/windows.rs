@@ -1967,7 +1967,11 @@ fn set_create_dir_aces(
 /// an error: files that were not stamped do not inherit the allow.
 /// Restore drops the ACEs this call added. The profile SID is stable,
 /// so a leftover allow would outlive the grant.
-fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
+fn set_directory_read_aces(
+    dir: &Path,
+    sid: Handle,
+    skip: &[PathBuf],
+) -> Result<Vec<AclRestore>, KernelError> {
     if is_system_path(dir) || is_system_root_grant(dir) || inherited_allow_covers(dir) {
         return Ok(Vec::new());
     }
@@ -1975,9 +1979,9 @@ fn set_directory_read_aces(dir: &Path, sid: Handle) -> Result<Vec<AclRestore>, K
     // The directory DACL is journaled. Files already inside share one
     // revoke record so a killed process does not leave those allows.
     guards.push(set_kernel_read_entries(dir, sid, true, true)?.expect("journaled read"));
-    guards.push(tree_revoke_guard(dir, sid)?);
+    guards.push(tree_revoke_guard(dir, sid, skip)?);
     let mut budget = None;
-    grant_existing_read_children(dir, dir, sid, &mut guards, &mut budget, 0, true)?;
+    grant_existing_read_children(dir, dir, sid, &mut guards, &mut budget, 0, true, skip)?;
     Ok(guards)
 }
 
@@ -1989,7 +1993,18 @@ pub(super) fn ensure_read_root_stampable(dir: &Path) -> Result<(), KernelError> 
     }
     let mut guards = Vec::new();
     let mut budget = None;
-    grant_existing_read_children(dir, dir, ptr::null_mut(), &mut guards, &mut budget, 0, true)
+    // Empty skip: this preflight still lists every child, including one
+    // the host also passed to `with_read_root_unwalked`.
+    grant_existing_read_children(
+        dir,
+        dir,
+        ptr::null_mut(),
+        &mut guards,
+        &mut budget,
+        0,
+        true,
+        &[],
+    )
 }
 
 #[cfg(test)]
@@ -2004,12 +2019,12 @@ fn read_grant_dir(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
 }
 
 #[cfg(test)]
-fn reset_read_grant_dir_reads() {
+pub(super) fn reset_read_grant_dir_reads() {
     READ_GRANT_DIR_READS.with(|slot| slot.set(0));
 }
 
 #[cfg(test)]
-fn read_grant_dir_reads() -> usize {
+pub(super) fn read_grant_dir_reads() -> usize {
     READ_GRANT_DIR_READS.with(|slot| slot.get())
 }
 
@@ -2075,6 +2090,7 @@ fn read_grant_level_done(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grant_existing_read_children(
     root: &Path,
     dir: &Path,
@@ -2083,6 +2099,7 @@ fn grant_existing_read_children(
     budget: &mut Option<usize>,
     depth: usize,
     fail_closed: bool,
+    skip: &[PathBuf],
 ) -> Result<(), KernelError> {
     if read_grant_level_done(root, dir, *budget, depth, fail_closed)? {
         return Ok(());
@@ -2123,6 +2140,7 @@ fn grant_existing_read_children(
         if skip_reparse(&path, root, fail_closed)?
             || is_system_path(&path)
             || is_system_root_grant(&path)
+            || read_grant_skipped(&path, skip)
         {
             continue;
         }
@@ -2153,7 +2171,16 @@ fn grant_existing_read_children(
             }
         }
         if inherit_new {
-            grant_existing_read_children(root, &path, sid, guards, budget, depth + 1, fail_closed)?;
+            grant_existing_read_children(
+                root,
+                &path,
+                sid,
+                guards,
+                budget,
+                depth + 1,
+                fail_closed,
+                skip,
+            )?;
         }
     }
     Ok(())
@@ -2306,6 +2333,64 @@ struct TreeRevoke {
     /// Files created after this still inherit. Live restore only revokes
     /// those. A journal replay has no clock and revokes the whole tree.
     since: Option<std::time::SystemTime>,
+    skip: Vec<PathBuf>,
+}
+
+const READ_TREE_SKIP_MAGIC: &[u8] = b"WPSK1\0";
+
+fn read_tree_payload(sid: &[u8], skip: &[PathBuf]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(READ_TREE_SKIP_MAGIC);
+    out.extend_from_slice(&(sid.len() as u32).to_le_bytes());
+    out.extend_from_slice(sid);
+    out.extend_from_slice(&(skip.len() as u32).to_le_bytes());
+    for path in skip {
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for unit in &units {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn read_u32_at(bytes: &[u8], at: &mut usize) -> Result<u32, KernelError> {
+    let end = at.saturating_add(4);
+    let raw = bytes
+        .get(*at..end)
+        .ok_or_else(|| KernelError::Apply("read-tree revoke record is truncated".into()))?;
+    *at = end;
+    Ok(u32::from_le_bytes(raw.try_into().expect("4 bytes")))
+}
+
+fn split_read_tree_payload(bytes: &[u8]) -> Result<(Vec<u8>, Vec<PathBuf>), KernelError> {
+    if !bytes.starts_with(READ_TREE_SKIP_MAGIC) {
+        return Ok((bytes.to_vec(), Vec::new()));
+    }
+    let mut at = READ_TREE_SKIP_MAGIC.len();
+    let sid_len = read_u32_at(bytes, &mut at)? as usize;
+    let sid_end = at.saturating_add(sid_len);
+    let sid = bytes
+        .get(at..sid_end)
+        .ok_or_else(|| KernelError::Apply("read-tree revoke SID is truncated".into()))?
+        .to_vec();
+    at = sid_end;
+    let count = read_u32_at(bytes, &mut at)?;
+    let mut skip = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let units_len = read_u32_at(bytes, &mut at)? as usize;
+        let mut units = Vec::with_capacity(units_len);
+        for _ in 0..units_len {
+            let end = at.saturating_add(2);
+            let raw = bytes
+                .get(at..end)
+                .ok_or_else(|| KernelError::Apply("read-tree revoke path is truncated".into()))?;
+            at = end;
+            units.push(u16::from_le_bytes(raw.try_into().expect("2 bytes")));
+        }
+        skip.push(PathBuf::from(OsString::from_wide(&units)));
+    }
+    Ok((sid, skip))
 }
 
 fn tree_revokes() -> &'static Mutex<Vec<TreeRevoke>> {
@@ -2313,16 +2398,17 @@ fn tree_revokes() -> &'static Mutex<Vec<TreeRevoke>> {
     REVOKES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn tree_revoke_guard(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
+fn tree_revoke_guard(dir: &Path, sid: Handle, skip: &[PathBuf]) -> Result<AclRestore, KernelError> {
     let words = copy_sid_words(sid)?;
     let bytes = sid_byte_vec(&words)?;
+    let payload = read_tree_payload(&bytes, skip);
     let wide = wide_path(dir);
     let record = acl_journal::write(
         std::process::id(),
         acl_journal::next_order(),
         &wide,
         READ_TREE_REVOKE,
-        &bytes,
+        &payload,
         None,
     )?;
     tree_revokes()
@@ -2332,6 +2418,7 @@ fn tree_revoke_guard(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError>
             dir: wide.clone(),
             sid: words,
             since: Some(std::time::SystemTime::now()),
+            skip: skip.to_vec(),
         });
     Ok(AclRestore {
         path: wide,
@@ -2361,7 +2448,7 @@ fn revoke_registered_tree(dir_wide: &[u16]) -> Result<(), KernelError> {
         .collect();
     let dir = PathBuf::from(OsString::from_wide(&units));
     let sid = item.sid.as_ptr().cast_mut().cast();
-    let result = revoke_sid_children(&dir, sid, item.since);
+    let result = revoke_sid_children(&dir, sid, item.since, &item.skip);
     if result.is_err() {
         tree_revokes()
             .lock()
@@ -2371,12 +2458,13 @@ fn revoke_registered_tree(dir_wide: &[u16]) -> Result<(), KernelError> {
     result
 }
 
-fn revoke_journal_tree(path: &[u16], sid_bytes: &[u8]) -> Result<(), KernelError> {
-    let words = aligned_sid_words(sid_bytes)?;
+fn revoke_journal_tree(path: &[u16], payload: &[u8]) -> Result<(), KernelError> {
+    let (sid_bytes, skip) = split_read_tree_payload(payload)?;
+    let words = aligned_sid_words(&sid_bytes)?;
     let units: Vec<u16> = path.iter().copied().take_while(|unit| *unit != 0).collect();
     let dir = PathBuf::from(OsString::from_wide(&units));
     let sid = words.as_ptr().cast_mut().cast();
-    revoke_sid_children(&dir, sid, None)
+    revoke_sid_children(&dir, sid, None, &skip)
 }
 
 struct ReplaceTreeRevoke {
@@ -2770,9 +2858,10 @@ fn revoke_sid_children(
     dir: &Path,
     sid: Handle,
     since: Option<std::time::SystemTime>,
+    skip: &[PathBuf],
 ) -> Result<(), KernelError> {
     let mut budget = None;
-    revoke_sid_under(dir, sid, since, &mut budget, 0)
+    revoke_sid_under(dir, sid, since, &mut budget, 0, skip)
 }
 
 fn revoke_sid_under(
@@ -2781,6 +2870,7 @@ fn revoke_sid_under(
     since: Option<std::time::SystemTime>,
     budget: &mut Option<usize>,
     depth: usize,
+    skip: &[PathBuf],
 ) -> Result<(), KernelError> {
     if is_system_path(dir) || is_system_root_grant(dir) {
         return Ok(());
@@ -2822,7 +2912,7 @@ fn revoke_sid_under(
         if skip_revoke_reparse(&path)? {
             continue;
         }
-        if is_system_path(&path) || is_system_root_grant(&path) {
+        if is_system_path(&path) || is_system_root_grant(&path) || read_grant_skipped(&path, skip) {
             continue;
         }
         let kind = match entry.file_type() {
@@ -2843,7 +2933,7 @@ fn revoke_sid_under(
             }
         }
         if kind.is_dir() {
-            revoke_sid_under(&path, sid, since, budget, depth + 1)?;
+            revoke_sid_under(&path, sid, since, budget, depth + 1, skip)?;
         }
     }
     Ok(())
@@ -5307,7 +5397,7 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
     let world = WorldSid::new()?;
     let jail_temp = create_jail_temp()?;
     let mut acl_guards = vec![jail_temp_remove_guard(&jail_temp)];
-    acl_guards.extend(grant_write_aces(&rw_paths, sid.0)?);
+    acl_guards.extend(grant_write_aces(policy, &rw_paths, sid.0)?);
     grant_replace_existing_files(policy, sid.0, &mut acl_guards)?;
     acl_guards.extend(grant_write_deny_aces(policy, sid.0)?);
     grant_traverse_dirs(policy, sid.0, &mut acl_guards)?;
@@ -5350,7 +5440,7 @@ fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelErro
     let (package_sid, wfp_skipped) = cached_blocked_profile(helper.path())?;
     let mut prepared = prepare_write_restricted(policy)?;
     for path in rw_grant_paths(policy) {
-        grant_package_root(&path, package_sid, &mut prepared.acl_guards)?;
+        grant_package_root(policy, &path, package_sid, &mut prepared.acl_guards)?;
     }
     prepared
         .acl_guards
@@ -10488,7 +10578,7 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
     let mut prepared = prepare_write_restricted(policy)?;
     let (package_sid, cap_sid) = cached_reexec(policy.network_blocked())?;
     for path in rw_grant_paths(policy) {
-        grant_package_root(&path, package_sid, &mut prepared.acl_guards)
+        grant_package_root(policy, &path, package_sid, &mut prepared.acl_guards)
             .map_err(|err| annotate_path(&path, err))?;
     }
     prepared
@@ -10557,12 +10647,15 @@ fn grant_package_read(
     // grant, and files already in it must stay readable. A later
     // directory is walked, except System32 and Program Files.
     // `SetNamedSecurityInfo` is not used for that walk.
+    if path.is_dir() && !is_system_path(path) && unwalked_read_marked(policy, path) {
+        return Err(unwalked_package_read_unsupported(path));
+    }
     let anchor = policy
         .grants()
         .first()
         .is_some_and(|grant| grant.path.as_path() == path);
     let result = if path.is_dir() && !anchor {
-        set_directory_read_aces(path, sid)
+        set_directory_read_aces(path, sid, &policy.unwalked_reads)
     } else if path.is_dir() {
         set_grant_aces(
             path,
@@ -10623,11 +10716,20 @@ fn grant_program_execute(
     if let Ok(Some(guard)) = set_kernel_read_entries(dir, sid, true, true) {
         guards.push(guard);
     }
-    if let Ok(guard) = tree_revoke_guard(dir, sid) {
+    if let Ok(guard) = tree_revoke_guard(dir, sid, &policy.unwalked_reads) {
         guards.push(guard);
     }
     let mut budget = Some(READ_GRANT_WALK_LIMIT);
-    let _ = grant_existing_read_children(dir, dir, sid, guards, &mut budget, 0, false);
+    let _ = grant_existing_read_children(
+        dir,
+        dir,
+        sid,
+        guards,
+        &mut budget,
+        0,
+        false,
+        &policy.unwalked_reads,
+    );
     Ok(())
 }
 
@@ -10659,7 +10761,7 @@ fn acl_is_access_denied(err: &KernelError) -> bool {
 
 /// The read roots [`super::system_read_dirs`] adds. Not a subdirectory
 /// the host passed itself.
-fn is_system_root_grant(path: &Path) -> bool {
+pub(super) fn is_system_root_grant(path: &Path) -> bool {
     let path = normalize_win_path(path);
     let mut roots = Vec::new();
     if let Some(root) = std::env::var_os("SystemRoot") {
@@ -10700,7 +10802,7 @@ fn is_windows_powershell(program: &Path) -> bool {
 }
 
 /// `\\?\C:\Windows\System32` and `C:\Windows\System32` compare equal.
-fn normalize_win_path(path: &Path) -> String {
+pub(super) fn normalize_win_path(path: &Path) -> String {
     let text = path.to_string_lossy().replace('/', "\\");
     let text = text
         .strip_prefix("\\\\?\\UNC\\")
@@ -10715,6 +10817,31 @@ fn normalize_win_path(path: &Path) -> String {
 
 fn dir_prefix(path: &str, root: &str) -> bool {
     path == root || path.starts_with(&format!("{root}\\"))
+}
+
+fn unwalked_read_marked(policy: &super::KernelPolicy, path: &Path) -> bool {
+    let want = normalize_win_path(path);
+    policy
+        .unwalked_reads
+        .iter()
+        .any(|marked| normalize_win_path(marked) == want)
+}
+
+fn unwalked_package_read_unsupported(dir: &Path) -> KernelError {
+    KernelError::Apply(format!(
+        "read root {} cannot grant existing files to the token jail without a per-file ACE; child was not started",
+        dir.display()
+    ))
+}
+
+/// An ancestor read grant must not stamp a directory the host passed to
+/// `with_read_root_unwalked`.
+fn read_grant_skipped(path: &Path, skip: &[PathBuf]) -> bool {
+    if skip.is_empty() {
+        return false;
+    }
+    let want = normalize_win_path(path);
+    skip.iter().any(|item| normalize_win_path(item) == want)
 }
 
 /// Exact profile directories from the workspace-jail deny list.
@@ -10786,10 +10913,18 @@ fn current_primary_token() -> Result<CloseOnDrop, KernelError> {
 /// One inheritable GRANT on the ReadWrite root. Dest-deny files get an
 /// explicit package DENY after this so inherit cannot reopen them.
 fn grant_package_root(
+    policy: &super::KernelPolicy,
     root: &Path,
     sid: Handle,
     guards: &mut Vec<AclRestore>,
 ) -> Result<(), KernelError> {
+    if root.is_dir()
+        && !is_system_path(root)
+        && !is_system_root_grant(root)
+        && unwalked_read_marked(policy, root)
+    {
+        return Err(unwalked_package_read_unsupported(root));
+    }
     let meta = std::fs::symlink_metadata(root)
         .map_err(|e| KernelError::Apply(format!("package ACE {}: {e}", root.display())))?;
     let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
@@ -14009,10 +14144,14 @@ fn remove_projection_dir(path: &Path) -> Result<(), KernelError> {
     }
 }
 
-fn grant_write_aces(paths: &[PathBuf], sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
+fn grant_write_aces(
+    policy: &super::KernelPolicy,
+    paths: &[PathBuf],
+    sid: Handle,
+) -> Result<Vec<AclRestore>, KernelError> {
     let mut guards = Vec::with_capacity(paths.len());
     for path in paths {
-        match grant_write_ace(path, sid) {
+        match grant_write_ace(policy, path, sid) {
             Ok(guard) => guards.push(guard),
             Err(err) => {
                 let _ = restore_guards(&mut guards);
@@ -14023,7 +14162,18 @@ fn grant_write_aces(paths: &[PathBuf], sid: Handle) -> Result<Vec<AclRestore>, K
     Ok(guards)
 }
 
-fn grant_write_ace(path: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
+fn grant_write_ace(
+    policy: &super::KernelPolicy,
+    path: &Path,
+    sid: Handle,
+) -> Result<AclRestore, KernelError> {
+    if path.is_dir()
+        && !is_system_path(path)
+        && !is_system_root_grant(path)
+        && unwalked_read_marked(policy, path)
+    {
+        return Err(unwalked_package_read_unsupported(path));
+    }
     let inherit = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => NO_INHERITANCE,
         _ => SUB_CONTAINERS_AND_OBJECTS_INHERIT,
@@ -15795,6 +15945,325 @@ mod ace_tests {
             super::read_grant_dir_reads() > 0,
             "the token jail did not walk the read root"
         );
+    }
+
+    #[test]
+    fn token_unwalked_read_root_does_not_stamp() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let encodings = lib.join("encodings");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&encodings).expect("encodings");
+        let ws_env = workspace.join(".env");
+        let env = encodings.join(".env");
+        let readme = lib.join("README");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&ws_env, b"SECRET=1\n").expect("ws env");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        std::fs::write(&plain, b"plain").expect("plain");
+        std::fs::hard_link(&ws_env, &readme).expect("alias");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "token unwalked read root stamp-walked"
+        );
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| { deny.kind == crate::DestDenyKind::DenyGlob && deny.path == env }),
+            "nested .env must be DenyGlob: {:?}",
+            policy.dest_denies()
+        );
+        assert!(
+            policy.dest_denies().iter().any(|deny| {
+                deny.kind == crate::DestDenyKind::HardlinkSibling && deny.path == readme
+            }),
+            "README hardlink must be HardlinkSibling: {:?}",
+            policy.dest_denies()
+        );
+        assert!(
+            policy.dest_denies().iter().all(|deny| deny.path != plain),
+            "plain.txt must not be denied: {:?}",
+            policy.dest_denies()
+        );
+    }
+
+    #[test]
+    fn token_unwalked_package_grant_names_the_directory_and_does_not_list() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(lib.join("encodings")).expect("lib");
+        std::fs::write(lib.join("encodings").join(".env"), b"SECRET=1\n").expect("env");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        super::reset_read_grant_dir_reads();
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        let err = super::grant_package_read(&policy, &lib, sid.0, &mut guards)
+            .expect_err("unwalked package read");
+        let text = match err {
+            KernelError::Apply(text) => text,
+            other => panic!("expected Apply, got {other}"),
+        };
+        assert!(
+            text.contains(&lib.display().to_string()),
+            "directory name missing: {text}"
+        );
+        assert!(text.contains("per-file ACE"), "{text}");
+        assert!(text.contains("child was not started"), "{text}");
+        assert!(guards.is_empty(), "package read wrote ACEs");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "package read listed the unwalked root"
+        );
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let system32 = PathBuf::from(system_root).join("System32");
+        super::grant_package_read(&policy, &system32, sid.0, &mut guards)
+            .expect("System32 stays readable");
+        assert_eq!(super::read_grant_dir_reads(), 0, "System32 was listed");
+        drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_readwrite_root_does_not_propagate() {
+        super::reset_read_grant_dir_reads();
+        let workspace = tempfile::tempdir().expect("ws");
+        let policy = super::super::process_jail(workspace.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(workspace.path())
+            .expect("unwalked workspace");
+        assert!(
+            policy.grants().iter().any(|grant| {
+                grant.access == crate::KernelAccess::ReadWrite
+                    && super::normalize_win_path(&grant.path)
+                        == super::normalize_win_path(workspace.path())
+            }),
+            "workspace must stay read-write"
+        );
+        assert_eq!(super::read_grant_dir_reads(), 0);
+        super::reset_read_grant_dir_reads();
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        let err = super::grant_package_root(&policy, workspace.path(), sid.0, &mut guards)
+            .expect_err("unwalked read-write root");
+        let text = match err {
+            KernelError::Apply(text) => text,
+            other => panic!("expected Apply, got {other}"),
+        };
+        assert!(
+            text.contains(&workspace.path().display().to_string()),
+            "directory name missing: {text}"
+        );
+        assert!(text.contains("per-file ACE"), "{text}");
+        assert!(text.contains("child was not started"), "{text}");
+        assert!(guards.is_empty(), "set_grant_aces must not run");
+        assert_eq!(super::read_grant_dir_reads(), 0);
+        drop(guards);
+        let child = workspace.path().join("child.txt");
+        std::fs::write(&child, b"x").expect("child");
+        let before = super::file_dacl_bytes(&child).expect("dacl");
+        super::reset_read_grant_dir_reads();
+        let program = std::env::current_exe().expect("exe");
+        let err = match super::prepare_reexec(&policy, &program) {
+            Err(err) => err,
+            Ok(_) => panic!("write grant succeeded"),
+        };
+        let text = match err {
+            KernelError::Apply(text) => text,
+            other => panic!("expected Apply, got {other}"),
+        };
+        assert!(
+            text.contains(&workspace.path().display().to_string()),
+            "directory name missing: {text}"
+        );
+        assert!(text.contains("per-file ACE"), "{text}");
+        assert!(text.contains("child was not started"), "{text}");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "write grant listed the tree"
+        );
+        let after = super::file_dacl_bytes(&child).expect("dacl");
+        assert_eq!(before, after, "child file gained the restricted SID");
+    }
+
+    #[test]
+    fn ancestor_read_grant_does_not_stamp_an_unwalked_descendant() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let lib = python.join("Lib");
+        let extra = python.join("extra").join("nested");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(lib.join("encodings")).expect("lib");
+        std::fs::create_dir_all(&extra).expect("extra");
+        std::fs::write(lib.join("encodings").join(".env"), b"SECRET=1\n").expect("env");
+        std::fs::write(extra.join("plain.txt"), b"x").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root(&python)
+            .expect("ancestor")
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        super::reset_read_grant_dir_reads();
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &python, sid.0, &mut guards)
+            .expect("ancestor package read");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            3,
+            "Lib and encodings must not be listed; Python311, extra, and nested must"
+        );
+        let listed = super::read_grant_dir_reads();
+        drop(guards);
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            listed + 3,
+            "revoke listed the unwalked Lib"
+        );
+        let sid = RestrictedSid::new().expect("sid");
+        let words = super::copy_sid_words(sid.0).expect("sid words");
+        let bytes = super::sid_byte_vec(&words).expect("sid bytes");
+        let payload = super::read_tree_payload(&bytes, std::slice::from_ref(&lib));
+        let wide = super::wide_path(&python);
+        super::reset_read_grant_dir_reads();
+        super::revoke_journal_tree(&wide, &payload).expect("journal replay");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            3,
+            "journal replay listed the unwalked Lib"
+        );
+    }
+
+    #[test]
+    fn program_parent_walk_skips_an_unwalked_read_root() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let lib = python.join("Lib");
+        let nested = python.join("extra").join("nested");
+        let program = python.join("python.exe");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(lib.join("encodings")).expect("lib");
+        std::fs::create_dir_all(&nested).expect("nested");
+        std::fs::write(lib.join("encodings").join("plain.txt"), b"x").expect("lib file");
+        std::fs::write(nested.join("plain.txt"), b"x").expect("nested file");
+        std::fs::write(&program, b"MZ").expect("program");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        super::reset_read_grant_dir_reads();
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_program_execute(&policy, &program, sid.0, &mut guards)
+            .expect("program parent walk");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            3,
+            "Lib must add 0 listings; Python311, extra, and nested must be listed"
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn token_read_root_after_unwalked_stamps_that_directory() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(lib.join("encodings")).expect("lib");
+        std::fs::write(lib.join("encodings").join("plain.txt"), b"x").expect("file");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("mark")
+            .with_read_root(&lib)
+            .expect("stamp");
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "with_read_root did not stamp the directory it cleared"
+        );
+        super::reset_read_grant_dir_reads();
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards)
+            .expect("cleared mark must not fail closed");
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "grant_package_read skipped the cleared directory"
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn token_parent_preflight_lists_an_unwalked_child() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let lib = python.join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(lib.join("encodings")).expect("lib");
+        std::fs::write(lib.join("plain.txt"), b"x").expect("file");
+        super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("mark")
+            .with_read_root(&python)
+            .expect("parent preflight");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            3,
+            "parent preflight skipped the nested unwalked Lib"
+        );
+    }
+
+    #[test]
+    fn token_unwalked_system32_grant_does_not_list() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let system32 = PathBuf::from(system_root).join("System32");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&system32)
+            .expect("mark System32");
+        super::reset_read_grant_dir_reads();
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &system32, sid.0, &mut guards)
+            .expect("System32 stays readable");
+        assert!(guards.is_empty(), "System32 grant wrote an ACE");
+        assert_eq!(super::read_grant_dir_reads(), 0, "System32 was listed");
+        drop(guards);
     }
 
     #[test]

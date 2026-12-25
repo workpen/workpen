@@ -4154,6 +4154,52 @@ mod compiled_glob_tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_glob_fast_path_matches_dest_deny_glob_only() {
+        let policy = DenyPolicy::default();
+        let samples = [
+            ".env",
+            "foo/.env",
+            r"C:\ws\.env",
+            "foo/.env.local",
+            "foo/.env.example",
+            "foo/.env.template",
+            "Lib/site-packages/certifi/cacert.pem",
+            "Lib/os.py",
+            "id_rsa",
+            "dir/id_rsa",
+            "credentials.json",
+            "not-credentials.json",
+            "a/secrets/b.txt",
+            "notes.txt",
+            "auth-x.json",
+            "foo/gateway/pairing.json",
+            r"C:\Users\a\AppData\Local\Programs\Python\Python311\Lib\encodings\utf_8.py",
+            "CACERT.PEM",
+            ".ssh/known_hosts",
+            ".kube/config",
+            ".docker/config.json",
+            "id_ed25519",
+            "dir/id_ed25519",
+            ".gnupg/private-keys-v1.d/secret",
+            "gateway/pairing.json",
+        ];
+        for path in samples {
+            let fast = super::unwalked_win::unwalked_fast_glob(&policy, path);
+            let slow = dest_deny_glob_only(std::path::Path::new(path), path.to_string(), &policy)
+                .and_then(|deny| deny.matched);
+            assert_eq!(fast, slow, "{path}");
+        }
+        let extra = DenyPolicy::with_extra(["**/notes.txt".to_string()]);
+        let path = "dir/notes.txt";
+        let fast = super::unwalked_win::unwalked_fast_glob(&extra, path);
+        let slow = dest_deny_glob_only(std::path::Path::new(path), path.to_string(), &extra)
+            .and_then(|deny| deny.matched);
+        assert_eq!(fast, slow, "extra glob");
+        assert!(fast.is_some(), "notes.txt was treated as a default miss");
+    }
+
     #[test]
     fn compiled_globs_cover_a_python_sized_list_quickly() {
         let policy = DenyPolicy::default();
@@ -5286,17 +5332,6 @@ pub(crate) fn unwalked_file_ids(root: &Path) -> Result<UnwalkedIds, String> {
     Ok(out)
 }
 
-/// List with one information class. Tests use class 60 directly.
-#[cfg(all(windows, test))]
-pub(crate) fn unwalked_file_ids_forced(root: &Path, class: u32) -> Result<UnwalkedIds, String> {
-    let mut out = UnwalkedIds {
-        wide: class == 60,
-        entries: Vec::new(),
-    };
-    unwalked_file_ids_dir(root, &mut out, Some(class))?;
-    Ok(out)
-}
-
 #[cfg(unix)]
 fn unwalked_file_ids_dir(dir: &Path, out: &mut UnwalkedIds) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
@@ -5534,7 +5569,9 @@ fn unwalked_file_ids_dir(
                 u32::from_le_bytes(bytes[offset + 60..offset + 64].try_into().unwrap()) as usize;
             let id_at = offset + id_off;
             let name_at = offset + name_off;
-            if name_at + name_len > bytes.len() || id_at + id_len > bytes.len() || name_len % 2 != 0
+            if name_at + name_len > bytes.len()
+                || id_at + id_len > bytes.len()
+                || !name_len.is_multiple_of(2)
             {
                 break;
             }
@@ -5573,6 +5610,1541 @@ fn unwalked_file_ids_dir(
     }
     Ok(())
 }
+
+#[cfg(windows)]
+mod unwalked_win {
+    use super::{
+        DenyPolicy, DestDeny, DestDenyKind, cached_deny_glob, directory_info_class_rejected,
+        loose_entry_id, loose_entry_id_extd, path_as_glob, win_handle_info,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    #[cfg(test)]
+    use std::cell::Cell;
+
+    type DirHandle = *mut core::ffi::c_void;
+    const INVALID_HANDLE_VALUE: DirHandle = -1isize as DirHandle;
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const FILE_SHARE_DELETE: u32 = 0x0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_ID_BOTH: u32 = 37;
+    const FILE_ID_EXTD: u32 = 60;
+    const FILE_ID_INFO: i32 = 18;
+    /// Eight unpinned roots. Pinned test entries can raise the length.
+    /// Eviction lists again later; it does not drop denies in place of a scan.
+    const UNWALKED_CACHE_CAP: usize = 8;
+    /// Junction cycles stop by file id. This only keeps a broken cycle off the stack.
+    const UNWALKED_DEPTH_LIMIT: usize = 4096;
+
+    #[cfg(test)]
+    thread_local! {
+        static UNWALKED_DIRECTORY_LISTS: Cell<usize> = const { Cell::new(0) };
+        static UNWALKED_BEFORE_DIR_TIME_RECHECK: Cell<Option<fn(&Path)>> =
+            const { Cell::new(None) };
+    }
+
+    fn note_unwalked_directory_list() {
+        #[cfg(test)]
+        UNWALKED_DIRECTORY_LISTS.with(|slot| slot.set(slot.get().saturating_add(1)));
+    }
+
+    fn unwalked_before_dir_time_recheck(dir: &Path) {
+        #[cfg(test)]
+        UNWALKED_BEFORE_DIR_TIME_RECHECK.with(|slot| {
+            if let Some(hook) = slot.get() {
+                hook(dir);
+            }
+        });
+        #[cfg(not(test))]
+        {
+            let _ = dir;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_unwalked_directory_lists() {
+        UNWALKED_DIRECTORY_LISTS.with(|slot| slot.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unwalked_directory_lists() -> usize {
+        UNWALKED_DIRECTORY_LISTS.with(|slot| slot.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_unwalked_before_dir_time_recheck(hook: Option<fn(&Path)>) {
+        UNWALKED_BEFORE_DIR_TIME_RECHECK.with(|slot| slot.set(hook));
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct UnwalkedRelativeDeny {
+        pub relative: PathBuf,
+        pub kind: DestDenyKind,
+        pub matched: Option<String>,
+    }
+
+    #[derive(Debug)]
+    pub(crate) enum UnwalkedWalkError {
+        Io {
+            dir: PathBuf,
+            err: std::io::Error,
+        },
+        Cap {
+            dir: PathBuf,
+            #[allow(dead_code)]
+            rows: Vec<UnwalkedRelativeDeny>,
+        },
+    }
+
+    pub(crate) struct UnwalkedReadOutcome {
+        pub rows: Vec<UnwalkedRelativeDeny>,
+        pub root_final: PathBuf,
+        /// `lexical_clean` of the caller path is the same directory the handle opened.
+        pub lexical_same: bool,
+    }
+
+    fn io_at(dir: &Path, err: std::io::Error) -> UnwalkedWalkError {
+        UnwalkedWalkError::Io {
+            dir: dir.to_path_buf(),
+            err,
+        }
+    }
+
+    /// Collapse `.` and `..` without resolving symlinks or changing case.
+    pub(crate) fn lexical_clean(path: &Path) -> PathBuf {
+        let mut cleaned = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if cleaned.file_name().is_some() {
+                        cleaned.pop();
+                    }
+                }
+                other => cleaned.push(other.as_os_str()),
+            }
+        }
+        cleaned
+    }
+
+    #[derive(Clone)]
+    struct DirGen {
+        relative: PathBuf,
+        volume: u64,
+        file_id: u128,
+        write_time: u64,
+        change_time: u64,
+    }
+
+    #[derive(Clone)]
+    struct AliasGen {
+        relative: PathBuf,
+        volume: u64,
+        file_id: u128,
+    }
+
+    #[derive(Clone)]
+    struct NameId {
+        relative: PathBuf,
+        list_volume: u64,
+        file_id: u128,
+    }
+
+    #[derive(Clone)]
+    struct UnwalkedCacheEntry {
+        root_volume: u64,
+        root_file_id: u128,
+        globs: std::sync::Arc<Vec<String>>,
+        /// Glob rows and in-tree hardlink siblings. Outside siblings are not a
+        /// property of this directory generation.
+        relative_denies: Vec<UnwalkedRelativeDeny>,
+        directories: Vec<DirGen>,
+        aliases: Vec<AliasGen>,
+        names: Vec<NameId>,
+        wide: bool,
+    }
+
+    struct Slot {
+        generation: u64,
+        seq: u64,
+        entry: UnwalkedCacheEntry,
+    }
+
+    #[derive(Default)]
+    struct UnwalkedCache {
+        slots: HashMap<(u64, u128), Slot>,
+        pins: HashSet<(u64, u128)>,
+        next_gen: u64,
+        next_seq: u64,
+    }
+
+    struct Candidate {
+        generation: u64,
+        directories: Vec<DirGen>,
+        aliases: Vec<AliasGen>,
+        names: Vec<NameId>,
+        denies: Vec<UnwalkedRelativeDeny>,
+        wide: bool,
+    }
+
+    fn cache_lock() -> std::sync::MutexGuard<'static, UnwalkedCache> {
+        static CACHE: OnceLock<Mutex<UnwalkedCache>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| Mutex::new(UnwalkedCache::default()))
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn evict_oldest_unpinned(cache: &mut UnwalkedCache) -> bool {
+        let oldest = cache
+            .slots
+            .iter()
+            .filter(|(key, _)| !cache.pins.contains(*key))
+            .min_by_key(|(_, slot)| slot.seq)
+            .map(|(key, _)| *key);
+        match oldest {
+            Some(key) => {
+                cache.slots.remove(&key);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn cache_store(volume: u64, file_id: u128, entry: UnwalkedCacheEntry) {
+        let mut cache = cache_lock();
+        let key = (volume, file_id);
+        if !cache.slots.contains_key(&key) {
+            while cache.slots.len() >= UNWALKED_CACHE_CAP {
+                if !evict_oldest_unpinned(&mut cache) {
+                    break;
+                }
+            }
+        }
+        let generation = cache.next_gen;
+        cache.next_gen = cache.next_gen.wrapping_add(1);
+        let seq = cache.next_seq;
+        cache.next_seq = cache.next_seq.wrapping_add(1);
+        cache.slots.insert(
+            key,
+            Slot {
+                generation,
+                seq,
+                entry,
+            },
+        );
+    }
+
+    fn joined_relative(root: &Path, relative: &Path) -> PathBuf {
+        if relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(relative)
+        }
+    }
+
+    fn directories_match(root: &Path, dirs: &[DirGen]) -> bool {
+        for dir in dirs {
+            // Do not lexical-clean. `..` across a junction is a different object.
+            let path = joined_relative(root, &dir.relative);
+            let Ok(id) = open_dir_identity(&path) else {
+                return false;
+            };
+            if id.volume != dir.volume
+                || id.file_id != dir.file_id
+                || id.write_time != dir.write_time
+                || id.change_time != dir.change_time
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn aliases_match(root: &Path, aliases: &[AliasGen]) -> bool {
+        for alias in aliases {
+            let path = joined_relative(root, &alias.relative);
+            let Ok(id) = open_dir_key(&path) else {
+                return false;
+            };
+            if id.volume != alias.volume || id.file_id != alias.file_id {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn cache_hit(
+        root: &Path,
+        volume: u64,
+        file_id: u128,
+        policy: &DenyPolicy,
+    ) -> Option<Candidate> {
+        let key = (volume, file_id);
+        let copied = {
+            let cache = cache_lock();
+            let slot = cache.slots.get(&key)?;
+            if slot.entry.root_volume != volume
+                || slot.entry.root_file_id != file_id
+                || slot.entry.globs.as_slice() != policy.globs()
+            {
+                return None;
+            }
+            Candidate {
+                generation: slot.generation,
+                directories: slot.entry.directories.clone(),
+                aliases: slot.entry.aliases.clone(),
+                names: slot.entry.names.clone(),
+                denies: slot.entry.relative_denies.clone(),
+                wide: slot.entry.wide,
+            }
+        };
+        if !directories_match(root, &copied.directories) || !aliases_match(root, &copied.aliases) {
+            return None;
+        }
+        let cache = cache_lock();
+        let slot = cache.slots.get(&key)?;
+        if slot.generation != copied.generation || slot.entry.globs.as_slice() != policy.globs() {
+            return None;
+        }
+        Some(copied)
+    }
+
+    struct DirKey {
+        volume: u64,
+        file_id: u128,
+    }
+
+    struct DirIdentity {
+        volume: u64,
+        file_id: u128,
+        write_time: u64,
+        change_time: u64,
+    }
+
+    struct OwnedDir(DirHandle);
+
+    impl Drop for OwnedDir {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe { CloseHandle(self.0) };
+                self.0 = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: DirHandle,
+        ) -> DirHandle;
+        fn CloseHandle(handle: DirHandle) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: DirHandle,
+            class: i32,
+            buffer: *mut core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            file: DirHandle,
+            buffer: *mut u16,
+            size: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryDirectoryFile(
+            handle: DirHandle,
+            event: DirHandle,
+            apc: *mut core::ffi::c_void,
+            apc_ctx: *mut core::ffi::c_void,
+            io: *mut core::ffi::c_void,
+            buffer: *mut u8,
+            length: u32,
+            class: u32,
+            single: u8,
+            file_name: *mut core::ffi::c_void,
+            restart: u8,
+        ) -> i32;
+    }
+
+    fn open_list_dir(path: &Path) -> std::io::Result<OwnedDir> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // No FILE_FLAG_OPEN_REPARSE_POINT: the handle is the target.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(OwnedDir(handle))
+    }
+
+    fn read_file_id_info(handle: DirHandle) -> std::io::Result<(u64, u128)> {
+        #[repr(C)]
+        struct FileIdInfo {
+            volume: u64,
+            file_id: [u8; 16],
+        }
+        let mut info = std::mem::MaybeUninit::<FileIdInfo>::uninit();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_ID_INFO,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let info = unsafe { info.assume_init() };
+        Ok((info.volume, u128::from_le_bytes(info.file_id)))
+    }
+
+    fn open_dir_key(path: &Path) -> std::io::Result<DirKey> {
+        let owned = open_list_dir(path)?;
+        let (volume, file_id) = read_file_id_info(owned.0)?;
+        Ok(DirKey { volume, file_id })
+    }
+
+    fn basic_times(handle: DirHandle) -> std::io::Result<(u64, u64)> {
+        #[repr(C)]
+        struct Basic {
+            _create: i64,
+            _access: i64,
+            write: i64,
+            change: i64,
+            _attr: u32,
+        }
+        let mut info = std::mem::MaybeUninit::<Basic>::uninit();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                0,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<Basic>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let info = unsafe { info.assume_init() };
+        Ok((info.write as u64, info.change as u64))
+    }
+
+    fn final_path_name(handle: DirHandle) -> std::io::Result<PathBuf> {
+        let mut buf = vec![0u16; 512];
+        loop {
+            let n =
+                unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            if n == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if n as usize >= buf.len() {
+                buf.resize(n as usize + 1, 0);
+                continue;
+            }
+            buf.truncate(n as usize);
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf)));
+        }
+    }
+
+    fn open_dir_identity(path: &Path) -> std::io::Result<DirIdentity> {
+        let owned = open_list_dir(path)?;
+        let (volume, file_id) = read_file_id_info(owned.0)?;
+        let (write_time, change_time) = basic_times(owned.0)?;
+        Ok(DirIdentity {
+            volume,
+            file_id,
+            write_time,
+            change_time,
+        })
+    }
+
+    #[cfg(test)]
+    fn remember_pin(path: &Path, insert: bool) {
+        let Ok(id) = open_dir_key(path) else {
+            return;
+        };
+        let mut cache = cache_lock();
+        let key = (id.volume, id.file_id);
+        if insert {
+            cache.pins.insert(key);
+        } else {
+            cache.pins.remove(&key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_unwalked_read_cache(path: &Path) {
+        remember_pin(path, true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unpin_unwalked_read_cache(path: &Path) {
+        remember_pin(path, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drop_unwalked_read_cache(path: &Path) {
+        let Ok(id) = open_dir_key(path) else {
+            return;
+        };
+        cache_lock().slots.remove(&(id.volume, id.file_id));
+    }
+
+    #[derive(Clone, Copy)]
+    struct NameRef {
+        list_volume: u64,
+        file_id: u128,
+        dir_index: u32,
+        name_off: u32,
+        name_len: u32,
+    }
+
+    struct ListedDir {
+        relative: PathBuf,
+        volume: u64,
+        file_id: u128,
+        write_time: u64,
+        change_time: u64,
+    }
+
+    struct Alias {
+        source_index: usize,
+        onto: PathBuf,
+        volume: u64,
+        file_id: u128,
+    }
+
+    #[derive(Clone)]
+    struct ReplayedName {
+        relative: PathBuf,
+        list_volume: u64,
+        file_id: u128,
+    }
+
+    struct RawEntry {
+        units: Vec<u16>,
+        attrs: u32,
+        file_id: u128,
+    }
+
+    struct SubDir {
+        path: PathBuf,
+        relative: PathBuf,
+        reparse: bool,
+        sensitive: bool,
+    }
+
+    struct Walk<'a> {
+        root: &'a Path,
+        policy: &'a DenyPolicy,
+        limit: usize,
+        class: u32,
+        wide: bool,
+        publish: bool,
+        fast_miss: bool,
+        glob_hits: usize,
+        arena: Vec<u16>,
+        entries: Vec<NameRef>,
+        dirs: Vec<ListedDir>,
+        visited: HashMap<(u64, u128), usize>,
+        aliases: Vec<Alias>,
+        replayed: Vec<ReplayedName>,
+        root_final: Option<PathBuf>,
+        denies: Vec<UnwalkedRelativeDeny>,
+        denied_paths: HashSet<PathBuf>,
+        denied_ids: HashMap<(u64, u128), String>,
+    }
+
+    fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+        let end = at.checked_add(4)?;
+        let raw: [u8; 4] = bytes.get(at..end)?.try_into().ok()?;
+        Some(u32::from_le_bytes(raw))
+    }
+
+    fn parse_dir_entries(bytes: &[u8], class: u32) -> Vec<RawEntry> {
+        let (id_off, id_len, name_off) = if class == FILE_ID_EXTD {
+            (72usize, 16usize, 88usize)
+        } else {
+            (96usize, 8usize, 104usize)
+        };
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            if offset.saturating_add(name_off) > bytes.len() {
+                break;
+            }
+            let Some(next) = read_u32(bytes, offset) else {
+                break;
+            };
+            let Some(attrs) = read_u32(bytes, offset + 56) else {
+                break;
+            };
+            let Some(name_len_u) = read_u32(bytes, offset + 60) else {
+                break;
+            };
+            let name_len = name_len_u as usize;
+            let id_at = offset + id_off;
+            let name_at = offset + name_off;
+            if name_at.saturating_add(name_len) > bytes.len()
+                || id_at.saturating_add(id_len) > bytes.len()
+                || !name_len.is_multiple_of(2)
+            {
+                break;
+            }
+            let file_id = if id_len == 16 {
+                let mut wide_id = [0u8; 16];
+                wide_id.copy_from_slice(&bytes[id_at..id_at + 16]);
+                u128::from_le_bytes(wide_id)
+            } else {
+                let mut narrow = [0u8; 8];
+                narrow.copy_from_slice(&bytes[id_at..id_at + 8]);
+                u128::from(u64::from_le_bytes(narrow))
+            };
+            let units: Vec<u16> = bytes[name_at..name_at + name_len]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            out.push(RawEntry {
+                units,
+                attrs,
+                file_id,
+            });
+            if next == 0 {
+                break;
+            }
+            let next_offset = offset.saturating_add(next as usize);
+            if next_offset <= offset {
+                break;
+            }
+            offset = next_offset;
+        }
+        out
+    }
+
+    fn list_entries(
+        handle: DirHandle,
+        class: &mut u32,
+        wide: &mut bool,
+        allow_fallback: bool,
+    ) -> std::io::Result<Vec<RawEntry>> {
+        const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
+        const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+        #[repr(C)]
+        struct IoStatus {
+            status: usize,
+            information: usize,
+        }
+        let mut raw = vec![0u64; 8192];
+        let mut restart = 1u8;
+        let mut out = Vec::new();
+        let mut saw = false;
+        loop {
+            let mut io = IoStatus {
+                status: 0,
+                information: 0,
+            };
+            note_unwalked_directory_list();
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    handle,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    (&raw mut io).cast::<core::ffi::c_void>(),
+                    raw.as_mut_ptr().cast::<u8>(),
+                    (raw.len() * 8) as u32,
+                    *class,
+                    0,
+                    std::ptr::null_mut(),
+                    restart,
+                )
+            };
+            let bits = status as u32;
+            if allow_fallback
+                && !saw
+                && restart == 1
+                && *class == FILE_ID_BOTH
+                && directory_info_class_rejected(bits)
+            {
+                *class = FILE_ID_EXTD;
+                *wide = true;
+                continue;
+            }
+            restart = 0;
+            if bits == STATUS_NO_MORE_FILES {
+                break;
+            }
+            if directory_info_class_rejected(bits) || bits & 0xC000_0000 == 0xC000_0000 {
+                return Err(std::io::Error::other(format!("status {bits:#x}")));
+            }
+            if status != 0 && bits != STATUS_BUFFER_OVERFLOW {
+                return Err(std::io::Error::other(format!("status {bits:#x}")));
+            }
+            if io.information == 0 {
+                break;
+            }
+            saw = true;
+            let valid = io.information.min(raw.len() * 8);
+            let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), valid) };
+            out.extend(parse_dir_entries(bytes, *class));
+        }
+        Ok(out)
+    }
+
+    fn is_dot_or_dotdot(units: &[u16]) -> bool {
+        units == [u16::from(b'.')] || units == [u16::from(b'.'), u16::from(b'.')]
+    }
+
+    fn same_listing(left: &[RawEntry], right: &[RawEntry]) -> bool {
+        let mut left: Vec<_> = left
+            .iter()
+            .map(|entry| (&entry.units, entry.file_id, entry.attrs))
+            .collect();
+        let mut right: Vec<_> = right
+            .iter()
+            .map(|entry| (&entry.units, entry.file_id, entry.attrs))
+            .collect();
+        left.sort();
+        right.sort();
+        left == right
+    }
+
+    fn append_units(out: &mut String, units: &[u16]) {
+        if units.iter().all(|unit| *unit < 128) {
+            for unit in units {
+                out.push(*unit as u8 as char);
+            }
+            return;
+        }
+        out.push_str(&OsString::from_wide(units).to_string_lossy());
+    }
+
+    fn units_to_string(units: &[u16]) -> String {
+        if units.iter().all(|unit| *unit < 128) {
+            return units.iter().map(|unit| *unit as u8 as char).collect();
+        }
+        OsString::from_wide(units).to_string_lossy().into_owned()
+    }
+
+    fn child_relative(parent: &Path, name: &OsString) -> PathBuf {
+        if parent.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            parent.join(name)
+        }
+    }
+
+    fn rewrite_relative(path: &Path, source: &Path, onto: &Path) -> Option<PathBuf> {
+        let path: Vec<_> = path.components().collect();
+        let source: Vec<_> = source.components().collect();
+        if path.len() < source.len() || path[..source.len()] != source[..] {
+            return None;
+        }
+        let mut out = onto.to_path_buf();
+        for component in &path[source.len()..] {
+            out.push(component.as_os_str());
+        }
+        Some(out)
+    }
+
+    fn push_deny(
+        state: &mut Walk<'_>,
+        row: UnwalkedRelativeDeny,
+        counts: bool,
+        cap_dir: &Path,
+    ) -> Result<bool, UnwalkedWalkError> {
+        if state.denied_paths.contains(&row.relative) {
+            return Ok(false);
+        }
+        if counts && state.glob_hits >= state.limit {
+            return Err(UnwalkedWalkError::Cap {
+                dir: cap_dir.to_path_buf(),
+                rows: Vec::new(),
+            });
+        }
+        if counts {
+            state.glob_hits += 1;
+        }
+        state.denied_paths.insert(row.relative.clone());
+        state.denies.push(row);
+        Ok(true)
+    }
+
+    fn win_path_key(path: &Path) -> String {
+        let text = path.to_string_lossy().replace('/', "\\");
+        let stripped = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+            format!("\\\\{rest}")
+        } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+            rest.to_string()
+        } else {
+            text
+        };
+        stripped.trim_end_matches('\\').to_ascii_lowercase()
+    }
+
+    fn win_path_under(path: &Path, root: &Path) -> bool {
+        let path = win_path_key(path);
+        let root = win_path_key(root);
+        path == root || path.starts_with(&format!("{root}\\"))
+    }
+
+    fn is_drive_prefix(segment: &str) -> bool {
+        let bytes = segment.as_bytes();
+        bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    }
+
+    fn segment_is_plain(segment: &str) -> bool {
+        !segment.is_empty()
+            && segment.is_ascii()
+            && !segment.ends_with([' ', '.'])
+            && !segment.as_bytes().contains(&b':')
+    }
+
+    fn ends_with_ignore(segment: &str, suffix: &str) -> bool {
+        segment.len() >= suffix.len()
+            && segment[segment.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    }
+
+    fn starts_with_ignore(segment: &str, prefix: &str) -> bool {
+        segment.len() >= prefix.len() && segment[..prefix.len()].eq_ignore_ascii_case(prefix)
+    }
+
+    fn segment_is_sensitive(segment: &str) -> bool {
+        const NAMES: &[&str] = &[
+            ".ssh",
+            ".docker",
+            ".kube",
+            ".gnupg",
+            ".aws",
+            "secrets",
+            "credentials",
+            "gateway",
+            "private-keys-v1.d",
+        ];
+        NAMES.iter().any(|name| segment.eq_ignore_ascii_case(name))
+    }
+
+    /// `true` when this one segment can match the default deny globs.
+    /// A non-plain name is unsure, so the compiled matcher still runs.
+    fn segment_might_match(segment: &str) -> bool {
+        if !segment_is_plain(segment) || segment_is_sensitive(segment) {
+            return true;
+        }
+        if segment.eq_ignore_ascii_case(".env") {
+            return true;
+        }
+        if starts_with_ignore(segment, ".env.") {
+            return !super::is_env_template_basename(segment);
+        }
+        if [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|ext| ends_with_ignore(segment, ext))
+        {
+            return true;
+        }
+        const EXACT: &[&str] = &[
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            "id_eddsa",
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            "kubeconfig",
+            "secrets.json",
+            "token.json",
+            "secring.gpg",
+            "credentials.json",
+            "auth.json",
+        ];
+        if EXACT.iter().any(|name| segment.eq_ignore_ascii_case(name)) {
+            return true;
+        }
+        if starts_with_ignore(segment, "service-account") && ends_with_ignore(segment, ".json") {
+            return true;
+        }
+        starts_with_ignore(segment, "auth-") && ends_with_ignore(segment, ".json")
+    }
+
+    #[cfg(test)]
+    fn path_is_default_miss(path: &str) -> bool {
+        for (index, segment) in path
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty())
+            .enumerate()
+        {
+            if index == 0 && is_drive_prefix(segment) {
+                continue;
+            }
+            if segment_might_match(segment) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn root_is_sensitive(path: &Path) -> bool {
+        path_as_glob(path)
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty())
+            .any(|segment| !is_drive_prefix(segment) && segment_is_sensitive(segment))
+    }
+
+    fn name_is_definite_miss(units: &[u16]) -> bool {
+        if units.len() > 128 || units.iter().any(|unit| *unit >= 128) {
+            return false;
+        }
+        let mut buf = [0u8; 128];
+        for (index, unit) in units.iter().enumerate() {
+            buf[index] = *unit as u8;
+        }
+        let Ok(name) = std::str::from_utf8(&buf[..units.len()]) else {
+            return false;
+        };
+        !segment_might_match(name)
+    }
+
+    fn units_are_sensitive(units: &[u16]) -> bool {
+        if units.len() > 128 || units.iter().any(|unit| *unit >= 128) {
+            return true;
+        }
+        let mut buf = [0u8; 128];
+        for (index, unit) in units.iter().enumerate() {
+            buf[index] = *unit as u8;
+        }
+        let Ok(name) = std::str::from_utf8(&buf[..units.len()]) else {
+            return true;
+        };
+        segment_is_sensitive(name)
+    }
+
+    /// Same default-glob skip as the walker, on a full path string.
+    #[cfg(test)]
+    pub(super) fn unwalked_fast_glob(policy: &DenyPolicy, path: &str) -> Option<String> {
+        if policy.globs() == super::default_secret_denies().as_slice() && path_is_default_miss(path)
+        {
+            return None;
+        }
+        super::cached_deny_glob(policy, path, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_children(
+        state: &mut Walk<'_>,
+        dir: &Path,
+        parent_relative: &Path,
+        parent_index: usize,
+        list_volume: u64,
+        entries: &[RawEntry],
+        dir_sensitive: bool,
+        depth: usize,
+    ) -> Result<(), UnwalkedWalkError> {
+        let mut prefix = path_as_glob(dir);
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let mut slashed = String::new();
+        let mut subs = Vec::new();
+        let parent_index = u32::try_from(parent_index)
+            .map_err(|_| io_at(dir, std::io::Error::other("too many directories")))?;
+        let mut kept = Vec::new();
+        for entry in entries {
+            if is_dot_or_dotdot(&entry.units) {
+                continue;
+            }
+            if state.arena.len() > u32::MAX as usize || entry.units.len() > u32::MAX as usize {
+                return Err(io_at(
+                    dir,
+                    std::io::Error::other("directory name table is too large"),
+                ));
+            }
+            let name_off = state.arena.len() as u32;
+            let name_len = entry.units.len() as u32;
+            state.arena.extend_from_slice(&entry.units);
+            state.entries.push(NameRef {
+                list_volume,
+                file_id: entry.file_id,
+                dir_index: parent_index,
+                name_off,
+                name_len,
+            });
+            kept.push(entry);
+        }
+        for entry in kept {
+            let is_dir = entry.attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let definite_miss =
+                state.fast_miss && !dir_sensitive && name_is_definite_miss(&entry.units);
+            if !definite_miss {
+                slashed.clear();
+                slashed.push_str(&prefix);
+                append_units(&mut slashed, &entry.units);
+            }
+            if !definite_miss && let Some(glob) = cached_deny_glob(state.policy, &slashed, None) {
+                let name = OsString::from_wide(&entry.units);
+                let relative = child_relative(parent_relative, &name);
+                let added = push_deny(
+                    state,
+                    UnwalkedRelativeDeny {
+                        relative,
+                        kind: DestDenyKind::DenyGlob,
+                        matched: Some(glob),
+                    },
+                    true,
+                    dir,
+                )?;
+                if added && entry.file_id != 0 {
+                    state
+                        .denied_ids
+                        .entry((list_volume, entry.file_id))
+                        .or_insert_with(|| units_to_string(&entry.units));
+                }
+            }
+            if is_dir {
+                let name = OsString::from_wide(&entry.units);
+                subs.push(SubDir {
+                    path: dir.join(&name),
+                    relative: child_relative(parent_relative, &name),
+                    reparse: entry.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+                    sensitive: dir_sensitive || units_are_sensitive(&entry.units),
+                });
+            }
+        }
+        // Real directories first, so a junction is the second name and replays.
+        subs.sort_by_key(|sub| sub.reparse);
+        for sub in subs {
+            visit(state, &sub.path, &sub.relative, sub.sensitive, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn visit(
+        state: &mut Walk<'_>,
+        path: &Path,
+        relative: &Path,
+        dir_sensitive: bool,
+        depth: usize,
+    ) -> Result<(), UnwalkedWalkError> {
+        if depth >= UNWALKED_DEPTH_LIMIT {
+            return Err(io_at(path, std::io::Error::other("directory depth limit")));
+        }
+        let owned = open_list_dir(path).map_err(|err| io_at(path, err))?;
+        // Listing ids name the reparse. This handle is the opened target.
+        let (volume, file_id) = read_file_id_info(owned.0).map_err(|err| io_at(path, err))?;
+        let key = (volume, file_id);
+        if let Some(&source_index) = state.visited.get(&key) {
+            state.aliases.push(Alias {
+                source_index,
+                onto: relative.to_path_buf(),
+                volume,
+                file_id,
+            });
+            return Ok(());
+        }
+        let source_index = state.dirs.len();
+        state.visited.insert(key, source_index);
+        if source_index == 0 {
+            state.root_final = Some(final_path_name(owned.0).map_err(|err| io_at(path, err))?);
+        }
+        state.dirs.push(ListedDir {
+            relative: relative.to_path_buf(),
+            volume,
+            file_id,
+            write_time: 0,
+            change_time: 0,
+        });
+        let before_info = win_handle_info(owned.0).ok();
+        let before_times = basic_times(owned.0).ok();
+        let entries = list_entries(
+            owned.0,
+            &mut state.class,
+            &mut state.wide,
+            source_index == 0,
+        )
+        .map_err(|err| io_at(path, err))?;
+        unwalked_before_dir_time_recheck(path);
+        let after_times = basic_times(owned.0).ok();
+        // A create during the query often leaves both times unchanged on this
+        // handle. A second listing is the check that sees the new name.
+        let confirm = list_entries(owned.0, &mut state.class, &mut state.wide, false)
+            .map_err(|err| io_at(path, err))?;
+        let stable = match (before_times, after_times) {
+            (Some(before), Some(after)) if before == after => Some(before),
+            _ => None,
+        };
+        if stable.is_none() || !same_listing(&entries, &confirm) {
+            state.publish = false;
+        }
+        if let Some((write_time, change_time)) = stable {
+            state.dirs[source_index].write_time = write_time;
+            state.dirs[source_index].change_time = change_time;
+        }
+        let list_volume = if state.class == FILE_ID_EXTD {
+            volume
+        } else {
+            before_info
+                .as_ref()
+                .map(|info| u64::from(info.volume))
+                .unwrap_or(0)
+        };
+        drop(owned);
+        let parent_relative = state.dirs[source_index].relative.clone();
+        record_children(
+            state,
+            path,
+            &parent_relative,
+            source_index,
+            list_volume,
+            &entries,
+            dir_sensitive,
+            depth,
+        )
+    }
+
+    fn add_outside_ids(state: &mut Walk<'_>, existing: &[DestDeny]) {
+        for deny in existing {
+            if win_path_under(&deny.path, state.root) {
+                continue;
+            }
+            let opened = if state.wide {
+                loose_entry_id_extd(&deny.path)
+            } else {
+                loose_entry_id(&deny.path).map(|(volume, file_id, _)| (volume, u128::from(file_id)))
+            };
+            let Some((volume, file_id)) = opened else {
+                continue;
+            };
+            if file_id == 0 {
+                continue;
+            }
+            let basename = deny
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            state
+                .denied_ids
+                .entry((volume, file_id))
+                .or_insert(basename);
+        }
+    }
+
+    fn arena_name(arena: &[u16], entry: NameRef) -> OsString {
+        let start = entry.name_off as usize;
+        let end = start + entry.name_len as usize;
+        OsString::from_wide(&arena[start..end])
+    }
+
+    fn sibling_pass(state: &mut Walk<'_>) -> Result<(), UnwalkedWalkError> {
+        let hits: Vec<(NameRef, String)> = state
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                if entry.file_id == 0 {
+                    return None;
+                }
+                let matched = state
+                    .denied_ids
+                    .get(&(entry.list_volume, entry.file_id))?
+                    .clone();
+                Some((*entry, matched))
+            })
+            .collect();
+        let cap_dir = state.root.to_path_buf();
+        for (entry, matched) in hits {
+            let name = arena_name(&state.arena, entry);
+            let parent = state.dirs[entry.dir_index as usize].relative.clone();
+            let relative = child_relative(&parent, &name);
+            push_sibling(state, relative, matched, &cap_dir)?;
+        }
+        let replayed = state.replayed.clone();
+        for name in replayed {
+            if name.file_id == 0 {
+                continue;
+            }
+            let Some(matched) = state
+                .denied_ids
+                .get(&(name.list_volume, name.file_id))
+                .cloned()
+            else {
+                continue;
+            };
+            push_sibling(state, name.relative, matched, &cap_dir)?;
+        }
+        Ok(())
+    }
+
+    fn push_sibling(
+        state: &mut Walk<'_>,
+        relative: PathBuf,
+        matched: String,
+        cap_dir: &Path,
+    ) -> Result<(), UnwalkedWalkError> {
+        push_deny(
+            state,
+            UnwalkedRelativeDeny {
+                relative,
+                kind: DestDenyKind::HardlinkSibling,
+                matched: Some(matched),
+            },
+            false,
+            cap_dir,
+        )?;
+        Ok(())
+    }
+
+    fn replay_aliases(state: &mut Walk<'_>) -> Result<(), UnwalkedWalkError> {
+        let aliases = std::mem::take(&mut state.aliases);
+        let entries = state.entries.clone();
+        let cap_dir = state.root.to_path_buf();
+        for alias in &aliases {
+            let source = state.dirs[alias.source_index].relative.clone();
+            // The junction's own name can match a directory glob the target name did not.
+            glob_one(state, &alias.onto, None, &cap_dir)?;
+            for entry in &entries {
+                let parent = state.dirs[entry.dir_index as usize].relative.clone();
+                if parent != source && rewrite_relative(&parent, &source, Path::new("x")).is_none()
+                {
+                    continue;
+                }
+                let name = arena_name(&state.arena, *entry);
+                let old_rel = child_relative(&parent, &name);
+                let Some(relative) = rewrite_relative(&old_rel, &source, &alias.onto) else {
+                    continue;
+                };
+                state.replayed.push(ReplayedName {
+                    relative: relative.clone(),
+                    list_volume: entry.list_volume,
+                    file_id: entry.file_id,
+                });
+                glob_one(
+                    state,
+                    &relative,
+                    Some((entry.list_volume, entry.file_id)),
+                    &cap_dir,
+                )?;
+            }
+        }
+        state.aliases = aliases;
+        Ok(())
+    }
+
+    fn glob_one(
+        state: &mut Walk<'_>,
+        relative: &Path,
+        id: Option<(u64, u128)>,
+        cap_dir: &Path,
+    ) -> Result<(), UnwalkedWalkError> {
+        let full = joined_relative(state.root, relative);
+        let slashed = path_as_glob(&full);
+        let Some(glob) = cached_deny_glob(state.policy, &slashed, None) else {
+            return Ok(());
+        };
+        let added = push_deny(
+            state,
+            UnwalkedRelativeDeny {
+                relative: relative.to_path_buf(),
+                kind: DestDenyKind::DenyGlob,
+                matched: Some(glob),
+            },
+            true,
+            cap_dir,
+        )?;
+        if added
+            && let Some((volume, file_id)) = id
+            && file_id != 0
+        {
+            let basename = relative
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            state
+                .denied_ids
+                .entry((volume, file_id))
+                .or_insert(basename);
+        }
+        Ok(())
+    }
+
+    fn name_index(state: &Walk<'_>) -> Vec<NameId> {
+        let mut names = Vec::with_capacity(state.entries.len() + state.replayed.len());
+        for entry in &state.entries {
+            let name = arena_name(&state.arena, *entry);
+            let parent = &state.dirs[entry.dir_index as usize].relative;
+            names.push(NameId {
+                relative: child_relative(parent, &name),
+                list_volume: entry.list_volume,
+                file_id: entry.file_id,
+            });
+        }
+        for name in &state.replayed {
+            names.push(NameId {
+                relative: name.relative.clone(),
+                list_volume: name.list_volume,
+                file_id: name.file_id,
+            });
+        }
+        names
+    }
+
+    fn outside_sibling_rows(
+        names: &[NameId],
+        existing: &[DestDeny],
+        root: &Path,
+        wide: bool,
+    ) -> Vec<UnwalkedRelativeDeny> {
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        for deny in existing {
+            if win_path_under(&deny.path, root) {
+                continue;
+            }
+            let opened = if wide {
+                loose_entry_id_extd(&deny.path)
+            } else {
+                loose_entry_id(&deny.path).map(|(volume, file_id, _)| (volume, u128::from(file_id)))
+            };
+            let Some((volume, file_id)) = opened else {
+                continue;
+            };
+            if file_id == 0 {
+                continue;
+            }
+            let matched = deny
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for name in names {
+                if name.file_id != file_id || name.list_volume != volume {
+                    continue;
+                }
+                if !seen.insert(name.relative.clone()) {
+                    continue;
+                }
+                rows.push(UnwalkedRelativeDeny {
+                    relative: name.relative.clone(),
+                    kind: DestDenyKind::HardlinkSibling,
+                    matched: Some(matched.clone()),
+                });
+            }
+        }
+        rows
+    }
+
+    fn lexical_same_dir(root: &Path, opened: &DirKey) -> bool {
+        let lexical = lexical_clean(root);
+        if lexical == root {
+            return true;
+        }
+        open_dir_key(&lexical)
+            .map(|key| key.volume == opened.volume && key.file_id == opened.file_id)
+            .unwrap_or(false)
+    }
+
+    fn outcome(
+        root: &Path,
+        opened: &DirKey,
+        root_final: PathBuf,
+        rows: Vec<UnwalkedRelativeDeny>,
+    ) -> UnwalkedReadOutcome {
+        UnwalkedReadOutcome {
+            lexical_same: lexical_same_dir(root, opened),
+            root_final,
+            rows,
+        }
+    }
+
+    pub(crate) fn unwalked_read_denies(
+        root: &Path,
+        policy: &DenyPolicy,
+        existing: &[DestDeny],
+        limit: usize,
+    ) -> Result<UnwalkedReadOutcome, UnwalkedWalkError> {
+        let owned = open_list_dir(root).map_err(|err| io_at(root, err))?;
+        let (volume, file_id) = read_file_id_info(owned.0).map_err(|err| io_at(root, err))?;
+        let root_final = final_path_name(owned.0).map_err(|err| io_at(root, err))?;
+        drop(owned);
+        let opened = DirKey { volume, file_id };
+        if let Some(hit) = cache_hit(root, volume, file_id, policy) {
+            let mut rows = hit.denies;
+            for row in outside_sibling_rows(&hit.names, existing, root, hit.wide) {
+                if rows.iter().any(|have| have.relative == row.relative) {
+                    continue;
+                }
+                rows.push(row);
+            }
+            return Ok(outcome(root, &opened, root_final, rows));
+        }
+        let mut state = Walk {
+            root,
+            policy,
+            limit,
+            class: FILE_ID_BOTH,
+            wide: false,
+            publish: true,
+            glob_hits: 0,
+            fast_miss: policy.globs() == super::default_secret_denies().as_slice(),
+            arena: Vec::new(),
+            entries: Vec::new(),
+            dirs: Vec::new(),
+            visited: HashMap::new(),
+            aliases: Vec::new(),
+            replayed: Vec::new(),
+            root_final: None,
+            denies: Vec::new(),
+            denied_paths: HashSet::new(),
+            denied_ids: HashMap::new(),
+        };
+        if let Err(err) = visit(&mut state, root, Path::new(""), root_is_sensitive(root), 0) {
+            if let UnwalkedWalkError::Cap { dir, .. } = err {
+                sibling_pass(&mut state)?;
+                return Err(UnwalkedWalkError::Cap {
+                    dir,
+                    rows: state.denies,
+                });
+            }
+            return Err(err);
+        }
+        replay_aliases(&mut state)?;
+        sibling_pass(&mut state)?;
+        let tree_denies = state.denies.clone();
+        let names = name_index(&state);
+        add_outside_ids(&mut state, existing);
+        sibling_pass(&mut state)?;
+        if state.publish && !state.dirs.is_empty() {
+            let root_volume = state.dirs[0].volume;
+            let root_file_id = state.dirs[0].file_id;
+            cache_store(
+                root_volume,
+                root_file_id,
+                UnwalkedCacheEntry {
+                    root_volume,
+                    root_file_id,
+                    globs: policy.globs_arc(),
+                    relative_denies: tree_denies,
+                    directories: state
+                        .dirs
+                        .iter()
+                        .map(|dir| DirGen {
+                            relative: dir.relative.clone(),
+                            volume: dir.volume,
+                            file_id: dir.file_id,
+                            write_time: dir.write_time,
+                            change_time: dir.change_time,
+                        })
+                        .collect(),
+                    aliases: state
+                        .aliases
+                        .iter()
+                        .map(|alias| AliasGen {
+                            relative: alias.onto.clone(),
+                            volume: alias.volume,
+                            file_id: alias.file_id,
+                        })
+                        .collect(),
+                    names,
+                    wide: state.wide,
+                },
+            );
+        }
+        let root_final = state.root_final.unwrap_or(root_final);
+        Ok(outcome(root, &opened, root_final, state.denies))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unwalked_list_class(
+        dir: &Path,
+        class: u32,
+    ) -> Result<Vec<(PathBuf, u128)>, String> {
+        let owned = open_list_dir(dir).map_err(|err| err.to_string())?;
+        let mut class = class;
+        let mut wide = class == FILE_ID_EXTD;
+        let entries = list_entries(owned.0, &mut class, &mut wide, false).map_err(|err| {
+            let message = err.to_string();
+            if class_was_rejected(&message) {
+                format!("class rejected: {message}")
+            } else {
+                message
+            }
+        })?;
+        let mut out = Vec::new();
+        for entry in entries {
+            if is_dot_or_dotdot(&entry.units) {
+                continue;
+            }
+            out.push((
+                PathBuf::from(OsString::from_wide(&entry.units)),
+                entry.file_id,
+            ));
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    fn class_was_rejected(message: &str) -> bool {
+        let Some(rest) = message.split("status ").nth(1) else {
+            return false;
+        };
+        let token = rest.split_whitespace().next().unwrap_or("");
+        let token = token.trim_start_matches("0x");
+        let Ok(status) = u32::from_str_radix(token, 16) else {
+            return false;
+        };
+        super::directory_info_class_rejected(status)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn lexical_clean_collapses_parent_segments() {
+        let cleaned = lexical_clean(Path::new(r"C:\Python\Lib\encodings\..\encodings\.env"));
+        assert_eq!(cleaned, PathBuf::from(r"C:\Python\Lib\encodings\.env"));
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use unwalked_win::{
+    UnwalkedReadOutcome, UnwalkedWalkError, lexical_clean, unwalked_read_denies,
+};
+#[cfg(all(windows, test))]
+pub(crate) use unwalked_win::{
+    drop_unwalked_read_cache, pin_unwalked_read_cache, reset_unwalked_directory_lists,
+    set_unwalked_before_dir_time_recheck, unpin_unwalked_read_cache, unwalked_directory_lists,
+    unwalked_list_class,
+};
 
 fn peel_shell_meta(s: &str) -> &str {
     s.trim_matches(|c: char| matches!(c, ';' | '|' | '&' | ')' | '(' | '<' | '>' | '`' | ','))

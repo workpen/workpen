@@ -126,9 +126,19 @@ The parent is trusted. The child is not.
   and does not open each ordinary file. Class 37 is tried first. If
   that class is rejected, class 60 lists the 128-bit id, and a
   workspace secret is opened with `FileIdInfo` rather than truncated
-  to 64 bits. A deny-glob basename, and every other name in that tree
-  with the same file id, stays denied.
-  `with_read_root` still opens files.
+  to 64 bits. A deny-glob basename stays denied. Another name from
+  that listing with the same file id stays denied, including when a
+  later call's outside deny list names a new file id.
+  On Windows the token jail does not stamp that tree. A normal
+  directory fails closed on AppContainer apply and on the
+  write-restricted grant instead of writing a per-file ACE, and the
+  child is not started. System32 and Program Files stay readable and
+  are not deny-scanned. The deny scan keeps the other rows in this
+  process. A later call lists again when a visited directory's file
+  id, write time, or change time differs, or when a junction target's
+  file id differs.
+  `with_read_root` still opens files and is the read root the token
+  jail stamps.
   Overlapping jails, including two OS processes, keep that deny until
   the last one exits.
   On Windows, `with_replace_existing` lets the token jail replace regular
@@ -371,14 +381,16 @@ The parent is trusted. The child is not.
   `ProgramFiles`. Other paths are not readable. That is an allow
   list, not a whole-disk read. The workspace jail uses that same
   allow list. Profile-secret denies are the extra restriction.
-  A directory the host passes as a read
-  root grants the files and subdirectories already in it. The token
-  jail stamps those existing files, including a tree larger than
-  65536, and still fails when a directory cannot be listed or the
-  depth passes 64. System32 and Program Files stay unwalked. The
-  process container does not walk that tree to stamp ACEs. A file created in
-  that directory during the call inherits the read allow. That copy
-  is removed when the call returns. The workspace grant, including a read-only
+  A directory the host passes to `with_read_root` grants the files
+  and subdirectories already in it. The token jail stamps those
+  existing files, including a tree larger than 65536, and still fails
+  when a directory cannot be listed or the depth passes 64.
+  A file created in that directory during the call inherits the read
+  allow. That copy is removed when the call returns.
+  `with_read_root_unwalked` does not stamp. AppContainer apply of a
+  normal directory fails closed and does not start the child.
+  System32 and Program Files stay readable and are not deny-scanned. The
+  process container does not walk that tree to stamp ACEs. The workspace grant, including a read-only
   workspace, still includes files that are already in it.
 - `spawn_reexec` follows the policy. When the network is blocked,
   the AppContainer has no internet client capability and no loopback
