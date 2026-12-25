@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.4](https://github.com/workpen/workpen/compare/v0.19.3...v0.19.4) (2026-12-25)
+
+
+### Bug Fixes
+
+* skip the Token stamp and cache unwalked deny scans ([#704](https://github.com/workpen/workpen/issues/704)) ([41efa51](https://github.com/workpen/workpen/commit/41efa5178b58896d13d7ee82487f7f6722f1177c))
+
 ## [0.19.3](https://github.com/workpen/workpen/compare/v0.19.2...v0.19.3) (2026-12-25)
 
 
