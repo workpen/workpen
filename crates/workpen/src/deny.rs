@@ -6042,13 +6042,18 @@ mod unwalked_win {
         }
         let long = units.len() > MAX_PATH_WITHOUT_NUL;
         let dot = has_dot_component(&units);
+        let needs = component_needs_verbatim(&units);
         let drive = is_drive_absolute(&units) || is_unc_absolute(&units);
-        // `.` and `..` stay unprefixed so Win32 still resolves a junction.
-        // A trailing dot or space is a different name, so it needs `\\?\`.
+        // A path that is only `.` or `..` stays unprefixed so Win32 still
+        // resolves a junction. A trailing dot next to `..` is not that path:
+        // leaving it capable would skip the real directory as NotFound.
+        if dot && needs {
+            return finish_open_name(units, false);
+        }
         if dot {
             return finish_open_name(units, !long);
         }
-        if drive && (long || component_needs_verbatim(&units)) {
+        if drive && (long || needs) {
             return finish_open_name(prefix_verbatim(&units), true);
         }
         if long {
@@ -6752,10 +6757,24 @@ mod unwalked_win {
         super::cached_deny_glob(policy, path, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn name_needs_verbatim(units: &[u16]) -> bool {
+        segment_needs_verbatim(units)
+    }
+
+    fn child_open_path(parent: &Path, parent_final: &Path, name: &OsString) -> PathBuf {
+        let literal = parent.join(name);
+        if name_needs_verbatim(&name.encode_wide().collect::<Vec<_>>()) {
+            // The opened parent's final path has no literal `..`, so a
+            // trailing dot or space still receives `\\?\`.
+            return parent_final.join(name);
+        }
+        literal
+    }
+
     fn record_children(
         state: &mut Walk<'_>,
         dir: &Path,
+        parent_final: &Path,
         parent_relative: &Path,
         parent_index: usize,
         list_volume: u64,
@@ -6826,7 +6845,7 @@ mod unwalked_win {
             if is_dir {
                 let name = OsString::from_wide(&entry.units);
                 subs.push(SubDir {
-                    path: dir.join(&name),
+                    path: child_open_path(dir, parent_final, &name),
                     relative: child_relative(parent_relative, &name),
                     reparse: entry.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
                     sensitive: dir_sensitive || units_are_sensitive(&entry.units),
@@ -6903,8 +6922,9 @@ mod unwalked_win {
         }
         let source_index = state.dirs.len();
         state.visited.insert(key, source_index);
+        let opened_final = final_path_name(owned.0).map_err(|err| io_at(path, err))?;
         if source_index == 0 {
-            state.root_final = Some(final_path_name(owned.0).map_err(|err| io_at(path, err))?);
+            state.root_final = Some(opened_final.clone());
         }
         state.dirs.push(ListedDir {
             relative: relative.to_path_buf(),
@@ -6952,6 +6972,7 @@ mod unwalked_win {
         record_children(
             state,
             path,
+            &opened_final,
             &parent_relative,
             source_index,
             list_volume,
@@ -7645,6 +7666,44 @@ mod unwalked_win {
         hardlink_capable(&secret, &notes);
         let outcome =
             unwalked_read_denies(&lib, &super::DenyPolicy::default(), &[], 64).expect("walk");
+        assert!(
+            outcome
+                .rows
+                .iter()
+                .any(|row| row_is(row, DestDenyKind::DenyGlob, r"d.\.env")),
+            "d.\\.env missing: {:?}",
+            outcome.rows
+        );
+        assert!(
+            outcome
+                .rows
+                .iter()
+                .any(|row| row_is(row, DestDenyKind::HardlinkSibling, "notes.txt")),
+            "notes.txt hardlink missing: {:?}",
+            outcome.rows
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unwalked_read_dotdot_parent_denies_a_trailing_dot_child() {
+        let root = tempfile::tempdir().expect("temp");
+        let anchor = root.path().join("anchor");
+        std::fs::create_dir(&anchor).expect("anchor");
+        let walk = anchor.join("..").join("anchor");
+        let dotted = anchor.join("d.");
+        create_dir_capable(&dotted);
+        let secret = dotted.join(".env");
+        write_file_capable(&secret, b"SECRET=1\n");
+        let notes = anchor.join("notes.txt");
+        hardlink_capable(&secret, &notes);
+        let mixed = walk.join("d.");
+        assert!(
+            !directory_open_name(&mixed).capable,
+            "a .. path with a trailing dot was capable"
+        );
+        let outcome =
+            unwalked_read_denies(&walk, &super::DenyPolicy::default(), &[], 64).expect("walk");
         assert!(
             outcome
                 .rows

@@ -10799,6 +10799,7 @@ struct StampOutcome {
 struct PendingStampFile {
     path: PathBuf,
     id: Option<(u64, u128)>,
+    parent: String,
 }
 
 struct StampWalk<'a> {
@@ -10813,9 +10814,51 @@ struct StampWalk<'a> {
     /// File ids of dest denies and of secrets found while walking.
     secret_ids: HashMap<(u64, u128), ()>,
     pending: Vec<PendingStampFile>,
+    /// Normalized directory whose child directory open returned NotFound.
+    /// Files in that directory are not granted. A sibling directory is not
+    /// in this set.
+    blocked_parents: HashSet<String>,
+    listing_parent: Option<String>,
     guards: Vec<AclRestore>,
     directories: Vec<StampDir>,
     publish: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static STAMP_AFTER_LIST: Cell<Option<fn(&Path)>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_stamp_after_list(hook: Option<fn(&Path)>) {
+    STAMP_AFTER_LIST.with(|slot| slot.set(hook));
+}
+
+fn stamp_after_list(dir: &Path) {
+    #[cfg(test)]
+    if let Some(hook) = STAMP_AFTER_LIST.with(|slot| slot.get()) {
+        hook(dir);
+    }
+}
+
+fn name_needs_verbatim(name: &OsStr) -> bool {
+    let units: Vec<u16> = name.encode_wide().collect();
+    if units.is_empty() {
+        return false;
+    }
+    let last = units[units.len() - 1];
+    if last != u16::from(b'.') && last != u16::from(b' ') {
+        return false;
+    }
+    units.as_slice() != [u16::from(b'.')] && units.as_slice() != [u16::from(b'.'), u16::from(b'.')]
+}
+
+fn child_stamp_path(parent_listed: &Path, parent_final: &Path, name: &OsStr) -> PathBuf {
+    if name_needs_verbatim(name) {
+        parent_final.join(name)
+    } else {
+        parent_listed.join(name)
+    }
 }
 
 thread_local! {
@@ -11344,8 +11387,16 @@ fn revoke_stamp_under(
     if depth >= READ_GRANT_DEPTH_LIMIT {
         return Err(revoke_incomplete(dir, "depth limit"));
     }
-    let entries = read_stamp_revoke_dir(dir)?;
     let mut failed: Option<KernelError> = None;
+    if let Err(err) = revoke_stamp_allow(dir, sid)
+        && !acl_is_access_denied(&err)
+    {
+        failed = Some(err);
+    }
+    let entries = match read_stamp_revoke_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => return Err(failed.unwrap_or(err)),
+    };
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -11499,7 +11550,7 @@ fn stamp_level(
     let file = match open_stamp_dir(&opened.wide) {
         Ok(file) => file,
         Err(err) if depth > 0 && opened.capable && win32_missing(&err) => {
-            walk.publish = false;
+            note_vanished_child(walk);
             return Ok(());
         }
         Err(err) => return Err(read_root_incomplete(walk.root, dir, &err.to_string())),
@@ -11514,12 +11565,11 @@ fn stamp_level(
     let ident = identity_from_handle(file.raw())
         .map_err(|err| read_root_incomplete(walk.root, dir, &err.to_string()))?;
     let before = (ident.write_time, ident.change_time);
-    let entries = match read_grant_dir(dir) {
+    // List the wide name this open used. An unprefixed `d.` is a different directory.
+    let list_at = units_to_path(&opened.wide);
+    let parent_final = final_path_from_handle(file.raw()).unwrap_or_else(|| list_at.clone());
+    let entries = match read_grant_dir(&list_at) {
         Ok(entries) => entries,
-        Err(err) if depth > 0 && io_missing(&err) => {
-            walk.publish = false;
-            return Ok(());
-        }
         Err(err) => {
             return Err(read_root_incomplete(
                 walk.root,
@@ -11528,6 +11578,8 @@ fn stamp_level(
             ));
         }
     };
+    let listed: Vec<_> = entries.collect();
+    stamp_after_list(dir);
     let after = identity_from_handle(file.raw()).map(|ident| (ident.write_time, ident.change_time));
     if let Ok(after) = after
         && after == before
@@ -11542,7 +11594,10 @@ fn stamp_level(
     } else {
         walk.publish = false;
     }
-    for entry in entries {
+    let saved_parent = walk.listing_parent.clone();
+    walk.listing_parent = Some(normalize_win_path(dir));
+    let mut child_err = None;
+    for entry in listed {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) if io_missing(&err) => {
@@ -11550,18 +11605,39 @@ fn stamp_level(
                 continue;
             }
             Err(err) => {
-                return Err(read_root_incomplete(
+                child_err = Some(read_root_incomplete(
                     walk.root,
                     dir,
                     &format!("cannot list ({err})"),
                 ));
+                break;
             }
         };
-        let path = entry.path();
-        let relative = child_relative(relative, &entry.file_name());
-        stamp_child(&path, &relative, depth + 1, walk)?;
+        let name = entry.file_name();
+        let listed_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let path = child_stamp_path(&list_at, &parent_final, &name);
+        let relative = child_relative(relative, &name);
+        match stamp_child(&path, &relative, depth + 1, walk) {
+            Ok(true) if listed_dir => note_vanished_child(walk),
+            Ok(_) => {}
+            Err(err) => {
+                child_err = Some(err);
+                break;
+            }
+        }
     }
-    Ok(())
+    walk.listing_parent = saved_parent;
+    match child_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn note_vanished_child(walk: &mut StampWalk<'_>) {
+    walk.publish = false;
+    if let Some(parent) = walk.listing_parent.clone() {
+        walk.blocked_parents.insert(parent);
+    }
 }
 
 fn stamp_file_id(path: &Path) -> Option<(u64, u128)> {
@@ -11629,12 +11705,18 @@ fn write_stamp_file_allow(walk: &mut StampWalk<'_>, path: &Path) -> Result<(), K
 fn grant_pending_files(walk: &mut StampWalk<'_>) -> Result<(), KernelError> {
     let pending = std::mem::take(&mut walk.pending);
     for file in &pending {
+        if walk.blocked_parents.contains(&file.parent) {
+            continue;
+        }
         let known = file.id.is_some_and(|id| walk.secret_ids.contains_key(&id));
         if known || stamp_secret_path(&file.path, walk) {
             note_stamp_secret(&file.path, walk);
         }
     }
     for file in &pending {
+        if walk.blocked_parents.contains(&file.parent) {
+            continue;
+        }
         let known = file.id.is_some_and(|id| walk.secret_ids.contains_key(&id));
         if known || stamp_secret_path(&file.path, walk) {
             continue;
@@ -11644,21 +11726,23 @@ fn grant_pending_files(walk: &mut StampWalk<'_>) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// `Ok(true)` is this path missing. A missing file does not block its parent.
+/// A missing directory does: the caller skips file allows in that parent.
 fn stamp_child(
     path: &Path,
     relative: &Path,
     depth: usize,
     walk: &mut StampWalk<'_>,
-) -> Result<(), KernelError> {
+) -> Result<bool, KernelError> {
     if is_system_path(path) || is_system_root_grant(path) || read_grant_skipped(path, walk.skip) {
-        return Ok(());
+        return Ok(false);
     }
     let opened = crate::deny::directory_open_name(path);
     let meta = match stamp_meta(path) {
         Ok(meta) => meta,
         Err(StampMeta::Missing) => {
             walk.publish = false;
-            return Ok(());
+            return Ok(true);
         }
         Err(StampMeta::Fail(err)) => {
             return Err(read_root_incomplete(
@@ -11669,24 +11753,25 @@ fn stamp_child(
         }
     };
     if meta_is_reparse(&meta) {
-        return Ok(());
+        return Ok(false);
     }
     let is_dir = meta.is_dir();
     if !is_dir && !meta.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     if !is_dir {
         let id = stamp_file_id(path);
         let known = id.is_some_and(|id| walk.secret_ids.contains_key(&id));
         if known || stamp_secret_path(path, walk) {
             note_stamp_secret(path, walk);
-            return Ok(());
+            return Ok(false);
         }
         walk.pending.push(PendingStampFile {
             path: path.to_path_buf(),
             id,
+            parent: walk.listing_parent.clone().unwrap_or_default(),
         });
-        return Ok(());
+        return Ok(false);
     }
     if stamp_secret_path(path, walk) {
         note_stamp_secret(path, walk);
@@ -11696,17 +11781,18 @@ fn stamp_child(
             Ok(None) => {}
             Err(err) if opened.capable && win32_missing(&err) => {
                 walk.publish = false;
-                return Ok(());
+                return Ok(true);
             }
             Err(err)
                 if kernel_win32(&err) == Some(5) && path_is_dest_denied(path, walk.dest_denies) =>
             {
-                return Ok(());
+                return Ok(false);
             }
             Err(err) => return Err(read_root_incomplete(walk.root, path, &err.to_string())),
         }
     }
-    stamp_level(path, relative, depth, walk)
+    stamp_level(path, relative, depth, walk)?;
+    Ok(false)
 }
 
 fn path_is_dest_denied(path: &Path, denies: &[super::DestDeny]) -> bool {
@@ -11741,6 +11827,8 @@ fn stamp_unwalked(
         deny_policy: &policy.deny_policy,
         secret_ids,
         pending: Vec::new(),
+        blocked_parents: HashSet::new(),
+        listing_parent: None,
         guards: vec![tree],
         directories: Vec::new(),
         publish: true,
@@ -17663,6 +17751,16 @@ mod ace_tests {
         assert_unwalked_apply(err, other_home.path());
         assert!(!super::read_stamp_cached(other_home.path()));
         assert_eq!(super::read_grant_dir_reads(), 0);
+        let dotdot = profile
+            .join("..")
+            .join(profile.file_name().expect("profile name"));
+        super::super::push_unwalked_read_for_test(&mut policy, &dotdot);
+        super::reset_read_grant_dir_reads();
+        let err = super::grant_package_read(&policy, &dotdot, sid.0, &mut guards)
+            .expect_err("profile dotdot");
+        assert_unwalked_apply(err, &dotdot);
+        assert_eq!(super::read_grant_dir_reads(), 0);
+        assert!(!super::read_stamp_cached(&dotdot));
         if let Some(short) = short_path(&profile)
             && super::normalize_win_path(&short) != super::normalize_win_path(&profile)
         {
@@ -17879,24 +17977,39 @@ mod ace_tests {
         );
         let env = encodings.join(".env");
         std::fs::write(&env, b"SECRET=1\n").expect("planted");
+        let notes = lib.join("notes.txt");
+        std::fs::hard_link(&env, &notes).expect("notes");
         super::pin_read_stamp_cache(&lib);
         let _drop = DropStamp(&lib);
         let program = std::env::current_exe().expect("exe");
         let prepared = super::prepare_reexec(&policy, &program).expect("reexec");
-        let words = super::copy_sid_words(prepared.package).expect("words");
-        let package = super::sid_byte_vec(&words).expect("package");
-        let acl = super::file_acl_bytes(&env).expect("acl");
-        assert!(
-            !super::acl_masks_for_sid(&acl, &package).contains(&super::FILE_READ_EXECUTE),
-            "planted .env received FILE_READ_EXECUTE"
-        );
-        assert!(
-            super::deny_aces_for_sid(&acl, &package) > 0,
-            "planted .env has no package deny"
-        );
-        assert!(masks_for(&plain, prepared.package).contains(&super::FILE_READ_EXECUTE));
+        assert_planted_secret(&prepared, &env, &notes, &plain);
         assert!(super::read_stamp_cached(&lib));
         drop(prepared);
+        super::drop_read_stamp_cache(&lib);
+        super::pin_read_stamp_cache(&lib);
+        let prepared = super::prepare_network_blocked(&policy).expect("network blocked");
+        assert_planted_secret(&prepared, &env, &notes, &plain);
+        drop(prepared);
+    }
+
+    fn assert_planted_secret(prepared: &super::Prepared, env: &Path, notes: &Path, plain: &Path) {
+        let words = super::copy_sid_words(prepared.package).expect("words");
+        let package = super::sid_byte_vec(&words).expect("package");
+        for path in [env, notes] {
+            let acl = super::file_acl_bytes(path).expect("acl");
+            assert!(
+                !super::acl_masks_for_sid(&acl, &package).contains(&super::FILE_READ_EXECUTE),
+                "{} received FILE_READ_EXECUTE",
+                path.display()
+            );
+            assert!(
+                super::deny_aces_for_sid(&acl, &package) > 0,
+                "{} has no package deny",
+                path.display()
+            );
+        }
+        assert!(masks_for(plain, prepared.package).contains(&super::FILE_READ_EXECUTE));
     }
 
     #[test]
@@ -17954,6 +18067,10 @@ mod ace_tests {
         assert!(
             !masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
             "a failed stamp left FILE_READ_EXECUTE"
+        );
+        assert!(
+            !masks_for(&lib, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "Lib kept FILE_READ_EXECUTE"
         );
         drop(guards);
     }
@@ -18014,6 +18131,7 @@ mod ace_tests {
         let plain = anchor.join("plain.txt");
         std::fs::write(&plain, b"plain").expect("plain");
         let segment = "n".repeat(40);
+        let first_nested = anchor.join(&segment);
         let mut rel = PathBuf::new();
         let child_rel = loop {
             let next = if rel.as_os_str().is_empty() {
@@ -18058,6 +18176,197 @@ mod ace_tests {
             !masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
             "sibling kept FILE_READ_EXECUTE"
         );
+        assert!(
+            !masks_for(&first_nested, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "nested directory kept FILE_READ_EXECUTE"
+        );
+        drop(guards);
+    }
+
+    fn create_verbatim_dir(path: &Path) {
+        unsafe extern "system" {
+            fn CreateDirectoryW(name: *const u16, security: *mut core::ffi::c_void) -> i32;
+        }
+        let wide = crate::deny::directory_open_name(path).wide;
+        let ok = unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null_mut()) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(err.raw_os_error(), Some(183), "{err} {path:?}");
+        }
+    }
+
+    fn write_verbatim(path: &Path, bytes: &[u8]) {
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        let wide = crate::deny::directory_open_name(path).wide;
+        let handle = unsafe {
+            super::CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                std::ptr::null_mut(),
+                CREATE_ALWAYS,
+                super::FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(
+            !handle.is_null() && handle != super::INVALID_HANDLE_VALUE,
+            "create {path:?} {}",
+            std::io::Error::last_os_error()
+        );
+        let mut wrote = 0u32;
+        unsafe extern "system" {
+            fn WriteFile(
+                file: super::Handle,
+                buffer: *const u8,
+                len: u32,
+                wrote: *mut u32,
+                overlapped: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut wrote,
+                std::ptr::null_mut(),
+            )
+        };
+        let err = std::io::Error::last_os_error();
+        unsafe { super::CloseHandle(handle) };
+        assert_ne!(ok, 0, "{err}");
+        assert_eq!(wrote as usize, bytes.len());
+    }
+
+    fn hardlink_verbatim(existing: &Path, link: &Path) {
+        unsafe extern "system" {
+            fn CreateHardLinkW(
+                link: *const u16,
+                existing: *const u16,
+                security: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+        let from = crate::deny::directory_open_name(existing).wide;
+        let to = crate::deny::directory_open_name(link).wide;
+        let ok = unsafe { CreateHardLinkW(to.as_ptr(), from.as_ptr(), std::ptr::null_mut()) };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[test]
+    fn token_unwalked_stamp_lists_the_opened_trailing_dot_directory() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        let stripped = lib.join("d");
+        let dotted = lib.join("d.");
+        std::fs::create_dir(&stripped).expect("d");
+        create_verbatim_dir(&dotted);
+        let stripped_file = stripped.join("plain.txt");
+        let dotted_file = dotted.join("plain.txt");
+        write_verbatim(&stripped_file, b"stripped");
+        write_verbatim(&dotted_file, b"real");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        let secret = dotted.join(".env");
+        write_verbatim(&secret, b"SECRET=1\n");
+        let notes = lib.join("notes.txt");
+        hardlink_verbatim(&secret, &notes);
+        let dotted_id = super::file_id_pair(&dotted_file).expect("d. id");
+        let stripped_id = super::file_id_pair(&stripped_file).expect("d id");
+        assert_ne!(
+            dotted_id, stripped_id,
+            "d.\\plain.txt and d\\plain.txt are the same file"
+        );
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("stamp");
+        assert!(
+            masks_for(&dotted_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "d.\\plain.txt was not stamped"
+        );
+        assert!(
+            masks_for(&stripped_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "listed child d\\plain.txt was not stamped"
+        );
+        assert!(
+            !masks_for(&secret, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "d.\\.env received FILE_READ_EXECUTE"
+        );
+        assert!(
+            !masks_for(&notes, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "notes.txt received FILE_READ_EXECUTE"
+        );
+        super::drop_read_stamp_cache(&lib);
+        assert!(
+            !masks_for(&dotted_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "drop left FILE_READ_EXECUTE on d.\\plain.txt"
+        );
+        assert!(
+            !masks_for(&stripped_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "drop left FILE_READ_EXECUTE on d\\plain.txt"
+        );
+        drop(guards);
+    }
+
+    fn delete_listed_hide(dir: &Path) {
+        if dir.file_name().is_some_and(|name| name == "Lib") {
+            let _ = std::fs::remove_dir_all(dir.join("hide"));
+        }
+    }
+
+    struct ClearStampListHook;
+
+    impl Drop for ClearStampListHook {
+        fn drop(&mut self) {
+            super::set_stamp_after_list(None);
+        }
+    }
+
+    #[test]
+    fn token_unwalked_skipped_child_does_not_grant_parent_files() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let kept = lib.join("kept");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&kept).expect("kept");
+        let kept_file = kept.join("plain.txt");
+        std::fs::write(&kept_file, b"kept").expect("kept file");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        let hide = lib.join("hide");
+        std::fs::create_dir(&hide).expect("hide");
+        std::fs::write(hide.join(".env"), b"SECRET=1\n").expect("hide env");
+        let notes = lib.join("notes.txt");
+        std::fs::hard_link(hide.join(".env"), &notes).expect("notes");
+        super::set_stamp_after_list(Some(delete_listed_hide));
+        let _clear = ClearStampListHook;
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("stamp");
+        assert!(
+            !masks_for(&notes, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "notes.txt received FILE_READ_EXECUTE"
+        );
+        assert!(
+            masks_for(&kept_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "a fully walked sibling directory was not granted"
+        );
+        assert!(!super::read_stamp_cached(&lib));
         drop(guards);
     }
 
