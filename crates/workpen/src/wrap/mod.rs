@@ -10542,6 +10542,85 @@ mod unwalked_read_root_tests {
             }
         }
     }
+
+    /// A real interpreter `Lib` is tens of thousands of files. The grant
+    /// still records secret names. It must not spend a minute reparsing
+    /// deny globs for every file.
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_python_lib_on_path_stays_under_the_hang_guard() {
+        let Some(lib) = python_lib_on_path() else {
+            return;
+        };
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let started = std::time::Instant::now();
+        let policy = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        let took = started.elapsed();
+        assert!(
+            policy
+                .grants()
+                .iter()
+                .any(|grant| { grant.access == KernelAccess::Read && grant.path.ends_with("Lib") }),
+            "Lib must be a read grant"
+        );
+        if lib_has_certificate(&lib) {
+            assert!(
+                policy.dest_denies().iter().any(|deny| {
+                    deny.path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem"))
+                }),
+                "a certificate under Lib must stay denied"
+            );
+        }
+        assert!(
+            took < std::time::Duration::from_secs(15),
+            "name scan of {} took {took:?}",
+            lib.display()
+        );
+    }
+
+    #[cfg(windows)]
+    fn python_lib_on_path() -> Option<std::path::PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path) {
+            if dir.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::Normal(part) if part.eq_ignore_ascii_case("WindowsApps")
+                )
+            }) {
+                continue;
+            }
+            let exe = dir.join("python.exe");
+            if !exe.is_file() {
+                continue;
+            }
+            let lib = dir.join("Lib");
+            if lib.is_dir() {
+                return Some(lib);
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn lib_has_certificate(lib: &Path) -> bool {
+        for rel in [
+            "site-packages/pip/_vendor/certifi/cacert.pem",
+            "site-packages/certifi/cacert.pem",
+        ] {
+            if lib.join(rel).is_file() {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(all(test, windows))]
