@@ -7498,11 +7498,9 @@ mod unwalked_win {
 }
 
 #[cfg(windows)]
-#[allow(unused_imports)]
-pub(crate) use unwalked_win::{DirectoryOpenName, directory_open_name};
-#[cfg(windows)]
 pub(crate) use unwalked_win::{
-    UnwalkedReadOutcome, UnwalkedWalkError, lexical_clean, unwalked_read_denies,
+    DirectoryOpenName, UnwalkedReadOutcome, UnwalkedWalkError, directory_open_name, lexical_clean,
+    unwalked_read_denies,
 };
 #[cfg(all(windows, test))]
 pub(crate) use unwalked_win::{

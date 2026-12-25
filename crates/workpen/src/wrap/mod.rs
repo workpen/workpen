@@ -231,7 +231,11 @@ pub struct KernelPolicy {
     #[cfg(windows)]
     replace_existing: Vec<(PathBuf, bool)>,
     /// Directories passed to [`Self::with_read_root_unwalked`].
-    /// Token AppContainer apply must not stamp these.
+    /// `grant_package_read` may stamp once and reuse the allows while
+    /// the directory generation and the SID match, except for the
+    /// profile and except for a directory strictly inside a read-write
+    /// grant. The builder method itself does not stamp.
+    /// `grant_package_root` and `grant_write_ace` still do not stamp.
     #[cfg(windows)]
     unwalked_reads: Vec<PathBuf>,
     /// Ancestors the child may search, without a read or write of the directory.
@@ -2578,9 +2582,11 @@ impl KernelPolicy {
     /// including when a later call's outside deny list names a new file id.
     /// [`Self::with_read_root`] still opens files and is the call that
     /// stamp-walks on a Windows token jail. This method does not run that
-    /// stamp. On Windows a normal directory fails closed on token
-    /// AppContainer apply instead of writing a per-file ACE, and the child
-    /// is not started. System32 and Program Files are marked and stay
+    /// stamp. `grant_package_read` may stamp a sibling tree once and reuse
+    /// those allows while the directory generation and the SID match.
+    /// `grant_package_root`, `grant_write_ace`, and an unwalked read-write
+    /// directory still fail closed, and the child is not started.
+    /// System32 and Program Files are marked and stay
     /// readable. They are not deny-scanned. A later call lists again when
     /// a visited directory's file id, write time, or change time differs,
     /// or when a junction target's file id differs. Each alias target is
@@ -5977,6 +5983,11 @@ fn read_grant_spellings(path: &Path) -> Vec<PathBuf> {
         out.push(path.to_path_buf());
     }
     out
+}
+
+#[cfg(all(windows, test))]
+fn push_unwalked_read_for_test(policy: &mut KernelPolicy, path: &Path) {
+    policy.unwalked_reads.push(path.to_path_buf());
 }
 
 #[cfg(windows)]

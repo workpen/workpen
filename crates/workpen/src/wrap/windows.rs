@@ -6,6 +6,8 @@
 
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
@@ -399,7 +401,6 @@ unsafe extern "system" {
         h_file: Handle,
         lp_file_information: *mut ByHandleFileInformation,
     ) -> Bool;
-    #[cfg(any(feature = "mxc", feature = "docker"))]
     fn GetFileInformationByHandleEx(
         file: *mut core::ffi::c_void,
         class: i32,
@@ -842,6 +843,9 @@ struct AclRestore {
     /// Rename lock and, for a directory reparse, the original reparse
     /// bytes. Absent on every other guard.
     cover: Option<ReparseCover>,
+    /// Set when this guard's tree revoke lives outside `tree_revokes`.
+    /// Live drop removes that id and walks with no clock.
+    stamp_id: Option<u64>,
 }
 impl AclRestore {
     fn restore(&mut self) -> Result<(), KernelError> {
@@ -870,7 +874,12 @@ impl AclRestore {
             return Ok(());
         }
         if self.object_type == READ_TREE_REVOKE {
-            revoke_registered_tree(&self.path)?;
+            if let Some(id) = self.stamp_id {
+                // Not `tree_revokes`: a path match would pop another row.
+                revoke_stamp_id(id)?;
+            } else {
+                revoke_registered_tree(&self.path)?;
+            }
             self.mark_restored();
             return Ok(());
         }
@@ -1251,6 +1260,7 @@ fn join_live_world_deny(path: &Path) -> Result<Option<AclRestore>, KernelError> 
         restore_attributes: record.attributes,
         journal: Some(journal),
         cover: None,
+        stamp_id: None,
     }))
 }
 
@@ -1351,7 +1361,7 @@ fn file_acl_bytes(path: &Path) -> Result<Vec<u8>, KernelError> {
 
 #[cfg(test)]
 fn file_dacl_bytes(path: &Path) -> Result<Vec<u8>, KernelError> {
-    let wide = wide_path(path);
+    let wide = crate::deny::directory_open_name(path).wide;
     let mut sd = ptr::null_mut();
     let got = unsafe {
         GetNamedSecurityInfoW(
@@ -1952,6 +1962,7 @@ fn set_create_dir_aces(
         restore_attributes: None,
         journal,
         cover: None,
+        stamp_id: None,
     })
 }
 
@@ -2239,8 +2250,18 @@ fn set_kernel_read_entries(
     inherit_new: bool,
     remember: bool,
 ) -> Result<Option<AclRestore>, KernelError> {
-    let wide = wide_path(path);
-    let file = open_create_files_dir(&wide)?;
+    set_kernel_read_entries_at(&wide_path(path), sid, inherit_new, remember)
+}
+
+/// `wide` is the name `CreateFileW` opens. A long unwalked path uses
+/// `directory_open_name`. `with_read_root` stays on `wide_path`.
+fn set_kernel_read_entries_at(
+    wide: &[u16],
+    sid: Handle,
+    inherit_new: bool,
+    remember: bool,
+) -> Result<Option<AclRestore>, KernelError> {
+    let file = open_create_files_dir(wide)?;
     let mut owner = ptr::null_mut();
     let mut group = ptr::null_mut();
     let mut dacl = ptr::null_mut();
@@ -2293,7 +2314,7 @@ fn set_kernel_read_entries(
     // Child allows stay in this process without a journal file each.
     // One tree record covers a kill. `remember` is the directory itself.
     let journal = if remember {
-        journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0, None)?
+        journal_saved_dacl(wide, FILE_NO_PROPAGATE, sd.0, None)?
     } else {
         None
     };
@@ -2310,13 +2331,13 @@ fn set_kernel_read_entries(
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .push(InheritedAllow {
-                dir: wide.clone(),
+                dir: wide.to_vec(),
                 sid: sid_copy,
                 since,
             });
     }
     Ok(Some(AclRestore {
-        path: wide,
+        path: wide.to_vec(),
         object_type: FILE_NO_PROPAGATE,
         _sd: sd,
         dacl,
@@ -2324,6 +2345,7 @@ fn set_kernel_read_entries(
         restore_attributes: None,
         journal,
         cover: None,
+        stamp_id: None,
     }))
 }
 
@@ -2429,6 +2451,7 @@ fn tree_revoke_guard(dir: &Path, sid: Handle, skip: &[PathBuf]) -> Result<AclRes
         restore_attributes: None,
         journal: Some(record),
         cover: None,
+        stamp_id: None,
     })
 }
 
@@ -2532,6 +2555,7 @@ fn write_tree_revoke_guard(
         restore_attributes: None,
         journal: Some(record),
         cover: None,
+        stamp_id: None,
     })
 }
 
@@ -3186,6 +3210,7 @@ fn create_files_restore_skips_a_missing_directory() {
         restore_attributes: None,
         journal: None,
         cover: None,
+        stamp_id: None,
     };
     restore
         .restore()
@@ -3686,6 +3711,7 @@ fn repair_keeps_the_only_attr_while_another_jail_is_live() {
         restore_attributes: Some(copied_before),
         journal: Some(first.clone()),
         cover: None,
+        stamp_id: None,
     };
     guard.restore().expect("overlap");
     assert!(guard.restored);
@@ -5631,6 +5657,7 @@ fn grant_directory_object(
         restore_attributes: None,
         journal,
         cover: None,
+        stamp_id: None,
     })
 }
 
@@ -5770,6 +5797,7 @@ fn null_directory_dacl(
         restore_attributes: None,
         journal,
         cover: None,
+        stamp_id: None,
     }))
 }
 
@@ -6130,6 +6158,7 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
         restore_attributes: None,
         journal,
         cover: None,
+        stamp_id: None,
     }))
 }
 
@@ -10590,6 +10619,9 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
         grant_package_read(policy, &path, package_sid, &mut prepared.acl_guards)
             .map_err(|err| annotate_path(&path, err))?;
     }
+    prepared
+        .acl_guards
+        .extend(deny_dest_aces(&dest_deny_paths(policy), package_sid)?);
     // Package SID, not Everyone.
     for path in profile_secret_dirs() {
         match deny_dest_ace(&path, package_sid) {
@@ -10632,6 +10664,825 @@ fn read_grant_paths(policy: &super::KernelPolicy) -> Vec<PathBuf> {
     paths
 }
 
+/// Eight unpinned roots. Evicting a hold strips allows a live child may
+/// still be using. Raise the cap only if a real host shows that.
+const STAMP_CACHE_CAP: usize = 8;
+const FILE_ID_INFO_CLASS: i32 = 18;
+
+#[derive(Clone)]
+struct StampDir {
+    relative: PathBuf,
+    volume: u64,
+    file_id: u128,
+    write_time: u64,
+    change_time: u64,
+}
+
+struct ReadStampHold {
+    sid: Vec<u8>,
+    directories: Vec<StampDir>,
+    guards: Vec<AclRestore>,
+}
+
+// SAFETY: the guards hold process-wide kernel handles and LocalAlloc
+// memory, the same way `CloseOnDrop` is `Send`. The map mutex is the share.
+unsafe impl Send for ReadStampHold {}
+
+impl Drop for ReadStampHold {
+    fn drop(&mut self) {
+        for guard in &mut self.guards {
+            if guard.stamp_id.is_some() && wide_missing(&guard.path) {
+                if let Some(id) = guard.stamp_id.take() {
+                    forget_stamp_row(id);
+                }
+                guard.mark_restored();
+            }
+        }
+    }
+}
+
+struct StampSlot {
+    generation: u64,
+    seq: u64,
+    hold: ReadStampHold,
+}
+
+struct StampCache {
+    slots: HashMap<(u64, u128), StampSlot>,
+    gates: HashMap<(u64, u128), Arc<Mutex<()>>>,
+    pins: HashSet<(u64, u128)>,
+    next_gen: u64,
+    next_seq: u64,
+}
+
+impl Default for StampCache {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+            gates: HashMap::new(),
+            pins: HashSet::new(),
+            next_gen: 1,
+            next_seq: 1,
+        }
+    }
+}
+
+struct StampView {
+    generation: u64,
+    sid: Vec<u8>,
+    directories: Vec<StampDir>,
+}
+
+struct StampOutcome {
+    guards: Vec<AclRestore>,
+    directories: Vec<StampDir>,
+    publish: bool,
+}
+
+struct StampWalk<'a> {
+    root: &'a Path,
+    sid: Handle,
+    skip: &'a [PathBuf],
+    /// Names `prepare_write_restricted` already denied for Everyone.
+    /// `WRITE_DAC` on those files is access denied. The package deny
+    /// is written after this walk.
+    dest_denies: &'a [super::DestDeny],
+    guards: Vec<AclRestore>,
+    directories: Vec<StampDir>,
+    publish: bool,
+}
+
+enum StampPublish {
+    Done,
+    Retry,
+}
+
+enum StampMeta {
+    Missing,
+    Fail(std::io::Error),
+}
+
+struct StampIdentity {
+    volume: u64,
+    file_id: u128,
+    write_time: u64,
+    change_time: u64,
+}
+
+struct StampTreeRevoke {
+    id: u64,
+    dir: Vec<u16>,
+    sid: Vec<u32>,
+    skip: Vec<PathBuf>,
+}
+
+fn stamp_cache_lock() -> std::sync::MutexGuard<'static, StampCache> {
+    static CACHE: OnceLock<Mutex<StampCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| Mutex::new(StampCache::default()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+fn stamp_tree_rows() -> &'static Mutex<Vec<StampTreeRevoke>> {
+    static ROWS: OnceLock<Mutex<Vec<StampTreeRevoke>>> = OnceLock::new();
+    ROWS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn next_stamp_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lock_gate(gate: &Arc<Mutex<()>>) -> std::sync::MutexGuard<'_, ()> {
+    gate.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// The `Arc` is created under the map mutex. Wait only after that mutex drops.
+fn stamp_gate(key: (u64, u128)) -> Arc<Mutex<()>> {
+    let mut cache = stamp_cache_lock();
+    cache
+        .gates
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn stamp_view(key: (u64, u128)) -> Option<StampView> {
+    let cache = stamp_cache_lock();
+    let slot = cache.slots.get(&key)?;
+    Some(StampView {
+        generation: slot.generation,
+        sid: slot.hold.sid.clone(),
+        directories: slot.hold.directories.clone(),
+    })
+}
+
+fn take_stamp_hold(key: (u64, u128)) -> Option<ReadStampHold> {
+    let mut cache = stamp_cache_lock();
+    cache.slots.remove(&key).map(|slot| slot.hold)
+}
+
+fn insert_stamp_vacant(
+    key: (u64, u128),
+    sid: Vec<u8>,
+    outcome: StampOutcome,
+) -> Result<(), StampOutcome> {
+    let mut cache = stamp_cache_lock();
+    let generation = cache.next_gen;
+    let seq = cache.next_seq;
+    cache.next_gen = cache.next_gen.wrapping_add(1);
+    cache.next_seq = cache.next_seq.wrapping_add(1);
+    let Entry::Vacant(entry) = cache.slots.entry(key) else {
+        return Err(outcome);
+    };
+    entry.insert(StampSlot {
+        generation,
+        seq,
+        hold: ReadStampHold {
+            sid,
+            directories: outcome.directories,
+            guards: outcome.guards,
+        },
+    });
+    Ok(())
+}
+
+fn forget_stamp_row(id: u64) {
+    stamp_tree_rows()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .retain(|row| row.id != id);
+}
+
+fn abandon_stamp_guards(guards: &mut [AclRestore]) {
+    for guard in guards {
+        if let Some(id) = guard.stamp_id.take() {
+            forget_stamp_row(id);
+        }
+        guard.mark_restored();
+    }
+}
+
+fn release_stamp_key(key: (u64, u128)) {
+    let gate = {
+        let cache = stamp_cache_lock();
+        let Some(gate) = cache.gates.get(&key).cloned() else {
+            return;
+        };
+        gate
+    };
+    let _held = lock_gate(&gate);
+    let removed = take_stamp_hold(key);
+    drop(removed);
+}
+
+fn release_stamp_hold(path: &Path) {
+    let Ok(ident) = stamp_identity(path) else {
+        return;
+    };
+    release_stamp_key((ident.volume, ident.file_id));
+}
+
+fn evict_stamp_if_needed(keep: (u64, u128)) {
+    loop {
+        let victim = {
+            let cache = stamp_cache_lock();
+            if cache.slots.contains_key(&keep) {
+                return;
+            }
+            let unpinned = cache
+                .slots
+                .keys()
+                .filter(|key| !cache.pins.contains(*key))
+                .count();
+            if unpinned < STAMP_CACHE_CAP {
+                return;
+            }
+            let oldest = cache
+                .slots
+                .iter()
+                .filter(|(key, _)| !cache.pins.contains(*key))
+                .min_by_key(|(_, slot)| slot.seq)
+                .map(|(key, _)| *key);
+            let Some(key) = oldest else {
+                return;
+            };
+            let gate = cache.gates.get(&key).cloned();
+            (key, gate)
+        };
+        let (key, gate) = victim;
+        let Some(gate) = gate else {
+            return;
+        };
+        let _held = lock_gate(&gate);
+        let removed = {
+            let mut cache = stamp_cache_lock();
+            if cache.pins.contains(&key) {
+                None
+            } else {
+                cache.slots.remove(&key)
+            }
+        };
+        drop(removed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pin_read_stamp_cache(path: &Path) {
+    let Ok(ident) = stamp_identity(path) else {
+        return;
+    };
+    stamp_cache_lock()
+        .pins
+        .insert((ident.volume, ident.file_id));
+}
+
+#[cfg(test)]
+pub(crate) fn drop_read_stamp_cache(path: &Path) {
+    let Ok(ident) = stamp_identity(path) else {
+        return;
+    };
+    let key = (ident.volume, ident.file_id);
+    stamp_cache_lock().pins.remove(&key);
+    release_stamp_key(key);
+}
+
+#[cfg(test)]
+pub(crate) fn read_stamp_cached(path: &Path) -> bool {
+    let Ok(ident) = stamp_identity(path) else {
+        return false;
+    };
+    stamp_cache_lock()
+        .slots
+        .contains_key(&(ident.volume, ident.file_id))
+}
+
+fn units_to_path(wide: &[u16]) -> PathBuf {
+    let units: Vec<u16> = wide.iter().copied().take_while(|unit| *unit != 0).collect();
+    PathBuf::from(OsString::from_wide(&units))
+}
+
+fn wide_missing(wide: &[u16]) -> bool {
+    match std::fs::metadata(units_to_path(wide)) {
+        Ok(_) => false,
+        Err(err) => io_missing(&err),
+    }
+}
+
+fn io_missing(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(2 | 3)) || err.kind() == std::io::ErrorKind::NotFound
+}
+
+fn kernel_win32(err: &KernelError) -> Option<u32> {
+    let text = err.to_string();
+    let marker = "(win32 ";
+    let start = text.rfind(marker)? + marker.len();
+    let rest = text.get(start..)?;
+    let end = rest.find(')')?;
+    rest.get(..end)?.parse().ok()
+}
+
+fn win32_missing(err: &KernelError) -> bool {
+    matches!(kernel_win32(err), Some(2 | 3))
+}
+
+fn sid_bytes(sid: Handle) -> Result<Vec<u8>, KernelError> {
+    let words = copy_sid_words(sid)?;
+    sid_byte_vec(&words)
+}
+
+fn open_stamp_dir(wide: &[u16]) -> Result<CloseOnDrop, KernelError> {
+    const FILE_READ_ATTRIBUTES: Dword = 0x80;
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(last_error("open stamp directory"));
+    }
+    Ok(CloseOnDrop(handle))
+}
+
+fn identity_from_handle(file: Handle) -> Result<StampIdentity, KernelError> {
+    #[repr(C)]
+    struct FileIdInfo {
+        volume: u64,
+        file_id: [u8; 16],
+    }
+    #[repr(C)]
+    struct Basic {
+        _create: i64,
+        _access: i64,
+        write: i64,
+        change: i64,
+        _attr: u32,
+    }
+    let mut id = std::mem::MaybeUninit::<FileIdInfo>::uninit();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file,
+            FILE_ID_INFO_CLASS,
+            id.as_mut_ptr().cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetFileInformationByHandleEx file id"));
+    }
+    let id = unsafe { id.assume_init() };
+    let mut basic = std::mem::MaybeUninit::<Basic>::uninit();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file,
+            0,
+            basic.as_mut_ptr().cast(),
+            std::mem::size_of::<Basic>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetFileInformationByHandleEx basic"));
+    }
+    let basic = unsafe { basic.assume_init() };
+    Ok(StampIdentity {
+        volume: id.volume,
+        file_id: u128::from_le_bytes(id.file_id),
+        write_time: basic.write as u64,
+        change_time: basic.change as u64,
+    })
+}
+
+fn stamp_identity(path: &Path) -> Result<StampIdentity, KernelError> {
+    let opened: crate::deny::DirectoryOpenName = crate::deny::directory_open_name(path);
+    let file = open_stamp_dir(&opened.wide)?;
+    identity_from_handle(file.raw())
+}
+
+fn file_id_pair(path: &Path) -> Option<(u64, u128)> {
+    let ident = stamp_identity(path).ok()?;
+    Some((ident.volume, ident.file_id))
+}
+
+fn final_path_from_handle(file: Handle) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        let n = unsafe { GetFinalPathNameByHandleW(file, buf.as_mut_ptr(), buf.len() as Dword, 0) };
+        if n == 0 {
+            return None;
+        }
+        if n as usize >= buf.len() {
+            buf.resize(n as usize + 1, 0);
+            continue;
+        }
+        buf.truncate(n as usize);
+        return Some(PathBuf::from(OsString::from_wide(&buf)));
+    }
+}
+
+fn normalized_final_path(path: &Path) -> Option<String> {
+    let opened = crate::deny::directory_open_name(path);
+    let file = open_stamp_dir(&opened.wide).ok()?;
+    let final_path = final_path_from_handle(file.raw())?;
+    Some(normalize_win_path(&final_path))
+}
+
+fn final_path_strictly_inside(path: &str, root: &str) -> bool {
+    path.starts_with(&format!("{root}\\"))
+}
+
+fn unwalked_is_profile(path: &Path) -> bool {
+    let Some(path_id) = file_id_pair(path) else {
+        return crate::guard::is_user_home_dir(path);
+    };
+    let mut opened = false;
+    for key in ["USERPROFILE", "HOME"] {
+        let Some(raw) = std::env::var_os(key) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let Some(home_id) = file_id_pair(Path::new(&raw)) else {
+            continue;
+        };
+        opened = true;
+        if home_id == path_id {
+            return true;
+        }
+    }
+    if opened {
+        false
+    } else {
+        crate::guard::is_user_home_dir(path)
+    }
+}
+
+fn unwalked_inside_read_write(policy: &KernelPolicy, path: &Path) -> bool {
+    let Some(path_final) = normalized_final_path(path) else {
+        return true;
+    };
+    for root in rw_grant_paths(policy) {
+        let Some(root_final) = normalized_final_path(&root) else {
+            return true;
+        };
+        if final_path_strictly_inside(&path_final, &root_final) {
+            return true;
+        }
+    }
+    false
+}
+
+fn unwalked_stamp_skip(policy: &KernelPolicy, root: &Path) -> Vec<PathBuf> {
+    let root_key = normalize_win_path(root);
+    policy
+        .unwalked_reads
+        .iter()
+        .filter(|path| normalize_win_path(path) != root_key)
+        .cloned()
+        .collect()
+}
+
+fn stamp_dirs_match(root: &Path, dirs: &[StampDir]) -> bool {
+    for dir in dirs {
+        let path = if dir.relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&dir.relative)
+        };
+        let Ok(ident) = stamp_identity(&path) else {
+            return false;
+        };
+        if ident.volume != dir.volume
+            || ident.file_id != dir.file_id
+            || ident.write_time != dir.write_time
+            || ident.change_time != dir.change_time
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn revoke_stamp_id(id: u64) -> Result<(), KernelError> {
+    let item = {
+        let mut rows = stamp_tree_rows()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(index) = rows.iter().position(|row| row.id == id) else {
+            return Ok(());
+        };
+        rows.remove(index)
+    };
+    let dir = units_to_path(&item.dir);
+    let sid = item.sid.as_ptr().cast_mut().cast();
+    let result = revoke_sid_children(&dir, sid, None, &item.skip);
+    if result.is_err() {
+        stamp_tree_rows()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(item);
+    }
+    result
+}
+
+fn stamp_tree_revoke_guard(
+    dir: &Path,
+    sid: Handle,
+    skip: &[PathBuf],
+) -> Result<AclRestore, KernelError> {
+    let words = copy_sid_words(sid)?;
+    let bytes = sid_byte_vec(&words)?;
+    let payload = read_tree_payload(&bytes, skip);
+    let wide = crate::deny::directory_open_name(dir).wide;
+    let id = next_stamp_id();
+    let record = acl_journal::write(
+        std::process::id(),
+        acl_journal::next_order(),
+        &wide,
+        READ_TREE_REVOKE,
+        &payload,
+        None,
+    )?;
+    stamp_tree_rows()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(StampTreeRevoke {
+            id,
+            dir: wide.clone(),
+            sid: words,
+            skip: skip.to_vec(),
+        });
+    Ok(AclRestore {
+        path: wide,
+        object_type: READ_TREE_REVOKE,
+        _sd: LocalMem(ptr::null_mut()),
+        dacl: ptr::null_mut(),
+        restored: false,
+        restore_attributes: None,
+        journal: Some(record),
+        cover: None,
+        stamp_id: Some(id),
+    })
+}
+
+fn stamp_meta(path: &Path) -> Result<std::fs::Metadata, StampMeta> {
+    let opened = crate::deny::directory_open_name(path);
+    let named = units_to_path(&opened.wide);
+    match std::fs::symlink_metadata(&named) {
+        Ok(meta) => Ok(meta),
+        Err(err) if opened.capable && io_missing(&err) => Err(StampMeta::Missing),
+        Err(err) => Err(StampMeta::Fail(err)),
+    }
+}
+
+fn meta_is_reparse(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn child_relative(parent: &Path, name: &OsStr) -> PathBuf {
+    if parent.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        parent.join(name)
+    }
+}
+
+fn stamp_level(
+    dir: &Path,
+    relative: &Path,
+    depth: usize,
+    walk: &mut StampWalk<'_>,
+) -> Result<(), KernelError> {
+    if depth >= READ_GRANT_DEPTH_LIMIT {
+        return Err(read_root_incomplete(walk.root, dir, "depth limit"));
+    }
+    let opened = crate::deny::directory_open_name(dir);
+    let file = match open_stamp_dir(&opened.wide) {
+        Ok(file) => file,
+        Err(err) if depth > 0 && opened.capable && win32_missing(&err) => {
+            walk.publish = false;
+            return Ok(());
+        }
+        Err(err) => return Err(read_root_incomplete(walk.root, dir, &err.to_string())),
+    };
+    if depth == 0 {
+        match set_kernel_read_entries_at(&opened.wide, walk.sid, false, true) {
+            Ok(Some(guard)) => walk.guards.push(guard),
+            Ok(None) => {}
+            Err(err) => return Err(read_root_incomplete(walk.root, dir, &err.to_string())),
+        }
+    }
+    let ident = identity_from_handle(file.raw())
+        .map_err(|err| read_root_incomplete(walk.root, dir, &err.to_string()))?;
+    let before = (ident.write_time, ident.change_time);
+    let entries = match read_grant_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if depth > 0 && io_missing(&err) => {
+            walk.publish = false;
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(read_root_incomplete(
+                walk.root,
+                dir,
+                &format!("cannot list ({err})"),
+            ));
+        }
+    };
+    let after = identity_from_handle(file.raw()).map(|ident| (ident.write_time, ident.change_time));
+    if let Ok(after) = after
+        && after == before
+    {
+        walk.directories.push(StampDir {
+            relative: relative.to_path_buf(),
+            volume: ident.volume,
+            file_id: ident.file_id,
+            write_time: before.0,
+            change_time: before.1,
+        });
+    } else {
+        walk.publish = false;
+    }
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if io_missing(&err) => {
+                walk.publish = false;
+                continue;
+            }
+            Err(err) => {
+                return Err(read_root_incomplete(
+                    walk.root,
+                    dir,
+                    &format!("cannot list ({err})"),
+                ));
+            }
+        };
+        let path = entry.path();
+        let relative = child_relative(relative, &entry.file_name());
+        stamp_child(&path, &relative, depth + 1, walk)?;
+    }
+    Ok(())
+}
+
+fn stamp_child(
+    path: &Path,
+    relative: &Path,
+    depth: usize,
+    walk: &mut StampWalk<'_>,
+) -> Result<(), KernelError> {
+    if is_system_path(path) || is_system_root_grant(path) || read_grant_skipped(path, walk.skip) {
+        return Ok(());
+    }
+    let opened = crate::deny::directory_open_name(path);
+    let meta = match stamp_meta(path) {
+        Ok(meta) => meta,
+        Err(StampMeta::Missing) => {
+            walk.publish = false;
+            return Ok(());
+        }
+        Err(StampMeta::Fail(err)) => {
+            return Err(read_root_incomplete(
+                walk.root,
+                path,
+                &format!("cannot stat ({err})"),
+            ));
+        }
+    };
+    if meta_is_reparse(&meta) {
+        return Ok(());
+    }
+    let is_dir = meta.is_dir();
+    if !is_dir && !meta.is_file() {
+        return Ok(());
+    }
+    match set_kernel_read_entries_at(&opened.wide, walk.sid, false, false) {
+        Ok(Some(mut guard)) => guard.mark_restored(),
+        Ok(None) => {}
+        Err(err) if opened.capable && win32_missing(&err) => {
+            walk.publish = false;
+            return Ok(());
+        }
+        Err(err)
+            if kernel_win32(&err) == Some(5) && path_is_dest_denied(path, walk.dest_denies) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(read_root_incomplete(walk.root, path, &err.to_string())),
+    }
+    if is_dir {
+        stamp_level(path, relative, depth, walk)?;
+    }
+    Ok(())
+}
+
+fn path_is_dest_denied(path: &Path, denies: &[super::DestDeny]) -> bool {
+    let want = normalize_win_path(path);
+    denies
+        .iter()
+        .any(|deny| normalize_win_path(&deny.path) == want)
+}
+
+fn stamp_unwalked(
+    root: &Path,
+    sid: Handle,
+    skip: &[PathBuf],
+    dest_denies: &[super::DestDeny],
+) -> Result<StampOutcome, KernelError> {
+    let tree = stamp_tree_revoke_guard(root, sid, skip)?;
+    let mut walk = StampWalk {
+        root,
+        sid,
+        skip,
+        dest_denies,
+        guards: vec![tree],
+        directories: Vec::new(),
+        publish: true,
+    };
+    stamp_level(root, Path::new(""), 0, &mut walk)?;
+    Ok(StampOutcome {
+        guards: walk.guards,
+        directories: walk.directories,
+        publish: walk.publish,
+    })
+}
+
+fn finish_publish(
+    _held: std::sync::MutexGuard<'_, ()>,
+    key: (u64, u128),
+    path: &Path,
+    sid: Handle,
+    sid_bytes: &[u8],
+    policy: &KernelPolicy,
+    guards: &mut Vec<AclRestore>,
+) -> Result<StampPublish, KernelError> {
+    if let Some(view) = stamp_view(key)
+        && view.sid == sid_bytes
+        && stamp_dirs_match(path, &view.directories)
+    {
+        return Ok(StampPublish::Done);
+    }
+    let removed = take_stamp_hold(key);
+    drop(removed);
+    let skip = unwalked_stamp_skip(policy, path);
+    let outcome = stamp_unwalked(path, sid, &skip, policy.dest_denies())?;
+    if !outcome.publish || outcome.directories.is_empty() {
+        guards.extend(outcome.guards);
+        return Ok(StampPublish::Done);
+    }
+    match insert_stamp_vacant(key, sid_bytes.to_vec(), outcome) {
+        Ok(()) => Ok(StampPublish::Done),
+        Err(mut abandoned) => {
+            abandon_stamp_guards(&mut abandoned.guards);
+            Ok(StampPublish::Retry)
+        }
+    }
+}
+
+fn grant_unwalked_stamp(
+    policy: &KernelPolicy,
+    path: &Path,
+    sid: Handle,
+    guards: &mut Vec<AclRestore>,
+) -> Result<(), KernelError> {
+    let root_id =
+        stamp_identity(path).map_err(|err| read_root_incomplete(path, path, &err.to_string()))?;
+    let key = (root_id.volume, root_id.file_id);
+    let sid_bytes = sid_bytes(sid)?;
+    loop {
+        if let Some(view) = stamp_view(key)
+            && view.sid == sid_bytes
+            && stamp_dirs_match(path, &view.directories)
+        {
+            let gate = stamp_gate(key);
+            let held = lock_gate(&gate);
+            let still = stamp_view(key)
+                .is_some_and(|again| again.generation == view.generation && again.sid == sid_bytes);
+            if still {
+                return Ok(());
+            }
+            match finish_publish(held, key, path, sid, &sid_bytes, policy, guards)? {
+                StampPublish::Done => return Ok(()),
+                StampPublish::Retry => continue,
+            }
+        }
+        evict_stamp_if_needed(key);
+        let gate = stamp_gate(key);
+        let held = lock_gate(&gate);
+        match finish_publish(held, key, path, sid, &sid_bytes, policy, guards)? {
+            StampPublish::Done => return Ok(()),
+            StampPublish::Retry => continue,
+        }
+    }
+}
+
 fn grant_package_read(
     policy: &super::KernelPolicy,
     path: &Path,
@@ -10648,7 +11499,14 @@ fn grant_package_read(
     // directory is walked, except System32 and Program Files.
     // `SetNamedSecurityInfo` is not used for that walk.
     if path.is_dir() && !is_system_path(path) && unwalked_read_marked(policy, path) {
-        return Err(unwalked_package_read_unsupported(path));
+        if unwalked_is_profile(path) || unwalked_inside_read_write(policy, path) {
+            return Err(unwalked_package_read_unsupported(path));
+        }
+        return grant_unwalked_stamp(policy, path, sid, guards);
+    }
+    if path.is_dir() {
+        // A later walked stamp must not trust allows this hold still advertises.
+        release_stamp_hold(path);
     }
     let anchor = policy
         .grants()
@@ -11010,6 +11868,7 @@ fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
         restore_attributes: None,
         journal: None,
         cover: None,
+        stamp_id: None,
     }
 }
 
@@ -11060,6 +11919,7 @@ fn temp_grant_guard(key: &str) -> AclRestore {
         restore_attributes: None,
         journal: None,
         cover: None,
+        stamp_id: None,
     }
 }
 
@@ -13436,6 +14296,7 @@ fn reparse_cover_guard(path: &Path, cover: ReparseCover) -> AclRestore {
         restore_attributes: None,
         journal: None,
         cover: Some(cover),
+        stamp_id: None,
     }
 }
 
@@ -14361,6 +15222,7 @@ fn set_reparse_aces(
         restore_attributes: None,
         journal,
         cover: None,
+        stamp_id: None,
     })
 }
 
@@ -14494,6 +15356,7 @@ fn set_security_aces(
         restore_attributes: None,
         journal,
         cover: None,
+        stamp_id: None,
     })
 }
 
@@ -16001,42 +16864,461 @@ mod ace_tests {
         super::reset_read_grant_dir_reads();
         let root = tempfile::tempdir().expect("temp");
         let workspace = root.path().join("ws");
-        let lib = root.path().join("Lib");
         std::fs::create_dir_all(&workspace).expect("ws");
-        std::fs::create_dir_all(lib.join("encodings")).expect("lib");
-        std::fs::write(lib.join("encodings").join(".env"), b"SECRET=1\n").expect("env");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let system32 = PathBuf::from(system_root).join("System32");
+        super::grant_package_read(&policy, &system32, sid.0, &mut guards)
+            .expect("System32 stays readable");
+        assert!(guards.is_empty(), "System32 grant wrote an ACE");
+        assert_eq!(super::read_grant_dir_reads(), 0, "System32 was listed");
+        assert!(
+            !super::read_stamp_cached(&system32),
+            "System32 was inserted into the stamp cache"
+        );
+        drop(guards);
+    }
+
+    struct DropStamp<'a>(&'a Path);
+
+    impl Drop for DropStamp<'_> {
+        fn drop(&mut self) {
+            super::drop_read_stamp_cache(self.0);
+        }
+    }
+
+    fn opened_same(left: &Path, right: &Path) -> bool {
+        let left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+        let right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+        super::normalize_win_path(&left) == super::normalize_win_path(&right)
+    }
+
+    fn masks_for(path: &Path, sid: Handle) -> Vec<u32> {
+        let words = super::copy_sid_words(sid).expect("words");
+        let bytes = super::sid_byte_vec(&words).expect("bytes");
+        super::acl_masks_for_sid(&super::file_acl_bytes(path).expect("acl"), &bytes)
+    }
+
+    fn assert_unwalked_apply(err: KernelError, dir: &Path) {
+        let text = match err {
+            KernelError::Apply(text) => text,
+            other => panic!("expected Apply, got {other}"),
+        };
+        assert!(text.contains(&dir.display().to_string()), "{text}");
+        assert!(text.contains("per-file ACE"), "{text}");
+        assert!(text.contains("child was not started"), "{text}");
+    }
+
+    fn long_child_dir(root: &Path) -> PathBuf {
+        use std::os::windows::ffi::OsStrExt;
+        let mut dir = root.to_path_buf();
+        let segment = "d".repeat(40);
+        while dir.as_os_str().encode_wide().count() <= 259 {
+            dir.push(&segment);
+            std::fs::create_dir(&dir).expect("nested");
+        }
+        dir
+    }
+
+    #[repr(C)]
+    struct FileBasicInfo {
+        creation: i64,
+        access: i64,
+        write: i64,
+        change: i64,
+        attributes: u32,
+    }
+
+    fn open_attributes(path: &Path, access: u32) -> super::CloseOnDrop {
+        let wide = crate::deny::directory_open_name(path).wide;
+        let handle = unsafe {
+            super::CreateFileW(
+                wide.as_ptr(),
+                access,
+                super::FILE_SHARE_ALL,
+                std::ptr::null_mut(),
+                super::OPEN_EXISTING,
+                super::FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(
+            !handle.is_null() && handle != super::INVALID_HANDLE_VALUE,
+            "open {path:?} failed {}",
+            std::io::Error::last_os_error()
+        );
+        super::CloseOnDrop(handle)
+    }
+
+    fn read_basic(path: &Path) -> FileBasicInfo {
+        let file = open_attributes(path, 0x80);
+        let mut info = FileBasicInfo {
+            creation: 0,
+            access: 0,
+            write: 0,
+            change: 0,
+            attributes: 0,
+        };
+        let ok = unsafe {
+            super::GetFileInformationByHandleEx(
+                file.raw(),
+                0,
+                (&raw mut info).cast(),
+                std::mem::size_of::<FileBasicInfo>() as u32,
+            )
+        };
+        assert_ne!(ok, 0, "read basic {}", std::io::Error::last_os_error());
+        info
+    }
+
+    fn write_basic(path: &Path, info: &FileBasicInfo) {
+        unsafe extern "system" {
+            fn SetFileInformationByHandle(
+                file: Handle,
+                class: i32,
+                data: *const u8,
+                size: u32,
+            ) -> i32;
+        }
+        let file = open_attributes(path, 0x80 | 0x100);
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.raw(),
+                0,
+                (info as *const FileBasicInfo).cast(),
+                std::mem::size_of::<FileBasicInfo>() as u32,
+            )
+        };
+        assert_ne!(ok, 0, "write basic {}", std::io::Error::last_os_error());
+    }
+
+    fn short_path(path: &Path) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        unsafe extern "system" {
+            fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, size: u32) -> u32;
+        }
+        let wide = super::wide_path(path);
+        let mut buf = vec![0u16; 1024];
+        let wrote = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if wrote == 0 || wrote as usize >= buf.len() {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&buf[..wrote as usize])))
+    }
+
+    #[test]
+    fn token_unwalked_read_is_reused_while_the_directory_is_unchanged() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let encodings = lib.join("encodings");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&encodings).expect("encodings");
+        let ws_env = workspace.join(".env");
+        let env = encodings.join(".env");
+        let readme = lib.join("README");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&ws_env, b"SECRET=1\n").expect("ws env");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        std::fs::write(&plain, b"plain").expect("plain");
+        std::fs::hard_link(&ws_env, &readme).expect("alias");
         let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token)
             .with_read_root_unwalked(&lib)
             .expect("unwalked");
+        assert!(policy.dest_denies().iter().any(|deny| {
+            deny.kind == crate::DestDenyKind::DenyGlob && opened_same(&deny.path, &env)
+        }));
+        assert!(policy.dest_denies().iter().any(|deny| {
+            deny.kind == crate::DestDenyKind::HardlinkSibling && opened_same(&deny.path, &readme)
+        }));
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
         super::reset_read_grant_dir_reads();
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
-        let err = super::grant_package_read(&policy, &lib, sid.0, &mut guards)
-            .expect_err("unwalked package read");
-        let text = match err {
-            KernelError::Apply(text) => text,
-            other => panic!("expected Apply, got {other}"),
-        };
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("cold");
+        assert!(guards.is_empty(), "a cached stamp returned revoke guards");
         assert!(
-            text.contains(&lib.display().to_string()),
-            "directory name missing: {text}"
+            masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "plain.txt missing FILE_READ_EXECUTE"
         );
-        assert!(text.contains("per-file ACE"), "{text}");
-        assert!(text.contains("child was not started"), "{text}");
-        assert!(guards.is_empty(), "package read wrote ACEs");
+        let listed = super::read_grant_dir_reads();
+        assert!(listed > 0, "the cold stamp did not list");
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("hit");
+        assert_eq!(super::read_grant_dir_reads(), listed, "hit listed again");
+        assert!(masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE));
+        std::fs::write(lib.join("newer.txt"), b"n").expect("newer");
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("restamp");
+        assert!(
+            super::read_grant_dir_reads() > listed,
+            "a new directory write time did not list"
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_stamp_does_not_allow_a_file_planted_with_times_restored() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let encodings = lib.join("encodings");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&encodings).expect("encodings");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("cold");
+        let lib_times = read_basic(&lib);
+        let encodings_times = read_basic(&encodings);
+        let planted = encodings.join("planted.txt");
+        std::fs::write(&planted, b"planted").expect("planted");
+        write_basic(&lib, &lib_times);
+        write_basic(&encodings, &encodings_times);
+        let listed = super::read_grant_dir_reads();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("hit");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            listed,
+            "restored times still listed"
+        );
+        assert!(
+            !masks_for(&planted, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "planted.txt inherited or received FILE_READ_EXECUTE"
+        );
+        assert!(masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE));
+        drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_stamp_drop_strips_existing_files() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir(&lib).expect("lib");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        super::pin_read_stamp_cache(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("cold");
+        assert!(masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE));
+        super::drop_read_stamp_cache(&lib);
+        assert!(
+            !masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "drop left FILE_READ_EXECUTE on an existing file"
+        );
+        assert!(plain.exists(), "drop removed the file");
+        assert!(!super::read_stamp_cached(&lib));
+        drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_parent_drop_keeps_a_nested_unwalked_root() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let lib = python.join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&python)
+            .expect("python")
+            .with_read_root_unwalked(&lib)
+            .expect("lib");
+        super::pin_read_stamp_cache(&python);
+        super::pin_read_stamp_cache(&lib);
+        let _drop_python = DropStamp(&python);
+        let _drop_lib = DropStamp(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &python, sid.0, &mut guards).expect("python stamp");
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("lib stamp");
+        assert!(masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE));
+        super::drop_read_stamp_cache(&python);
+        assert!(
+            masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "parent drop stripped Lib\\plain.txt"
+        );
+        super::reset_read_grant_dir_reads();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("lib hit");
         assert_eq!(
             super::read_grant_dir_reads(),
             0,
-            "package read listed the unwalked root"
+            "Lib was listed after the parent drop"
         );
-        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
-        let system32 = PathBuf::from(system_root).join("System32");
-        super::grant_package_read(&policy, &system32, sid.0, &mut guards)
-            .expect("System32 stays readable");
-        assert_eq!(super::read_grant_dir_reads(), 0, "System32 was listed");
+        assert!(super::read_stamp_cached(&lib));
         drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_child_of_workspace_is_not_stamped() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let sub = workspace.join("sub");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&sub).expect("sub");
+        std::fs::create_dir_all(&lib).expect("lib");
+        std::fs::write(sub.join("plain.txt"), b"plain").expect("sub plain");
+        std::fs::write(lib.join("plain.txt"), b"plain").expect("lib plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&sub)
+            .expect("sub")
+            .with_read_root_unwalked(&lib)
+            .expect("lib");
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_root(&policy, &workspace, sid.0, &mut guards).expect("workspace root");
+        super::reset_read_grant_dir_reads();
+        let err = super::grant_package_read(&policy, &sub, sid.0, &mut guards)
+            .expect_err("nested unwalked read");
+        assert_unwalked_apply(err, &sub);
+        assert_eq!(super::read_grant_dir_reads(), 0);
+        assert!(!super::read_stamp_cached(&sub));
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("sibling Lib");
+        assert!(super::read_stamp_cached(&lib));
+        drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_profile_is_not_stamped() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir(&lib).expect("lib");
+        std::fs::write(lib.join("plain.txt"), b"plain").expect("plain");
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE"));
+        let mut policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        super::super::push_unwalked_read_for_test(&mut policy, &profile);
+        super::reset_read_grant_dir_reads();
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        let err =
+            super::grant_package_read(&policy, &profile, sid.0, &mut guards).expect_err("profile");
+        assert_unwalked_apply(err, &profile);
+        assert_eq!(super::read_grant_dir_reads(), 0);
+        assert!(!super::read_stamp_cached(&profile));
+        if let Some(short) = short_path(&profile)
+            && super::normalize_win_path(&short) != super::normalize_win_path(&profile)
+        {
+            super::super::push_unwalked_read_for_test(&mut policy, &short);
+            let err = super::grant_package_read(&policy, &short, sid.0, &mut guards)
+                .expect_err("short profile");
+            assert_unwalked_apply(err, &short);
+            assert!(!super::read_stamp_cached(&short));
+            assert_eq!(super::read_grant_dir_reads(), 0);
+        }
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        policy = policy.with_read_root_unwalked(&lib).expect("lib");
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("lib");
+        assert!(super::read_stamp_cached(&lib));
+        assert!(super::read_grant_dir_reads() > 0);
+        drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_stamps_a_file_past_max_path() {
+        use std::os::windows::ffi::OsStrExt;
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let dir = long_child_dir(root.path());
+        let file = dir.join("plain.txt");
+        std::fs::write(&file, b"plain").expect("plain");
+        assert!(dir.as_os_str().encode_wide().count() > 259);
+        let opened = crate::deny::directory_open_name(&file);
+        assert!(opened.capable);
+        assert!(
+            opened.wide.len() >= 4
+                && opened.wide[0] == u16::from(b'\\')
+                && opened.wide[1] == u16::from(b'\\')
+                && opened.wide[2] == u16::from(b'?')
+                && opened.wide[3] == u16::from(b'\\'),
+            "ACE open name was not verbatim"
+        );
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&dir)
+            .expect("unwalked");
+        super::pin_read_stamp_cache(&dir);
+        let _drop = DropStamp(&dir);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &dir, sid.0, &mut guards).expect("long stamp");
+        assert!(
+            masks_for(&file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "long file was not stamped"
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn token_unwalked_secret_gets_a_package_deny() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let encodings = lib.join("encodings");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&encodings).expect("encodings");
+        let env = encodings.join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect("env");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        let program = std::env::current_exe().expect("exe");
+        let prepared = super::prepare_reexec(&policy, &program).expect("reexec");
+        assert!(
+            !prepared.package.is_null(),
+            "prepare_reexec has no package SID"
+        );
+        let words = super::copy_sid_words(prepared.package).expect("words");
+        let package = super::sid_byte_vec(&words).expect("package");
+        let world = WorldSid::new().expect("world");
+        let world_words = super::copy_sid_words(world.0).expect("world words");
+        let world_bytes = super::sid_byte_vec(&world_words).expect("world bytes");
+        assert_ne!(package, world_bytes, "package SID is the world SID");
+        let acl = super::file_acl_bytes(&env).expect("acl");
+        assert!(
+            super::deny_aces_for_sid(&acl, &package) > 0,
+            "encodings\\.env has no package deny"
+        );
+        drop(prepared);
     }
 
     #[test]
