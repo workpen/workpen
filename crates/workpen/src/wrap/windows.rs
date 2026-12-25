@@ -10816,8 +10816,12 @@ struct StampWalk<'a> {
     /// A capable directory open returned NotFound. No file allow is written
     /// anywhere under the unwalked root, and the hold is not cached.
     block_files: bool,
-    /// File ids already listed. A junction back to one of them is not walked again.
+    /// Directories `stamp_level` has already opened. A second name for one of
+    /// them is not listed again.
     seen: HashSet<(u64, u128)>,
+    /// Directories the reparse secret scan has already opened. This set does
+    /// not stop `stamp_level` from granting that same directory.
+    reparse_seen: HashSet<(u64, u128)>,
     guards: Vec<AclRestore>,
     directories: Vec<StampDir>,
     publish: bool,
@@ -10833,10 +10837,43 @@ fn set_stamp_after_list(hook: Option<fn(&Path)>) {
     STAMP_AFTER_LIST.with(|slot| slot.set(hook));
 }
 
+#[cfg(test)]
+thread_local! {
+    static STAMP_LIST_FIRST: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_stamp_list_first(name: Option<&'static str>) {
+    STAMP_LIST_FIRST.with(|slot| slot.set(name));
+}
+
 fn stamp_after_list(dir: &Path) {
     #[cfg(test)]
     if let Some(hook) = STAMP_AFTER_LIST.with(|slot| slot.get()) {
         hook(dir);
+    }
+}
+
+fn order_stamp_list(entries: &mut [std::io::Result<std::fs::DirEntry>]) {
+    #[cfg(test)]
+    {
+        let Some(first) = STAMP_LIST_FIRST.with(|slot| slot.get()) else {
+            return;
+        };
+        let lead = OsStr::new(first);
+        entries.sort_by(|left, right| {
+            let rank = |entry: &std::io::Result<std::fs::DirEntry>| {
+                entry
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|row| row.file_name() == lead)
+            };
+            rank(right).cmp(&rank(left))
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let _ = entries;
     }
 }
 
@@ -11602,8 +11639,9 @@ fn stamp_level(
             ));
         }
     };
-    let listed: Vec<_> = entries.collect();
+    let mut listed: Vec<_> = entries.collect();
     stamp_after_list(dir);
+    order_stamp_list(&mut listed);
     let after = identity_from_handle(file.raw()).map(|ident| (ident.write_time, ident.change_time));
     if let Ok(after) = after
         && after == before
@@ -11683,7 +11721,7 @@ fn record_reparse_secrets(
     };
     let ident = identity_from_handle(file.raw())
         .map_err(|err| read_root_incomplete(walk.root, dir, &err.to_string()))?;
-    if !walk.seen.insert((ident.volume, ident.file_id)) {
+    if !walk.reparse_seen.insert((ident.volume, ident.file_id)) {
         return Ok(());
     }
     drop(file);
@@ -11966,6 +12004,7 @@ fn stamp_unwalked(
         pending: Vec::new(),
         block_files: false,
         seen: HashSet::new(),
+        reparse_seen: HashSet::new(),
         guards: vec![tree],
         directories: Vec::new(),
         publish: true,
@@ -18723,6 +18762,58 @@ mod ace_tests {
             "drop left FILE_READ_EXECUTE on the junction target"
         );
         drop(guards);
+    }
+
+    struct ClearStampListFirst;
+
+    impl Drop for ClearStampListFirst {
+        fn drop(&mut self) {
+            super::set_stamp_list_first(None);
+        }
+    }
+
+    #[test]
+    fn token_unwalked_junction_alias_still_stamps_the_real_directory() {
+        for first in ["door", "real"] {
+            let root = tempfile::tempdir().expect("temp");
+            let workspace = root.path().join("ws");
+            let lib = root.path().join("Lib");
+            let real = lib.join("real");
+            std::fs::create_dir_all(&workspace).expect("ws");
+            std::fs::create_dir_all(&real).expect("real");
+            let plain = real.join("plain.txt");
+            std::fs::write(&plain, b"plain").expect("plain");
+            make_dir_junction(&lib.join("door"), &real);
+            let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+                .expect("jail")
+                .with_windows_backend(crate::WindowsBackend::Token)
+                .with_read_root_unwalked(&lib)
+                .expect("unwalked");
+            let secret = real.join(".env");
+            std::fs::write(&secret, b"SECRET=1\n").expect("env");
+            let notes = lib.join("notes.txt");
+            std::fs::hard_link(&secret, &notes).expect("notes");
+            super::set_stamp_list_first(Some(first));
+            let _clear = ClearStampListFirst;
+            super::pin_read_stamp_cache(&lib);
+            let _drop = DropStamp(&lib);
+            let sid = RestrictedSid::new().expect("sid");
+            let mut guards = Vec::new();
+            super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("stamp");
+            assert!(
+                masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+                "{first} listed first left real\\plain.txt without FILE_READ_EXECUTE"
+            );
+            assert!(
+                !masks_for(&secret, sid.0).contains(&super::FILE_READ_EXECUTE),
+                "{first} listed first granted real\\.env"
+            );
+            assert!(
+                !masks_for(&notes, sid.0).contains(&super::FILE_READ_EXECUTE),
+                "{first} listed first granted the hardlink"
+            );
+            drop(guards);
+        }
     }
 
     #[test]
