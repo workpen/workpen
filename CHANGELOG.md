@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.3](https://github.com/workpen/workpen/compare/v0.19.2...v0.19.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* compile deny globs once per policy ([#700](https://github.com/workpen/workpen/issues/700)) ([db1f787](https://github.com/workpen/workpen/commit/db1f787236f56332009fde2933cba2fb95769d10))
+
 ## [0.19.2](https://github.com/workpen/workpen/compare/v0.19.1...v0.19.2) (2026-12-23)
 
 
