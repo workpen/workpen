@@ -11052,20 +11052,31 @@ mod unwalked_read_root_tests {
             .expect("jail")
             .with_read_root_unwalked(&caller)
             .expect("unwalked");
+        let secret_file = same_opened_file(&secret);
+        let decoy_file = same_opened_file(&decoy_secret);
         let published: Vec<_> = policy
             .dest_denies()
             .iter()
             .filter(|deny| deny.kind == DestDenyKind::DenyGlob)
-            .map(|deny| strip_verbatim(&deny.path))
+            .map(|deny| same_opened_file(&deny.path))
             .collect();
         assert!(
-            published.iter().any(|path| path == &secret),
+            published.iter().any(|path| path == &secret_file),
             "opened .env missing from {published:?}"
         );
         assert!(
-            published.iter().all(|path| path != &decoy_secret),
+            published.iter().all(|path| path != &decoy_file),
             "lexical decoy was published: {published:?}"
         );
+    }
+
+    #[cfg(windows)]
+    fn same_opened_file(path: &Path) -> PathBuf {
+        // GitHub's Windows temp path is an 8.3 name. The opened object is the long path.
+        match std::fs::canonicalize(path) {
+            Ok(full) => strip_verbatim(&full),
+            Err(_) => strip_verbatim(path),
+        }
     }
 
     #[cfg(windows)]
