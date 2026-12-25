@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(unix)]
 use std::cell::{Cell, RefCell};
@@ -15,30 +15,52 @@ use crate::guard::{PathGuard, PathGuardError};
 
 /// Portable dest-deny policy. Same globs on every OS.
 /// Hosts hold this value. There is no process-wide default slot. Clone is cheap.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DenyPolicy {
     globs: Arc<Vec<String>>,
+    /// Parsed once for this glob list. A clone shares the compiled form.
+    compiled: Arc<OnceLock<CompiledDenyGlobs>>,
 }
+
+impl std::fmt::Debug for DenyPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DenyPolicy")
+            .field("globs", &self.globs)
+            .finish()
+    }
+}
+
+impl PartialEq for DenyPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        self.globs == other.globs
+    }
+}
+
+impl Eq for DenyPolicy {}
 
 impl Default for DenyPolicy {
     fn default() -> Self {
-        Self {
-            globs: Arc::new(default_secret_denies()),
-        }
+        Self::from_arc(Arc::new(default_secret_denies()))
     }
 }
 
 impl DenyPolicy {
     pub fn new(globs: Vec<String>) -> Self {
-        Self {
-            globs: Arc::new(globs),
-        }
+        Self::from_arc(Arc::new(globs))
     }
 
     /// Intern a host-held glob list. Does not copy the strings.
     /// There is still no process-wide deny slot.
     pub fn from_arc(globs: Arc<Vec<String>>) -> Self {
-        Self { globs }
+        Self {
+            globs,
+            compiled: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn compiled_globs(&self) -> &CompiledDenyGlobs {
+        self.compiled
+            .get_or_init(|| compile_deny_globs(&self.globs))
     }
 
     /// Same allocation as [`DenyPolicy::from_arc`] / clone.
@@ -54,9 +76,7 @@ impl DenyPolicy {
                 globs.push(g);
             }
         }
-        Self {
-            globs: Arc::new(globs),
-        }
+        Self::from_arc(Arc::new(globs))
     }
 
     /// Defaults plus workspace `agent.lock` extras. Missing lock equals default.
@@ -198,11 +218,7 @@ fn ancestor_deny_glob(path: &Path, policy: &DenyPolicy, root: Option<&Path>) -> 
         {
             break;
         }
-        if let Some(glob) = deny_glob_name(first_matching_deny_glob_under(
-            policy.globs(),
-            &path_as_glob(dir),
-            root,
-        )) {
+        if let Some(glob) = cached_deny_glob(policy, &path_as_glob(dir), root) {
             return Some(glob);
         }
         let next = dir.parent();
@@ -236,11 +252,7 @@ fn classify_dest_hit_root(
     policy: &DenyPolicy,
     root: Option<&Path>,
 ) -> Option<DestDenyHit> {
-    if let Some(glob) = deny_glob_name(first_matching_deny_glob_under(
-        policy.globs(),
-        &path_as_glob(path),
-        root,
-    )) {
+    if let Some(glob) = cached_deny_glob(policy, &path_as_glob(path), root) {
         return Some(DestDenyHit {
             kind: DestDenyKind::DenyGlob,
             matched: Some(glob),
@@ -249,11 +261,7 @@ fn classify_dest_hit_root(
 
     let canon = std::fs::canonicalize(path).ok();
     if let Some(canon) = &canon
-        && let Some(glob) = deny_glob_name(first_matching_deny_glob_under(
-            policy.globs(),
-            &path_as_glob(canon),
-            root,
-        ))
+        && let Some(glob) = cached_deny_glob(policy, &path_as_glob(canon), root)
     {
         return Some(DestDenyHit {
             kind: DestDenyKind::DenyGlob,
@@ -638,6 +646,10 @@ fn push_object_shards(
     true
 }
 
+fn cached_deny_glob(policy: &DenyPolicy, path: &str, root: Option<&Path>) -> Option<String> {
+    deny_glob_name(first_compiled_under(policy.compiled_globs(), path, root))
+}
+
 /// Glob-name dest-deny only. No canonicalize and no hardlink sibling
 /// scan. Cache trees use this so rustc artifacts are not O(n^2)
 /// readdir'd. Plants `**/.env` names, not every `target/debug/deps`
@@ -647,7 +659,10 @@ pub(crate) fn dest_deny_glob_only(
     display: String,
     policy: &DenyPolicy,
 ) -> Option<DestDeny> {
-    first_matching_deny_glob(policy.globs(), &path_as_glob(classified)).map(|glob| DestDeny {
+    // The policy compiles each glob once. A library tree is tens of
+    // thousands of files, and parsing plus splitting on every file holds
+    // the parent for most of a minute.
+    cached_deny_glob(policy, &path_as_glob(classified), None).map(|glob| DestDeny {
         kind: DestDenyKind::DenyGlob,
         path: classified.to_path_buf(),
         display,
@@ -3814,8 +3829,17 @@ fn first_matching_deny_glob_under(
     path: &str,
     root: Option<&Path>,
 ) -> Option<String> {
+    let compiled = compile_deny_globs(globs);
+    first_compiled_under(&compiled, path, root)
+}
+
+fn first_compiled_under(
+    compiled: &CompiledDenyGlobs,
+    path: &str,
+    root: Option<&Path>,
+) -> Option<String> {
     let Some(root) = root else {
-        return first_matching_deny_glob_unscoped(globs, path);
+        return first_compiled_unscoped(compiled, path);
     };
     let had_dotdot = path.split(['/', '\\']).any(|seg| seg == "..");
     let Some(collapsed) = lexical_absolute(path) else {
@@ -3828,15 +3852,7 @@ fn first_matching_deny_glob_under(
     };
     let template = is_env_template_basename(&match_path);
     let base = match_path.rsplit('/').next().unwrap_or(match_path.as_str());
-    globs
-        .iter()
-        .find(|g| {
-            if template && is_default_env_star_glob(g) {
-                return false;
-            }
-            glob_matches_candidate(g, &match_path, base, outside)
-        })
-        .cloned()
+    any_compiled_match(&compiled.globs, &match_path, base, outside, template)
 }
 
 /// Collapse `.` and `..`. `Err` is not used; `None` means `..` left the
@@ -3926,20 +3942,128 @@ fn firmlink_alias_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn first_matching_deny_glob_unscoped(globs: &[String], path: &str) -> Option<String> {
-    let template = is_env_template_basename(path);
-    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    globs
-        .iter()
-        .find(|g| {
-            if template && is_default_env_star_glob(g) {
-                return false;
-            }
-            glob_matches_candidate(g, path, base, false)
-        })
-        .cloned()
+struct CompiledDenyGlobs {
+    globs: Vec<CompiledGlob>,
 }
 
+struct CompiledGlob {
+    raw: String,
+    alts: Vec<CompiledAlt>,
+}
+
+struct CompiledAlt {
+    segments: Vec<String>,
+    slashed: bool,
+    leading_recursive: bool,
+    has_backslash_lit: bool,
+}
+
+fn compile_deny_globs(globs: &[String]) -> CompiledDenyGlobs {
+    CompiledDenyGlobs {
+        globs: globs.iter().map(|glob| compile_one_glob(glob)).collect(),
+    }
+}
+
+fn compile_one_glob(glob: &str) -> CompiledGlob {
+    let Ok(alts) = parse_glob_for_match(glob) else {
+        return CompiledGlob {
+            raw: glob.to_string(),
+            alts: Vec::new(),
+        };
+    };
+    CompiledGlob {
+        raw: glob.to_string(),
+        alts: alts
+            .into_iter()
+            .map(|alt| {
+                let slashed = alt.iter().any(|atom| matches!(atom, GlobAtom::Slash));
+                let leading_recursive =
+                    matches!(alt.as_slice(), [GlobAtom::Double, GlobAtom::Slash, ..]);
+                let has_backslash_lit = alt.iter().any(|atom| matches!(atom, GlobAtom::Lit('\\')));
+                CompiledAlt {
+                    segments: atoms_to_segments(&alt),
+                    slashed,
+                    leading_recursive,
+                    has_backslash_lit,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn first_compiled_unscoped(compiled: &CompiledDenyGlobs, path: &str) -> Option<String> {
+    let template = is_env_template_basename(path);
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    any_compiled_match(&compiled.globs, path, base, false, template)
+}
+
+/// One path split, then every compiled glob. `glob_matches_candidate`
+/// still parses and splits on each glob. That form is the behavior check.
+fn any_compiled_match(
+    globs: &[CompiledGlob],
+    full: &str,
+    base: &str,
+    outside: bool,
+    template: bool,
+) -> Option<String> {
+    let prepared = prepare_match_path(full);
+    let segs: Vec<&str> = prepared.split('/').filter(|seg| !seg.is_empty()).collect();
+    let mut memo = Vec::new();
+    globs
+        .iter()
+        .find(|glob| {
+            if template && is_default_env_star_glob(&glob.raw) {
+                return false;
+            }
+            compiled_glob_matches(glob, full, &segs, base, outside, &mut memo)
+        })
+        .map(|glob| glob.raw.clone())
+}
+
+fn compiled_glob_matches(
+    glob: &CompiledGlob,
+    full: &str,
+    full_segs: &[&str],
+    base: &str,
+    outside: bool,
+    memo: &mut Vec<Option<bool>>,
+) -> bool {
+    glob.alts.iter().any(|alt| {
+        if outside && alt.slashed && !alt.leading_recursive {
+            return false;
+        }
+        if alt_matches_segs(alt, full_segs, memo) {
+            return true;
+        }
+        if alt.has_backslash_lit && alt_matches_backslash(alt, full, memo) {
+            return true;
+        }
+        if !alt.slashed {
+            let prepared = prepare_match_path(base);
+            let segs: Vec<&str> = prepared.split('/').filter(|seg| !seg.is_empty()).collect();
+            if alt_matches_segs(alt, &segs, memo) {
+                return true;
+            }
+            if alt.has_backslash_lit && alt_matches_backslash(alt, base, memo) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn alt_matches_backslash(alt: &CompiledAlt, path: &str, memo: &mut Vec<Option<bool>>) -> bool {
+    let folded = fold_case_keep_backslash(path);
+    let segs: Vec<&str> = folded.split('/').filter(|seg| !seg.is_empty()).collect();
+    alt_matches_segs(alt, &segs, memo)
+}
+
+fn alt_matches_segs(alt: &CompiledAlt, segs: &[&str], memo: &mut Vec<Option<bool>>) -> bool {
+    let pat: Vec<&str> = alt.segments.iter().map(String::as_str).collect();
+    match_glob_segments_into(&pat, segs, memo)
+}
+
+#[cfg(test)]
 fn glob_matches_candidate(glob: &str, full: &str, base: &str, outside: bool) -> bool {
     let Ok(alts) = parse_glob_for_match(glob) else {
         return false;
@@ -3955,6 +4079,104 @@ fn glob_matches_candidate(glob: &str, full: &str, base: &str, outside: bool) -> 
         }
         !slashed && alt_matches_text(alt, base)
     })
+}
+
+#[cfg(test)]
+mod compiled_glob_tests {
+    use super::{
+        DenyPolicy, any_compiled_match, compile_deny_globs, default_secret_denies,
+        dest_deny_glob_only, glob_matches_candidate, is_default_env_star_glob,
+        is_env_template_basename,
+    };
+    use std::time::{Duration, Instant};
+
+    fn slow_first(globs: &[String], path: &str, outside: bool) -> Option<String> {
+        let template = is_env_template_basename(path);
+        let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        globs
+            .iter()
+            .find(|glob| {
+                if template && is_default_env_star_glob(glob) {
+                    return false;
+                }
+                glob_matches_candidate(glob, path, base, outside)
+            })
+            .cloned()
+    }
+
+    #[test]
+    fn compiled_globs_match_the_parser_on_each_sample() {
+        let globs = default_secret_denies();
+        let compiled = compile_deny_globs(&globs);
+        let samples = [
+            ".env",
+            "foo/.env",
+            r"C:\ws\.env",
+            "foo/.env.local",
+            "foo/.env.example",
+            "foo/.env.template",
+            "Lib/site-packages/certifi/cacert.pem",
+            "Lib/os.py",
+            "id_rsa",
+            "dir/id_rsa",
+            "credentials.json",
+            "not-credentials.json",
+            "a/secrets/b.txt",
+            "notes.txt",
+            "auth-x.json",
+            "foo/gateway/pairing.json",
+            r"C:\Users\a\AppData\Local\Programs\Python\Python311\Lib\encodings\utf_8.py",
+            "CACERT.PEM",
+        ];
+        for path in samples {
+            for outside in [false, true] {
+                let slow = slow_first(&globs, path, outside);
+                let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let template = is_env_template_basename(path);
+                let fast = any_compiled_match(&compiled.globs, path, base, outside, template);
+                assert_eq!(slow, fast, "{path} outside={outside}");
+            }
+        }
+        let anchored = vec!["foo/*.pem".to_string(), "*.key".to_string()];
+        let compiled = compile_deny_globs(&anchored);
+        for path in [
+            "foo/cacert.pem",
+            "other/cacert.pem",
+            "token.key",
+            "dir/token.key",
+        ] {
+            for outside in [false, true] {
+                let slow = slow_first(&anchored, path, outside);
+                let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let fast = any_compiled_match(&compiled.globs, path, base, outside, false);
+                assert_eq!(slow, fast, "{path} outside={outside}");
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_globs_cover_a_python_sized_list_quickly() {
+        let policy = DenyPolicy::default();
+        let paths: Vec<std::path::PathBuf> = (0..12_000)
+            .map(|i| {
+                std::path::PathBuf::from(format!("C:/Py/Lib/site-packages/pkg{}/mod.py", i % 80))
+            })
+            .collect();
+        let started = Instant::now();
+        let mut hits = 0usize;
+        for path in &paths {
+            if dest_deny_glob_only(path, path.display().to_string(), &policy).is_some() {
+                hits += 1;
+            }
+        }
+        let took = started.elapsed();
+        assert_eq!(hits, 0, "plain .py files are not secrets");
+        assert!(
+            took < Duration::from_secs(2),
+            "glob match of {} paths took {took:?}",
+            paths.len()
+        );
+    }
 }
 
 pub(crate) fn is_default_env_star_glob(pattern: &str) -> bool {
@@ -4062,8 +4284,15 @@ pub(crate) fn macos_apfs_deny_text(path: &str) -> String {
 }
 
 fn match_glob_segments(pat: &[&str], path: &[&str]) -> bool {
-    let mut memo = vec![None; (pat.len() + 1) * (path.len() + 1)];
-    match_glob_at(pat, path, &mut memo, 0, 0)
+    let mut memo = Vec::new();
+    match_glob_segments_into(pat, path, &mut memo)
+}
+
+fn match_glob_segments_into(pat: &[&str], path: &[&str], memo: &mut Vec<Option<bool>>) -> bool {
+    let need = (pat.len() + 1).saturating_mul(path.len() + 1);
+    memo.clear();
+    memo.resize(need, None);
+    match_glob_at(pat, path, memo, 0, 0)
 }
 
 /// Repeated `**` segments are exponential without this table.
