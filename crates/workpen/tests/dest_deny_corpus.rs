@@ -1918,7 +1918,7 @@ fn command_agreement_matrix() {
     let policy = DenyPolicy::default();
     let open_body = "print(open('.env','r').read())";
     let encoded = r"import base64; print(open(base64.b64decode('LmVudg==')).read())";
-    let mut rows = vec![
+    let rows = vec![
         command_row(
             "colon suffix on a flag",
             "tool --file=HEAD:.env",
@@ -1945,15 +1945,21 @@ fn command_agreement_matrix() {
             &["python", "-c", encoded],
         ),
     ];
+    // The short-name push is Windows-only. A `mut` binding on every OS
+    // is an unused-mut error under `-D warnings`.
     #[cfg(windows)]
-    if let Some(short) = visible_short_basename(&env) {
-        let command = format!("type {short}");
-        rows.push(command_row(
-            "hardlink or 8.3 name",
-            &command,
-            &["type", &short],
-        ));
-    }
+    let rows = {
+        let mut rows = rows;
+        if let Some(short) = visible_short_basename(&env) {
+            let command = format!("type {short}");
+            rows.push(command_row(
+                "hardlink or 8.3 name",
+                &command,
+                &["type", &short],
+            ));
+        }
+        rows
+    };
     let required = [
         "colon suffix on a flag",
         "hardlink or 8.3 name",

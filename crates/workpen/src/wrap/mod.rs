@@ -11726,6 +11726,7 @@ mod grant_object_matrix {
         }
     }
 
+    #[cfg(windows)]
     fn is_hide_env(relative: &Path) -> bool {
         let text = relative.as_os_str();
         text == std::ffi::OsStr::new(r"hide\.env") || text == std::ffi::OsStr::new("hide/.env")
