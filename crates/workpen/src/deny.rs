@@ -6056,6 +6056,11 @@ mod unwalked_win {
         if drive && (long || needs) {
             return finish_open_name(prefix_verbatim(&units), true);
         }
+        // `\\?\` cannot name a relative path. Fail closed so Win32 cannot
+        // strip a trailing dot or space and open a different object.
+        if needs {
+            return finish_open_name(units, false);
+        }
         if long {
             return finish_open_name(units, false);
         }
@@ -7959,6 +7964,29 @@ mod unwalked_win {
         let spaced = directory_open_name(Path::new(r"C:\temp\d "));
         assert!(spaced.capable);
         assert!(starts_with_verbatim(&spaced.wide));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn directory_open_name_rejects_relative_trailing_dot_or_space() {
+        let dotted = directory_open_name(Path::new(r"Lib\d."));
+        assert!(!dotted.capable, "Lib\\d. was capable");
+        assert!(
+            !starts_with_verbatim(&dotted.wide),
+            "a relative trailing dot was prefixed"
+        );
+        let spaced = directory_open_name(Path::new("notes "));
+        assert!(!spaced.capable, "a name ending in a space was capable");
+        assert!(
+            !starts_with_verbatim(&spaced.wide),
+            "a relative trailing space was prefixed"
+        );
+        let here = directory_open_name(Path::new("."));
+        assert!(here.capable, ". was not capable");
+        assert!(!starts_with_verbatim(&here.wide), ". was prefixed");
+        let parent = directory_open_name(Path::new(".."));
+        assert!(parent.capable, ".. was not capable");
+        assert!(!starts_with_verbatim(&parent.wide), ".. was prefixed");
     }
 }
 
