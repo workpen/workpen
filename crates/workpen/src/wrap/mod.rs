@@ -4922,12 +4922,14 @@ fn walk_error_is_missing(err: &std::io::Error) -> bool {
 }
 
 #[cfg(test)]
+type DestWalkStatHook = fn(&Path) -> Option<std::io::Error>;
+
+#[cfg(test)]
 thread_local! {
     /// `DirEntry::file_type` keeps the listing. A deleted name does not
     /// come back as `NotFound` on Windows. `None` uses the real type.
-    static DEST_WALK_STAT_ERROR: std::cell::Cell<
-        Option<fn(&Path) -> Option<std::io::Error>>,
-    > = const { std::cell::Cell::new(None) };
+    static DEST_WALK_STAT_ERROR: std::cell::Cell<Option<DestWalkStatHook>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -11945,7 +11947,7 @@ mod grant_object_matrix {
 
         let visit = function_body(&deny_src, "visit");
         let not_found = between(
-            &visit,
+            visit,
             "ErrorKind::NotFound =>",
             "Err(err) => return Err(io_at",
         );
@@ -11977,7 +11979,7 @@ mod grant_object_matrix {
         proved.push(("missing-child-directory", "token_stamp"));
 
         let tree = function_body(&windows, "write_deny_tree");
-        let meta_arm = between(&tree, "symlink_metadata(path)", "path_is_reparse");
+        let meta_arm = between(tree, "symlink_metadata(path)", "path_is_reparse");
         assert!(
             meta_arm.contains("ErrorKind::NotFound") && meta_arm.contains("return Ok(())"),
             "symlink_metadata NotFound no longer skips the missing path"
@@ -11997,7 +11999,7 @@ mod grant_object_matrix {
         proved.push(("relative-trailing-dot-or-space", "write_deny"));
 
         let listed_missing = between(
-            &walk_body,
+            walk_body,
             "deleting `.env` cannot drop it",
             "Err(err) => return Err(dest_deny_walk_io",
         );
@@ -12010,7 +12012,7 @@ mod grant_object_matrix {
 
         let stamp_child = function_body(&windows, "stamp_child");
         let missing_arm = between(
-            &stamp_child,
+            stamp_child,
             "Err(StampMeta::Missing)",
             "Err(StampMeta::Fail",
         );
