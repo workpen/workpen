@@ -1033,8 +1033,11 @@ fn guest_exec_path(program: &str) -> String {
 fn host_tool_path(program: &str) -> bool {
     // These prefixes exist on the Mac host and not in the Linux guest.
     // `/usr/local` and `/usr/bin/git` are normal programs inside the image.
+    // `.`, `..`, and a repeated slash are the same path. Collapse them
+    // before the prefix test so policy, run, and docker_child_argv agree.
     let unified = program.replace('\\', "/");
-    let lower = unified.to_ascii_lowercase();
+    let norm = lexical_normalize(&unified.replace('/', "\\"));
+    let lower = norm.replace('\\', "/").to_ascii_lowercase();
     lower.starts_with("/opt/homebrew/") || lower.starts_with("/applications/")
 }
 
@@ -2698,21 +2701,39 @@ mod tests {
         let policy = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
         let mut cmd = Command::new("/opt/homebrew/bin/git");
         cmd.arg("status");
-        let err = docker_child_argv(&policy, &cmd).expect_err("host path");
-        assert!(err.to_string().contains("host path"), "{err}");
-        let shared = docker_child_program("/opt/homebrew/bin/git", &["status"])
-            .expect_err("shared host path");
-        assert!(shared.to_string().contains("host path"), "{shared}");
+        for program in [
+            "/opt/homebrew/bin/git",
+            "/opt/./homebrew/bin/git",
+            "/opt/foo/../homebrew/bin/git",
+            "//opt/homebrew/bin/git",
+        ] {
+            let mut cmd = Command::new(program);
+            cmd.arg("status");
+            let err = docker_child_argv(&policy, &cmd).expect_err(program);
+            assert!(
+                err.to_string().contains("host path"),
+                "{program} argv allowed: {err}"
+            );
+            let shared = docker_child_program(program, &["status"]).expect_err(program);
+            assert!(
+                shared.to_string().contains("host path"),
+                "{program} program allowed: {shared}"
+            );
+        }
     }
 
     #[test]
     fn guest_usr_local_and_usr_bin_git_are_not_host_paths() {
         assert!(host_tool_path("/opt/homebrew/bin/git"));
+        assert!(host_tool_path("/opt/./homebrew/bin/git"));
+        assert!(host_tool_path("/opt/foo/../homebrew/bin/git"));
+        assert!(host_tool_path("//opt/homebrew/bin/git"));
         assert!(host_tool_path(
             "/Applications/Docker.app/Contents/Resources/bin/docker"
         ));
         assert!(!host_tool_path("/usr/local/bin/node"));
         assert!(!host_tool_path("/usr/bin/git"));
+        assert!(!host_tool_path("/opt/homebrew/../usr/bin/git"));
         assert!(!host_tool_path("git"));
         docker_child_program("git", &["status"]).expect("guest program");
     }

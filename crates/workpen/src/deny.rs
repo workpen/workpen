@@ -5646,7 +5646,7 @@ mod unwalked_win {
     const UNWALKED_DEPTH_LIMIT: usize = 4096;
 
     #[cfg(test)]
-    type OpenErrorHook = fn(&Path) -> Option<std::io::Error>;
+    pub(crate) type OpenErrorHook = fn(&Path) -> Option<std::io::Error>;
 
     #[cfg(test)]
     thread_local! {
@@ -5704,7 +5704,7 @@ mod unwalked_win {
     }
 
     #[cfg(test)]
-    fn set_unwalked_open_error(hook: Option<OpenErrorHook>) {
+    pub(crate) fn set_unwalked_open_error(hook: Option<OpenErrorHook>) {
         UNWALKED_OPEN_ERROR.with(|slot| slot.set(hook));
     }
 
@@ -7998,8 +7998,8 @@ pub(crate) use unwalked_win::{
 #[cfg(all(windows, test))]
 pub(crate) use unwalked_win::{
     drop_unwalked_read_cache, pin_unwalked_read_cache, reset_unwalked_directory_lists,
-    set_unwalked_before_dir_time_recheck, unpin_unwalked_read_cache, unwalked_directory_lists,
-    unwalked_list_class,
+    set_unwalked_before_dir_time_recheck, set_unwalked_open_error, unpin_unwalked_read_cache,
+    unwalked_directory_lists, unwalked_list_class,
 };
 
 fn peel_shell_meta(s: &str) -> &str {

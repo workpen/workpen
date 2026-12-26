@@ -1824,6 +1824,174 @@ fn command_string_scan_denies_colon_suffix_on_flags_and_assignments() {
     allow_command(r"env -S 'r==C:\outside\.env'");
 }
 
+struct CommandAgreeRow {
+    mechanism: &'static str,
+    command: String,
+    argv: Vec<String>,
+}
+
+fn command_row(mechanism: &'static str, command: &str, argv: &[&str]) -> CommandAgreeRow {
+    CommandAgreeRow {
+        mechanism,
+        command: command.to_string(),
+        argv: argv.iter().map(|part| (*part).to_string()).collect(),
+    }
+}
+
+fn command_deny_class(err: &CheckDestError) -> &'static str {
+    match err {
+        CheckDestError::DestDeny(DestDenyError::Denied(deny)) => match deny.kind {
+            DestDenyKind::DenyGlob => "deny_glob",
+            DestDenyKind::HardlinkSibling => "hardlink",
+        },
+        CheckDestError::DestDeny(DestDenyError::EncodedCommand) => "invalid_payload",
+        CheckDestError::DestDeny(DestDenyError::StdinScript) => "stdin_script",
+        CheckDestError::DestDeny(DestDenyError::CommandToken { .. }) => "command_token",
+        _ => "other",
+    }
+}
+
+fn assert_both_readers_deny(row: &CommandAgreeRow, root: &Path, policy: &DenyPolicy) {
+    let argv: Vec<&str> = row.argv.iter().map(String::as_str).collect();
+    let argv_result = check_command_argv(&argv, root, policy);
+    let scan_result = reject_command_secret_path_tokens(&row.command, root, policy);
+    match (argv_result, scan_result) {
+        (Err(argv_err), Err(scan_err)) => {
+            let argv_class = command_deny_class(&argv_err);
+            let scan_class = command_deny_class(&scan_err);
+            assert_eq!(
+                argv_class, scan_class,
+                "{}: check_command_argv class {argv_class} ({argv_err}); reject_command_secret_path_tokens class {scan_class} ({scan_err})",
+                row.mechanism
+            );
+        }
+        (Ok(()), Err(err)) => panic!(
+            "{}: check_command_argv allowed it; reject_command_secret_path_tokens denied ({err})",
+            row.mechanism
+        ),
+        (Err(err), Ok(())) => panic!(
+            "{}: reject_command_secret_path_tokens allowed it; check_command_argv denied ({err})",
+            row.mechanism
+        ),
+        (Ok(()), Ok(())) => panic!(
+            "{}: check_command_argv and reject_command_secret_path_tokens both allowed it",
+            row.mechanism
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn visible_short_basename(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, size: u32) -> u32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = vec![0u16; 512];
+    let wrote = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if wrote == 0 || wrote as usize >= buf.len() {
+        return None;
+    }
+    let text = std::ffi::OsString::from_wide(&buf[..wrote as usize]);
+    let text = text.to_string_lossy();
+    let base = text.rsplit(['\\', '/']).next().unwrap_or(&text);
+    if base.contains('~') {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
+/// One representative per mechanism. Both readers must deny every row.
+/// The long base64 spelling list stays in `command_string_scan_matches_rooted_command_check`.
+#[test]
+fn command_agreement_matrix() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let env = dir.path().join(".env");
+    std::fs::write(&env, b"SECRET=1\n").expect(".env");
+    std::fs::hard_link(&env, dir.path().join("notes.txt")).expect("hardlink");
+    let policy = DenyPolicy::default();
+    let open_body = "print(open('.env','r').read())";
+    let encoded = r"import base64; print(open(base64.b64decode('LmVudg==')).read())";
+    let mut rows = vec![
+        command_row(
+            "colon suffix on a flag",
+            "tool --file=HEAD:.env",
+            &["tool", "--file=HEAD:.env"],
+        ),
+        command_row(
+            "hardlink or 8.3 name",
+            "type notes.txt",
+            &["type", "notes.txt"],
+        ),
+        command_row(
+            "quote that is not a plain token",
+            r#"bash --noprofile --norc -c "cat $'.env'""#,
+            &["bash", "--noprofile", "--norc", "-c", r"cat $'.env'"],
+        ),
+        command_row(
+            "quote that is not a plain token",
+            &format!(r#"python -c "{open_body}""#),
+            &["python", "-c", open_body],
+        ),
+        command_row(
+            "program text that builds .env",
+            &format!(r#"python -c "{encoded}""#),
+            &["python", "-c", encoded],
+        ),
+    ];
+    #[cfg(windows)]
+    if let Some(short) = visible_short_basename(&env) {
+        let command = format!("type {short}");
+        rows.push(command_row(
+            "hardlink or 8.3 name",
+            &command,
+            &["type", &short],
+        ));
+    }
+    let required = [
+        "colon suffix on a flag",
+        "hardlink or 8.3 name",
+        "quote that is not a plain token",
+        "program text that builds .env",
+    ];
+    for mechanism in required {
+        assert!(
+            rows.iter().any(|row| row.mechanism == mechanism),
+            "command agreement matrix is missing {mechanism}"
+        );
+    }
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.mechanism == "quote that is not a plain token")
+            .count(),
+        2,
+        "the quote mechanism needs the dollar-quote body and the quoted .env before a comma"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            row.mechanism == "colon suffix on a flag" && row.command.contains("--file=HEAD:.env")
+        }),
+        "the colon-suffix row must be a flag value, not only a raw token"
+    );
+    #[cfg(windows)]
+    if let Some(short) = visible_short_basename(&env) {
+        assert!(
+            rows.iter()
+                .any(|row| row.argv.iter().any(|arg| arg == &short)),
+            "a visible 8.3 name must be a row"
+        );
+    }
+    for row in &rows {
+        assert_both_readers_deny(row, dir.path(), &policy);
+    }
+}
+
 #[test]
 fn cmd_set_bang_denies_colon_suffixes_that_are_not_filesystem_dests() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -3228,3 +3228,285 @@ fn run_killed_child_exits_137() {
         "a signal is not a spawn failure: {stderr}"
     );
 }
+
+fn cli(
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> (Option<i32>, String, String) {
+    let out = workpen().args(args).output().expect("spawn");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn enforcement_line(stdout: &str) -> String {
+    stdout
+        .lines()
+        .find(|line| line.starts_with("enforcement:"))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn has_wslc_line(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.starts_with("wslc-") || line.starts_with("wslc:"))
+}
+
+fn probe_verdict(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .find(|line| line.starts_with("probe:"))
+        .unwrap_or("")
+}
+
+fn assert_probe_verdict(code: Option<i32>, stdout: &str, stderr: &str) {
+    match probe_verdict(stdout) {
+        "probe: hidden" => assert_eq!(code, Some(0), "{stdout} {stderr}"),
+        "probe: visible" | "probe: not-started" => {
+            assert_eq!(code, Some(1), "{stdout} {stderr}")
+        }
+        other => panic!("probe did not classify the child ({other}): {stdout} {stderr}"),
+    }
+}
+
+fn assert_docker_host_refused(root: &std::ffi::OsStr, program: &str) {
+    let program = std::ffi::OsStr::new(program);
+    let (policy_code, policy_out, policy_err) = cli([
+        std::ffi::OsStr::new("policy"),
+        std::ffi::OsStr::new("--windows-backend"),
+        std::ffi::OsStr::new("docker"),
+        std::ffi::OsStr::new("--root"),
+        root,
+        std::ffi::OsStr::new("--"),
+        program,
+        std::ffi::OsStr::new("status"),
+    ]);
+    let (run_code, run_out, run_err) = cli([
+        std::ffi::OsStr::new("run"),
+        std::ffi::OsStr::new("--windows-backend"),
+        std::ffi::OsStr::new("docker"),
+        std::ffi::OsStr::new("--root"),
+        root,
+        std::ffi::OsStr::new("--"),
+        program,
+        std::ffi::OsStr::new("status"),
+    ]);
+    assert_eq!(
+        policy_code,
+        Some(3),
+        "{program:?} policy stdout={policy_out} stderr={policy_err}"
+    );
+    assert_eq!(
+        run_code,
+        Some(3),
+        "{program:?} run stdout={run_out} stderr={run_err}"
+    );
+    assert!(
+        policy_out.contains("host path"),
+        "{program:?} policy did not name the host path: {policy_out} {policy_err}"
+    );
+    assert!(
+        run_err.contains("host path"),
+        "{program:?} run did not name the host path: {run_out} {run_err}"
+    );
+    assert!(
+        !policy_out.contains("docker-network:") && !run_out.contains("docker-network:"),
+        "{program:?} printed an allow: policy={policy_out} run={run_out}"
+    );
+}
+
+/// Doctor, policy, probe, and run for one fixture per backend.
+/// Docker does not start a container. zsh, fish, and macOS create-files stay in their own tests.
+#[test]
+fn cli_agreement_matrix() {
+    let spawn = workpen::DockerDoctorReport {
+        cli_present: true,
+        host_override: false,
+        daemon_up: false,
+        image: "ubuntu:24.04".to_string(),
+        image_present: false,
+        cli_start: Some(workpen::DockerCliStart::Spawn(
+            "Access is denied (os error 5)".to_string(),
+        )),
+    };
+    let spawn_lines = workpen::docker_doctor_lines(&spawn);
+    assert!(
+        spawn_lines.iter().all(|line| !line.contains("cli missing")),
+        "docker spawn must not be cli missing: {spawn_lines:?}"
+    );
+    assert!(
+        spawn_lines
+            .iter()
+            .any(|line| line.starts_with("docker: spawn failed")),
+        "{spawn_lines:?}"
+    );
+    let wait = workpen::DockerDoctorReport {
+        cli_start: Some(workpen::DockerCliStart::Wait(
+            "The handle is invalid (os error 6)".to_string(),
+        )),
+        ..spawn
+    };
+    let wait_lines = workpen::docker_doctor_lines(&wait);
+    assert!(
+        wait_lines.iter().all(|line| !line.contains("cli missing")),
+        "docker wait must not be cli missing: {wait_lines:?}"
+    );
+    assert!(
+        wait_lines
+            .iter()
+            .any(|line| line.starts_with("docker: wait failed")),
+        "{wait_lines:?}"
+    );
+
+    let dir = TempDir::new().expect("workspace");
+    let root = dir.path().as_os_str();
+    for program in [
+        "/opt/homebrew/bin/git",
+        "/opt/./homebrew/bin/git",
+        "/opt/foo/../homebrew/bin/git",
+        "//opt/homebrew/bin/git",
+    ] {
+        assert_docker_host_refused(root, program);
+    }
+
+    let (doctor_code, doctor_out, doctor_err) = cli(["doctor", "--windows-backend", "wslc"]);
+    assert!(
+        has_wslc_line(&doctor_out),
+        "doctor has no wslc line: {doctor_out} {doctor_err}"
+    );
+    let doctor_enforcement = enforcement_line(&doctor_out);
+    assert!(
+        !doctor_enforcement.is_empty(),
+        "doctor has no enforcement line: {doctor_out}"
+    );
+    let sdk_absent = doctor_out.contains("wslc-error:");
+    if sdk_absent {
+        assert_eq!(
+            doctor_enforcement, "enforcement: partial",
+            "doctor reported full with a wslc error: {doctor_out}"
+        );
+        assert_ne!(doctor_code, Some(0), "{doctor_out} {doctor_err}");
+    }
+    let (policy_code, policy_out, policy_err) = cli([
+        std::ffi::OsStr::new("policy"),
+        std::ffi::OsStr::new("--windows-backend"),
+        std::ffi::OsStr::new("wslc"),
+        std::ffi::OsStr::new("--root"),
+        root,
+    ]);
+    let (probe_code, probe_out, probe_err) = cli(["probe", "--windows-backend", "wslc"]);
+    assert_probe_verdict(probe_code, &probe_out, &probe_err);
+    #[cfg(windows)]
+    {
+        assert!(
+            has_wslc_line(&policy_out),
+            "policy has no wslc line: {policy_out} {policy_err}"
+        );
+        assert_eq!(
+            enforcement_line(&policy_out),
+            doctor_enforcement,
+            "policy and doctor disagree: policy={policy_out} doctor={doctor_out} {policy_err}"
+        );
+        assert_eq!(
+            enforcement_line(&probe_out),
+            doctor_enforcement,
+            "probe and doctor disagree: {probe_out} {probe_err}"
+        );
+        let _ = policy_code;
+        let marker = dir.path().join("wslc-ran.txt");
+        let script = format!("echo ran>\"{}\"", marker.display());
+        let (code, stdout, stderr) = cli([
+            std::ffi::OsStr::new("run"),
+            std::ffi::OsStr::new("--windows-backend"),
+            std::ffi::OsStr::new("wslc"),
+            std::ffi::OsStr::new("--root"),
+            root,
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("cmd"),
+            std::ffi::OsStr::new("/c"),
+            std::ffi::OsStr::new(&script),
+        ]);
+        assert_ne!(code, Some(0), "{stdout} {stderr}");
+        let shown = format!("{stdout}{stderr}");
+        assert!(
+            shown.contains("wslc child program is a windows path")
+                || shown.contains("wslc backend is not compiled")
+                || shown.contains("wslc sdk"),
+            "run did not refuse wslc: {stdout} {stderr}"
+        );
+        assert!(
+            !marker.exists(),
+            "wslc run wrote {marker:?}: {stdout} {stderr}"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(
+            policy_err.contains("windows backend is not used on this platform."),
+            "{policy_out} {policy_err}"
+        );
+        assert!(
+            !policy_out.contains("wslc-network:"),
+            "policy applied wslc off Windows: {policy_out}"
+        );
+        let _ = policy_code;
+        let (code, stdout, stderr) = cli([
+            std::ffi::OsStr::new("run"),
+            std::ffi::OsStr::new("--windows-backend"),
+            std::ffi::OsStr::new("wslc"),
+            std::ffi::OsStr::new("--root"),
+            root,
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("/bin/echo"),
+            std::ffi::OsStr::new("ok"),
+        ]);
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert_eq!(stdout.trim(), "ok", "{stdout} {stderr}");
+        assert!(
+            stderr.contains("windows backend is not used on this platform."),
+            "{stderr}"
+        );
+    }
+
+    for (flag, backend) in [
+        ("token", workpen::WindowsBackend::Token),
+        ("mxc", workpen::WindowsBackend::Mxc),
+    ] {
+        let expect = format!(
+            "enforcement: {}",
+            workpen::policy_enforcement(backend).as_str()
+        );
+        let (_doctor_code, doctor_out, doctor_err) = cli(["doctor", "--windows-backend", flag]);
+        assert!(
+            doctor_err.contains(&format!("--windows-backend {flag} is not probed")),
+            "{flag} doctor stderr={doctor_err} stdout={doctor_out}"
+        );
+        let (policy_code, policy_out, policy_err) = cli([
+            std::ffi::OsStr::new("policy"),
+            std::ffi::OsStr::new("--windows-backend"),
+            std::ffi::OsStr::new(flag),
+            std::ffi::OsStr::new("--root"),
+            root,
+        ]);
+        assert_eq!(policy_code, Some(0), "{policy_out} {policy_err}");
+        assert_eq!(enforcement_line(&policy_out), expect, "{policy_out}");
+        let (run_code, run_out, run_err) = cli([
+            std::ffi::OsStr::new("run"),
+            std::ffi::OsStr::new("--policy"),
+            std::ffi::OsStr::new("--windows-backend"),
+            std::ffi::OsStr::new(flag),
+            std::ffi::OsStr::new("--root"),
+            root,
+        ]);
+        assert_eq!(run_code, policy_code, "{run_out} {run_err}");
+        assert_eq!(enforcement_line(&run_out), expect, "{run_out}");
+        let (probe_code, probe_out, probe_err) = cli(["probe", "--windows-backend", flag]);
+        assert_eq!(
+            enforcement_line(&probe_out),
+            expect,
+            "probe did not measure the {flag} jail: {probe_out} {probe_err}"
+        );
+        assert_probe_verdict(probe_code, &probe_out, &probe_err);
+    }
+}

@@ -32,3 +32,18 @@ body:
       description: Commands and versions. Do not paste secrets.
     validations:
       required: true
+  - type: input
+    id: matrix-cell
+    attributes:
+      label: Matrix cell
+      description: Command agreement, grant object, or CLI agreement, and the row name.
+      placeholder: "command agreement, colon suffix on a flag"
+    validations:
+      required: true
+  - type: textarea
+    id: siblings
+    attributes:
+      label: Sibling cells tried
+      description: The other cells in that row you tried, and what each one did.
+    validations:
+      required: true
