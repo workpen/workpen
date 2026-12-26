@@ -10820,8 +10820,8 @@ struct StampWalk<'a> {
     /// File ids of dest denies and of secrets found while walking.
     secret_ids: HashMap<(u64, u128), ()>,
     pending: Vec<PendingStampFile>,
-    /// A capable directory open returned NotFound. No file allow is written
-    /// anywhere under the unwalked root, and the hold is not cached.
+    /// A vanished directory, reparse, or deny-glob name. No file allow is
+    /// written anywhere under the unwalked root, and the hold is not cached.
     block_files: bool,
     /// Directories `stamp_level` has already opened. A second name for one of
     /// them is not listed again.
@@ -11883,8 +11883,8 @@ fn write_stamp_file_allow(walk: &mut StampWalk<'_>, path: &Path) -> Result<(), K
 
 fn grant_pending_files(walk: &mut StampWalk<'_>) -> Result<(), KernelError> {
     let pending = std::mem::take(&mut walk.pending);
-    // A missing directory can hide a secret whose only remaining name is
-    // elsewhere in this root. Grant no file in the root.
+    // A missing directory or deny-glob name can hide a secret whose only
+    // remaining name is elsewhere in this root. Grant no file in the root.
     if walk.block_files {
         return Ok(());
     }
@@ -11905,7 +11905,8 @@ fn grant_pending_files(walk: &mut StampWalk<'_>) -> Result<(), KernelError> {
 }
 
 /// `Ok(true)` means this listed path is missing.
-/// A missing directory blocks every file allow in the unwalked root.
+/// A missing directory or deny-glob name blocks every file allow in the
+/// unwalked root. An ordinary missing file does not.
 fn stamp_child(
     path: &Path,
     relative: &Path,
@@ -11919,7 +11920,11 @@ fn stamp_child(
     let meta = match stamp_meta(path) {
         Ok(meta) => meta,
         Err(StampMeta::Missing) => {
-            walk.publish = false;
+            if stamp_secret_path(path, walk) {
+                note_vanished_child(walk);
+            } else {
+                walk.publish = false;
+            }
             return Ok(true);
         }
         Err(StampMeta::Fail(err)) => {
@@ -12160,8 +12165,14 @@ fn grant_package_read(
         }
     }
     if path.is_dir() && !is_system_path(path) && unwalked_read_marked(policy, path) {
-        if unwalked_is_profile(path) || unwalked_inside_read_write(policy, path) {
-            return Err(unwalked_package_read_unsupported(path));
+        if unwalked_is_profile(path) {
+            return Err(unwalked_package_read_unsupported(path, "user profile"));
+        }
+        if unwalked_inside_read_write(policy, path) {
+            return Err(unwalked_package_read_unsupported(
+                path,
+                "inside a read-write grant",
+            ));
         }
         return grant_unwalked_stamp(policy, path, sid, guards);
     }
@@ -12346,9 +12357,9 @@ fn unwalked_read_marked(policy: &super::KernelPolicy, path: &Path) -> bool {
         .any(|marked| normalize_win_path(marked) == want)
 }
 
-fn unwalked_package_read_unsupported(dir: &Path) -> KernelError {
+fn unwalked_package_read_unsupported(dir: &Path, reason: &str) -> KernelError {
     KernelError::Apply(format!(
-        "read root {} cannot grant existing files to the token jail without a per-file ACE; child was not started",
+        "read root {} ({reason}) cannot grant existing files to the token jail without a per-file ACE; child was not started",
         dir.display()
     ))
 }
@@ -12442,7 +12453,7 @@ fn grant_package_root(
         && !is_system_root_grant(root)
         && unwalked_read_marked(policy, root)
     {
-        return Err(unwalked_package_read_unsupported(root));
+        return Err(unwalked_package_read_unsupported(root, "package root"));
     }
     let meta = std::fs::symlink_metadata(root)
         .map_err(|e| KernelError::Apply(format!("package ACE {}: {e}", root.display())))?;
@@ -15722,7 +15733,7 @@ fn grant_write_ace(
         && !is_system_root_grant(path)
         && unwalked_read_marked(policy, path)
     {
-        return Err(unwalked_package_read_unsupported(path));
+        return Err(unwalked_package_read_unsupported(path, "write grant"));
     }
     let inherit = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => NO_INHERITANCE,
@@ -17592,7 +17603,7 @@ mod ace_tests {
         super::acl_masks_for_sid(&super::file_acl_bytes(path).expect("acl"), &bytes)
     }
 
-    fn assert_unwalked_apply(err: KernelError, dir: &Path) {
+    fn assert_unwalked_apply(err: KernelError, dir: &Path, reason: &str) {
         let text = match err {
             KernelError::Apply(text) => text,
             other => panic!("expected Apply, got {other}"),
@@ -17600,6 +17611,7 @@ mod ace_tests {
         assert!(text.contains(&dir.display().to_string()), "{text}");
         assert!(text.contains("per-file ACE"), "{text}");
         assert!(text.contains("child was not started"), "{text}");
+        assert!(text.contains(reason), "{text}");
     }
 
     fn long_child_dir(root: &Path) -> PathBuf {
@@ -17924,7 +17936,7 @@ mod ace_tests {
         super::reset_read_grant_dir_reads();
         let err = super::grant_package_read(&policy, &sub, sid.0, &mut guards)
             .expect_err("nested unwalked read");
-        assert_unwalked_apply(err, &sub);
+        assert_unwalked_apply(err, &sub, "inside a read-write grant");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&sub));
         super::pin_read_stamp_cache(&lib);
@@ -17972,12 +17984,12 @@ mod ace_tests {
         let mut guards = Vec::new();
         let err =
             super::grant_package_read(&policy, &profile, sid.0, &mut guards).expect_err("profile");
-        assert_unwalked_apply(err, &profile);
+        assert_unwalked_apply(err, &profile, "user profile");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&profile));
         let err = super::grant_package_read(&policy, other_home.path(), sid.0, &mut guards)
             .expect_err("other home");
-        assert_unwalked_apply(err, other_home.path());
+        assert_unwalked_apply(err, other_home.path(), "user profile");
         assert!(!super::read_stamp_cached(other_home.path()));
         assert_eq!(super::read_grant_dir_reads(), 0);
         let dotdot = profile
@@ -17987,7 +17999,7 @@ mod ace_tests {
         super::reset_read_grant_dir_reads();
         let err = super::grant_package_read(&policy, &dotdot, sid.0, &mut guards)
             .expect_err("profile dotdot");
-        assert_unwalked_apply(err, &dotdot);
+        assert_unwalked_apply(err, &dotdot, "user profile");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&dotdot));
         if let Some(short) = short_path(&profile)
@@ -17996,7 +18008,7 @@ mod ace_tests {
             super::super::push_unwalked_read_for_test(&mut policy, &short);
             let err = super::grant_package_read(&policy, &short, sid.0, &mut guards)
                 .expect_err("short profile");
-            assert_unwalked_apply(err, &short);
+            assert_unwalked_apply(err, &short, "user profile");
             assert!(!super::read_stamp_cached(&short));
             assert_eq!(super::read_grant_dir_reads(), 0);
         }
@@ -18635,6 +18647,100 @@ mod ace_tests {
         drop(guards);
     }
 
+    fn delete_listed_env(dir: &Path) {
+        if dir.file_name().is_some_and(|name| name == "Lib") {
+            let env = dir.join(".env");
+            std::fs::remove_file(&env).unwrap_or_else(|err| panic!("remove {env:?}: {err}"));
+        }
+    }
+
+    #[test]
+    fn token_unwalked_vanished_secret_file_grants_no_file() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        let secret = lib.join(".env");
+        std::fs::write(&secret, b"SECRET=1\n").expect("env");
+        let notes = lib.join("notes.txt");
+        std::fs::hard_link(&secret, &notes).expect("notes");
+        assert!(
+            policy.dest_denies().iter().all(|deny| deny.path != secret),
+            ".env was already in dest_denies"
+        );
+        super::set_stamp_after_list(Some(delete_listed_env));
+        let _clear = ClearStampListHook;
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("stamp");
+        assert!(
+            std::fs::symlink_metadata(&secret).is_err(),
+            ".env was still present"
+        );
+        assert!(
+            !masks_for(&notes, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "notes.txt received FILE_READ_EXECUTE"
+        );
+        assert!(
+            !masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "a vanished secret name still granted plain.txt"
+        );
+        assert!(!super::read_stamp_cached(&lib));
+        drop(guards);
+    }
+
+    fn delete_listed_gone(dir: &Path) {
+        if dir.file_name().is_some_and(|name| name == "Lib") {
+            let gone = dir.join("gone.txt");
+            std::fs::remove_file(&gone).unwrap_or_else(|err| panic!("remove {gone:?}: {err}"));
+        }
+    }
+
+    #[test]
+    fn token_unwalked_vanished_ordinary_file_still_grants_plain() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        let gone = lib.join("gone.txt");
+        std::fs::write(&gone, b"gone").expect("gone");
+        super::set_stamp_after_list(Some(delete_listed_gone));
+        let _clear = ClearStampListHook;
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("stamp");
+        assert!(
+            std::fs::symlink_metadata(&gone).is_err(),
+            "gone.txt was still present"
+        );
+        assert!(
+            masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "an ordinary missing file blocked plain.txt"
+        );
+        assert!(!super::read_stamp_cached(&lib));
+        drop(guards);
+    }
+
     fn delete_listed_junction_target(dir: &Path) {
         if dir.file_name().is_some_and(|name| name == "Lib") {
             let target = dir.parent().expect("lib parent").join("target");
@@ -18973,6 +19079,7 @@ mod ace_tests {
         );
         assert!(text.contains("per-file ACE"), "{text}");
         assert!(text.contains("child was not started"), "{text}");
+        assert!(text.contains("package root"), "{text}");
         assert!(guards.is_empty(), "set_grant_aces must not run");
         assert_eq!(super::read_grant_dir_reads(), 0);
         drop(guards);
@@ -18995,6 +19102,7 @@ mod ace_tests {
         );
         assert!(text.contains("per-file ACE"), "{text}");
         assert!(text.contains("child was not started"), "{text}");
+        assert!(text.contains("write grant"), "{text}");
         assert_eq!(
             super::read_grant_dir_reads(),
             0,
