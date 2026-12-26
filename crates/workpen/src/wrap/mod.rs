@@ -4921,6 +4921,32 @@ fn walk_error_is_missing(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::NotFound
 }
 
+#[cfg(test)]
+type DestWalkStatHook = fn(&Path) -> Option<std::io::Error>;
+
+#[cfg(test)]
+thread_local! {
+    /// `DirEntry::file_type` keeps the listing. A deleted name does not
+    /// come back as `NotFound` on Windows. `None` uses the real type.
+    static DEST_WALK_STAT_ERROR: std::cell::Cell<Option<DestWalkStatHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_dest_walk_stat_error(hook: Option<fn(&Path) -> Option<std::io::Error>>) {
+    DEST_WALK_STAT_ERROR.with(|slot| slot.set(hook));
+}
+
+fn walk_entry_file_type(ent: &std::fs::DirEntry) -> std::io::Result<std::fs::FileType> {
+    #[cfg(test)]
+    if let Some(err) =
+        DEST_WALK_STAT_ERROR.with(|slot| slot.get().and_then(|hook| hook(&ent.path())))
+    {
+        return Err(err);
+    }
+    ent.file_type()
+}
+
 /// A host-passed root still fails when it is missing. A child that
 /// vanishes after its parent was listed does not fail the jail.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5062,7 +5088,7 @@ fn walk_dest_denies(
         if is_git_dir_name(name) {
             continue;
         }
-        let ft = match ent.file_type() {
+        let ft = match walk_entry_file_type(&ent) {
             Ok(ft) => ft,
             // The name was listed. A deny basename is recorded before
             // the stat failure, so deleting `.env` cannot drop it.
@@ -11683,5 +11709,567 @@ mod replace_existing_tests {
         }
         let files = got.expect("uncapped");
         assert_eq!(files.len(), 1025);
+    }
+}
+
+#[cfg(test)]
+mod grant_object_matrix {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ORDINARY_STAT_HIT: AtomicBool = AtomicBool::new(false);
+
+    fn ordinary_name_missing(path: &Path) -> Option<std::io::Error> {
+        if path.file_name().is_some_and(|name| name == "readme.txt") {
+            ORDINARY_STAT_HIT.store(true, Ordering::SeqCst);
+            Some(std::io::Error::new(std::io::ErrorKind::NotFound, "readme"))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    fn is_hide_env(relative: &Path) -> bool {
+        let text = relative.as_os_str();
+        text == std::ffi::OsStr::new(r"hide\.env") || text == std::ffi::OsStr::new("hide/.env")
+    }
+
+    struct GrantRow {
+        name: &'static str,
+        deny_scan: &'static str,
+        token_stamp: &'static str,
+        write_deny: &'static str,
+        /// (path relative to this crate, existing test or walk function).
+        locks: &'static [(&'static str, &'static str)],
+    }
+
+    fn rows() -> &'static [GrantRow] {
+        &[
+            GrantRow {
+                name: "missing-child-directory",
+                deny_scan: "A capable child whose open returns NotFound is skipped, and that generation is not cached.",
+                token_stamp: "A listed child directory that is missing writes no file allow in that root, and the hold is not cached.",
+                write_deny: "A missing path is skipped. No deny ACE is written for it, and the path is not created.",
+                locks: &[
+                    (
+                        "src/deny.rs",
+                        "unwalked_read_prefixed_not_found_still_skips_and_keeps_listed_ids",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "token_unwalked_vanished_child_grants_no_file_in_the_root",
+                    ),
+                    (
+                        "tests/windows_jail.rs",
+                        "a_file_write_deny_survives_delete_child",
+                    ),
+                    (
+                        "src/wrap/mod.rs",
+                        "write_deny_plan_skips_missing_and_does_not_use_an_empty_hide",
+                    ),
+                ],
+            },
+            GrantRow {
+                name: "existing-subdirectory",
+                deny_scan: "A real subdirectory is walked. A secret file inside it is dest-denied.",
+                token_stamp: "A real subdirectory is opened. An ordinary file there can receive a file allow.",
+                write_deny: "The existing subdirectory gets its own deny ACE, not only the top directory.",
+                locks: &[(
+                    "src/wrap/windows.rs",
+                    "write_deny_blocks_a_new_file_under_an_existing_subdirectory",
+                )],
+            },
+            GrantRow {
+                name: "symlink-hops",
+                deny_scan: "A directory symlink is not followed onto the target.",
+                token_stamp: "A live symlink is not granted a file allow. Secret file ids may be recorded without that allow.",
+                write_deny: "Windows denies the link name and leaves an outside target's attributes unchanged. A file target still receives a deny ACE. A directory reparse outside the denied tree is covered and not walked. Linux one hop self-binds the target inode and pins the link. Linux two hops self-bind the final inode and pin the first link, so the middle hop is not left writable. That child proof is Linux-only.",
+                locks: &[
+                    (
+                        "tests/nono_corpus.rs",
+                        "dest_deny_walk_skips_directory_symlink",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "token_unwalked_live_env_symlink_is_not_granted",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "write_deny_file_symlink_leaves_the_target_attributes",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "write_deny_reparse_child_still_starts",
+                    ),
+                    (
+                        "src/wrap/mod.rs",
+                        "write_deny_plan_skips_missing_and_does_not_use_an_empty_hide",
+                    ),
+                    (
+                        "src/wrap/mod.rs",
+                        "write_deny_second_symlink_hop_pins_the_link_and_starts",
+                    ),
+                ],
+            },
+            GrantRow {
+                name: "hardlink-past-walk-cap",
+                deny_scan: "When ordinary files pass the entry cap, the hardlink sibling of .env is still dest-denied.",
+                token_stamp: "Token stamp does not use the dest-deny entry cap. A hardlink of a deny-glob name still gets no file allow.",
+                write_deny: "The write-deny budget refuses to start the child. It does not drop a sibling to stay under the dest-deny cap.",
+                locks: &[
+                    (
+                        "src/wrap/mod.rs",
+                        "hardlink_sibling_past_the_walk_cap_is_denied",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "token_unwalked_vanished_secret_file_grants_no_file",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "write_deny_directory_budget_does_not_start_the_child",
+                    ),
+                ],
+            },
+            GrantRow {
+                name: "missing-deny-glob-name",
+                deny_scan: "A deny-glob name that was never listed is not a dest-deny row. A listed name whose stat is NotFound is still recorded.",
+                token_stamp: "A listed deny-glob name that is missing blocks every file allow in that root, and the hold is not cached.",
+                write_deny: "No ACE is written for a deny-glob name that is not on disk.",
+                locks: &[(
+                    "src/wrap/windows.rs",
+                    "token_unwalked_vanished_secret_file_grants_no_file",
+                )],
+            },
+            GrantRow {
+                name: "missing-ordinary-file",
+                deny_scan: "A missing ordinary file is not a dest-deny, and the walk does not fail closed for it.",
+                token_stamp: "A listed ordinary file that is missing is skipped. Other files in that root are still granted, and the hold is not cached.",
+                write_deny: "A missing ordinary file is skipped. No ACE is written for it.",
+                locks: &[(
+                    "src/wrap/windows.rs",
+                    "token_unwalked_vanished_ordinary_file_still_grants_plain",
+                )],
+            },
+            GrantRow {
+                name: "relative-trailing-dot-or-space",
+                deny_scan: "On Windows, a relative name ending in a dot or a space is not capable, so the deny scan does not open it.",
+                token_stamp: "On Windows, the token stamp open uses that same relative name and does not open it.",
+                write_deny: "Write-deny does not use directory_open_name. This incapable-name check does not apply to that ACE open.",
+                locks: &[(
+                    "src/deny.rs",
+                    "directory_open_name_rejects_relative_trailing_dot_or_space",
+                )],
+            },
+        ]
+    }
+
+    fn crate_source(relative: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+    }
+
+    fn require_fn(relative: &str, name: &str) {
+        let text = crate_source(relative);
+        let needle = format!("fn {name}(");
+        assert!(text.contains(&needle), "{relative} is missing {needle}");
+    }
+
+    fn require_expect(relative: &str, name: &str, expect: &str) {
+        let text = crate_source(relative);
+        let body = function_body(&text, name);
+        assert!(body.contains(expect), "{name} lost its expect {expect:?}");
+    }
+
+    fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+        let at = text
+            .find(start)
+            .unwrap_or_else(|| panic!("missing start {start:?}"));
+        let rest = &text[at..];
+        let end_at = rest
+            .find(end)
+            .unwrap_or_else(|| panic!("missing end {end:?} after {start:?}"));
+        &rest[..end_at]
+    }
+
+    fn function_body<'a>(text: &'a str, name: &str) -> &'a str {
+        let needle = format!("fn {name}(");
+        let start = text
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {needle}"));
+        let line_start = text[..start]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let indent = " ".repeat(start - line_start);
+        let rest = &text[start + needle.len()..];
+        let marker = format!("\n{indent}fn ");
+        let next = rest.find(&marker).unwrap_or(rest.len());
+        &text[start..start + needle.len() + next]
+    }
+
+    #[test]
+    fn grant_object_matrix_covers_every_column() {
+        let required = [
+            "missing-child-directory",
+            "existing-subdirectory",
+            "symlink-hops",
+            "hardlink-past-walk-cap",
+            "missing-deny-glob-name",
+            "missing-ordinary-file",
+            "relative-trailing-dot-or-space",
+        ];
+        let table = rows();
+        assert_eq!(
+            table.len(),
+            required.len(),
+            "a grant row was added or dropped"
+        );
+        for name in required {
+            let row = table
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("grant matrix is missing {name}"));
+            assert!(!row.deny_scan.is_empty(), "{name} deny scan is blank");
+            assert!(!row.token_stamp.is_empty(), "{name} token stamp is blank");
+            assert!(!row.write_deny.is_empty(), "{name} write-deny is blank");
+            assert!(!row.locks.is_empty(), "{name} names no lock");
+            for (file, func) in row.locks {
+                require_fn(file, func);
+            }
+        }
+
+        let mut proved: Vec<(&str, &str)> = Vec::new();
+        let deny_src = crate_source("src/deny.rs");
+        let windows = crate_source("src/wrap/windows.rs");
+        let wrap_src = crate_source("src/wrap/mod.rs");
+
+        let visit = function_body(&deny_src, "visit");
+        let not_found = between(
+            visit,
+            "ErrorKind::NotFound =>",
+            "Err(err) => return Err(io_at",
+        );
+        assert!(
+            not_found.contains("A vanished child is not a full generation"),
+            "the NotFound arm no longer skips a vanished child"
+        );
+        assert!(
+            not_found.contains("state.publish = false"),
+            "the NotFound arm still publishes the generation"
+        );
+        require_expect(
+            "src/deny.rs",
+            "unwalked_read_prefixed_not_found_still_skips_and_keeps_listed_ids",
+            "a published skip hid the child",
+        );
+        let walk_body = function_body(&wrap_src, "walk_dest_denies");
+        assert!(
+            walk_body.contains("missing: MissingDir::Skip"),
+            "the parent recurse no longer selects Skip for a child directory"
+        );
+        proved.push(("missing-child-directory", "deny_scan"));
+
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_vanished_child_grants_no_file_in_the_root",
+            r"a vanished child still granted kept\\plain.txt",
+        );
+        proved.push(("missing-child-directory", "token_stamp"));
+
+        let tree = function_body(&windows, "write_deny_tree");
+        let meta_arm = between(tree, "symlink_metadata(path)", "path_is_reparse");
+        assert!(
+            meta_arm.contains("ErrorKind::NotFound") && meta_arm.contains("return Ok(())"),
+            "symlink_metadata NotFound no longer skips the missing path"
+        );
+        assert!(
+            !tree.contains("directory_open_name"),
+            "write_deny_tree must not open through directory_open_name"
+        );
+        require_expect(
+            "src/wrap/mod.rs",
+            "write_deny_plan_skips_missing_and_does_not_use_an_empty_hide",
+            "WriteDenyPlan::SkipMissing",
+        );
+        proved.push(("missing-child-directory", "write_deny"));
+        proved.push(("missing-deny-glob-name", "write_deny"));
+        proved.push(("missing-ordinary-file", "write_deny"));
+        proved.push(("relative-trailing-dot-or-space", "write_deny"));
+
+        let listed_missing = between(
+            walk_body,
+            "deleting `.env` cannot drop it",
+            "Err(err) => return Err(dest_deny_walk_io",
+        );
+        assert!(
+            listed_missing.contains("dest_deny_at_root")
+                && listed_missing.contains("record_dest_deny"),
+            "a listed deny-glob name whose stat is NotFound is no longer recorded"
+        );
+        proved.push(("missing-deny-glob-name", "deny_scan"));
+
+        let stamp_child = function_body(&windows, "stamp_child");
+        let missing_arm = between(
+            stamp_child,
+            "Err(StampMeta::Missing)",
+            "Err(StampMeta::Fail",
+        );
+        let else_at = missing_arm
+            .find("} else {")
+            .expect("StampMeta::Missing needs an else");
+        let secret_arm = &missing_arm[..else_at];
+        let ordinary_arm = &missing_arm[else_at..];
+        assert!(
+            secret_arm.contains("stamp_secret_path") && secret_arm.contains("note_vanished_child"),
+            "a missing deny-glob name must block file allows"
+        );
+        assert!(
+            !secret_arm.contains("walk.publish = false"),
+            "the secret arm must go through note_vanished_child, not a bare publish flag"
+        );
+        assert!(
+            ordinary_arm.contains("walk.publish = false")
+                && !ordinary_arm.contains("note_vanished_child"),
+            "a missing ordinary file must not block every file allow"
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_vanished_secret_file_grants_no_file",
+            "a vanished secret name still granted plain.txt",
+        );
+        proved.push(("missing-deny-glob-name", "token_stamp"));
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_vanished_ordinary_file_still_grants_plain",
+            "an ordinary missing file blocked plain.txt",
+        );
+        proved.push(("missing-ordinary-file", "token_stamp"));
+
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_parent_drop_keeps_a_nested_unwalked_root",
+            "nested note.txt in LibExtra was not granted",
+        );
+        proved.push(("existing-subdirectory", "token_stamp"));
+        require_expect(
+            "tests/windows_jail.rs",
+            "a_file_write_deny_survives_delete_child",
+            "token jail",
+        );
+        require_expect(
+            "tests/windows_jail.rs",
+            "file_write_deny_survives_delete_child",
+            "with_write_deny must not create a missing path",
+        );
+        require_expect(
+            "tests/windows_jail.rs",
+            "file_write_deny_survives_delete_child",
+            "the child must not create the missing path",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "write_deny_blocks_a_new_file_under_an_existing_subdirectory",
+            "an existing subdirectory needs its own deny ACE",
+        );
+        proved.push(("existing-subdirectory", "write_deny"));
+
+        require_expect(
+            "tests/nono_corpus.rs",
+            "dest_deny_walk_skips_directory_symlink",
+            "must not follow dir symlink to outside dest-deny",
+        );
+        proved.push(("symlink-hops", "deny_scan"));
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_live_env_symlink_is_not_granted",
+            "symlink .env was granted",
+        );
+        proved.push(("symlink-hops", "token_stamp"));
+        require_expect(
+            "src/wrap/windows.rs",
+            "write_deny_file_symlink_leaves_the_target_attributes",
+            "the target attributes must stay unchanged while the link is denied",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "write_deny_reparse_child_still_starts",
+            "a directory reparse inside the denied tree stamps that file",
+        );
+        require_expect(
+            "src/wrap/mod.rs",
+            "write_deny_second_symlink_hop_pins_the_link_and_starts",
+            "the denied name must still point at the next hop",
+        );
+        proved.push(("symlink-hops", "write_deny"));
+
+        require_expect(
+            "src/wrap/mod.rs",
+            "hardlink_sibling_past_the_walk_cap_is_denied",
+            "hardlink notes.txt must be denied past the cap",
+        );
+        for name in ["stamp_level", "stamp_child", "stamp_unwalked"] {
+            let body = function_body(&windows, name);
+            assert!(
+                !body.contains("DEST_DENY_WALK_LIMIT"),
+                "{name} uses the dest-deny entry cap"
+            );
+        }
+        proved.push(("hardlink-past-walk-cap", "token_stamp"));
+        require_expect(
+            "src/wrap/windows.rs",
+            "write_deny_directory_budget_does_not_start_the_child",
+            "a budget failure must not start the child",
+        );
+        proved.push(("hardlink-past-walk-cap", "write_deny"));
+
+        require_expect(
+            "src/deny.rs",
+            "directory_open_name_rejects_relative_trailing_dot_or_space",
+            r"Lib\\d. was capable",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_mixed_root_does_not_stamp_the_stripped_directory",
+            r"anchor\\d\\plain.txt was stamped",
+        );
+
+        let dir = tempfile::tempdir().expect("temp");
+        let policy = crate::DenyPolicy::default();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("sub");
+        let nested = sub.join(".env");
+        std::fs::write(&nested, b"SECRET=1\n").expect("nested");
+        let found = super::collect_workspace_dest_denies(dir.path(), &policy).expect("walk");
+        assert!(
+            found.iter().any(|deny| deny.path == nested),
+            "existing subdirectory was not dest-denied: {found:?}"
+        );
+        proved.push(("existing-subdirectory", "deny_scan"));
+
+        let plain = tempfile::tempdir().expect("plain");
+        let readme = plain.path().join("readme.txt");
+        std::fs::write(&readme, b"ok").expect("readme");
+        ORDINARY_STAT_HIT.store(false, Ordering::SeqCst);
+        super::set_dest_walk_stat_error(Some(ordinary_name_missing));
+        struct ClearStat;
+        impl Drop for ClearStat {
+            fn drop(&mut self) {
+                super::set_dest_walk_stat_error(None);
+            }
+        }
+        let _clear_stat = ClearStat;
+        let ordinary = super::collect_workspace_dest_denies(plain.path(), &policy)
+            .expect("a listed ordinary name whose stat is NotFound must not fail the walk");
+        assert!(
+            ORDINARY_STAT_HIT.load(Ordering::SeqCst),
+            "the walk did not stat the listed ordinary name"
+        );
+        assert!(
+            ordinary.iter().all(|deny| deny.path != readme),
+            "a missing ordinary name was dest-denied: {ordinary:?}"
+        );
+        drop(_clear_stat);
+        proved.push(("missing-ordinary-file", "deny_scan"));
+
+        let capped = tempfile::tempdir().expect("temp");
+        let env = capped.path().join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect(".env");
+        let notes = capped.path().join("notes.txt");
+        std::fs::hard_link(&env, &notes).expect("hardlink");
+        for index in 0..5 {
+            std::fs::write(capped.path().join(format!("plain-{index}.txt")), b"ok").expect("plain");
+        }
+        let over =
+            super::collect_workspace_dest_denies_limited(capped.path(), &policy, 2).expect("cap");
+        assert!(
+            over.iter().any(|deny| deny.path == env),
+            ".env past the cap: {over:?}"
+        );
+        assert!(
+            over.iter().any(|deny| deny.path == notes),
+            "hardlink sibling past the cap: {over:?}"
+        );
+        proved.push(("hardlink-past-walk-cap", "deny_scan"));
+
+        #[cfg(windows)]
+        {
+            let dotted = crate::deny::directory_open_name(Path::new(r"Lib\d."));
+            assert!(!dotted.capable, "deny scan opened a relative trailing dot");
+            let spaced = crate::deny::directory_open_name(Path::new("notes "));
+            assert!(
+                !spaced.capable,
+                "deny scan opened a relative trailing space"
+            );
+            assert!(
+                super::windows::stamp_open_refuses(Path::new(r"Lib\d.")),
+                "token stamp opened a relative trailing dot"
+            );
+            assert!(
+                super::windows::stamp_open_refuses(Path::new("notes ")),
+                "token stamp opened a relative trailing space"
+            );
+
+            let parent_dir = tempfile::tempdir().expect("parent");
+            let parent = parent_dir.path().join("parent");
+            let hide = parent.join("hide");
+            std::fs::create_dir_all(&hide).expect("hide");
+            std::fs::write(hide.join(".env"), b"SECRET=1\n").expect("nested");
+            std::fs::write(parent.join(".env"), b"SECRET=1\n").expect("env");
+            fn hide_missing(path: &Path) -> Option<std::io::Error> {
+                if path.file_name().is_some_and(|name| name == "hide") {
+                    Some(std::io::Error::new(std::io::ErrorKind::NotFound, "hide"))
+                } else {
+                    None
+                }
+            }
+            struct ClearOpen;
+            impl Drop for ClearOpen {
+                fn drop(&mut self) {
+                    crate::deny::set_unwalked_open_error(None);
+                }
+            }
+            crate::deny::set_unwalked_open_error(Some(hide_missing));
+            let _clear = ClearOpen;
+            let first = crate::deny::unwalked_read_denies(&parent, &policy, &[], 64).expect("skip");
+            assert!(
+                first
+                    .rows
+                    .iter()
+                    .any(|row| row.relative == Path::new(".env")),
+                "parent listing lost .env: {:?}",
+                first.rows
+            );
+            assert!(
+                first.rows.iter().all(|row| !is_hide_env(&row.relative)),
+                "first list recorded hide/.env: {:?}",
+                first.rows
+            );
+            crate::deny::set_unwalked_open_error(None);
+            crate::deny::reset_unwalked_directory_lists();
+            let second =
+                crate::deny::unwalked_read_denies(&parent, &policy, &[], 64).expect("second");
+            assert!(
+                crate::deny::unwalked_directory_lists() > 0,
+                "a published skip hid the child"
+            );
+            assert!(
+                second.rows.iter().any(|row| is_hide_env(&row.relative)),
+                "second list missed hide/.env: {:?}",
+                second.rows
+            );
+        }
+        proved.push(("relative-trailing-dot-or-space", "deny_scan"));
+        proved.push(("relative-trailing-dot-or-space", "token_stamp"));
+
+        for name in required {
+            for column in ["deny_scan", "token_stamp", "write_deny"] {
+                assert!(
+                    proved.contains(&(name, column)),
+                    "{name} {column} has no lock and no live assert"
+                );
+            }
+        }
     }
 }

@@ -11617,6 +11617,15 @@ fn stamp_meta(path: &Path) -> Result<std::fs::Metadata, StampMeta> {
     }
 }
 
+/// The token-stamp open. A relative trailing dot or space is not capable.
+#[cfg(test)]
+pub(super) fn stamp_open_refuses(path: &Path) -> bool {
+    match stamp_meta(path) {
+        Err(StampMeta::Fail(err)) => err.to_string().contains("not capable"),
+        _ => false,
+    }
+}
+
 fn meta_is_reparse(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
@@ -17888,7 +17897,10 @@ mod ace_tests {
         assert!(super::read_stamp_cached(&lib), "Lib was not cached");
         assert!(masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE));
         assert!(masks_for(&beside, sid.0).contains(&super::FILE_READ_EXECUTE));
-        assert!(masks_for(&extra_file, sid.0).contains(&super::FILE_READ_EXECUTE));
+        assert!(
+            masks_for(&extra_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "nested note.txt in LibExtra was not granted"
+        );
         super::drop_read_stamp_cache(&python);
         assert!(
             masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),

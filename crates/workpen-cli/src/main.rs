@@ -698,6 +698,14 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    // Policy returns 3 before any docker process. Exit 2 would call this a setup failure.
+    if docker_effective && !cmd.is_empty() {
+        let args: Vec<&str> = cmd[1..].iter().map(String::as_str).collect();
+        if let Err(err) = workpen::docker_child_program(&cmd[0], &args) {
+            eprintln!("docker: {err}");
+            return Ok(ExitCode::from(3));
+        }
+    }
     if let Err(err) = check_command_argv(cmd, guard.canon_root(), &policy) {
         return check_dest_status(json, 3, &err);
     }
