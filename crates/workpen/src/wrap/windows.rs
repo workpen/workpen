@@ -12160,8 +12160,14 @@ fn grant_package_read(
         }
     }
     if path.is_dir() && !is_system_path(path) && unwalked_read_marked(policy, path) {
-        if unwalked_is_profile(path) || unwalked_inside_read_write(policy, path) {
-            return Err(unwalked_package_read_unsupported(path));
+        if unwalked_is_profile(path) {
+            return Err(unwalked_package_read_unsupported(path, "user profile"));
+        }
+        if unwalked_inside_read_write(policy, path) {
+            return Err(unwalked_package_read_unsupported(
+                path,
+                "inside a read-write grant",
+            ));
         }
         return grant_unwalked_stamp(policy, path, sid, guards);
     }
@@ -12346,9 +12352,9 @@ fn unwalked_read_marked(policy: &super::KernelPolicy, path: &Path) -> bool {
         .any(|marked| normalize_win_path(marked) == want)
 }
 
-fn unwalked_package_read_unsupported(dir: &Path) -> KernelError {
+fn unwalked_package_read_unsupported(dir: &Path, reason: &str) -> KernelError {
     KernelError::Apply(format!(
-        "read root {} cannot grant existing files to the token jail without a per-file ACE; child was not started",
+        "read root {} ({reason}) cannot grant existing files to the token jail without a per-file ACE; child was not started",
         dir.display()
     ))
 }
@@ -12442,7 +12448,7 @@ fn grant_package_root(
         && !is_system_root_grant(root)
         && unwalked_read_marked(policy, root)
     {
-        return Err(unwalked_package_read_unsupported(root));
+        return Err(unwalked_package_read_unsupported(root, "package root"));
     }
     let meta = std::fs::symlink_metadata(root)
         .map_err(|e| KernelError::Apply(format!("package ACE {}: {e}", root.display())))?;
@@ -15722,7 +15728,7 @@ fn grant_write_ace(
         && !is_system_root_grant(path)
         && unwalked_read_marked(policy, path)
     {
-        return Err(unwalked_package_read_unsupported(path));
+        return Err(unwalked_package_read_unsupported(path, "write grant"));
     }
     let inherit = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => NO_INHERITANCE,
@@ -17592,7 +17598,7 @@ mod ace_tests {
         super::acl_masks_for_sid(&super::file_acl_bytes(path).expect("acl"), &bytes)
     }
 
-    fn assert_unwalked_apply(err: KernelError, dir: &Path) {
+    fn assert_unwalked_apply(err: KernelError, dir: &Path, reason: &str) {
         let text = match err {
             KernelError::Apply(text) => text,
             other => panic!("expected Apply, got {other}"),
@@ -17600,6 +17606,7 @@ mod ace_tests {
         assert!(text.contains(&dir.display().to_string()), "{text}");
         assert!(text.contains("per-file ACE"), "{text}");
         assert!(text.contains("child was not started"), "{text}");
+        assert!(text.contains(reason), "{text}");
     }
 
     fn long_child_dir(root: &Path) -> PathBuf {
@@ -17924,7 +17931,7 @@ mod ace_tests {
         super::reset_read_grant_dir_reads();
         let err = super::grant_package_read(&policy, &sub, sid.0, &mut guards)
             .expect_err("nested unwalked read");
-        assert_unwalked_apply(err, &sub);
+        assert_unwalked_apply(err, &sub, "inside a read-write grant");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&sub));
         super::pin_read_stamp_cache(&lib);
@@ -17972,12 +17979,12 @@ mod ace_tests {
         let mut guards = Vec::new();
         let err =
             super::grant_package_read(&policy, &profile, sid.0, &mut guards).expect_err("profile");
-        assert_unwalked_apply(err, &profile);
+        assert_unwalked_apply(err, &profile, "user profile");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&profile));
         let err = super::grant_package_read(&policy, other_home.path(), sid.0, &mut guards)
             .expect_err("other home");
-        assert_unwalked_apply(err, other_home.path());
+        assert_unwalked_apply(err, other_home.path(), "user profile");
         assert!(!super::read_stamp_cached(other_home.path()));
         assert_eq!(super::read_grant_dir_reads(), 0);
         let dotdot = profile
@@ -17987,7 +17994,7 @@ mod ace_tests {
         super::reset_read_grant_dir_reads();
         let err = super::grant_package_read(&policy, &dotdot, sid.0, &mut guards)
             .expect_err("profile dotdot");
-        assert_unwalked_apply(err, &dotdot);
+        assert_unwalked_apply(err, &dotdot, "user profile");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&dotdot));
         if let Some(short) = short_path(&profile)
@@ -17996,7 +18003,7 @@ mod ace_tests {
             super::super::push_unwalked_read_for_test(&mut policy, &short);
             let err = super::grant_package_read(&policy, &short, sid.0, &mut guards)
                 .expect_err("short profile");
-            assert_unwalked_apply(err, &short);
+            assert_unwalked_apply(err, &short, "user profile");
             assert!(!super::read_stamp_cached(&short));
             assert_eq!(super::read_grant_dir_reads(), 0);
         }
@@ -18973,6 +18980,7 @@ mod ace_tests {
         );
         assert!(text.contains("per-file ACE"), "{text}");
         assert!(text.contains("child was not started"), "{text}");
+        assert!(text.contains("package root"), "{text}");
         assert!(guards.is_empty(), "set_grant_aces must not run");
         assert_eq!(super::read_grant_dir_reads(), 0);
         drop(guards);
@@ -18995,6 +19003,7 @@ mod ace_tests {
         );
         assert!(text.contains("per-file ACE"), "{text}");
         assert!(text.contains("child was not started"), "{text}");
+        assert!(text.contains("write grant"), "{text}");
         assert_eq!(
             super::read_grant_dir_reads(),
             0,

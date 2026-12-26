@@ -194,14 +194,16 @@
 //!   non-inheriting allows, and a later apply does not list while the
 //!   file id, write time, and change time match. `grant_package_root`,
 //!   `grant_write_ace`, and an unwalked read-write directory still fail
-//!   closed and do not start the child. System32, Program Files, and
-//!   the user profile are not stamped. System32 and Program Files stay
-//!   readable and are not deny-scanned. The deny scan keeps the other
-//!   rows in this process. A later call lists again when a visited
-//!   directory's file id, write time, or change time differs, or when a
-//!   junction target's file id differs.
+//!   closed and do not start the child. System32 and Program Files are
+//!   not stamped. They stay readable and are not deny-scanned. An
+//!   unwalked user profile does not start the child. The deny scan keeps
+//!   the other rows in this process. A later call lists again when a
+//!   visited directory's file id, write time, or change time differs, or
+//!   when a junction target's file id differs.
 //!   A child whose capable open returns `NotFound` is skipped and is not
-//!   cached. A path past `MAX_PATH` is opened with the verbatim prefix.
+//!   cached. The Token stamp then writes no file allow anywhere in that
+//!   root and the child still starts. A path past `MAX_PATH` is opened
+//!   with the verbatim prefix.
 //!   [`KernelPolicy::with_read_root`](crate::KernelPolicy::with_read_root)
 //!   still opens files and is the read root the token jail stamps.
 //!   Overlapping
@@ -470,10 +472,10 @@
 //!   later apply does not list while the file id, write time, and
 //!   change time match. `grant_package_root`, `grant_write_ace`, and
 //!   an unwalked read-write directory still fail closed and do not
-//!   start the child. System32, Program Files, and the user profile
-//!   are not stamped. System32 and Program Files stay readable and are
-//!   not deny-scanned. The
-//!   process container does not walk that tree to stamp ACEs. The workspace grant, including a read-only
+//!   start the child. System32 and Program Files are not stamped. They
+//!   stay readable and are not deny-scanned. An unwalked user profile
+//!   does not start the child. The process container does not walk that
+//!   tree to stamp ACEs. The workspace grant, including a read-only
 //!   workspace, still includes files that are already in it.
 //! * [`crate::KernelPolicy::spawn_reexec`] follows the policy. When
 //!   the network is blocked, the AppContainer has no internet client
