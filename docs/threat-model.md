@@ -145,8 +145,10 @@ The parent is trusted. The child is not.
   A missing directory or reparse whose capable open returns `NotFound`
   is skipped and is not cached. The Token stamp then writes no file
   allow anywhere in that root, and the child still starts. A missing
-  file is skipped and is not cached, and the other files in that root
-  are still granted. A path past `MAX_PATH` is opened
+  ordinary file is skipped and is not cached, and the other files in
+  that root are still granted. A missing deny-glob name blocks every
+  file allow in that root, and the child still starts. A path past
+  `MAX_PATH` is opened
   with the verbatim prefix.
   `with_read_root` still opens files and is the read root the token
   jail stamps.

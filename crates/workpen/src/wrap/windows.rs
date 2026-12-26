@@ -10820,8 +10820,8 @@ struct StampWalk<'a> {
     /// File ids of dest denies and of secrets found while walking.
     secret_ids: HashMap<(u64, u128), ()>,
     pending: Vec<PendingStampFile>,
-    /// A capable directory open returned NotFound. No file allow is written
-    /// anywhere under the unwalked root, and the hold is not cached.
+    /// A vanished directory, reparse, or deny-glob name. No file allow is
+    /// written anywhere under the unwalked root, and the hold is not cached.
     block_files: bool,
     /// Directories `stamp_level` has already opened. A second name for one of
     /// them is not listed again.
@@ -11883,8 +11883,8 @@ fn write_stamp_file_allow(walk: &mut StampWalk<'_>, path: &Path) -> Result<(), K
 
 fn grant_pending_files(walk: &mut StampWalk<'_>) -> Result<(), KernelError> {
     let pending = std::mem::take(&mut walk.pending);
-    // A missing directory can hide a secret whose only remaining name is
-    // elsewhere in this root. Grant no file in the root.
+    // A missing directory or deny-glob name can hide a secret whose only
+    // remaining name is elsewhere in this root. Grant no file in the root.
     if walk.block_files {
         return Ok(());
     }
@@ -11905,7 +11905,8 @@ fn grant_pending_files(walk: &mut StampWalk<'_>) -> Result<(), KernelError> {
 }
 
 /// `Ok(true)` means this listed path is missing.
-/// A missing directory blocks every file allow in the unwalked root.
+/// A missing directory or deny-glob name blocks every file allow in the
+/// unwalked root. An ordinary missing file does not.
 fn stamp_child(
     path: &Path,
     relative: &Path,
@@ -11919,7 +11920,11 @@ fn stamp_child(
     let meta = match stamp_meta(path) {
         Ok(meta) => meta,
         Err(StampMeta::Missing) => {
-            walk.publish = false;
+            if stamp_secret_path(path, walk) {
+                note_vanished_child(walk);
+            } else {
+                walk.publish = false;
+            }
             return Ok(true);
         }
         Err(StampMeta::Fail(err)) => {
@@ -18639,6 +18644,100 @@ mod ace_tests {
             "a vanished child still granted kept\\plain.txt"
         );
         assert!(!super::read_stamp_cached(&parent));
+        drop(guards);
+    }
+
+    fn delete_listed_env(dir: &Path) {
+        if dir.file_name().is_some_and(|name| name == "Lib") {
+            let env = dir.join(".env");
+            std::fs::remove_file(&env).unwrap_or_else(|err| panic!("remove {env:?}: {err}"));
+        }
+    }
+
+    #[test]
+    fn token_unwalked_vanished_secret_file_grants_no_file() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        let secret = lib.join(".env");
+        std::fs::write(&secret, b"SECRET=1\n").expect("env");
+        let notes = lib.join("notes.txt");
+        std::fs::hard_link(&secret, &notes).expect("notes");
+        assert!(
+            policy.dest_denies().iter().all(|deny| deny.path != secret),
+            ".env was already in dest_denies"
+        );
+        super::set_stamp_after_list(Some(delete_listed_env));
+        let _clear = ClearStampListHook;
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("stamp");
+        assert!(
+            std::fs::symlink_metadata(&secret).is_err(),
+            ".env was still present"
+        );
+        assert!(
+            !masks_for(&notes, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "notes.txt received FILE_READ_EXECUTE"
+        );
+        assert!(
+            !masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "a vanished secret name still granted plain.txt"
+        );
+        assert!(!super::read_stamp_cached(&lib));
+        drop(guards);
+    }
+
+    fn delete_listed_gone(dir: &Path) {
+        if dir.file_name().is_some_and(|name| name == "Lib") {
+            let gone = dir.join("gone.txt");
+            std::fs::remove_file(&gone).unwrap_or_else(|err| panic!("remove {gone:?}: {err}"));
+        }
+    }
+
+    #[test]
+    fn token_unwalked_vanished_ordinary_file_still_grants_plain() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("unwalked");
+        let gone = lib.join("gone.txt");
+        std::fs::write(&gone, b"gone").expect("gone");
+        super::set_stamp_after_list(Some(delete_listed_gone));
+        let _clear = ClearStampListHook;
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("stamp");
+        assert!(
+            std::fs::symlink_metadata(&gone).is_err(),
+            "gone.txt was still present"
+        );
+        assert!(
+            masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "an ordinary missing file blocked plain.txt"
+        );
+        assert!(!super::read_stamp_cached(&lib));
         drop(guards);
     }
 
