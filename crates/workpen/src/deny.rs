@@ -7508,8 +7508,9 @@ mod unwalked_win {
             Ok(_) => panic!("access denied child returned Ok"),
         };
         match err {
-            UnwalkedWalkError::Io { dir, .. } => {
-                assert!(dir.ends_with("gone"), "error names {dir:?}");
+            UnwalkedWalkError::Io { dir, err } => {
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+                assert_eq!(dir, gone);
             }
             other => panic!("expected Io, got {other:?}"),
         }
@@ -7783,6 +7784,7 @@ mod unwalked_win {
         std::fs::create_dir_all(&lib).expect("lib");
         let gone = lib.join("gone.");
         create_dir_capable(&gone);
+        write_file_capable(&gone.join(".env"), b"SECRET=1\n");
         std::fs::write(lib.join(".env"), b"SECRET=1\n").expect("env");
         std::fs::hard_link(lib.join(".env"), lib.join("keep.txt")).expect("link");
         let opened = directory_open_name(&gone);
@@ -7818,6 +7820,22 @@ mod unwalked_win {
                 .all(|row| !row.relative.starts_with("gone.")),
             "skipped child was recorded: {:?}",
             first.rows
+        );
+        set_unwalked_open_error(None);
+        reset_unwalked_directory_lists();
+        let second =
+            unwalked_read_denies(&lib, &super::DenyPolicy::default(), &[], 64).expect("second");
+        assert!(
+            unwalked_directory_lists() > 0,
+            "a published skip hid the child"
+        );
+        assert!(
+            second
+                .rows
+                .iter()
+                .any(|row| row_is(row, DestDenyKind::DenyGlob, r"gone.\.env")),
+            "gone.\\.env missing on the second list: {:?}",
+            second.rows
         );
     }
 
@@ -7890,7 +7908,15 @@ mod unwalked_win {
             Ok(outcome) => panic!("long .. child was skipped: {:?}", outcome.rows),
         };
         match err {
-            UnwalkedWalkError::Io { dir, .. } => assert_eq!(dir, child),
+            UnwalkedWalkError::Io { dir, err } => {
+                assert_eq!(dir, child);
+                let text = err.to_string();
+                assert!(text.contains("not capable"), "open was attempted: {text}");
+                assert!(
+                    text.contains(&child.display().to_string()),
+                    "child path missing: {text}"
+                );
+            }
             other => panic!("expected Io, got {other:?}"),
         }
     }
