@@ -188,14 +188,20 @@
 //!   with `FileIdInfo` rather than truncated to 64 bits. A deny-glob
 //!   basename stays denied. Another name from that listing with the same
 //!   file id stays denied, including when a later call's outside deny
-//!   list names a new file id. On Windows the token jail does not stamp
-//!   that tree. A normal directory fails closed on AppContainer apply
-//!   and on the write-restricted grant instead of writing a per-file
-//!   ACE, and the child is not started. System32 and Program Files stay
+//!   list names a new file id. On Windows `with_read_root_unwalked` does
+//!   not stamp. The first `grant_package_read` of a normal unwalked
+//!   directory that is not inside a read-write grant stamps
+//!   non-inheriting allows, and a later apply does not list while the
+//!   file id, write time, and change time match. `grant_package_root`,
+//!   `grant_write_ace`, and an unwalked read-write directory still fail
+//!   closed and do not start the child. System32, Program Files, and
+//!   the user profile are not stamped. System32 and Program Files stay
 //!   readable and are not deny-scanned. The deny scan keeps the other
 //!   rows in this process. A later call lists again when a visited
 //!   directory's file id, write time, or change time differs, or when a
 //!   junction target's file id differs.
+//!   A child whose capable open returns `NotFound` is skipped and is not
+//!   cached. A path past `MAX_PATH` is opened with the verbatim prefix.
 //!   [`KernelPolicy::with_read_root`](crate::KernelPolicy::with_read_root)
 //!   still opens files and is the read root the token jail stamps.
 //!   Overlapping
@@ -458,9 +464,15 @@
 //!   when a directory cannot be listed or the depth passes 64.
 //!   A file created in that directory during the call inherits the read
 //!   allow. That copy is removed when the call returns.
-//!   `with_read_root_unwalked` does not stamp. AppContainer apply of
-//!   a normal directory fails closed and does not start the child.
-//!   System32 and Program Files stay readable and are not deny-scanned. The
+//!   `with_read_root_unwalked` does not stamp. The first
+//!   `grant_package_read` of a normal unwalked directory that is not
+//!   inside a read-write grant stamps non-inheriting allows, and a
+//!   later apply does not list while the file id, write time, and
+//!   change time match. `grant_package_root`, `grant_write_ace`, and
+//!   an unwalked read-write directory still fail closed and do not
+//!   start the child. System32, Program Files, and the user profile
+//!   are not stamped. System32 and Program Files stay readable and are
+//!   not deny-scanned. The
 //!   process container does not walk that tree to stamp ACEs. The workspace grant, including a read-only
 //!   workspace, still includes files that are already in it.
 //! * [`crate::KernelPolicy::spawn_reexec`] follows the policy. When
