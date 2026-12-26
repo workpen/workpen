@@ -200,9 +200,11 @@
 //!   the other rows in this process. A later call lists again when a
 //!   visited directory's file id, write time, or change time differs, or
 //!   when a junction target's file id differs.
-//!   A child whose capable open returns `NotFound` is skipped and is not
-//!   cached. The Token stamp then writes no file allow anywhere in that
-//!   root and the child still starts. A path past `MAX_PATH` is opened
+//!   A missing directory or reparse whose capable open returns `NotFound`
+//!   is skipped and is not cached. The Token stamp then writes no file
+//!   allow anywhere in that root, and the child still starts. A missing
+//!   file is skipped and is not cached, and the other files in that root
+//!   are still granted. A path past `MAX_PATH` is opened
 //!   with the verbatim prefix.
 //!   [`KernelPolicy::with_read_root`](crate::KernelPolicy::with_read_root)
 //!   still opens files and is the read root the token jail stamps.
