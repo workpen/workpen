@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.19.5](https://github.com/workpen/workpen/compare/v0.19.4...v0.19.5) (2026-12-26)
+
+
+### Bug Fixes
+
+* fail closed when a secret name vanishes or a relative path ends in a dot ([#710](https://github.com/workpen/workpen/issues/710)) ([41baab0](https://github.com/workpen/workpen/commit/41baab0592b81cf5512bb95cdd5ac2431c3a32cd))
+* lock command, grant, and CLI agreement cells ([#711](https://github.com/workpen/workpen/issues/711)) ([6a73158](https://github.com/workpen/workpen/commit/6a73158e85f37d4d6fca2b84e9637628325c8c1b))
+* skip a missing unwalked child and cache the Token read stamp ([#708](https://github.com/workpen/workpen/issues/708)) ([83f0757](https://github.com/workpen/workpen/commit/83f07573a69a19873579a4163b175335d089f41b))
+
 ## [0.19.4](https://github.com/workpen/workpen/compare/v0.19.3...v0.19.4) (2026-12-25)
 
 
