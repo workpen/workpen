@@ -20,7 +20,7 @@ the child cannot read secret files, cannot read your home directory,
 cannot use the network, and cannot write outside that directory.
 `--windows-backend token` selects the ACL journal. It is not the automatic jail. Auto on this
 release uses Microsoft Execution Containers when that probe succeeds,
-and otherwise does not apply an OS jail. The parent is trusted. This
+and otherwise `workpen run` does not start the child and exits 3. The parent is trusted. This
 is not a VM.
 
 ## Install
@@ -47,6 +47,8 @@ workpen = { git = "https://github.com/workpen/workpen", tag = "v0.19.5", feature
 ```
 
 MSRV is 1.95.
+
+To run one command and read its output, see [docs/host.md](docs/host.md).
 
 ## CLI
 
@@ -116,13 +118,13 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 
 | Backend | What `run` does |
 | --- | --- |
-| `none` | No OS jail. Argv dest-deny and child-env scrub, then the child starts. |
+| `none` | No OS jail. Argv dest-deny and child-env scrub. Omitted flag: exit 3, stderr line `windows-backend: none`, child not started. Explicit `--windows-backend none`: the child still starts, and stderr prints that same line. |
 | `mxc` | Feature `mxc`. A process container when the host probe succeeds. Otherwise the child does not start. |
 | `wslc` | Opt-in feature `wslc`. A WSL container through the same SDK. Not the automatic choice. The default build does not download `wslcsdk.dll`. A build with feature `wslc` on Windows does. The child does not start when that feature is off. |
 | `docker` | Feature `docker`. Not the default. On macOS and Linux this is the only `--windows-backend` name that changes the jail: the child is the guest, not a host binary. The child starts only after the local CLI and daemon are confirmed. The default image is `ubuntu:24.04` unless `--docker-image` names another image that is already present (`--pull never`). |
 | `token` | Write-restricted token, AppContainer, and WFP. |
 
-`token` mutates DACLs and restores them from a journal. Auto is `mxc` when the process-container probe succeeds, and `none` otherwise. `token` is used only when `--windows-backend token` is passed. Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child. On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`. A build with feature `wslc` on Windows downloads `wslcsdk.dll`. A build without that feature still returns `wslc backend is not compiled`.
+`token` mutates DACLs and restores them from a journal. Auto is `mxc` when the process-container probe succeeds, and `none` otherwise. When that automatic backend is `none`, `workpen run` without `--windows-backend` exits 3 and does not start the child. `token` is used only when `--windows-backend token` is passed. Explicit `wslc` is not the automatic backend. This build does not download `wslcsdk.dll`. That run does not start a child. On Windows the error is `wslc backend is not compiled`. A non-Windows build with feature `mxc` reports `wslc sdk is not linked`. A build with feature `wslc` on Windows downloads `wslcsdk.dll`. A build without that feature still returns `wslc backend is not compiled`.
 
 A closed network does not pull an image. The error is `wslc image is not cached`. `--net` is bridged. `policy` prints `wslc-network: blocked` or `wslc-network: bridged`, plus `wslc-mount`, `wslc-omit`, and `wslc-projection` when a grant contains a secret name. On Windows, `doctor --windows-backend wslc` prints `wslc-feature`, `wslc-dll`, and `wslc-components`. On other platforms it prints `wslc-error: wslc sdk is not linked` and exits 1. It does not open a session and does not pull. `sign-release.yml` does not ship a Windows archive, so a Windows build that wants this backend passes `--features wslc` and keeps `wslcsdk.dll` beside `workpen.exe`.
 
