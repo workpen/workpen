@@ -11499,17 +11499,44 @@ fn follow_file_landing(
             }
             Err(err) => return Err(write_deny_io(origin, &err)),
             Ok(meta) if meta_is_reparse(&meta) => {
-                let landed =
-                    followed_final(&opened.wide).map_err(|err| write_deny_io(origin, &err))?;
-                if !verbatim_grant_inside(&landed, grants) {
-                    return Err(outside_write_deny(origin));
+                // Deny the reparse point. A followed landing that is inside
+                // must not be stored, or the target gets the read-only bit.
+                match followed_final(&opened.wide) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let next = joined_link_target(&named)?;
+                        if !verbatim_grant_inside(&next, grants) {
+                            return Err(outside_write_deny(origin));
+                        }
+                        let next_named =
+                            wide_units_to_path(&crate::deny::directory_open_name(&next).wide);
+                        match std::fs::symlink_metadata(&next_named) {
+                            // A later reparse can still land outside. A
+                            // normal object is the landing: keep `named`.
+                            Ok(next_meta) if meta_is_reparse(&next_meta) => {
+                                current = next;
+                                continue;
+                            }
+                            Ok(_) => return Ok(named),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                return Ok(named);
+                            }
+                            Err(err) => return Err(write_deny_io(origin, &err)),
+                        }
+                    }
+                    Err(err) => return Err(write_deny_io(origin, &err)),
+                    Ok(landed) => {
+                        if !verbatim_grant_inside(&landed, grants) {
+                            return Err(outside_write_deny(origin));
+                        }
+                        let landed_meta = std::fs::symlink_metadata(&landed)
+                            .map_err(|err| write_deny_io(origin, &err))?;
+                        if meta_is_reparse(&landed_meta) {
+                            current = joined_link_target(&named)?;
+                            continue;
+                        }
+                        return Ok(named);
+                    }
                 }
-                let landed_meta = std::fs::symlink_metadata(&landed)
-                    .map_err(|err| write_deny_io(origin, &err))?;
-                if !meta_is_reparse(&landed_meta) {
-                    return Ok(landed);
-                }
-                current = joined_link_target(&named)?;
             }
             Ok(_) => {
                 let landed =
@@ -18860,16 +18887,32 @@ mod ace_tests {
         }
     }
 
-    fn verbatim_attribute_mask(path: &Path) -> u32 {
+    fn verbatim_get_file_attributes(path: &Path) -> u32 {
         let wide = crate::deny::directory_open_name(path).wide;
-        const INVALID: u32 = 0xFFFF_FFFF;
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetFileAttributesW(name: *const u16) -> u32;
         }
-        let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        unsafe { GetFileAttributesW(wide.as_ptr()) }
+    }
+
+    fn verbatim_attribute_mask(path: &Path) -> u32 {
+        const INVALID: u32 = 0xFFFF_FFFF;
+        let attributes = verbatim_get_file_attributes(path);
         assert_ne!(attributes, INVALID, "{}", std::io::Error::last_os_error());
         attributes
+    }
+
+    /// `Path::exists` misses a `\\?\` name that ends in `.` or ` `.
+    fn assert_verbatim_absent(path: &Path) {
+        const INVALID: u32 = 0xFFFF_FFFF;
+        let attributes = verbatim_get_file_attributes(path);
+        assert_eq!(
+            attributes,
+            INVALID,
+            "verbatim object was created: {}",
+            path.display()
+        );
     }
 
     fn symlink_verbatim(target: &Path, link: &Path) {
@@ -19066,13 +19109,15 @@ mod ace_tests {
             .expect("missing keep.txt.")
             .with_write_deny(&missing_space)
             .expect("missing note.txt ");
+        assert_verbatim_absent(&policy.write_denies()[0]);
+        assert_verbatim_absent(&policy.write_denies()[1]);
         assert!(
-            !missing.exists(),
-            "a missing write deny must not be created"
+            !workspace.join("keep.txt").exists(),
+            "stripped keep.txt was created"
         );
         assert!(
-            !missing_space.exists(),
-            "a missing write deny must not be created"
+            !workspace.join("note.txt").exists(),
+            "stripped note.txt was created"
         );
         assert_eq!(policy.write_denies().len(), 2);
         assert_eq!(
@@ -19090,15 +19135,82 @@ mod ace_tests {
         let user = super::current_user_sid().expect("user");
         let guards =
             super::grant_write_deny_aces(&policy, super::user_sid_handle(&user)).expect("aces");
+        assert_verbatim_absent(&policy.write_denies()[0]);
+        assert_verbatim_absent(&policy.write_denies()[1]);
         assert!(
-            !missing.exists(),
-            "a missing write deny must not be created"
+            !workspace.join("keep.txt").exists(),
+            "stripped keep.txt was created"
         );
         assert!(
-            !missing_space.exists(),
-            "a missing write deny must not be created"
+            !workspace.join("note.txt").exists(),
+            "stripped note.txt was created"
         );
         drop(guards);
+    }
+
+    #[test]
+    fn write_deny_verbatim_inside_symlink_keeps_the_reparse_leaf() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let notes = workspace.join("notes.txt");
+        std::fs::write(&notes, b"notes").expect("notes");
+        let link = workspace.join("keep.txt.");
+        symlink_verbatim(&notes, &link);
+        let before = super::attribute_mask(&notes);
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&link)
+            .expect("inside symlink");
+        assert_eq!(policy.write_denies().len(), 1);
+        assert_eq!(
+            policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt.")),
+            "stored the symlink target: {}",
+            policy.write_denies()[0].display()
+        );
+        let user = super::current_user_sid().expect("user");
+        let guards =
+            super::grant_write_deny_aces(&policy, super::user_sid_handle(&user)).expect("aces");
+        assert_eq!(
+            super::attribute_mask(&notes),
+            before,
+            "target attributes changed"
+        );
+        assert_ne!(
+            super::attribute_mask(&policy.write_denies()[0]) & 1,
+            0,
+            "the link itself is read-only"
+        );
+        drop(guards);
+
+        let dangling_dir = workspace.join("dangling");
+        std::fs::create_dir(&dangling_dir).expect("dangling dir");
+        let dangling = dangling_dir.join("keep.txt.");
+        let dangling_target = dangling_dir.join("missing.txt");
+        symlink_verbatim(&dangling_target, &dangling);
+        let dangling_policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&dangling)
+            .expect("dangling symlink stored");
+        assert_eq!(
+            dangling_policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt.")),
+            "dangling link was not stored: {}",
+            dangling_policy.write_denies()[0].display()
+        );
+        assert_verbatim_absent(&dangling_target);
+        let user = super::current_user_sid().expect("user");
+        let dangling_guards =
+            super::grant_write_deny_aces(&dangling_policy, super::user_sid_handle(&user))
+                .expect("dangling aces");
+        assert_verbatim_absent(&dangling_target);
+        assert_eq!(
+            dangling_policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt."))
+        );
+        drop(dangling_guards);
     }
 
     #[test]
