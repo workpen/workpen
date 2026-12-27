@@ -11323,7 +11323,7 @@ fn final_path_strictly_inside(path: &str, root: &str) -> bool {
     path.starts_with(&format!("{root}\\"))
 }
 
-fn unwalked_is_profile(path: &Path) -> bool {
+pub(super) fn unwalked_is_profile(path: &Path) -> bool {
     let Some(path_id) = file_id_pair(path) else {
         return crate::guard::is_user_home_dir(path);
     };
@@ -11350,19 +11350,17 @@ fn unwalked_is_profile(path: &Path) -> bool {
     }
 }
 
-fn unwalked_inside_read_write(policy: &KernelPolicy, path: &Path) -> bool {
-    let Some(path_final) = normalized_final_path(path) else {
-        return true;
-    };
+/// `Some(true)` when both final paths resolved and `path` is strictly
+/// inside a read-write root. `None` means a final path did not resolve.
+fn unwalked_resolved_inside_read_write(policy: &KernelPolicy, path: &Path) -> Option<bool> {
+    let path_final = normalized_final_path(path)?;
     for root in rw_grant_paths(policy) {
-        let Some(root_final) = normalized_final_path(&root) else {
-            return true;
-        };
+        let root_final = normalized_final_path(&root)?;
         if final_path_strictly_inside(&path_final, &root_final) {
-            return true;
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 fn unwalked_stamp_skip(policy: &KernelPolicy, root: &Path) -> Vec<PathBuf> {
@@ -12177,11 +12175,18 @@ fn grant_package_read(
         if unwalked_is_profile(path) {
             return Err(unwalked_package_read_unsupported(path, "user profile"));
         }
-        if unwalked_inside_read_write(policy, path) {
-            return Err(unwalked_package_read_unsupported(
-                path,
-                "inside a read-write grant",
-            ));
+        // The workspace root already propagated an inheritable allow.
+        // A second per-file stamp is the walk this path avoids.
+        // An unresolved final path still fails closed.
+        match unwalked_resolved_inside_read_write(policy, path) {
+            Some(true) => return Ok(()),
+            None => {
+                return Err(unwalked_package_read_unsupported(
+                    path,
+                    "inside a read-write grant",
+                ));
+            }
+            Some(false) => {}
         }
         return grant_unwalked_stamp(policy, path, sid, guards);
     }
@@ -17365,6 +17370,7 @@ mod batch_line_tests {
 #[cfg(test)]
 mod ace_tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
@@ -17933,8 +17939,11 @@ mod ace_tests {
         let lib = root.path().join("Lib");
         std::fs::create_dir_all(&sub).expect("sub");
         std::fs::create_dir_all(&lib).expect("lib");
-        std::fs::write(sub.join("plain.txt"), b"plain").expect("sub plain");
+        let plain = sub.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("sub plain");
         std::fs::write(lib.join("plain.txt"), b"plain").expect("lib plain");
+        let secret = sub.join(".env");
+        std::fs::write(&secret, b"SECRET=1\n").expect("env");
         let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token)
@@ -17942,19 +17951,40 @@ mod ace_tests {
             .expect("sub")
             .with_read_root_unwalked(&lib)
             .expect("lib");
+        assert!(
+            policy.dest_denies().iter().any(|deny| {
+                super::normalize_win_path(&deny.path) == super::normalize_win_path(&secret)
+            }),
+            "interior .env was not denied: {:?}",
+            policy.dest_denies()
+        );
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
         super::grant_package_root(&policy, &workspace, sid.0, &mut guards).expect("workspace root");
+        let before = super::file_dacl_bytes(&plain).expect("dacl");
         super::reset_read_grant_dir_reads();
-        let err = super::grant_package_read(&policy, &sub, sid.0, &mut guards)
-            .expect_err("nested unwalked read");
-        assert_unwalked_apply(err, &sub, "inside a read-write grant");
+        super::grant_package_read(&policy, &sub, sid.0, &mut guards)
+            .expect("interior unwalked read must not stamp");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&sub));
+        let after = super::file_dacl_bytes(&plain).expect("dacl");
+        assert_eq!(before, after, "interior file gained FILE_READ_EXECUTE");
+        assert!(
+            policy.dest_denies().iter().any(|deny| {
+                super::normalize_win_path(&deny.path) == super::normalize_win_path(&secret)
+            }),
+            "dest deny was dropped after the stamp skip: {:?}",
+            policy.dest_denies()
+        );
         super::pin_read_stamp_cache(&lib);
         let _drop = DropStamp(&lib);
+        super::reset_read_grant_dir_reads();
         super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("sibling Lib");
         assert!(super::read_stamp_cached(&lib));
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "sibling Lib was not stamped"
+        );
         drop(guards);
     }
 
@@ -18494,6 +18524,103 @@ mod ace_tests {
         let to = crate::deny::directory_open_name(link).wide;
         let ok = unsafe { CreateHardLinkW(to.as_ptr(), from.as_ptr(), std::ptr::null_mut()) };
         assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    struct RestoreCwd(std::path::PathBuf);
+
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn write_deny_refuses_relative_trailing_dot_or_space() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::write(workspace.join("keep.txt"), b"keep").expect("keep");
+        let dotted = workspace.join("keep.txt.");
+        write_verbatim(&dotted, b"dotted");
+        let spaced = workspace.join("note.txt ");
+        write_verbatim(&spaced, b"space");
+        let previous = std::env::current_dir().expect("cwd");
+        // Relative names canonicalize against the process cwd.
+        std::env::set_current_dir(&workspace).expect("chdir");
+        let _cwd = RestoreCwd(previous);
+        let jail =
+            || super::super::process_jail(&workspace, std::iter::empty::<&Path>()).expect("jail");
+        match jail().with_write_deny(Path::new("keep.txt.")) {
+            Ok(policy) => {
+                assert!(
+                    policy.write_denies().is_empty(),
+                    "stripped path was stored: {:?}",
+                    policy.write_denies()
+                );
+                panic!("relative trailing dot was stored");
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(text.contains("keep.txt."), "{text}");
+                assert!(text.contains("not capable"), "{text}");
+            }
+        }
+        match jail().with_write_deny(Path::new("keep.txt ")) {
+            Ok(policy) => {
+                assert!(
+                    policy.write_denies().is_empty(),
+                    "stripped path was stored: {:?}",
+                    policy.write_denies()
+                );
+                panic!("relative trailing space was stored");
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(text.contains("keep.txt "), "{text}");
+                assert!(text.contains("not capable"), "{text}");
+            }
+        }
+        let stored = jail()
+            .with_write_deny(Path::new("keep.txt"))
+            .expect("keep.txt");
+        assert_eq!(stored.write_denies().len(), 1, "keep.txt was not stored");
+        assert_eq!(
+            stored.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt")),
+            "keep.txt was not stored: {}",
+            stored.write_denies()[0].display()
+        );
+        let absolute = jail()
+            .with_write_deny(&dotted)
+            .expect("absolute trailing dot inside the grant");
+        assert_eq!(absolute.write_denies().len(), 1);
+        assert_eq!(
+            absolute.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt.")),
+            "stored the stripped name: {}",
+            absolute.write_denies()[0].display()
+        );
+        let absolute_space = jail()
+            .with_write_deny(&spaced)
+            .expect("absolute trailing space inside the grant");
+        assert_eq!(
+            absolute_space.write_denies()[0].file_name(),
+            Some(OsStr::new("note.txt ")),
+            "stored the stripped name: {}",
+            absolute_space.write_denies()[0].display()
+        );
+        for name in [".", ".."] {
+            let err = jail().with_write_deny(Path::new(name)).expect_err(name);
+            let text = err.to_string();
+            assert!(
+                !text.contains("not capable"),
+                "{name} was rejected as incapable: {text}"
+            );
+            assert!(
+                text.contains("inside a read-write grant"),
+                "{name} did not reach the read-write grant check: {text}"
+            );
+        }
     }
 
     #[test]

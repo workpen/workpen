@@ -6010,9 +6010,13 @@ mod unwalked_win {
 
     /// Wide name passed to `CreateFileW`, including the NUL.
     /// `capable` is true only when that pointer can name the object.
+    /// `verbatim_component` is a trailing dot or space that is not `.` or `..`.
     pub(crate) struct DirectoryOpenName {
         pub(crate) wide: Vec<u16>,
         pub(crate) capable: bool,
+        /// Read by write-deny admit. Unused when the `nono` feature is off.
+        #[cfg_attr(not(feature = "nono"), allow(dead_code))]
+        pub(crate) verbatim_component: bool,
     }
 
     /// `MAX_PATH` is 260 UTF-16 units including the NUL.
@@ -6024,7 +6028,8 @@ mod unwalked_win {
         let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
         if starts_with_verbatim(&raw) {
             let capable = !raw.contains(&u16::from(b'/'));
-            return finish_open_name(raw, capable);
+            let needs = component_needs_verbatim(&raw);
+            return finish_open_name(raw, capable, needs);
         }
         let units: Vec<u16> = raw
             .into_iter()
@@ -6038,7 +6043,8 @@ mod unwalked_win {
             .collect();
         // `//?/` becomes `\\?\` here. Do not add a second prefix.
         if starts_with_verbatim(&units) {
-            return finish_open_name(units, true);
+            let needs = component_needs_verbatim(&units);
+            return finish_open_name(units, true, needs);
         }
         let long = units.len() > MAX_PATH_WITHOUT_NUL;
         let dot = has_dot_component(&units);
@@ -6048,30 +6054,35 @@ mod unwalked_win {
         // resolves a junction. A trailing dot next to `..` is not that path:
         // leaving it capable would skip the real directory as NotFound.
         if dot && needs {
-            return finish_open_name(units, false);
+            return finish_open_name(units, false, needs);
         }
         if dot {
-            return finish_open_name(units, !long);
+            return finish_open_name(units, !long, needs);
         }
         if drive && (long || needs) {
-            return finish_open_name(prefix_verbatim(&units), true);
+            return finish_open_name(prefix_verbatim(&units), true, needs);
         }
         // `\\?\` cannot name a relative path. Fail closed so Win32 cannot
         // strip a trailing dot or space and open a different object.
         if needs {
-            return finish_open_name(units, false);
+            return finish_open_name(units, false, needs);
         }
         if long {
-            return finish_open_name(units, false);
+            return finish_open_name(units, false, needs);
         }
-        finish_open_name(units, true)
+        finish_open_name(units, true, needs)
     }
 
-    fn finish_open_name(mut units: Vec<u16>, capable: bool) -> DirectoryOpenName {
+    fn finish_open_name(
+        mut units: Vec<u16>,
+        capable: bool,
+        verbatim_component: bool,
+    ) -> DirectoryOpenName {
         units.push(0);
         DirectoryOpenName {
             wide: units,
             capable,
+            verbatim_component,
         }
     }
 

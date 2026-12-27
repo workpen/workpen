@@ -232,10 +232,11 @@ pub struct KernelPolicy {
     replace_existing: Vec<(PathBuf, bool)>,
     /// Directories passed to [`Self::with_read_root_unwalked`].
     /// `grant_package_read` may stamp once and reuse the allows while
-    /// the directory generation and the SID match, except for the
-    /// profile and except for a directory strictly inside a read-write
-    /// grant. The builder method itself does not stamp.
-    /// `grant_package_root` and `grant_write_ace` still do not stamp.
+    /// the directory generation and the SID match. An interior directory
+    /// does not get a second stamp, and the child still starts. The
+    /// profile is refused before the scan. The builder method itself
+    /// does not stamp. `grant_package_root` and `grant_write_ace` still
+    /// do not stamp an unwalked workspace root.
     #[cfg(windows)]
     unwalked_reads: Vec<PathBuf>,
     /// Ancestors the child may search, without a read or write of the directory.
@@ -2371,7 +2372,9 @@ impl KernelPolicy {
 
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     fn push_write_deny(&mut self, path: &Path) -> Result<(), KernelError> {
-        if is_fs_root(path) {
+        // `is_fs_root` is also true for a relative name. `.` and `..`
+        // still have to reach the read-write grant check.
+        if path.parent().is_none() {
             return Err(KernelError::FsRoot(path.to_path_buf()));
         }
         if let Some(raw) = std::env::var_os("HOME") {
@@ -2380,6 +2383,9 @@ impl KernelPolicy {
                 return Err(KernelError::Home(home));
             }
         }
+        #[cfg(windows)]
+        let resolved = resolve_write_deny_path(path)?;
+        #[cfg(not(windows))]
         let resolved = resolve_write_deny_path(path);
         let inside = self.grants.iter().any(|grant| {
             grant.access == KernelAccess::ReadWrite && deny_path_inside(&resolved, &grant.path)
@@ -2584,14 +2590,23 @@ impl KernelPolicy {
     /// stamp-walks on a Windows token jail. This method does not run that
     /// stamp. `grant_package_read` may stamp a sibling tree once and reuse
     /// those allows while the directory generation and the SID match.
-    /// `grant_package_root`, `grant_write_ace`, and an unwalked read-write
-    /// directory still fail closed, and the child is not started.
+    /// An interior unwalked directory does not get a second stamp, and the
+    /// child still starts. The workspace root, the user profile, System32,
+    /// and Program Files stay refused or unstamped as they are today.
+    /// `grant_package_root` and `grant_write_ace` on an unwalked workspace
+    /// root still fail closed, and the child is not started.
     /// System32 and Program Files are marked and stay
     /// readable. They are not deny-scanned. A later call lists again when
     /// a visited directory's file id, write time, or change time differs,
     /// or when a junction target's file id differs. Each alias target is
     /// opened again for that comparison.
     pub fn with_read_root_unwalked(mut self, path: &Path) -> Result<Self, KernelError> {
+        // The profile walk dies on an unreadable child before spawn.
+        // Home lets the host omit that directory. A subdirectory is not it.
+        #[cfg(windows)]
+        if windows::unwalked_is_profile(path) {
+            return Err(KernelError::Home(path.to_path_buf()));
+        }
         add_read_grant(&mut self.grants, path)?;
         #[cfg(windows)]
         mark_unwalked_read(&mut self, path);
@@ -6175,6 +6190,15 @@ fn deny_path_inside(path: &Path, root: &Path) -> bool {
 
 #[cfg(windows)]
 fn deny_path_inside(path: &Path, root: &Path) -> bool {
+    // `dunce::simplified` keeps `\\?\` when a component ends in `.` or
+    // ` `. Compare that object without dropping the last character.
+    if crate::deny::directory_open_name(path).verbatim_component
+        || crate::deny::directory_open_name(root).verbatim_component
+    {
+        let path = windows::normalize_win_path(path);
+        let root = windows::normalize_win_path(root);
+        return path != root && path.starts_with(&format!("{root}\\"));
+    }
     let path = win_spell(path);
     let root = win_spell(root);
     path != root && path.starts_with(&root)
@@ -6271,7 +6295,24 @@ fn resolve_write_deny_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn resolve_write_deny_path(path: &Path) -> PathBuf {
+fn resolve_write_deny_path(path: &Path) -> Result<PathBuf, KernelError> {
+    let opened = crate::deny::directory_open_name(path);
+    if !opened.capable {
+        return Err(KernelError::Apply(format!(
+            "write deny path is not capable: {}",
+            path.display()
+        )));
+    }
+    if opened.verbatim_component {
+        // `dunce::canonicalize` strips a trailing dot or space and stores
+        // a different object. Keep the verbatim name from the open.
+        use std::os::windows::ffi::OsStringExt;
+        let units = opened
+            .wide
+            .strip_suffix(&[0])
+            .unwrap_or(opened.wide.as_slice());
+        return Ok(PathBuf::from(OsString::from_wide(units)));
+    }
     // `canonicalize` follows a symlink, so a deny of the link would
     // stamp the target. Keep the reparse leaf.
     if let Ok(meta) = std::fs::symlink_metadata(path)
@@ -6280,19 +6321,19 @@ fn resolve_write_deny_path(path: &Path) -> PathBuf {
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
             && let Ok(parent) = dunce::canonicalize(parent)
         {
-            return parent.join(name);
+            return Ok(parent.join(name));
         }
-        return win_spell(path);
+        return Ok(win_spell(path));
     }
     if let Ok(canon) = dunce::canonicalize(path) {
-        return canon;
+        return Ok(canon);
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         && let Ok(parent) = dunce::canonicalize(parent)
     {
-        return parent.join(name);
+        return Ok(parent.join(name));
     }
-    win_spell(path)
+    Ok(win_spell(path))
 }
 
 #[cfg(target_os = "linux")]
@@ -11575,6 +11616,136 @@ mod unwalked_read_root_tests {
         }
         false
     }
+
+    #[cfg(windows)]
+    struct RestoreHome(Option<std::ffi::OsString>);
+
+    #[cfg(windows)]
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => unsafe { std::env::set_var("HOME", value) },
+                None => unsafe { std::env::remove_var("HOME") },
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn denied_unwalked_child(path: &Path) -> Option<std::io::Error> {
+        if path.file_name().is_some_and(|name| name == "gone") {
+            Some(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "gone",
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    struct ClearUnwalkedOpen;
+
+    #[cfg(windows)]
+    impl Drop for ClearUnwalkedOpen {
+        fn drop(&mut self) {
+            crate::deny::set_unwalked_open_error(None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_permission_denied_child_fails_the_grant() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        let gone = lib.join("gone");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&gone).expect("gone");
+        std::fs::write(lib.join(".env"), b"SECRET=1\n").expect("env");
+        crate::deny::set_unwalked_open_error(Some(denied_unwalked_child));
+        let _clear = ClearUnwalkedOpen;
+        let err = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&lib)
+            .expect_err("permission denied child was admitted");
+        match err {
+            super::KernelError::Root(text) => {
+                assert!(
+                    text.contains(&gone.display().to_string()),
+                    "permission denied child was admitted: {text}"
+                );
+            }
+            other => panic!("permission denied child was admitted: {other}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwalked_user_profile_is_refused_before_the_walk() {
+        let root = tempfile::tempdir().expect("temp");
+        let home = tempfile::tempdir().expect("home");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let note = workspace.join("note.txt");
+        std::fs::write(&note, b"n").expect("note");
+        let previous = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let _home = RestoreHome(previous);
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE"));
+        crate::deny::reset_unwalked_directory_lists();
+        let err = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&profile)
+            .expect_err("profile walk listed a child");
+        assert!(
+            matches!(err, super::KernelError::Home(_)),
+            "profile was admitted for a stamp: {err}"
+        );
+        assert!(err.to_string().contains("refused home directory"), "{err}");
+        assert_eq!(
+            crate::deny::unwalked_directory_lists(),
+            0,
+            "profile walk listed a child"
+        );
+        let child = profile.join(format!("workpen-unwalked-child-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&child);
+        std::fs::create_dir(&child).expect("profile child");
+        struct RemoveChild(PathBuf);
+        impl Drop for RemoveChild {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _child = RemoveChild(child.clone());
+        process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&child)
+            .expect("a profile subdirectory was refused as the profile");
+        unsafe { std::env::set_var("HOME", &profile) };
+        crate::deny::reset_unwalked_directory_lists();
+        let again = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_read_root_unwalked(&profile)
+            .expect_err("profile walk listed a child");
+        assert!(
+            matches!(again, super::KernelError::Home(_)),
+            "profile was admitted for a stamp: {again}"
+        );
+        assert!(
+            again.to_string().contains("refused home directory"),
+            "{again}"
+        );
+        assert_eq!(
+            crate::deny::unwalked_directory_lists(),
+            0,
+            "profile walk listed a child"
+        );
+        let denied = process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&note)
+            .expect("write-deny is unchanged");
+        assert_eq!(denied.write_denies().len(), 1, "write-deny is unchanged");
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -11772,12 +11943,22 @@ mod grant_object_matrix {
             GrantRow {
                 name: "existing-subdirectory",
                 deny_scan: "A real subdirectory is walked. A secret file inside it is dest-denied.",
-                token_stamp: "A real subdirectory is opened. An ordinary file there can receive a file allow.",
+                token_stamp: "A real subdirectory outside a read-write root is opened, and an ordinary file there can receive a file allow. Inside a read-write root, grant_package_read returns Ok and does not stamp.",
                 write_deny: "The existing subdirectory gets its own deny ACE, not only the top directory.",
-                locks: &[(
-                    "src/wrap/windows.rs",
-                    "write_deny_blocks_a_new_file_under_an_existing_subdirectory",
-                )],
+                locks: &[
+                    (
+                        "src/wrap/windows.rs",
+                        "write_deny_blocks_a_new_file_under_an_existing_subdirectory",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "token_unwalked_parent_drop_keeps_a_nested_unwalked_root",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "token_unwalked_child_of_workspace_is_not_stamped",
+                    ),
+                ],
             },
             GrantRow {
                 name: "symlink-hops",
@@ -11855,11 +12036,33 @@ mod grant_object_matrix {
                 name: "relative-trailing-dot-or-space",
                 deny_scan: "On Windows, a relative name ending in a dot or a space is not capable, so the deny scan does not open it.",
                 token_stamp: "On Windows, the token stamp open uses that same relative name and does not open it.",
-                write_deny: "Write-deny does not use directory_open_name. This incapable-name check does not apply to that ACE open.",
-                locks: &[(
-                    "src/deny.rs",
-                    "directory_open_name_rejects_relative_trailing_dot_or_space",
-                )],
+                write_deny: "Admit refuses an incapable relative name and does not store the stripped path. A capable absolute name that needs a verbatim prefix is stored without stripping.",
+                locks: &[
+                    (
+                        "src/deny.rs",
+                        "directory_open_name_rejects_relative_trailing_dot_or_space",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "write_deny_refuses_relative_trailing_dot_or_space",
+                    ),
+                ],
+            },
+            GrantRow {
+                name: "unwalked-user-profile",
+                deny_scan: "An unwalked read of the user profile returns KernelError::Home before any child open.",
+                token_stamp: "The profile is not on the policy, so grant_package_read is not asked to stamp it. A policy that pushed the profile only through the test helper still refuses the stamp.",
+                write_deny: "The profile is not admitted as an unwalked read. Write-deny is unchanged.",
+                locks: &[
+                    (
+                        "src/wrap/mod.rs",
+                        "unwalked_user_profile_is_refused_before_the_walk",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "token_unwalked_profile_is_not_stamped",
+                    ),
+                ],
             },
         ]
     }
@@ -11919,6 +12122,7 @@ mod grant_object_matrix {
             "missing-deny-glob-name",
             "missing-ordinary-file",
             "relative-trailing-dot-or-space",
+            "unwalked-user-profile",
         ];
         let table = rows();
         assert_eq!(
@@ -11996,7 +12200,6 @@ mod grant_object_matrix {
         proved.push(("missing-child-directory", "write_deny"));
         proved.push(("missing-deny-glob-name", "write_deny"));
         proved.push(("missing-ordinary-file", "write_deny"));
-        proved.push(("relative-trailing-dot-or-space", "write_deny"));
 
         let listed_missing = between(
             walk_body,
@@ -12051,6 +12254,21 @@ mod grant_object_matrix {
             "src/wrap/windows.rs",
             "token_unwalked_parent_drop_keeps_a_nested_unwalked_root",
             "nested note.txt in LibExtra was not granted",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_child_of_workspace_is_not_stamped",
+            "interior unwalked read must not stamp",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_child_of_workspace_is_not_stamped",
+            "interior file gained FILE_READ_EXECUTE",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_child_of_workspace_is_not_stamped",
+            "dest deny was dropped after the stamp skip",
         );
         proved.push(("existing-subdirectory", "token_stamp"));
         require_expect(
@@ -12262,6 +12480,45 @@ mod grant_object_matrix {
         }
         proved.push(("relative-trailing-dot-or-space", "deny_scan"));
         proved.push(("relative-trailing-dot-or-space", "token_stamp"));
+        require_expect(
+            "src/wrap/windows.rs",
+            "write_deny_refuses_relative_trailing_dot_or_space",
+            "relative trailing dot was stored",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "write_deny_refuses_relative_trailing_dot_or_space",
+            "relative trailing space was stored",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "write_deny_refuses_relative_trailing_dot_or_space",
+            "stored the stripped name",
+        );
+        proved.push(("relative-trailing-dot-or-space", "write_deny"));
+        require_expect(
+            "src/wrap/mod.rs",
+            "unwalked_user_profile_is_refused_before_the_walk",
+            "profile walk listed a child",
+        );
+        proved.push(("unwalked-user-profile", "deny_scan"));
+        require_expect(
+            "src/wrap/mod.rs",
+            "unwalked_user_profile_is_refused_before_the_walk",
+            "profile was admitted for a stamp",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "token_unwalked_profile_is_not_stamped",
+            "user profile",
+        );
+        proved.push(("unwalked-user-profile", "token_stamp"));
+        require_expect(
+            "src/wrap/mod.rs",
+            "unwalked_user_profile_is_refused_before_the_walk",
+            "write-deny is unchanged",
+        );
+        proved.push(("unwalked-user-profile", "write_deny"));
 
         for name in required {
             for column in ["deny_scan", "token_stamp", "write_deny"] {
