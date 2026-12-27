@@ -593,7 +593,7 @@ fn run_refuses_windows_con_and_allows_nul() {
             .arg("run")
             .arg("--root")
             .arg(ws.path())
-            .arg("--")
+            .args(["--windows-backend", "none", "--"])
             .arg(&comspec)
             .args(["/C", "type", "NUL"]),
         std::time::Duration::from_secs(30),
@@ -610,6 +610,10 @@ fn run_refuses_windows_con_and_allows_nul() {
     assert!(
         nul.status.success() || nul_text.contains("Access is denied"),
         "run NUL must start the child: stdout={nul_out} stderr={nul_err}"
+    );
+    assert!(
+        nul_err.lines().any(|line| line == "windows-backend: none"),
+        "explicit none must name the backend: stdout={nul_out} stderr={nul_err}"
     );
 }
 

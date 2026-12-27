@@ -158,22 +158,39 @@ fn run_tty_timeout_kills_sleep() {
 #[test]
 fn run_tty_is_unavailable_on_windows() {
     let dir = TempDir::new().expect("workspace");
+    let marker = dir.path().join("tty-ran.txt");
     let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
         .args(["run", "--root"])
         .arg(dir.path())
-        .args(["--tty", "--", "cmd", "/c", "echo ok"])
+        .args([
+            "--windows-backend",
+            "none",
+            "--tty",
+            "--",
+            "cmd",
+            "/c",
+            "echo ok 1>tty-ran.txt",
+        ])
         .output()
         .expect("spawn workpen");
-    assert!(
-        !out.status.success(),
-        "--tty on Windows must fail, stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
     let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "--tty on Windows is a spawn failure, not a policy refusal: stdout={} stderr={err}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert!(
         err.contains("tty") && err.contains("Windows"),
         "--tty must name Windows: {err}"
+    );
+    assert!(
+        err.lines().any(|line| line == "windows-backend: none"),
+        "explicit none must name the backend: {err}"
+    );
+    assert!(
+        !marker.exists(),
+        "tty refusal must not start the child: {marker:?}"
     );
 }
 
@@ -307,17 +324,18 @@ fn run_echo_succeeds_under_child_jail() {
         .arg("run")
         .arg("--root")
         .arg(dir.path())
-        .args(["--"])
+        .args(["--windows-backend", "none", "--"])
         .arg(comspec)
         .args(["/C", "echo ok"])
         .output()
         .expect("spawn workpen");
-    assert!(
-        out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={err}");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    assert!(
+        err.lines().any(|line| line == "windows-backend: none"),
+        "explicit none must name the backend: {err}"
+    );
 }
 
 #[cfg(unix)]
@@ -397,15 +415,16 @@ fn run_can_write_inside_workspace() {
         .arg("run")
         .arg("--root")
         .arg(dir.path())
-        .args(["--"])
+        .args(["--windows-backend", "none", "--"])
         .arg(comspec)
         .args(["/C", "echo ok 1>inside.txt"])
         .output()
         .expect("spawn workpen");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr={err}");
     assert!(
-        out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+        err.lines().any(|line| line == "windows-backend: none"),
+        "explicit none must name the backend: {err}"
     );
     let body = std::fs::read_to_string(&inside).expect("inside write");
     assert_eq!(body.trim(), "ok", "inside body={body:?}");
@@ -463,7 +482,7 @@ fn run_timeout_kills_sleeper() {
     let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
         .args(["run", "--root"])
         .arg(dir.path())
-        .args(["--timeout", "1s", "--"])
+        .args(["--windows-backend", "none", "--timeout", "1s", "--"])
         .arg(&exe)
         .output()
         .expect("spawn workpen");
@@ -483,6 +502,10 @@ fn run_timeout_kills_sleeper() {
     assert!(
         err.contains("deadline"),
         "timeout must name the deadline: {err}"
+    );
+    assert!(
+        err.lines().any(|line| line == "windows-backend: none"),
+        "explicit none must name the backend: {err}"
     );
 }
 
@@ -1024,7 +1047,7 @@ fn run_timeout_streaming_stdout_is_captured() {
     let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
         .args(["run", "--root"])
         .arg(dir.path())
-        .args(["--timeout", "1s", "--"])
+        .args(["--windows-backend", "none", "--timeout", "1s", "--"])
         .arg(&exe)
         .output()
         .expect("spawn workpen");
@@ -1039,6 +1062,10 @@ fn run_timeout_streaming_stdout_is_captured() {
     assert!(
         err.contains("deadline"),
         "timeout must name the deadline: {err}"
+    );
+    assert!(
+        err.lines().any(|line| line == "windows-backend: none"),
+        "explicit none must name the backend: {err}"
     );
     assert!(
         out.stdout.len() >= 64,
@@ -2047,4 +2074,143 @@ fn run_reaped_forks_do_not_report_a_miss() {
         !stderr.contains(DESCENDANTS_STOPPED),
         "reaped helpers must not report an untracked descendant: {stderr}"
     );
+}
+
+#[cfg(windows)]
+fn doctor_auto_none() -> bool {
+    let doctor = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .arg("doctor")
+        .output()
+        .expect("doctor");
+    let stdout = String::from_utf8_lossy(&doctor.stdout);
+    stdout.lines().any(|line| line == "windows-backend: none")
+}
+
+#[cfg(windows)]
+fn windows_comspec() -> std::ffi::OsString {
+    std::env::var_os("COMSPEC").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into())
+}
+
+/// Omitted `--windows-backend` on a host whose doctor line is
+/// `windows-backend: none` must not start the child.
+#[cfg(windows)]
+#[test]
+fn windows_auto_none_does_not_start_the_child() {
+    if !doctor_auto_none() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    let marker = dir.path().join("auto-none-ran.txt");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .arg("run")
+        .arg("--root")
+        .arg(dir.path())
+        .arg("--")
+        .arg(windows_comspec())
+        .args(["/C", "echo ok 1>auto-none-ran.txt"])
+        .output()
+        .expect("spawn workpen");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "automatic none must exit 3: stdout={stdout} stderr={err}"
+    );
+    assert!(
+        err.lines().any(|line| line == "windows-backend: none"),
+        "stderr must contain the exact backend line: {err}"
+    );
+    assert!(
+        !marker.exists(),
+        "automatic none must not start the child that would write {marker:?}: stdout={stdout} stderr={err}"
+    );
+}
+
+/// Resolve runs before the automatic-none refusal. A missing program is
+/// 127 even when doctor would refuse the next real command.
+#[cfg(windows)]
+#[test]
+fn windows_missing_program_is_127_before_auto_none() {
+    if !doctor_auto_none() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", "workpen-missing-probe-bin"])
+        .output()
+        .expect("spawn workpen");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(127),
+        "missing program must be 127, not the backend refusal: {err}"
+    );
+    assert!(
+        err.starts_with("command not found:"),
+        "stderr must start with command not found: {err}"
+    );
+    assert!(
+        !err.contains("windows-backend: none"),
+        "the backend line must not replace command not found: {err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_explicit_none_starts_and_names_the_backend() {
+    let dir = TempDir::new().expect("workspace");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--windows-backend", "none", "--root"])
+        .arg(dir.path())
+        .arg("--")
+        .arg(windows_comspec())
+        .args(["/C", "echo ok"])
+        .output()
+        .expect("spawn workpen");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "explicit none must still start the child: stdout={stdout} stderr={err}"
+    );
+    assert_eq!(stdout.trim(), "ok", "stdout={stdout} stderr={err}");
+    assert!(
+        err.lines().any(|line| line == "windows-backend: none"),
+        "explicit none must name the backend: {err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_auto_none_json_names_the_kind() {
+    if !doctor_auto_none() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    let marker = dir.path().join("auto-none-json.txt");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--json", "--root"])
+        .arg(dir.path())
+        .arg("--")
+        .arg(windows_comspec())
+        .args(["/C", "echo ok 1>auto-none-json.txt"])
+        .output()
+        .expect("spawn workpen");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stdout={stdout} stderr={err}");
+    assert_eq!(
+        stdout.trim(),
+        r#"{"result":"denied","exit":3,"path":null,"matched":null,"kind":"windows_backend_none"}"#,
+        "stdout={stdout} stderr={err}"
+    );
+    assert!(
+        err.lines().any(|line| line == "windows-backend: none"),
+        "stderr={err}"
+    );
+    assert!(!marker.exists(), "json refusal must not start the child");
 }
