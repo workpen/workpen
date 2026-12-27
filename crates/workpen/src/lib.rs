@@ -63,8 +63,8 @@ pub use wrap::{
     doctor_fails, enforcement_class, is_denied_child_env, kernel_supported, policy_enforcement,
     probe_policy, probe_stdout_verdict, process_jail, process_jail_with_policy,
     reexec_profile_creates, repair_abandoned_acl_journals, require_applied, require_dest_hide,
-    scrub_child_command, shutdown_process_jail, spawn_after_setup, with_bash_noprofile,
-    write_timeout_notice,
+    scrub_child_command, shutdown_process_jail, spawn_after_setup, system_read_dirs,
+    with_bash_noprofile, write_timeout_notice,
 };
 #[cfg(all(feature = "nono", feature = "docker"))]
 pub use wrap::{

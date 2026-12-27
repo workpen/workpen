@@ -788,7 +788,7 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
             return Err(spawn_failure_message(
                 &program_path,
                 &e,
-                program_outside_roots(&program_path, guard.canon_root(), &presented),
+                program_outside_roots(&program_path, guard.canon_root(), &presented, &read_canon),
             ));
         }
         Ok(ok) => ok,
@@ -1548,39 +1548,38 @@ fn extra_root_hint(err: &workpen::KernelError) -> bool {
 fn spawn_failure_message(program: &Path, err: &workpen::KernelError, outside: bool) -> String {
     let mut msg = format!("failed to spawn {}: {err}", program.display());
     if outside && extra_root_hint(err) {
-        msg.push_str("; pass --extra-root for that directory if the program should run");
+        msg.push_str(
+            "; pass --read for that directory if the program should run (--extra-root and --write are read-write)",
+        );
     }
     msg
 }
 
 /// Find the program in the parent. A slash path is relative to the child cwd.
 /// A bare name uses the parent's `PATH`, keeping the first match's spelling.
-fn program_outside_roots(program: &Path, root: &Path, extras: &[PathBuf]) -> bool {
+fn program_outside_roots(
+    program: &Path,
+    root: &Path,
+    extras: &[PathBuf],
+    reads: &[PathBuf],
+) -> bool {
     let canon = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
     let mut bases = Vec::with_capacity(1 + extras.len());
     bases.push(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
     for extra in extras {
         bases.push(std::fs::canonicalize(extra).unwrap_or_else(|_| extra.clone()));
     }
-    // System programs such as /bin/cat are readable grants, not extra roots.
-    for dir in [
-        "/usr",
-        "/bin",
-        "/lib",
-        "/lib64",
-        "/sbin",
-        "/System",
-        "/Library",
-        "/opt/homebrew",
-        "/usr/local",
-    ] {
-        bases.push(PathBuf::from(dir));
+    // `std::fs::canonicalize` adds `\\?\` on Windows. A raw or dunce
+    // string does not match that prefix, so skip a directory it cannot open.
+    for dir in workpen::system_read_dirs() {
+        if let Ok(base) = std::fs::canonicalize(&dir) {
+            bases.push(base);
+        }
     }
-    #[cfg(windows)]
-    if let Some(system_root) = std::env::var_os("SystemRoot") {
-        let path = PathBuf::from(system_root);
-        // Match the `\\?\` prefix canonicalize adds on this path.
-        bases.push(std::fs::canonicalize(&path).unwrap_or(path));
+    for read in reads {
+        if let Ok(base) = std::fs::canonicalize(read) {
+            bases.push(base);
+        }
     }
     !bases.iter().any(|base| canon.starts_with(base))
 }
@@ -1880,8 +1879,16 @@ mod spawn_failure_tests {
             &KernelError::Apply("Operation not permitted".into()),
             true,
         );
-        assert!(msg.contains("pass --extra-root"), "{msg}");
+        assert!(msg.contains("--read"), "{msg}");
+        assert!(msg.contains("read-write"), "{msg}");
+        assert!(msg.contains("--extra-root"), "{msg}");
+        assert!(msg.contains("--write"), "{msg}");
         assert!(msg.contains("not permitted"), "{msg}");
+        let ws = tempfile::tempdir().expect("workspace");
+        assert!(
+            super::program_outside_roots(Path::new("/opt/tool"), ws.path(), &[], &[]),
+            "/opt/tool must stay outside the readable roots"
+        );
     }
 
     #[test]
@@ -1893,6 +1900,7 @@ mod spawn_failure_tests {
         );
         assert!(msg.contains("No such file"), "{msg}");
         assert!(!msg.contains("pass --extra-root"), "{msg}");
+        assert!(!msg.contains("--read"), "{msg}");
         assert!(!msg.contains("readable roots"), "{msg}");
     }
 
@@ -1911,8 +1919,82 @@ mod spawn_failure_tests {
         }
         let ws = tempfile::tempdir().expect("workspace");
         assert!(
-            !program_outside_roots(&cmd, ws.path(), &[]),
+            !program_outside_roots(&cmd, ws.path(), &[], &[]),
             "{cmd:?} under {system_root:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    fn first_file_under(root: &Path) -> Option<std::path::PathBuf> {
+        let root_canon = std::fs::canonicalize(root).ok()?;
+        let mut stack = vec![root.to_path_buf()];
+        let mut seen = 0u32;
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                seen += 1;
+                if seen > 400 {
+                    return None;
+                }
+                let path = ent.path();
+                if path.is_file()
+                    && std::fs::canonicalize(&path)
+                        .is_ok_and(|canon| canon.starts_with(&root_canon))
+                {
+                    return Some(path);
+                }
+                if path.is_dir() && stack.len() < 40 {
+                    stack.push(path);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_program_files_is_not_outside() {
+        use super::program_outside_roots;
+        use std::path::PathBuf;
+
+        let Some(program_files) = std::env::var_os("ProgramFiles") else {
+            return;
+        };
+        let program_files = PathBuf::from(program_files);
+        let Some(file) = first_file_under(&program_files) else {
+            return;
+        };
+        let ws = tempfile::tempdir().expect("workspace");
+        let shown = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+        assert!(
+            !program_outside_roots(&file, ws.path(), &[], &[]),
+            "{shown:?} under {} must be inside; raw prefix match is {}",
+            program_files.display(),
+            shown.starts_with(&program_files)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_root_passed_as_dunce_canon_is_not_outside() {
+        use super::program_outside_roots;
+
+        let ws = tempfile::tempdir().expect("workspace");
+        let books = tempfile::tempdir().expect("books");
+        let file = books.path().join("tool.bin");
+        std::fs::write(&file, b"x").expect("tool");
+        let books_arg = books.path().to_str().expect("utf8 books");
+        let (_shown, dunce_dir) =
+            workpen::resolve_extra_root_pair(ws.path(), books_arg).expect("dunce canon");
+        assert!(
+            program_outside_roots(&file, ws.path(), &[], &[]),
+            "without --read the books file must stay outside: {file:?}"
+        );
+        assert!(
+            !program_outside_roots(&file, ws.path(), &[], std::slice::from_ref(&dunce_dir)),
+            "dunce --read root {dunce_dir:?} must cover {file:?}"
         );
     }
 
