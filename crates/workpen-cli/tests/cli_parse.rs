@@ -827,6 +827,63 @@ fn windows_backend_flag_is_ignored_off_windows() {
         1,
         "stderr={stderr}"
     );
+    assert!(
+        !stderr.contains("windows-backend: none"),
+        "unix must not print the Windows none line: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn windows_backend_none_is_not_a_windows_refusal() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["run", "--windows-backend", "none", "--root"])
+        .arg(dir.path())
+        .args(["--", "/bin/echo", "ok"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "none on unix must still run: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(stdout.trim(), "ok", "stdout={stdout} stderr={stderr}");
+    assert_eq!(
+        stderr
+            .matches("windows backend is not used on this platform.")
+            .count(),
+        1,
+        "stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("windows-backend: none"),
+        "unix run must not print the Windows none line: {stderr}"
+    );
+    let policy = workpen()
+        .args(["policy", "--windows-backend", "none", "--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn policy");
+    let policy_out = String::from_utf8_lossy(&policy.stdout);
+    let policy_err = String::from_utf8_lossy(&policy.stderr);
+    assert_eq!(
+        policy.status.code(),
+        Some(0),
+        "stdout={policy_out} stderr={policy_err}"
+    );
+    assert!(
+        !policy_out
+            .lines()
+            .any(|line| line == "windows-backend: none"),
+        "unix policy must not print the Windows none line: {policy_out}"
+    );
+    assert!(
+        policy_err.contains("windows backend is not used on this platform."),
+        "{policy_err}"
+    );
 }
 
 #[cfg(windows)]
@@ -886,6 +943,14 @@ fn policy_windows_backend_none_names_host_network() {
     assert!(
         stdout.lines().any(|line| line == "enforcement: partial"),
         "{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "windows-backend: none"),
+        "policy must name backend none: {stdout}"
+    );
+    assert!(
+        !stderr.contains("windows-backend: none"),
+        "policy prints the backend line on stdout, not stderr: {stderr}"
     );
 }
 
@@ -1504,6 +1569,47 @@ fn run_dot_env_is_policy_exit_3() {
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("SECRET=1"));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET=1"));
+}
+
+/// On Windows automatic none, dest-deny of `.env` must still be the
+/// refusal. Exit 3 from the backend line alone must not pass.
+#[cfg(windows)]
+#[test]
+fn run_dot_env_on_windows_none_is_dest_deny() {
+    let doctor = workpen().arg("doctor").output().expect("doctor");
+    let doc = String::from_utf8_lossy(&doctor.stdout);
+    if !doc.lines().any(|line| line == "windows-backend: none") {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect("env");
+    let comspec =
+        std::env::var_os("COMSPEC").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+    let out = workpen()
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .arg("--")
+        .arg(&comspec)
+        .args(["/C", "type", ".env"])
+        .output()
+        .expect("spawn workpen");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "run .env must exit 3: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("path denied by sandbox profile (matches deny glob **/.env)"),
+        "dest-deny must be the refusal, not only the backend line: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("windows-backend: none"),
+        "dest-deny returns before the backend line: {stderr}"
+    );
+    assert!(!stdout.contains("SECRET=1"), "{stdout}");
+    assert!(!stderr.contains("SECRET=1"), "{stderr}");
 }
 
 #[test]

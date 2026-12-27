@@ -3459,6 +3459,7 @@ impl KernelPolicy {
     /// (the default) spawns after dest-deny and child-env scrub and
     /// returns [`KernelApply::UserspaceOnly`]. It does not write an ACL
     /// journal and does not refuse because the token probe failed.
+    /// The `workpen` CLI refuses omitted-backend [`crate::WindowsBackend::None`] on Windows before spawn, and this method still starts the child and returns [`KernelApply::UserspaceOnly`].
     /// [`crate::WindowsBackend::Token`] creates a write-restricted token
     /// and `CreateProcessAsUserW`. When [`Self::network_blocked`] is set,
     /// that path also wraps the command through a unique helper PE in an
@@ -5928,7 +5929,10 @@ fn refuse_home_workspace(workspace: &Path) -> Result<(), KernelError> {
     Ok(())
 }
 
-fn system_read_dirs() -> Vec<PathBuf> {
+/// Directories a fresh [`process_jail`] tries to grant as read.
+///
+/// The caller skips a path that is missing or not a directory.
+pub fn system_read_dirs() -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         [
