@@ -133,10 +133,13 @@ The parent is trusted. The child is not.
   `grant_package_read` of a normal unwalked directory that is not
   inside a read-write grant stamps non-inheriting allows, and a later
   apply does not list while the file id, write time, and change time
-  match. `grant_package_root`, `grant_write_ace`, and an unwalked
-  read-write directory still fail closed and do not start the child.
-  System32 and Program Files are not stamped. They stay readable and
-  are not deny-scanned. An unwalked user profile does not start the
+  match. An interior unwalked directory does not get a second stamp,
+  and the child still starts. The workspace root, the user profile,
+  System32, and Program Files stay refused or unstamped as they are
+  today. `grant_package_root`, `grant_write_ace`, and an unwalked
+  read-write workspace root still fail closed and do not start the
+  child. System32 and Program Files are not stamped. They stay readable
+  and are not deny-scanned. An unwalked user profile does not start the
   child.
   The deny scan keeps the other rows in this
   process. A later call lists again when a visited directory's file
@@ -404,10 +407,13 @@ The parent is trusted. The child is not.
   `grant_package_read` of a normal unwalked directory that is not
   inside a read-write grant stamps non-inheriting allows, and a later
   apply does not list while the file id, write time, and change time
-  match. `grant_package_root`, `grant_write_ace`, and an unwalked
-  read-write directory still fail closed and do not start the child.
-  System32 and Program Files are not stamped. They stay readable and
-  are not deny-scanned. An unwalked user profile does not start the
+  match. An interior unwalked directory does not get a second stamp,
+  and the child still starts. The workspace root, the user profile,
+  System32, and Program Files stay refused or unstamped as they are
+  today. `grant_package_root`, `grant_write_ace`, and an unwalked
+  read-write workspace root still fail closed and do not start the
+  child. System32 and Program Files are not stamped. They stay readable
+  and are not deny-scanned. An unwalked user profile does not start the
   child. The process container does not walk that tree to stamp ACEs.
   The workspace grant, including a read-only
   workspace, still includes files that are already in it.

@@ -11323,7 +11323,312 @@ fn final_path_strictly_inside(path: &str, root: &str) -> bool {
     path.starts_with(&format!("{root}\\"))
 }
 
-fn unwalked_is_profile(path: &Path) -> bool {
+/// Canonicalize ancestors that Win32 would follow, then keep the tail
+/// that a non-verbatim open would strip.
+fn relocate_verbatim_parents(path: &Path) -> Result<PathBuf, KernelError> {
+    let mut prefix = PathBuf::new();
+    let mut tail = PathBuf::new();
+    let mut in_tail = false;
+    for comp in path.components() {
+        let needs = matches!(comp, std::path::Component::Normal(name) if name_needs_verbatim(name));
+        if in_tail || needs {
+            in_tail = true;
+            tail.push(comp.as_os_str());
+        } else {
+            prefix.push(comp.as_os_str());
+        }
+    }
+    if prefix.as_os_str().is_empty() {
+        return Ok(tail);
+    }
+    let parent = dunce::canonicalize(&prefix)
+        .map_err(|err| KernelError::Apply(format!("write deny {}: {err}", path.display())))?;
+    if tail.as_os_str().is_empty() {
+        return Ok(parent);
+    }
+    Ok(parent.join(tail))
+}
+
+fn wide_units_to_path(wide: &[u16]) -> PathBuf {
+    let units = wide.strip_suffix(&[0]).unwrap_or(wide);
+    PathBuf::from(OsString::from_wide(units))
+}
+
+/// A longer chain is refused. Apply must not follow a junction stored earlier.
+const VERBATIM_HOP_LIMIT: usize = 8;
+
+fn verbatim_grant_inside(path: &Path, grants: &[super::KernelGrant]) -> bool {
+    grants.iter().any(|grant| {
+        grant.access == KernelAccess::ReadWrite && super::deny_path_inside(path, &grant.path)
+    })
+}
+
+fn grant_covers(path: &Path, grants: &[super::KernelGrant]) -> bool {
+    verbatim_grant_inside(path, grants)
+        || grants.iter().any(|grant| {
+            grant.access == KernelAccess::ReadWrite
+                && normalize_win_path(path) == normalize_win_path(&grant.path)
+        })
+}
+
+fn outside_write_deny(path: &Path) -> KernelError {
+    KernelError::Apply(format!(
+        "write deny must sit inside a read-write grant: {}",
+        path.display()
+    ))
+}
+
+fn write_deny_io(path: &Path, err: &std::io::Error) -> KernelError {
+    KernelError::Apply(format!("write deny {}: {err}", path.display()))
+}
+
+/// No `FILE_FLAG_OPEN_REPARSE_POINT`: a `\\?\` hop keeps its trailing
+/// character and the handle is the target, not the reparse point.
+fn open_verbatim_follow(wide: &[u16]) -> Result<CloseOnDrop, std::io::Error> {
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+            FILE_SHARE_ALL,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(CloseOnDrop(handle))
+}
+
+fn followed_final(wide: &[u16]) -> Result<PathBuf, std::io::Error> {
+    let handle = open_verbatim_follow(wide)?;
+    final_path_from_handle(handle.raw())
+        .ok_or_else(|| std::io::Error::other("write deny final path"))
+}
+
+fn joined_link_target(link: &Path) -> Result<PathBuf, KernelError> {
+    let raw = std::fs::read_link(link)
+        .map_err(|err| KernelError::Apply(format!("write deny {}: {err}", link.display())))?;
+    if raw.is_absolute() {
+        return Ok(raw);
+    }
+    match link.parent() {
+        Some(parent) => Ok(parent.join(raw)),
+        None => Ok(raw),
+    }
+}
+
+/// Follow directory symlinks in the tail. The stored path must not still
+/// contain a junction for apply to follow later.
+fn chase_parent_reparses(
+    located: &Path,
+    grants: &[super::KernelGrant],
+) -> Result<PathBuf, KernelError> {
+    let mut prefix = PathBuf::new();
+    let mut tail = Vec::new();
+    let mut in_tail = false;
+    for comp in located.components() {
+        let needs = matches!(comp, std::path::Component::Normal(name) if name_needs_verbatim(name));
+        if in_tail || needs {
+            in_tail = true;
+            tail.push(comp.as_os_str().to_os_string());
+        } else {
+            prefix.push(comp.as_os_str());
+        }
+    }
+    if tail.len() <= 1 {
+        return Ok(located.to_path_buf());
+    }
+    let leaf = tail.pop().expect("tail");
+    let mut resolved = prefix;
+    let mut hops = 0usize;
+    for comp in tail {
+        resolved.push(&comp);
+        let opened = crate::deny::directory_open_name(&resolved);
+        if !opened.capable {
+            return Err(outside_write_deny(located));
+        }
+        let named = wide_units_to_path(&opened.wide);
+        let meta = std::fs::symlink_metadata(&named).map_err(|err| write_deny_io(located, &err))?;
+        if !meta_is_reparse(&meta) {
+            continue;
+        }
+        hops += 1;
+        if hops > VERBATIM_HOP_LIMIT {
+            return Err(KernelError::Apply(format!(
+                "write deny {}: reparse hop limit",
+                located.display()
+            )));
+        }
+        let landed = followed_final(&opened.wide).map_err(|err| write_deny_io(located, &err))?;
+        if !grant_covers(&landed, grants) {
+            return Err(outside_write_deny(located));
+        }
+        resolved = landed;
+    }
+    resolved.push(leaf);
+    Ok(resolved)
+}
+
+/// The nearest existing ancestor, after junctions, with the missing tail joined back.
+fn resolve_missing_through_parents(path: &Path) -> Result<PathBuf, KernelError> {
+    let mut tail = Vec::new();
+    let mut cursor = path.to_path_buf();
+    let budget = path.components().count().saturating_add(2);
+    for _ in 0..budget {
+        let opened = crate::deny::directory_open_name(&cursor);
+        if !opened.capable {
+            return Err(outside_write_deny(path));
+        }
+        let named = wide_units_to_path(&opened.wide);
+        match std::fs::symlink_metadata(&named) {
+            Ok(_) => {
+                let landed =
+                    followed_final(&opened.wide).map_err(|err| write_deny_io(path, &err))?;
+                let mut resolved = landed;
+                for name in tail.iter().rev() {
+                    resolved.push(name);
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Err(outside_write_deny(path));
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    return Err(outside_write_deny(path));
+                };
+                if parent.as_os_str().is_empty() || parent == cursor {
+                    return Err(outside_write_deny(path));
+                }
+                cursor = parent.to_path_buf();
+            }
+            Err(err) => return Err(write_deny_io(path, &err)),
+        }
+    }
+    Err(KernelError::Apply(format!(
+        "write deny {}: reparse hop limit",
+        path.display()
+    )))
+}
+
+fn follow_file_landing(
+    origin: &Path,
+    start: &Path,
+    grants: &[super::KernelGrant],
+) -> Result<PathBuf, KernelError> {
+    let mut current = start.to_path_buf();
+    // Later hops only reject an outside landing. The stored object stays
+    // this first reparse, not the intermediate link.
+    let mut caller: Option<PathBuf> = None;
+    for hop in 0..VERBATIM_HOP_LIMIT {
+        let opened = crate::deny::directory_open_name(&current);
+        if !opened.capable {
+            return Err(KernelError::Apply(format!(
+                "write deny path is not capable: {}",
+                origin.display()
+            )));
+        }
+        let named = wide_units_to_path(&opened.wide);
+        if !verbatim_grant_inside(&named, grants) {
+            return Err(outside_write_deny(origin));
+        }
+        match std::fs::symlink_metadata(&named) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if hop == 0 {
+                    return Ok(named);
+                }
+                return Err(outside_write_deny(origin));
+            }
+            Err(err) => return Err(write_deny_io(origin, &err)),
+            Ok(meta) if meta_is_reparse(&meta) => {
+                if caller.is_none() {
+                    caller = Some(named.clone());
+                }
+                let keep = caller.clone().unwrap_or_else(|| named.clone());
+                match followed_final(&opened.wide) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let next = joined_link_target(&named)?;
+                        if !verbatim_grant_inside(&next, grants) {
+                            return Err(outside_write_deny(origin));
+                        }
+                        let next_open = crate::deny::directory_open_name(&next);
+                        if !next_open.capable {
+                            return Err(outside_write_deny(origin));
+                        }
+                        let next_named = wide_units_to_path(&next_open.wide);
+                        match std::fs::symlink_metadata(&next_named) {
+                            Ok(next_meta) if meta_is_reparse(&next_meta) => {
+                                current = next;
+                                continue;
+                            }
+                            Ok(_) => {
+                                let landed = followed_final(&next_open.wide)
+                                    .map_err(|err| write_deny_io(origin, &err))?;
+                                if !verbatim_grant_inside(&landed, grants) {
+                                    return Err(outside_write_deny(origin));
+                                }
+                                return Ok(keep);
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                let resolved = resolve_missing_through_parents(&next)?;
+                                if !verbatim_grant_inside(&resolved, grants) {
+                                    return Err(outside_write_deny(origin));
+                                }
+                                return Ok(keep);
+                            }
+                            Err(err) => return Err(write_deny_io(origin, &err)),
+                        }
+                    }
+                    Err(err) => return Err(write_deny_io(origin, &err)),
+                    Ok(landed) => {
+                        if !verbatim_grant_inside(&landed, grants) {
+                            return Err(outside_write_deny(origin));
+                        }
+                        let landed_meta = std::fs::symlink_metadata(&landed)
+                            .map_err(|err| write_deny_io(origin, &err))?;
+                        if meta_is_reparse(&landed_meta) {
+                            current = joined_link_target(&named)?;
+                            continue;
+                        }
+                        return Ok(keep);
+                    }
+                }
+            }
+            Ok(_) => {
+                let landed =
+                    followed_final(&opened.wide).map_err(|err| write_deny_io(origin, &err))?;
+                if !verbatim_grant_inside(&landed, grants) {
+                    return Err(outside_write_deny(origin));
+                }
+                if let Some(keep) = caller.clone() {
+                    return Ok(keep);
+                }
+                return Ok(landed);
+            }
+        }
+    }
+    Err(KernelError::Apply(format!(
+        "write deny {}: reparse hop limit",
+        origin.display()
+    )))
+}
+
+/// Open the dotted or spaced object and store the landing. A missing
+/// leaf whose parent is inside the grant is stored and not created.
+pub(super) fn seal_verbatim_write_deny(
+    path: &Path,
+    grants: &[super::KernelGrant],
+) -> Result<PathBuf, KernelError> {
+    let located = relocate_verbatim_parents(path)?;
+    let chased = chase_parent_reparses(&located, grants)?;
+    follow_file_landing(path, &chased, grants)
+}
+
+pub(super) fn unwalked_is_profile(path: &Path) -> bool {
     let Some(path_id) = file_id_pair(path) else {
         return crate::guard::is_user_home_dir(path);
     };
@@ -11350,19 +11655,17 @@ fn unwalked_is_profile(path: &Path) -> bool {
     }
 }
 
-fn unwalked_inside_read_write(policy: &KernelPolicy, path: &Path) -> bool {
-    let Some(path_final) = normalized_final_path(path) else {
-        return true;
-    };
+/// `Some(true)` when both final paths resolved and `path` is strictly
+/// inside a read-write root. `None` means a final path did not resolve.
+fn unwalked_resolved_inside_read_write(policy: &KernelPolicy, path: &Path) -> Option<bool> {
+    let path_final = normalized_final_path(path)?;
     for root in rw_grant_paths(policy) {
-        let Some(root_final) = normalized_final_path(&root) else {
-            return true;
-        };
+        let root_final = normalized_final_path(&root)?;
         if final_path_strictly_inside(&path_final, &root_final) {
-            return true;
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 fn unwalked_stamp_skip(policy: &KernelPolicy, root: &Path) -> Vec<PathBuf> {
@@ -12177,11 +12480,18 @@ fn grant_package_read(
         if unwalked_is_profile(path) {
             return Err(unwalked_package_read_unsupported(path, "user profile"));
         }
-        if unwalked_inside_read_write(policy, path) {
-            return Err(unwalked_package_read_unsupported(
-                path,
-                "inside a read-write grant",
-            ));
+        // The workspace root already propagated an inheritable allow.
+        // A second per-file stamp is the walk this path avoids.
+        // An unresolved final path still fails closed.
+        match unwalked_resolved_inside_read_write(policy, path) {
+            Some(true) => return Ok(()),
+            None => {
+                return Err(unwalked_package_read_unsupported(
+                    path,
+                    "inside a read-write grant",
+                ));
+            }
+            Some(false) => {}
         }
         return grant_unwalked_stamp(policy, path, sid, guards);
     }
@@ -14813,7 +15123,11 @@ fn live_journal_attributes(path: &Path) -> Option<u32> {
         .and_then(|record| record.attributes)
 }
 
-fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
+fn grant_write_deny_path(
+    path: &Path,
+    sid: Handle,
+    grants: &[super::KernelGrant],
+) -> Result<Vec<AclRestore>, KernelError> {
     let mut guards = Vec::new();
     let mut seen = 0usize;
     let mut visited = Vec::new();
@@ -14826,6 +15140,7 @@ fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, Ke
         true,
         path,
         &mut visited,
+        grants,
     ) {
         // Reverse restore. Drop would walk front to back and put an
         // earlier deny back.
@@ -14851,6 +15166,7 @@ fn write_deny_tree(
     top: bool,
     root: &Path,
     visited: &mut Vec<PathBuf>,
+    grants: &[super::KernelGrant],
 ) -> Result<(), KernelError> {
     let key = super::win_spell(path);
     if !top && visited.iter().any(|item| item == &key) {
@@ -14876,7 +15192,9 @@ fn write_deny_tree(
     };
     visited.push(key);
     match path_is_reparse(path) {
-        Ok(true) => return secure_reparse(path, sid, guards, depth, seen, root, visited),
+        Ok(true) => {
+            return secure_reparse(path, sid, guards, depth, seen, root, visited, grants);
+        }
         Ok(false) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
@@ -14890,7 +15208,7 @@ fn write_deny_tree(
         // `NO_INHERITANCE` does not update a directory that already
         // exists, so each directory in the walk needs its own deny.
         push_directory_write_deny(path, sid, guards)?;
-        return walk_write_deny_children(path, sid, guards, depth, seen, root, visited);
+        return walk_write_deny_children(path, sid, guards, depth, seen, root, visited, grants);
     }
     push_file_write_deny(path, sid, guards)
 }
@@ -14903,6 +15221,7 @@ fn walk_write_deny_children(
     seen: &mut usize,
     root: &Path,
     visited: &mut Vec<PathBuf>,
+    grants: &[super::KernelGrant],
 ) -> Result<(), KernelError> {
     let entries = std::fs::read_dir(path)
         .map_err(|err| KernelError::Apply(format!("write deny {}: {err}", path.display())))?;
@@ -14914,7 +15233,17 @@ fn walk_write_deny_children(
     }
     children.sort();
     for child in children {
-        write_deny_tree(&child, sid, guards, depth + 1, seen, false, root, visited)?;
+        write_deny_tree(
+            &child,
+            sid,
+            guards,
+            depth + 1,
+            seen,
+            false,
+            root,
+            visited,
+            grants,
+        )?;
     }
     Ok(())
 }
@@ -14927,6 +15256,7 @@ fn secure_reparse(
     seen: &mut usize,
     root: &Path,
     visited: &mut Vec<PathBuf>,
+    grants: &[super::KernelGrant],
 ) -> Result<(), KernelError> {
     // A file symlink has no directory attribute and can still land on a
     // directory. The landing decides the cover.
@@ -14934,12 +15264,14 @@ fn secure_reparse(
         let landing_dir = target.is_dir() || (reparse_is_directory(path) && !target.is_file());
         if landing_dir {
             if same_or_under(&target, root) && super::win_spell(&target) != super::win_spell(path) {
-                write_deny_tree(&target, sid, guards, depth, seen, false, root, visited)?;
+                write_deny_tree(
+                    &target, sid, guards, depth, seen, false, root, visited, grants,
+                )?;
             } else if !same_or_under(&target, root) {
                 let cover = cover_directory_reparse(path, sid)?;
                 guards.push(reparse_cover_guard(path, cover));
             }
-        } else if target.is_file() {
+        } else if target.is_file() && verbatim_grant_inside(&target, grants) {
             deny_target_file(&target, sid, guards)?;
         }
     }
@@ -15568,7 +15900,7 @@ fn grant_write_deny_aces(
 ) -> Result<Vec<AclRestore>, KernelError> {
     let mut guards = Vec::new();
     for path in policy.write_denies() {
-        match grant_write_deny_path(path, sid) {
+        match grant_write_deny_path(path, sid, &policy.grants) {
             Ok(more) => guards.extend(more),
             Err(err) => {
                 let _ = restore_guards(&mut guards);
@@ -15644,7 +15976,7 @@ impl WslcWriteSession {
         let mut guards = grant_write_deny_aces(policy, handle)?;
         for path in policy.write_denies() {
             for projected in super::wslc::real_projection_dirs(volumes, path) {
-                match grant_write_deny_path(&projected, handle) {
+                match grant_write_deny_path(&projected, handle, &policy.grants) {
                     Ok(more) => guards.extend(more),
                     Err(err) => {
                         let _ = restore_guards(&mut guards);
@@ -17365,6 +17697,7 @@ mod batch_line_tests {
 #[cfg(test)]
 mod ace_tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
@@ -17933,8 +18266,11 @@ mod ace_tests {
         let lib = root.path().join("Lib");
         std::fs::create_dir_all(&sub).expect("sub");
         std::fs::create_dir_all(&lib).expect("lib");
-        std::fs::write(sub.join("plain.txt"), b"plain").expect("sub plain");
+        let plain = sub.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("sub plain");
         std::fs::write(lib.join("plain.txt"), b"plain").expect("lib plain");
+        let secret = sub.join(".env");
+        std::fs::write(&secret, b"SECRET=1\n").expect("env");
         let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token)
@@ -17942,19 +18278,40 @@ mod ace_tests {
             .expect("sub")
             .with_read_root_unwalked(&lib)
             .expect("lib");
+        assert!(
+            policy.dest_denies().iter().any(|deny| {
+                super::normalize_win_path(&deny.path) == super::normalize_win_path(&secret)
+            }),
+            "interior .env was not denied: {:?}",
+            policy.dest_denies()
+        );
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
         super::grant_package_root(&policy, &workspace, sid.0, &mut guards).expect("workspace root");
+        let before = super::file_dacl_bytes(&plain).expect("dacl");
         super::reset_read_grant_dir_reads();
-        let err = super::grant_package_read(&policy, &sub, sid.0, &mut guards)
-            .expect_err("nested unwalked read");
-        assert_unwalked_apply(err, &sub, "inside a read-write grant");
+        super::grant_package_read(&policy, &sub, sid.0, &mut guards)
+            .expect("interior unwalked read must not stamp");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&sub));
+        let after = super::file_dacl_bytes(&plain).expect("dacl");
+        assert_eq!(before, after, "interior file gained FILE_READ_EXECUTE");
+        assert!(
+            policy.dest_denies().iter().any(|deny| {
+                super::normalize_win_path(&deny.path) == super::normalize_win_path(&secret)
+            }),
+            "dest deny was dropped after the stamp skip: {:?}",
+            policy.dest_denies()
+        );
         super::pin_read_stamp_cache(&lib);
         let _drop = DropStamp(&lib);
+        super::reset_read_grant_dir_reads();
         super::grant_package_read(&policy, &lib, sid.0, &mut guards).expect("sibling Lib");
         assert!(super::read_stamp_cached(&lib));
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "sibling Lib was not stamped"
+        );
         drop(guards);
     }
 
@@ -18494,6 +18851,564 @@ mod ace_tests {
         let to = crate::deny::directory_open_name(link).wide;
         let ok = unsafe { CreateHardLinkW(to.as_ptr(), from.as_ptr(), std::ptr::null_mut()) };
         assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    struct RestoreCwd(std::path::PathBuf);
+
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn write_deny_refuses_relative_trailing_dot_or_space() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::write(workspace.join("keep.txt"), b"keep").expect("keep");
+        let dotted = workspace.join("keep.txt.");
+        write_verbatim(&dotted, b"dotted");
+        let spaced = workspace.join("note.txt ");
+        write_verbatim(&spaced, b"space");
+        let previous = std::env::current_dir().expect("cwd");
+        // Relative names canonicalize against the process cwd.
+        std::env::set_current_dir(&workspace).expect("chdir");
+        let _cwd = RestoreCwd(previous);
+        let jail =
+            || super::super::process_jail(&workspace, std::iter::empty::<&Path>()).expect("jail");
+        match jail().with_write_deny(Path::new("keep.txt.")) {
+            Ok(policy) => {
+                assert!(
+                    policy.write_denies().is_empty(),
+                    "stripped path was stored for keep.txt.: {:?}",
+                    policy.write_denies()
+                );
+                panic!("relative trailing dot was stored");
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(text.contains("keep.txt."), "{text}");
+                assert!(text.contains("not capable"), "{text}");
+            }
+        }
+        match jail().with_write_deny(Path::new("keep.txt ")) {
+            Ok(policy) => {
+                assert!(
+                    policy.write_denies().is_empty(),
+                    "stripped path was stored for keep.txt : {:?}",
+                    policy.write_denies()
+                );
+                panic!("relative trailing space was stored");
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(text.contains("keep.txt "), "{text}");
+                assert!(text.contains("not capable"), "{text}");
+            }
+        }
+        let stored = jail()
+            .with_write_deny(Path::new("keep.txt"))
+            .expect("keep.txt");
+        assert_eq!(stored.write_denies().len(), 1, "keep.txt was not stored");
+        assert_eq!(
+            stored.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt")),
+            "keep.txt was not stored: {}",
+            stored.write_denies()[0].display()
+        );
+        let absolute = jail()
+            .with_write_deny(&dotted)
+            .expect("absolute trailing dot inside the grant");
+        assert_eq!(absolute.write_denies().len(), 1);
+        assert_eq!(
+            absolute.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt.")),
+            "stored the stripped dot name: {}",
+            absolute.write_denies()[0].display()
+        );
+        let absolute_space = jail()
+            .with_write_deny(&spaced)
+            .expect("absolute trailing space inside the grant");
+        assert_eq!(
+            absolute_space.write_denies()[0].file_name(),
+            Some(OsStr::new("note.txt ")),
+            "stored the stripped space name: {}",
+            absolute_space.write_denies()[0].display()
+        );
+        let outside_root = tempfile::tempdir().expect("outside");
+        let outside_file = outside_root.path().join("keep.txt.");
+        write_verbatim(&outside_file, b"out");
+        match jail().with_write_deny(&outside_file) {
+            Err(err) => {
+                let text = err.to_string();
+                assert!(text.contains("inside a read-write grant"), "{text}");
+                assert!(!text.contains("not capable"), "{text}");
+            }
+            Ok(policy) => {
+                let outside_key = super::normalize_win_path(&outside_file);
+                assert!(
+                    policy
+                        .write_denies()
+                        .iter()
+                        .all(|got| super::normalize_win_path(got) != outside_key),
+                    "outside trailing dot was stored: {:?}",
+                    policy.write_denies()
+                );
+                panic!("outside trailing dot was inside the grant");
+            }
+        }
+        for name in [".", ".."] {
+            let err = jail().with_write_deny(Path::new(name)).expect_err(name);
+            let text = err.to_string();
+            assert!(
+                !text.contains("not capable"),
+                "{name} was rejected as incapable: {text}"
+            );
+            assert!(
+                text.contains("inside a read-write grant"),
+                "{name} did not reach the read-write grant check: {text}"
+            );
+        }
+    }
+
+    fn verbatim_get_file_attributes(path: &Path) -> u32 {
+        let wide = crate::deny::directory_open_name(path).wide;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileAttributesW(name: *const u16) -> u32;
+        }
+        unsafe { GetFileAttributesW(wide.as_ptr()) }
+    }
+
+    fn verbatim_attribute_mask(path: &Path) -> u32 {
+        const INVALID: u32 = 0xFFFF_FFFF;
+        let attributes = verbatim_get_file_attributes(path);
+        assert_ne!(attributes, INVALID, "{}", std::io::Error::last_os_error());
+        attributes
+    }
+
+    /// `Path::exists` misses a `\\?\` name that ends in `.` or ` `.
+    fn assert_verbatim_absent(path: &Path) {
+        const INVALID: u32 = 0xFFFF_FFFF;
+        let attributes = verbatim_get_file_attributes(path);
+        assert_eq!(
+            attributes,
+            INVALID,
+            "verbatim object was created: {}",
+            path.display()
+        );
+    }
+
+    fn symlink_verbatim(target: &Path, link: &Path) {
+        unsafe extern "system" {
+            fn CreateSymbolicLinkW(link: *const u16, target: *const u16, flags: u32) -> u8;
+        }
+        const ALLOW_UNPRIVILEGED: u32 = 0x2;
+        let link_wide = crate::deny::directory_open_name(link).wide;
+        let target_wide = crate::deny::directory_open_name(target).wide;
+        let ok = unsafe {
+            CreateSymbolicLinkW(link_wide.as_ptr(), target_wide.as_ptr(), ALLOW_UNPRIVILEGED)
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[test]
+    fn write_deny_verbatim_junction_leaves_the_outside_file() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let outside_file = outside.join("keep.txt.");
+        write_verbatim(&outside_file, b"out");
+        make_dir_junction(&workspace.join("link"), &outside);
+        let escaped = workspace.join("link").join("keep.txt.");
+        let before_attr = verbatim_attribute_mask(&outside_file);
+        let before_dacl = super::file_dacl_bytes(&outside_file).expect("dacl");
+        let err = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&escaped)
+            .expect_err("junction left the grant");
+        let text = err.to_string();
+        assert!(text.contains("inside a read-write grant"), "{text}");
+        assert_eq!(
+            verbatim_attribute_mask(&outside_file),
+            before_attr,
+            "outside file attributes changed"
+        );
+        assert_eq!(
+            super::file_dacl_bytes(&outside_file).expect("dacl"),
+            before_dacl,
+            "outside file DACL changed"
+        );
+    }
+
+    #[test]
+    fn write_deny_verbatim_symlink_leaves_the_outside_file() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let secret = root.path().join("secret");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&secret).expect("secret");
+        let target = secret.join("id_rsa");
+        std::fs::write(&target, b"key").expect("target");
+        let link = workspace.join("keep.txt.");
+        symlink_verbatim(&target, &link);
+        let before_attr = super::attribute_mask(&target);
+        let before_dacl = super::file_dacl_bytes(&target).expect("dacl");
+        let before_bytes = std::fs::read(&target).expect("bytes");
+        let err = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&link)
+            .expect_err("symlink left the grant");
+        let text = err.to_string();
+        assert!(text.contains("inside a read-write grant"), "{text}");
+        assert_eq!(
+            super::attribute_mask(&target),
+            before_attr,
+            "outside file attributes changed"
+        );
+        assert_eq!(
+            super::file_dacl_bytes(&target).expect("dacl"),
+            before_dacl,
+            "outside file DACL changed"
+        );
+        assert_eq!(std::fs::read(&target).expect("bytes"), before_bytes);
+    }
+
+    fn apply_stored_write_deny(
+        got: &Result<super::super::KernelPolicy, super::super::KernelError>,
+    ) {
+        let Ok(policy) = got else {
+            return;
+        };
+        let user = super::current_user_sid().expect("user");
+        let _guards = super::grant_write_deny_aces(policy, super::user_sid_handle(&user));
+    }
+
+    fn symlink_dir_verbatim(target: &Path, link: &Path) {
+        unsafe extern "system" {
+            fn CreateSymbolicLinkW(link: *const u16, target: *const u16, flags: u32) -> u8;
+        }
+        const DIRECTORY: u32 = 0x1;
+        const ALLOW_UNPRIVILEGED: u32 = 0x2;
+        let link_wide = crate::deny::directory_open_name(link).wide;
+        let target_wide = crate::deny::directory_open_name(target).wide;
+        let ok = unsafe {
+            CreateSymbolicLinkW(
+                link_wide.as_ptr(),
+                target_wide.as_ptr(),
+                DIRECTORY | ALLOW_UNPRIVILEGED,
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    fn assert_outside_file_unchanged(outside_file: &Path, before_attr: u32, before_dacl: &[u8]) {
+        assert_eq!(
+            super::attribute_mask(outside_file),
+            before_attr,
+            "outside file attributes changed"
+        );
+        assert_eq!(
+            super::file_dacl_bytes(outside_file).expect("dacl"),
+            before_dacl,
+            "outside file DACL changed"
+        );
+    }
+
+    #[test]
+    fn write_deny_verbatim_reparse_chain_leaves_the_outside_file() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let secret = outside.join("secret");
+        let mid_secret = outside.join("mid-secret");
+        std::fs::write(&secret, b"key").expect("secret");
+        std::fs::write(&mid_secret, b"mid").expect("mid");
+        let hop = workspace.join("hop.");
+        let mid = workspace.join("mid.");
+        symlink_verbatim(&secret, &hop);
+        symlink_verbatim(&mid_secret, &mid);
+        let through_hop = workspace.join("keep.txt.");
+        let through_mid = workspace.join("other.txt.");
+        symlink_verbatim(&hop, &through_hop);
+        symlink_verbatim(&mid, &through_mid);
+        for (denied, outside_file) in [(&through_hop, &secret), (&through_mid, &mid_secret)] {
+            let before_attr = super::attribute_mask(outside_file);
+            let before_dacl = super::file_dacl_bytes(outside_file).expect("dacl");
+            let got = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+                .expect("jail")
+                .with_write_deny(denied);
+            apply_stored_write_deny(&got);
+            assert_outside_file_unchanged(outside_file, before_attr, &before_dacl);
+            let err = got.expect_err("reparse chain left the grant");
+            assert!(
+                err.to_string().contains("inside a read-write grant"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_deny_verbatim_dir_symlink_parent_leaves_the_outside_file() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let secret = outside.join("id_rsa");
+        std::fs::write(&secret, b"key").expect("secret");
+        let link_dir = workspace.join("in.");
+        symlink_dir_verbatim(&outside, &link_dir);
+        let denied = link_dir.join("id_rsa");
+        let before_attr = super::attribute_mask(&secret);
+        let before_dacl = super::file_dacl_bytes(&secret).expect("dacl");
+        let got = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&denied);
+        apply_stored_write_deny(&got);
+        assert_outside_file_unchanged(&secret, before_attr, &before_dacl);
+        let err = got.expect_err("directory symlink parent left the grant");
+        assert!(
+            err.to_string().contains("inside a read-write grant"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn write_deny_missing_verbatim_name_is_stored_and_not_created() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let missing = workspace.join("keep.txt.");
+        let missing_space = workspace.join("note.txt ");
+        assert!(!missing.exists());
+        assert!(!missing_space.exists());
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&missing)
+            .expect("missing keep.txt.")
+            .with_write_deny(&missing_space)
+            .expect("missing note.txt ");
+        assert_verbatim_absent(&policy.write_denies()[0]);
+        assert_verbatim_absent(&policy.write_denies()[1]);
+        assert!(
+            !workspace.join("keep.txt").exists(),
+            "stripped keep.txt was created"
+        );
+        assert!(
+            !workspace.join("note.txt").exists(),
+            "stripped note.txt was created"
+        );
+        assert_eq!(policy.write_denies().len(), 2);
+        assert_eq!(
+            policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt.")),
+            "stored the stripped dot name: {}",
+            policy.write_denies()[0].display()
+        );
+        assert_eq!(
+            policy.write_denies()[1].file_name(),
+            Some(OsStr::new("note.txt ")),
+            "stored the stripped space name: {}",
+            policy.write_denies()[1].display()
+        );
+        let user = super::current_user_sid().expect("user");
+        let guards =
+            super::grant_write_deny_aces(&policy, super::user_sid_handle(&user)).expect("aces");
+        assert_verbatim_absent(&policy.write_denies()[0]);
+        assert_verbatim_absent(&policy.write_denies()[1]);
+        assert!(
+            !workspace.join("keep.txt").exists(),
+            "stripped keep.txt was created"
+        );
+        assert!(
+            !workspace.join("note.txt").exists(),
+            "stripped note.txt was created"
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn write_deny_verbatim_inside_symlink_keeps_the_reparse_leaf() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let notes = workspace.join("notes.txt");
+        std::fs::write(&notes, b"notes").expect("notes");
+        let link = workspace.join("keep.txt.");
+        symlink_verbatim(&notes, &link);
+        let before = super::attribute_mask(&notes);
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&link)
+            .expect("inside symlink");
+        assert_eq!(policy.write_denies().len(), 1);
+        assert_eq!(
+            policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt.")),
+            "stored the symlink target: {}",
+            policy.write_denies()[0].display()
+        );
+        let user = super::current_user_sid().expect("user");
+        let guards =
+            super::grant_write_deny_aces(&policy, super::user_sid_handle(&user)).expect("aces");
+        assert_eq!(
+            super::attribute_mask(&notes),
+            before,
+            "target attributes changed"
+        );
+        assert_ne!(
+            super::attribute_mask(&policy.write_denies()[0]) & 1,
+            0,
+            "the link itself is read-only"
+        );
+        drop(guards);
+
+        let dangling_dir = workspace.join("dangling");
+        std::fs::create_dir(&dangling_dir).expect("dangling dir");
+        let dangling = dangling_dir.join("keep.txt.");
+        let dangling_target = dangling_dir.join("missing.txt");
+        symlink_verbatim(&dangling_target, &dangling);
+        let dangling_policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&dangling)
+            .expect("dangling symlink stored");
+        assert_eq!(
+            dangling_policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt.")),
+            "dangling link was not stored: {}",
+            dangling_policy.write_denies()[0].display()
+        );
+        assert_verbatim_absent(&dangling_target);
+        let user = super::current_user_sid().expect("user");
+        let dangling_guards =
+            super::grant_write_deny_aces(&dangling_policy, super::user_sid_handle(&user))
+                .expect("dangling aces");
+        assert_verbatim_absent(&dangling_target);
+        assert_eq!(
+            dangling_policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt."))
+        );
+        drop(dangling_guards);
+    }
+
+    #[test]
+    fn write_deny_verbatim_missing_chain_keeps_the_first_link() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let missing = workspace.join("missing.txt");
+        let hop = workspace.join("hop.");
+        let link = workspace.join("keep.txt.");
+        symlink_verbatim(&missing, &hop);
+        symlink_verbatim(&hop, &link);
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&link)
+            .expect("missing chain stored");
+        assert_eq!(policy.write_denies().len(), 1);
+        assert_eq!(
+            policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt.")),
+            "stored an intermediate hop: {}",
+            policy.write_denies()[0].display()
+        );
+        assert!(
+            policy
+                .write_denies()
+                .iter()
+                .all(|path| path.file_name() != Some(OsStr::new("hop."))),
+            "stored hop.: {:?}",
+            policy.write_denies()
+        );
+        assert_verbatim_absent(&missing);
+        let user = super::current_user_sid().expect("user");
+        let guards =
+            super::grant_write_deny_aces(&policy, super::user_sid_handle(&user)).expect("aces");
+        assert_verbatim_absent(&missing);
+        assert_eq!(
+            policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt."))
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn write_deny_verbatim_junction_in_dangling_target_is_not_stored() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let secret = root.path().join("secret");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&secret).expect("secret");
+        let junction = workspace.join("link");
+        make_dir_junction(&junction, &secret);
+        let outside = secret.join("spawned.txt");
+        let via = workspace.join("via.txt.");
+        symlink_verbatim(&junction.join("spawned.txt"), &via);
+        assert!(!outside.exists());
+        let got = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&via);
+        assert!(!outside.exists(), "admit created the outside file");
+        std::fs::write(&outside, b"spawned").expect("spawned");
+        let before = super::file_dacl_bytes(&outside).expect("dacl");
+        apply_stored_write_deny(&got);
+        assert_eq!(
+            super::file_dacl_bytes(&outside).expect("dacl"),
+            before,
+            "outside file DACL changed"
+        );
+        let err = got.expect_err("junction in a dangling symlink was stored");
+        assert!(
+            err.to_string().contains("inside a read-write grant"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn token_unwalked_missing_read_write_root_stays_closed() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let lib = root.path().join("Lib");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&lib).expect("lib");
+        let plain = lib.join("plain.txt");
+        std::fs::write(&plain, b"plain").expect("plain");
+        assert!(lib.is_dir());
+        assert!(crate::deny::directory_open_name(&lib).capable);
+        let mut policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root_unwalked(&lib)
+            .expect("lib");
+        let missing = root.path().join("missing-rw");
+        assert!(!missing.exists());
+        policy.grants.push(super::super::KernelGrant {
+            path: missing,
+            access: super::super::KernelAccess::ReadWrite,
+        });
+        let before = super::file_dacl_bytes(&plain).expect("dacl");
+        super::reset_read_grant_dir_reads();
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        let err = super::grant_package_read(&policy, &lib, sid.0, &mut guards)
+            .expect_err("unresolved read-write root");
+        assert_unwalked_apply(err, &lib, "inside a read-write grant");
+        assert_eq!(super::read_grant_dir_reads(), 0);
+        assert!(!super::read_stamp_cached(&lib));
+        assert_eq!(
+            super::file_dacl_bytes(&plain).expect("dacl"),
+            before,
+            "unresolved root stamped FILE_READ_EXECUTE"
+        );
+        drop(guards);
     }
 
     #[test]
