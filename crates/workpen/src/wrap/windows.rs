@@ -11472,12 +11472,58 @@ fn chase_parent_reparses(
     Ok(resolved)
 }
 
+/// The nearest existing ancestor, after junctions, with the missing tail joined back.
+fn resolve_missing_through_parents(path: &Path) -> Result<PathBuf, KernelError> {
+    let mut tail = Vec::new();
+    let mut cursor = path.to_path_buf();
+    let budget = path.components().count().saturating_add(2);
+    for _ in 0..budget {
+        let opened = crate::deny::directory_open_name(&cursor);
+        if !opened.capable {
+            return Err(outside_write_deny(path));
+        }
+        let named = wide_units_to_path(&opened.wide);
+        match std::fs::symlink_metadata(&named) {
+            Ok(_) => {
+                let landed =
+                    followed_final(&opened.wide).map_err(|err| write_deny_io(path, &err))?;
+                let mut resolved = landed;
+                for name in tail.iter().rev() {
+                    resolved.push(name);
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Err(outside_write_deny(path));
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    return Err(outside_write_deny(path));
+                };
+                if parent.as_os_str().is_empty() || parent == cursor {
+                    return Err(outside_write_deny(path));
+                }
+                cursor = parent.to_path_buf();
+            }
+            Err(err) => return Err(write_deny_io(path, &err)),
+        }
+    }
+    Err(KernelError::Apply(format!(
+        "write deny {}: reparse hop limit",
+        path.display()
+    )))
+}
+
 fn follow_file_landing(
     origin: &Path,
     start: &Path,
     grants: &[super::KernelGrant],
 ) -> Result<PathBuf, KernelError> {
     let mut current = start.to_path_buf();
+    // Later hops only reject an outside landing. The stored object stays
+    // this first reparse, not the intermediate link.
+    let mut caller: Option<PathBuf> = None;
     for hop in 0..VERBATIM_HOP_LIMIT {
         let opened = crate::deny::directory_open_name(&current);
         if !opened.capable {
@@ -11499,26 +11545,40 @@ fn follow_file_landing(
             }
             Err(err) => return Err(write_deny_io(origin, &err)),
             Ok(meta) if meta_is_reparse(&meta) => {
-                // Deny the reparse point. A followed landing that is inside
-                // must not be stored, or the target gets the read-only bit.
+                if caller.is_none() {
+                    caller = Some(named.clone());
+                }
+                let keep = caller.clone().unwrap_or_else(|| named.clone());
                 match followed_final(&opened.wide) {
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         let next = joined_link_target(&named)?;
                         if !verbatim_grant_inside(&next, grants) {
                             return Err(outside_write_deny(origin));
                         }
-                        let next_named =
-                            wide_units_to_path(&crate::deny::directory_open_name(&next).wide);
+                        let next_open = crate::deny::directory_open_name(&next);
+                        if !next_open.capable {
+                            return Err(outside_write_deny(origin));
+                        }
+                        let next_named = wide_units_to_path(&next_open.wide);
                         match std::fs::symlink_metadata(&next_named) {
-                            // A later reparse can still land outside. A
-                            // normal object is the landing: keep `named`.
                             Ok(next_meta) if meta_is_reparse(&next_meta) => {
                                 current = next;
                                 continue;
                             }
-                            Ok(_) => return Ok(named),
+                            Ok(_) => {
+                                let landed = followed_final(&next_open.wide)
+                                    .map_err(|err| write_deny_io(origin, &err))?;
+                                if !verbatim_grant_inside(&landed, grants) {
+                                    return Err(outside_write_deny(origin));
+                                }
+                                return Ok(keep);
+                            }
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                return Ok(named);
+                                let resolved = resolve_missing_through_parents(&next)?;
+                                if !verbatim_grant_inside(&resolved, grants) {
+                                    return Err(outside_write_deny(origin));
+                                }
+                                return Ok(keep);
                             }
                             Err(err) => return Err(write_deny_io(origin, &err)),
                         }
@@ -11534,7 +11594,7 @@ fn follow_file_landing(
                             current = joined_link_target(&named)?;
                             continue;
                         }
-                        return Ok(named);
+                        return Ok(keep);
                     }
                 }
             }
@@ -11543,6 +11603,9 @@ fn follow_file_landing(
                     followed_final(&opened.wide).map_err(|err| write_deny_io(origin, &err))?;
                 if !verbatim_grant_inside(&landed, grants) {
                     return Err(outside_write_deny(origin));
+                }
+                if let Some(keep) = caller.clone() {
+                    return Ok(keep);
                 }
                 return Ok(landed);
             }
@@ -15060,7 +15123,11 @@ fn live_journal_attributes(path: &Path) -> Option<u32> {
         .and_then(|record| record.attributes)
 }
 
-fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, KernelError> {
+fn grant_write_deny_path(
+    path: &Path,
+    sid: Handle,
+    grants: &[super::KernelGrant],
+) -> Result<Vec<AclRestore>, KernelError> {
     let mut guards = Vec::new();
     let mut seen = 0usize;
     let mut visited = Vec::new();
@@ -15073,6 +15140,7 @@ fn grant_write_deny_path(path: &Path, sid: Handle) -> Result<Vec<AclRestore>, Ke
         true,
         path,
         &mut visited,
+        grants,
     ) {
         // Reverse restore. Drop would walk front to back and put an
         // earlier deny back.
@@ -15098,6 +15166,7 @@ fn write_deny_tree(
     top: bool,
     root: &Path,
     visited: &mut Vec<PathBuf>,
+    grants: &[super::KernelGrant],
 ) -> Result<(), KernelError> {
     let key = super::win_spell(path);
     if !top && visited.iter().any(|item| item == &key) {
@@ -15123,7 +15192,9 @@ fn write_deny_tree(
     };
     visited.push(key);
     match path_is_reparse(path) {
-        Ok(true) => return secure_reparse(path, sid, guards, depth, seen, root, visited),
+        Ok(true) => {
+            return secure_reparse(path, sid, guards, depth, seen, root, visited, grants);
+        }
         Ok(false) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
@@ -15137,7 +15208,7 @@ fn write_deny_tree(
         // `NO_INHERITANCE` does not update a directory that already
         // exists, so each directory in the walk needs its own deny.
         push_directory_write_deny(path, sid, guards)?;
-        return walk_write_deny_children(path, sid, guards, depth, seen, root, visited);
+        return walk_write_deny_children(path, sid, guards, depth, seen, root, visited, grants);
     }
     push_file_write_deny(path, sid, guards)
 }
@@ -15150,6 +15221,7 @@ fn walk_write_deny_children(
     seen: &mut usize,
     root: &Path,
     visited: &mut Vec<PathBuf>,
+    grants: &[super::KernelGrant],
 ) -> Result<(), KernelError> {
     let entries = std::fs::read_dir(path)
         .map_err(|err| KernelError::Apply(format!("write deny {}: {err}", path.display())))?;
@@ -15161,7 +15233,17 @@ fn walk_write_deny_children(
     }
     children.sort();
     for child in children {
-        write_deny_tree(&child, sid, guards, depth + 1, seen, false, root, visited)?;
+        write_deny_tree(
+            &child,
+            sid,
+            guards,
+            depth + 1,
+            seen,
+            false,
+            root,
+            visited,
+            grants,
+        )?;
     }
     Ok(())
 }
@@ -15174,6 +15256,7 @@ fn secure_reparse(
     seen: &mut usize,
     root: &Path,
     visited: &mut Vec<PathBuf>,
+    grants: &[super::KernelGrant],
 ) -> Result<(), KernelError> {
     // A file symlink has no directory attribute and can still land on a
     // directory. The landing decides the cover.
@@ -15181,12 +15264,14 @@ fn secure_reparse(
         let landing_dir = target.is_dir() || (reparse_is_directory(path) && !target.is_file());
         if landing_dir {
             if same_or_under(&target, root) && super::win_spell(&target) != super::win_spell(path) {
-                write_deny_tree(&target, sid, guards, depth, seen, false, root, visited)?;
+                write_deny_tree(
+                    &target, sid, guards, depth, seen, false, root, visited, grants,
+                )?;
             } else if !same_or_under(&target, root) {
                 let cover = cover_directory_reparse(path, sid)?;
                 guards.push(reparse_cover_guard(path, cover));
             }
-        } else if target.is_file() {
+        } else if target.is_file() && verbatim_grant_inside(&target, grants) {
             deny_target_file(&target, sid, guards)?;
         }
     }
@@ -15815,7 +15900,7 @@ fn grant_write_deny_aces(
 ) -> Result<Vec<AclRestore>, KernelError> {
     let mut guards = Vec::new();
     for path in policy.write_denies() {
-        match grant_write_deny_path(path, sid) {
+        match grant_write_deny_path(path, sid, &policy.grants) {
             Ok(more) => guards.extend(more),
             Err(err) => {
                 let _ = restore_guards(&mut guards);
@@ -15891,7 +15976,7 @@ impl WslcWriteSession {
         let mut guards = grant_write_deny_aces(policy, handle)?;
         for path in policy.write_denies() {
             for projected in super::wslc::real_projection_dirs(volumes, path) {
-                match grant_write_deny_path(&projected, handle) {
+                match grant_write_deny_path(&projected, handle, &policy.grants) {
                     Ok(more) => guards.extend(more),
                     Err(err) => {
                         let _ = restore_guards(&mut guards);
@@ -19211,6 +19296,80 @@ mod ace_tests {
             Some(OsStr::new("keep.txt."))
         );
         drop(dangling_guards);
+    }
+
+    #[test]
+    fn write_deny_verbatim_missing_chain_keeps_the_first_link() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let missing = workspace.join("missing.txt");
+        let hop = workspace.join("hop.");
+        let link = workspace.join("keep.txt.");
+        symlink_verbatim(&missing, &hop);
+        symlink_verbatim(&hop, &link);
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&link)
+            .expect("missing chain stored");
+        assert_eq!(policy.write_denies().len(), 1);
+        assert_eq!(
+            policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt.")),
+            "stored an intermediate hop: {}",
+            policy.write_denies()[0].display()
+        );
+        assert!(
+            policy
+                .write_denies()
+                .iter()
+                .all(|path| path.file_name() != Some(OsStr::new("hop."))),
+            "stored hop.: {:?}",
+            policy.write_denies()
+        );
+        assert_verbatim_absent(&missing);
+        let user = super::current_user_sid().expect("user");
+        let guards =
+            super::grant_write_deny_aces(&policy, super::user_sid_handle(&user)).expect("aces");
+        assert_verbatim_absent(&missing);
+        assert_eq!(
+            policy.write_denies()[0].file_name(),
+            Some(OsStr::new("keep.txt."))
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn write_deny_verbatim_junction_in_dangling_target_is_not_stored() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let secret = root.path().join("secret");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&secret).expect("secret");
+        let junction = workspace.join("link");
+        make_dir_junction(&junction, &secret);
+        let outside = secret.join("spawned.txt");
+        let via = workspace.join("via.txt.");
+        symlink_verbatim(&junction.join("spawned.txt"), &via);
+        assert!(!outside.exists());
+        let got = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_write_deny(&via);
+        assert!(!outside.exists(), "admit created the outside file");
+        std::fs::write(&outside, b"spawned").expect("spawned");
+        let before = super::file_dacl_bytes(&outside).expect("dacl");
+        apply_stored_write_deny(&got);
+        assert_eq!(
+            super::file_dacl_bytes(&outside).expect("dacl"),
+            before,
+            "outside file DACL changed"
+        );
+        let err = got.expect_err("junction in a dangling symlink was stored");
+        assert!(
+            err.to_string().contains("inside a read-write grant"),
+            "{err}"
+        );
     }
 
     #[test]
