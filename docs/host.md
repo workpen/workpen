@@ -190,25 +190,39 @@ Paths are absolute. The books are not inside scratch.
 The library path is `process_jail` plus `run_child` when the host wants
 the console inherited. The CLI uses `run_child_forward` instead.
 `run_child` on Windows `None` still starts the child and returns
-`UserspaceOnly`. The check below is the same rule as `workpen run`. It
-is not a substitute for finding the program: a missing program is the
-`Command` error, not this branch.
+`UserspaceOnly`. Copy the CLI order in the host. Find the program
+first. A missing program is exit 127 and does not print
+`windows-backend: none`. Refuse only an omitted backend that is
+`None`, and map that result to exit 3. Do not return
+`KernelError::Apply` for it: the CLI maps `Apply` to exit 2. With
+`--json`, that refusal prints kind `windows_backend_none`.
+`windows_backend()` is `None` both when the flag was omitted and after
+an explicit `with_windows_backend(None)`. On Unix that stored value is
+also `None`, and the refusal is Windows-only. An explicit opt-in still
+calls `run_child`.
 
 ```rust
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use workpen::process_jail;
 
 let scratch = Path::new("/tmp/wp-plugin-example");
+// True only when this invocation passed `--windows-backend none`.
+let explicit_none = false;
 let mut jail = process_jail(scratch, std::iter::empty::<&Path>())?.with_require_dest_hide();
+// Host lookup (absolute path, or PATH in the parent). Not a workpen function.
+let Some(program) = resolve_on_path("python3", scratch) else {
+    eprintln!("command not found: python3");
+    return Ok(ExitCode::from(127));
+};
 #[cfg(windows)]
-if jail.windows_backend() == workpen::WindowsBackend::None {
-    return Err(workpen::KernelError::Apply(
-        "windows-backend: none".into(),
-    ));
+if !explicit_none && jail.windows_backend() == workpen::WindowsBackend::None {
+    eprintln!("windows-backend: none");
+    return Ok(ExitCode::from(3));
 }
-let mut child = Command::new("python3");
+let mut child = Command::new(&program);
 child.arg("plugin.py").current_dir(scratch);
+// Explicit none falls through to here and still starts the child.
 let (_applied, status) = jail.run_child(child)?;
 ```
 
