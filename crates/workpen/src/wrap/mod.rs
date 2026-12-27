@@ -2372,9 +2372,14 @@ impl KernelPolicy {
 
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     fn push_write_deny(&mut self, path: &Path) -> Result<(), KernelError> {
-        // `is_fs_root` is also true for a relative name. `.` and `..`
-        // still have to reach the read-write grant check.
-        if path.parent().is_none() {
+        // Unix hosts match `FsRoot` for a bare relative name. Windows
+        // `.` and `..` still have to reach the inside-grant check, and
+        // `keep.txt` is a file name on that platform.
+        #[cfg(not(windows))]
+        let rooted = is_fs_root(path);
+        #[cfg(windows)]
+        let rooted = path.parent().is_none();
+        if rooted {
             return Err(KernelError::FsRoot(path.to_path_buf()));
         }
         if let Some(raw) = std::env::var_os("HOME") {
@@ -2384,7 +2389,7 @@ impl KernelPolicy {
             }
         }
         #[cfg(windows)]
-        let resolved = resolve_write_deny_path(path)?;
+        let resolved = resolve_write_deny_path(path, &self.grants)?;
         #[cfg(not(windows))]
         let resolved = resolve_write_deny_path(path);
         let inside = self.grants.iter().any(|grant| {
@@ -6295,7 +6300,7 @@ fn resolve_write_deny_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn resolve_write_deny_path(path: &Path) -> Result<PathBuf, KernelError> {
+fn resolve_write_deny_path(path: &Path, grants: &[KernelGrant]) -> Result<PathBuf, KernelError> {
     let opened = crate::deny::directory_open_name(path);
     if !opened.capable {
         return Err(KernelError::Apply(format!(
@@ -6304,14 +6309,10 @@ fn resolve_write_deny_path(path: &Path) -> Result<PathBuf, KernelError> {
         )));
     }
     if opened.verbatim_component {
-        // `dunce::canonicalize` strips a trailing dot or space and stores
-        // a different object. Keep the verbatim name from the open.
-        use std::os::windows::ffi::OsStringExt;
-        let units = opened
-            .wide
-            .strip_suffix(&[0])
-            .unwrap_or(opened.wide.as_slice());
-        return Ok(PathBuf::from(OsString::from_wide(units)));
+        // `dunce::canonicalize` on the whole path strips a trailing dot.
+        // A lexical `\\?\` prefix still follows a parent junction, and
+        // `SetFileAttributesW` would then land outside the grant.
+        return windows::seal_verbatim_write_deny(path, grants);
     }
     // `canonicalize` follows a symlink, so a deny of the link would
     // stamp the target. Keep the reparse leaf.
@@ -12483,17 +12484,22 @@ mod grant_object_matrix {
         require_expect(
             "src/wrap/windows.rs",
             "write_deny_refuses_relative_trailing_dot_or_space",
-            "relative trailing dot was stored",
+            "stripped path was stored for keep.txt.",
         );
         require_expect(
             "src/wrap/windows.rs",
             "write_deny_refuses_relative_trailing_dot_or_space",
-            "relative trailing space was stored",
+            "stripped path was stored for keep.txt ",
         );
         require_expect(
             "src/wrap/windows.rs",
             "write_deny_refuses_relative_trailing_dot_or_space",
-            "stored the stripped name",
+            "stored the stripped dot name",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "write_deny_refuses_relative_trailing_dot_or_space",
+            "stored the stripped space name",
         );
         proved.push(("relative-trailing-dot-or-space", "write_deny"));
         require_expect(
