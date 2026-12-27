@@ -1601,7 +1601,7 @@ fn run_dot_env_on_windows_none_is_dest_deny() {
         "run .env must exit 3: stdout={stdout} stderr={stderr}"
     );
     assert!(
-        stderr.contains("command references path denied by sandbox profile: .env"),
+        stderr.contains("path denied by sandbox profile (matches deny glob **/.env)"),
         "dest-deny must be the refusal, not only the backend line: stdout={stdout} stderr={stderr}"
     );
     assert!(
