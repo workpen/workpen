@@ -5929,7 +5929,10 @@ fn refuse_home_workspace(workspace: &Path) -> Result<(), KernelError> {
     Ok(())
 }
 
-fn system_read_dirs() -> Vec<PathBuf> {
+/// Directories a fresh [`process_jail`] tries to grant as read.
+///
+/// The caller skips a path that is missing or not a directory.
+pub fn system_read_dirs() -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         [
