@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.6](https://github.com/workpen/workpen/compare/v0.19.5...v0.19.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* refuse a profile walk, skip an interior stamp, and keep dotted write-deny names ([#715](https://github.com/workpen/workpen/issues/715)) ([a864ba7](https://github.com/workpen/workpen/commit/a864ba7f4f5c31288739ad4a82625b87d7e4d557))
+* refuse Windows automatic none before the child starts ([#717](https://github.com/workpen/workpen/issues/717)) ([18ec0df](https://github.com/workpen/workpen/commit/18ec0dfe88bc3eb4b7c3f880a6afc7dd8c396887))
+
 ## [0.19.5](https://github.com/workpen/workpen/compare/v0.19.4...v0.19.5) (2026-12-26)
 
 
