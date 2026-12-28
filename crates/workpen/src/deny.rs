@@ -1301,8 +1301,9 @@ fn is_shell_c_cluster(rest: &str) -> bool {
 /// (`open('.env','r')`, `readFileSync('.env','utf8')`, `File.read('.env', 100)`).
 /// Node `String.fromCharCode`, `Buffer.from` with a base64 argument, Ruby
 /// `Integer#chr`, and Perl `chr` are denied the same way as Python `chr`
-/// and `base64`. `node`, `ruby`, `perl`, and `bun` `-e` bodies are scanned
-/// like a shell `-c` body.
+/// and `base64`. `node`, `ruby`, `perl`, and `bun` `-e` bodies, including
+/// an attached `-eBODY`, are scanned like a shell `-c` body. `grep -e`
+/// and `sed -e` are not scripts.
 pub fn check_command_argv(
     cmd: &[impl AsRef<str>],
     root: &Path,
@@ -1478,8 +1479,17 @@ fn argv_slot_is_parsed_script(cmd: &[impl AsRef<str>], index: usize) -> bool {
     false
 }
 
-/// `node` / `ruby` / `perl` / `bun` `-e` script. Not `grep -e` or `sed -e`.
+/// `node` / `ruby` / `perl` / `bun` `-e` script. An attached `-eBODY` is
+/// the remainder. A token that is exactly `-e` is the next argv slot.
+/// Not `grep -e` or `sed -e`.
 fn interpreter_e_body(cmd: &[impl AsRef<str>], flag_at: usize) -> Option<&str> {
+    let token = cmd.get(flag_at)?.as_ref();
+    if let Some(body) = token.strip_prefix("-e")
+        && !body.is_empty()
+        && is_dash_e_script_program(cmd.first()?.as_ref())
+    {
+        return Some(body);
+    }
     let body_at = interpreter_e_body_index(cmd, flag_at)?;
     Some(cmd.get(body_at)?.as_ref())
 }
@@ -10353,6 +10363,54 @@ mod command_string_scan_tests {
             &policy,
             false,
         );
+    }
+
+    #[test]
+    fn attached_interpreter_e_body_dest_denies_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect(".env");
+        let policy = DenyPolicy::default();
+        let root = dir.path();
+        let deny = [
+            ("node", r#"-erequire("fs").readFileSync(".env")"#),
+            ("node.exe", r#"-erequire("fs").readFileSync(".env")"#),
+            ("ruby", "-eputs File.read('.env')"),
+            ("perl", "-eopen('.env')"),
+            ("bun", r#"-erequire("fs").readFileSync(".env")"#),
+        ];
+        for (program, flag) in deny {
+            let err = check_command_argv(&[program, flag], root, &policy)
+                .expect_err(&format!("attached {program} -e body must dest-deny .env"));
+            match &err {
+                CheckDestError::DestDeny(DestDenyError::Denied(hit)) => {
+                    let text = hit.message();
+                    assert_eq!(
+                        hit.kind,
+                        DestDenyKind::DenyGlob,
+                        "attached {program} -e body must dest-deny .env, got {text}"
+                    );
+                    assert!(
+                        text.contains(".env"),
+                        "attached {program} -e body must name .env in the dest-deny error, got {text}"
+                    );
+                }
+                other => panic!("attached {program} -e body must dest-deny .env, got {other}"),
+            }
+        }
+        let allow: &[&[&str]] = &[
+            &["grep", "-eopen('.env')"],
+            &["sed", "-eprint(open('.env'))"],
+            &["grep", "-e", "open('.env')"],
+            &["sed", "-e", "open('.env')"],
+            &["python", "-eprint(open('.env'))"],
+        ];
+        for argv in allow {
+            check_command_argv(argv, root, &policy).unwrap_or_else(|err| {
+                panic!(
+                    "{argv:?} is not an interpreter -e body and must stay allowed, got dest-deny {err}"
+                )
+            });
+        }
     }
 
     fn row(command: &str, argv: &[&str]) -> (String, Vec<String>) {
