@@ -2482,6 +2482,14 @@ fn policy_net_proxy_names_the_port_and_rejects_open_net() {
     assert_eq!(zero.status.code(), Some(2), "{zero:?}");
     let err = String::from_utf8_lossy(&zero.stderr);
     assert!(err.contains("1 through 65535"), "{err}");
+    assert!(
+        err.contains("usage: workpen policy"),
+        "policy --net-proxy 0 must cite policy usage: {err}"
+    );
+    assert!(
+        !err.contains("usage: workpen run"),
+        "policy --net-proxy 0 must not cite run usage: {err}"
+    );
 }
 
 #[test]
