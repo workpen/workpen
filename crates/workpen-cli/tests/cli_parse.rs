@@ -2300,10 +2300,22 @@ fn policy_json_formats_a_dest_deny() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_auto_network_line(&stdout, false);
+    assert!(
+        !stdout.contains("network:"),
+        "policy --json stdout must be one JSON object, not a jail listing: {stdout}"
+    );
     assert!(!stdout.contains("would-deny:"), "{stdout}");
     assert!(!stdout.contains("SECRET"), "{stdout}");
-    let line = stdout.lines().last().expect("refusal line");
+    assert_eq!(
+        stdout.trim().lines().count(),
+        1,
+        "policy --json stdout must be one JSON line: {stdout}"
+    );
+    let line = stdout.trim();
+    assert!(
+        line.starts_with('{') && line.ends_with('}'),
+        "policy --json stdout must be JSON: {line}"
+    );
     assert!(
         line.contains("\"result\":\"denied\"")
             && line.contains("\"exit\":3")
@@ -2321,6 +2333,43 @@ fn policy_json_formats_a_dest_deny() {
         out.status.code(),
         run.status.code(),
         "policy --json must exit with the same status as run --json"
+    );
+    let run_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        stdout.trim(),
+        run_out.trim(),
+        "policy --json dest-deny stdout must match run --json"
+    );
+}
+
+#[test]
+fn policy_json_allowed_is_one_object() {
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["policy", "--json", "--root"])
+        .arg(dir.path())
+        .output()
+        .expect("spawn");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("network:"),
+        "policy --json allowed stdout must be one JSON object: {stdout}"
+    );
+    assert_eq!(
+        stdout.trim().lines().count(),
+        1,
+        "policy --json allowed stdout must be one JSON line: {stdout}"
+    );
+    let line = stdout.trim();
+    assert!(
+        line.contains("\"result\":\"allowed\"") && line.contains("\"exit\":0"),
+        "{line}"
     );
 }
 
@@ -2340,7 +2389,11 @@ fn policy_json_names_an_invalid_encoded_command() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout.lines().last().expect("refusal line");
+    assert!(
+        !stdout.contains("network:"),
+        "policy --json stdout must be one JSON object: {stdout}"
+    );
+    let line = stdout.trim();
     assert!(
         line.contains("\"result\":\"denied\"")
             && line.contains("\"exit\":3")
