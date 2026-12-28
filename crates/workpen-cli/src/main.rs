@@ -434,7 +434,7 @@ usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR]
 
 const POLICY_HELP: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]
-Prints the jail and does not start the child. The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. Windows rejects the flag and does not allow the port. enforcement is full or partial. partial is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named wslc backend whose doctor probe fails. The enforcement line does not include a docker doctor probe. workpen doctor prints that probe. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json formats a refusal, and its exit field is that same status. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints windows-backend: none and network: not applied and keeps the host network. On non-Windows, docker prints docker lines and does not start a guest. The other names print one stderr line and still use the Unix jail.";
+Prints the jail and does not start the child. The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. Windows rejects the flag and does not allow the port. enforcement is full or partial. partial is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named wslc backend whose doctor probe fails. The enforcement line does not include a docker doctor probe. workpen doctor prints that probe. A command after -- is checked only. would-deny names an argv the jail would refuse, and the process exits 3, the same status run would return. Exit 0 means that command is allowed, or no command was given. --json prints one JSON object on stdout and does not print the jail listing. A refusal uses the same exit field as run. An allowed command, or no command, uses result allowed and exit 0. --timeout, --tty, --env, and --env-clear are run flags. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, none prints windows-backend: none and network: not applied and keeps the host network. On non-Windows, docker prints docker lines and does not start a guest. The other names print one stderr line and still use the Unix jail.";
 
 fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let (valued, switches): (&[&str], &[&str]) = if force_report {
@@ -641,49 +641,55 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
         jail = jail.with_wslc_env(scope, pairs);
     }
     if report {
-        print_policy(&jail, &policy);
+        if !json {
+            print_policy(&jail, &policy);
+        }
         if docker_effective {
             if !cmd.is_empty() {
                 let args: Vec<&str> = cmd[1..].iter().map(String::as_str).collect();
                 // Same program check `run` uses. A host path must not look allowed.
                 if let Err(err) = workpen::docker_child_program(&cmd[0], &args) {
-                    println!("docker: {err}");
-                    return Ok(ExitCode::from(3));
+                    return report_backend_err(json, "docker", err);
                 }
             }
             match workpen::docker_policy_lines(&jail) {
                 Ok(lines) => {
-                    for line in lines {
-                        println!("{line}");
+                    if !json {
+                        for line in lines {
+                            println!("{line}");
+                        }
                     }
                 }
-                Err(err) => {
-                    println!("docker: {err}");
-                    return Ok(ExitCode::from(3));
-                }
+                Err(err) => return report_backend_err(json, "docker", err),
             }
         }
         #[cfg(windows)]
         if wslc_effective {
             match workpen::wslc_policy_lines(&jail) {
                 Ok(lines) => {
-                    for line in lines {
-                        println!("{line}");
+                    if !json {
+                        for line in lines {
+                            println!("{line}");
+                        }
                     }
                 }
                 Err(err) => {
                     // Run uses this plan. Err means the guest does not start.
-                    println!("wslc: {err}");
-                    return Ok(ExitCode::from(3));
+                    return report_backend_err(json, "wslc", err);
                 }
             }
             if !cmd.is_empty() {
                 let refused = wslc_child_is_windows(&cmd[0]);
-                let program = if refused { "refused" } else { "guest" };
-                println!("wslc-program: {program}");
+                if !json {
+                    let program = if refused { "refused" } else { "guest" };
+                    println!("wslc-program: {program}");
+                }
                 if refused {
                     // A Windows program is not a guest. Exit 0 would say it is allowed.
                     // Run still reports this library error as a spawn failure.
+                    if json {
+                        println!("{}", json_line("denied", 3, None, None, None));
+                    }
                     return Ok(ExitCode::from(3));
                 }
             }
@@ -697,6 +703,9 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
                 println!("would-deny: {err}");
             }
             return Ok(ExitCode::from(3));
+        }
+        if json {
+            println!("{}", json_line("allowed", 0, None, None, None));
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -1329,6 +1338,20 @@ fn cmd_gc(args: &[String]) -> Result<ExitCode, String> {
 /// Policy refusal. `Ok(3)` so `main` does not turn the status into 2.
 fn refuse(err: impl std::fmt::Display) -> Result<ExitCode, String> {
     eprintln!("{err}");
+    Ok(ExitCode::from(3))
+}
+
+fn report_backend_err(
+    json: bool,
+    backend: &str,
+    err: impl std::fmt::Display,
+) -> Result<ExitCode, String> {
+    if json {
+        eprintln!("{backend}: {err}");
+        println!("{}", json_line("denied", 3, None, None, None));
+    } else {
+        println!("{backend}: {err}");
+    }
     Ok(ExitCode::from(3))
 }
 
