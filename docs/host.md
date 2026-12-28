@@ -242,6 +242,51 @@ a `KernelPolicy` field, except WSLC. For Landlock, Seatbelt, and
 `KernelError::Timeout` to exit 124 at the process edge. The library
 function does not exit 124 by itself.
 
+## Edit one repo
+
+A coding client can point its MCP config at workpen so the edit server
+may change one repo. The command is the same `workpen run` as any other
+child. The program after `--` is the server. This example is
+`patchloom mcp-server`. Workpen does not ship patchloom, and the tests
+do not run that binary.
+
+```text
+workpen run --root <repo> -- patchloom mcp-server
+```
+
+```json
+{
+  "mcpServers": {
+    "patchloom": {
+      "command": "workpen",
+      "args": ["run", "--root", "<repo>", "--", "patchloom", "mcp-server"]
+    }
+  }
+}
+```
+
+`<repo>` is the workspace. The server can write a file there. The
+launch above is the example. On Windows it is not, by itself, the
+write jail the fixture runs. With no `--windows-backend`, Windows uses
+`mxc` when that probe succeeds, and otherwise `workpen run` exits 3
+and does not start the child. On Windows, `--windows-backend none`
+starts the child with no OS jail. The proved Windows command passes
+`--windows-backend token`.
+
+`run_root_write_inside_keeps_child_bytes` and
+`run_root_write_outside_is_refused` in
+`crates/workpen-cli/tests/run_child_jail.rs` start a fixture child,
+not patchloom. The outside test writes into an existing directory
+outside the repo. That fixture child exits non-zero and does not
+create the outside file. The tests do not start `patchloom mcp-server`,
+so they do not show that server process exiting. They do not prove
+every outside path. The token jail can still create a new file in the
+private directory it sets as `TEMP` and `TMP`, and a new file directly
+in the platform temp directory. Linux and macOS run the default jail
+for `workpen run --root`. The Windows test passes
+`--windows-backend token`. It does not run `mxc`, `wslc`, or `docker`,
+and it does not cover an omitted backend of `none`.
+
 ## What to read next
 
 - `workpen run --help` for the rest of the flags, including network, Windows backends, and tty.
