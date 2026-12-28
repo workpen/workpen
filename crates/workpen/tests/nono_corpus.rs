@@ -2242,6 +2242,13 @@ fn mxc_run_child_writes_captured_echo() {
         assert!(status.success(), "echo must succeed: {status:?}");
         return;
     }
+    // The workspace test build enables mxc through workpen-cli, and
+    // windows-latest has no processmodel.dll.
+    if std::env::var_os("WORKPEN_MXC_CI").is_none()
+        && workpen::default_windows_backend() != workpen::WindowsBackend::Mxc
+    {
+        return;
+    }
     let exe = std::env::current_exe().expect("current exe");
     let output = Command::new(exe)
         .args([
