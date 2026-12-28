@@ -62,9 +62,13 @@ The parent is trusted. The child is not.
    name. Bash `$'...'` and `$"..."` are peeled before that check,
    including a `\xNN` byte inside the quoted word. A base64 argument
    or a chr argument whose decoded bytes are a secret dest is denied.
+   Node `String.fromCharCode`, `Buffer.from` with a base64 argument,
+   Ruby `Integer#chr`, and Perl `chr` are denied the same way. A quoted
+   secret path stays denied when that call has another argument.
    A visible `'...' + '...'` join stays allowed. Dest-deny globs accept
    brace alternation and backslash escapes, with the same meaning in the
-   in-process matcher. `.` and `..` and empty segments stay rejected.
+   Seatbelt regex and the in-process matcher. `.` and `..` and empty
+   segments stay rejected.
    `.env` stays denied. On Windows, `C:foo` and `C:.env` are not
    dests, so `type C:foo` and `type C:.env` can name the current
    directory of that drive when it is not the workspace. The same
