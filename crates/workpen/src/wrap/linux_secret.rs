@@ -218,16 +218,22 @@ fn serve(
             continue;
         }
         // Continue in the child. Sending a parent fd would skip Landlock.
-        if !respond(fd, notif.id, 0, CONTINUE) {
-            deny_or_stop(fd, notif.id)?;
+        // ENOENT means the task is already gone, so there is no waiter.
+        match respond(fd, notif.id, 0, CONTINUE) {
+            Ok(()) => {}
+            Err(libc::ENOENT) => return Ok(()),
+            Err(_) => deny_or_stop(fd, notif.id)?,
         }
     }
 }
 
 fn deny_or_stop(fd: i32, id: u64) -> io::Result<()> {
     for _ in 0..DENY_ATTEMPTS {
-        if deny(fd, id) {
-            return Ok(());
+        match deny(fd, id) {
+            Ok(()) => return Ok(()),
+            // The kernel dropped the id. The child is not blocked on it.
+            Err(libc::ENOENT) => return Ok(()),
+            Err(_) => {}
         }
     }
     Err(io::Error::other("seccomp deny did not answer the open"))
@@ -450,6 +456,7 @@ struct NotifScript {
     pulled: usize,
     sends: Vec<(u64, i32, u32)>,
     shutdown_fd: i32,
+    send_errno: i32,
 }
 
 #[cfg(test)]
@@ -482,14 +489,12 @@ fn take_scripted_notif() -> Option<Option<SeccompNotif>> {
 }
 
 #[cfg(test)]
-fn script_rejects_send(id: u64, error: i32, flags: u32) -> bool {
+fn scripted_send_errno(id: u64, error: i32, flags: u32) -> Option<i32> {
     NOTIF_SCRIPT.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(script) = guard.as_mut() else {
-            return false;
-        };
+        let script = guard.as_mut()?;
         script.sends.push((id, error, flags));
-        true
+        Some(script.send_errno)
     })
 }
 
@@ -514,16 +519,16 @@ fn recv_notif(fd: i32) -> Option<SeccompNotif> {
     if rc < 0 { None } else { Some(notif) }
 }
 
-fn deny(fd: i32, id: u64) -> bool {
+fn deny(fd: i32, id: u64) -> Result<(), i32> {
     // A positive errno is stored in the return register as success.
     // `open` would then come back as a live descriptor.
     respond(fd, id, -libc::EACCES, 0)
 }
 
-fn respond(fd: i32, id: u64, error: i32, flags: u32) -> bool {
+fn respond(fd: i32, id: u64, error: i32, flags: u32) -> Result<(), i32> {
     #[cfg(test)]
-    if script_rejects_send(id, error, flags) {
-        return false;
+    if let Some(err) = scripted_send_errno(id, error, flags) {
+        return Err(err);
     }
     let resp = SeccompResp {
         id,
@@ -533,11 +538,17 @@ fn respond(fd: i32, id: u64, error: i32, flags: u32) -> bool {
     };
     // SAFETY: `resp` matches `seccomp_notif_resp`. `error` is 0 or a
     // negative errno. `CONTINUE` requires both `error` and `val` to be 0.
-    sys_ioctl(
+    let rc = sys_ioctl(
         fd,
         ioctl_send(),
         (&resp as *const SeccompResp).cast_mut().cast(),
-    ) >= 0
+    );
+    if rc >= 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO))
 }
 
 fn recv_fd_or_shutdown(sock: i32, shutdown_read: i32) -> Option<OwnedFd> {
@@ -853,6 +864,7 @@ mod tests {
                 pulled: 0,
                 sends: Vec::new(),
                 shutdown_fd: shutdown_write.as_raw_fd(),
+                send_errno: libc::EIO,
             });
         });
         let result = super::serve(
@@ -938,6 +950,60 @@ mod tests {
     }
 
     #[test]
+    fn gone_notification_is_not_an_unanswered_open() {
+        let _clear = ClearNotifScript;
+        let (serve_sock, setup_sock) = super::socket_pair().expect("serve socket");
+        let (shutdown_read, shutdown_write) = super::socket_pair().expect("shutdown socket");
+        let (listener, peer) = super::socket_pair().expect("listener");
+        let byte = [1u8];
+        let wrote = unsafe {
+            libc::send(
+                peer.as_raw_fd(),
+                byte.as_ptr().cast(),
+                1,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        assert_eq!(wrote, 1, "listener must be readable");
+        super::send_fd(setup_sock.as_raw_fd(), listener.as_raw_fd()).expect("send listener");
+        drop(setup_sock);
+        let id = 55;
+        super::NOTIF_SCRIPT.with(|slot| {
+            *slot.borrow_mut() = Some(super::NotifScript {
+                queue: std::collections::VecDeque::from([notif(
+                    id,
+                    super::AUDIT_ARCH.wrapping_add(1),
+                    libc::SYS_openat as i32,
+                    0,
+                    0,
+                )]),
+                pulled: 0,
+                sends: Vec::new(),
+                shutdown_fd: shutdown_write.as_raw_fd(),
+                send_errno: libc::ENOENT,
+            });
+        });
+        let result = super::serve(
+            serve_sock,
+            shutdown_read,
+            Vec::new(),
+            HashSet::new(),
+            Vec::new(),
+        );
+        assert!(
+            result.is_ok(),
+            "a gone notification is not an unanswered open"
+        );
+        let sends = super::NOTIF_SCRIPT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|script| script.sends.clone())
+                .unwrap_or_default()
+        });
+        assert_eq!(sends, vec![(id, -libc::EACCES, 0)]);
+    }
+
+    #[test]
     fn failed_deny_is_visible_when_the_parent_joins() {
         let id = 44;
         let (serve_sock, setup_sock) = super::socket_pair().expect("serve socket");
@@ -975,6 +1041,7 @@ mod tests {
                         pulled: 0,
                         sends: Vec::new(),
                         shutdown_fd,
+                        send_errno: libc::EIO,
                     });
                 });
                 let result = super::serve(
