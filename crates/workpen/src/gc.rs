@@ -1006,17 +1006,19 @@ fn index_stamp_key(index: &Path) -> PathBuf {
         return canon;
     }
     // A missing index must still find the pin stored while the file existed.
-    if let Some(name) = index.file_name() {
-        if let Some(parent) = index
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            if let Ok(parent) = std::fs::canonicalize(parent) {
-                return parent.join(name);
-            }
-        }
-    }
-    index.to_path_buf()
+    let Some(name) = index.file_name() else {
+        return index.to_path_buf();
+    };
+    let Some(parent) = index
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return index.to_path_buf();
+    };
+    let Ok(parent) = std::fs::canonicalize(parent) else {
+        return index.to_path_buf();
+    };
+    parent.join(name)
 }
 
 /// `prev` is the stamp `set_modified` could not write. It applies only
