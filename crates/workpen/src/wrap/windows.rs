@@ -11655,12 +11655,17 @@ pub(super) fn unwalked_is_profile(path: &Path) -> bool {
     }
 }
 
-/// `Some(true)` when both final paths resolved and `path` is strictly
-/// inside a read-write root. `None` means a final path did not resolve.
+/// `Some(true)` when `path` resolved and sits strictly inside a
+/// read-write root that also resolved. A grant that does not resolve
+/// is skipped. `None` only when `path` itself did not resolve.
 fn unwalked_resolved_inside_read_write(policy: &KernelPolicy, path: &Path) -> Option<bool> {
     let path_final = normalized_final_path(path)?;
     for root in rw_grant_paths(policy) {
-        let root_final = normalized_final_path(&root)?;
+        // Missing and access-denied grants do not resolve. Keep going
+        // so a later root that does open can still contain `path`.
+        let Some(root_final) = normalized_final_path(&root) else {
+            continue;
+        };
         if final_path_strictly_inside(&path_final, &root_final) {
             return Some(true);
         }
@@ -12482,13 +12487,14 @@ fn grant_package_read(
         }
         // The workspace root already propagated an inheritable allow.
         // A second per-file stamp is the walk this path avoids.
-        // An unresolved final path still fails closed.
+        // None is this directory's own final path. A grant that does
+        // not open is skipped and is not an inside-grant refusal.
         match unwalked_resolved_inside_read_write(policy, path) {
             Some(true) => return Ok(()),
             None => {
                 return Err(unwalked_package_read_unsupported(
                     path,
-                    "inside a read-write grant",
+                    "unresolved unwalked directory",
                 ));
             }
             Some(false) => {}
@@ -19394,19 +19400,224 @@ mod ace_tests {
             path: missing,
             access: super::super::KernelAccess::ReadWrite,
         });
-        let before = super::file_dacl_bytes(&plain).expect("dacl");
+        assert_eq!(
+            super::unwalked_resolved_inside_read_write(&policy, &lib),
+            Some(false),
+            "outside Lib is inside a grant that does not open"
+        );
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
         super::reset_read_grant_dir_reads();
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
-        let err = super::grant_package_read(&policy, &lib, sid.0, &mut guards)
-            .expect_err("unresolved read-write root");
-        assert_unwalked_apply(err, &lib, "inside a read-write grant");
-        assert_eq!(super::read_grant_dir_reads(), 0);
-        assert!(!super::read_stamp_cached(&lib));
+        assert!(
+            !masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "outside Lib plain.txt already had the file allow"
+        );
+        let stamped = super::grant_package_read(&policy, &lib, sid.0, &mut guards);
+        let text = match &stamped {
+            Ok(()) => String::new(),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            !text.contains("inside a read-write grant"),
+            "outside Lib was called inside a read-write grant: {text}"
+        );
+        stamped.expect("outside Lib");
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "outside Lib was not stamped"
+        );
+        assert!(super::read_stamp_cached(&lib));
+        assert!(
+            masks_for(&plain, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "outside Lib plain.txt was not granted"
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn unwalked_inside_check_skips_a_grant_that_does_not_open() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let extra = root.path().join("extra");
+        let lib = root.path().join("Lib");
+        let interior = workspace.join("venv").join("Lib");
+        let blocked = root.path().join("blocked");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&extra).expect("extra");
+        std::fs::create_dir_all(&lib).expect("lib");
+        std::fs::create_dir_all(&interior).expect("interior");
+        std::fs::create_dir_all(&blocked).expect("blocked");
+        let lib_file = lib.join("plain.txt");
+        let interior_file = interior.join("plain.txt");
+        let blocked_file = blocked.join("plain.txt");
+        std::fs::write(&lib_file, b"plain").expect("lib plain");
+        std::fs::write(&interior_file, b"plain").expect("interior plain");
+        std::fs::write(&blocked_file, b"plain").expect("blocked plain");
+        let mut policy = super::super::process_jail(&workspace, [extra.as_path()])
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        std::fs::remove_dir_all(&extra).expect("delete extra");
+        assert!(!extra.exists(), "extra still exists after process_jail");
+        policy = policy
+            .with_read_root_unwalked(&lib)
+            .expect("lib")
+            .with_read_root_unwalked(&interior)
+            .expect("interior")
+            .with_read_root_unwalked(&blocked)
+            .expect("blocked");
+        assert!(
+            policy.grants().iter().any(|grant| {
+                grant.access == super::super::KernelAccess::ReadWrite
+                    && super::normalize_win_path(&grant.path) == super::normalize_win_path(&extra)
+            }),
+            "deleted extra left the grant list"
+        );
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_package_root(&policy, &workspace, sid.0, &mut guards).expect("workspace root");
+        let interior_before = super::file_dacl_bytes(&interior_file).expect("interior dacl");
+
         assert_eq!(
-            super::file_dacl_bytes(&plain).expect("dacl"),
-            before,
-            "unresolved root stamped FILE_READ_EXECUTE"
+            super::unwalked_resolved_inside_read_write(&policy, &lib),
+            Some(false),
+            "sibling lib is outside every root that resolves"
+        );
+        assert_eq!(
+            super::unwalked_resolved_inside_read_write(&policy, &interior),
+            Some(true),
+            "deleted extra stopped the interior directory"
+        );
+        super::pin_read_stamp_cache(&lib);
+        let _drop = DropStamp(&lib);
+        super::reset_read_grant_dir_reads();
+        let stamped = super::grant_package_read(&policy, &lib, sid.0, &mut guards);
+        let text = match &stamped {
+            Ok(()) => String::new(),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            !text.contains("inside a read-write grant"),
+            "sibling lib was called inside a read-write grant: {text}"
+        );
+        stamped.expect("sibling lib");
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "sibling lib was not stamped"
+        );
+        assert!(
+            masks_for(&lib_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "sibling lib plain.txt was not granted"
+        );
+        super::reset_read_grant_dir_reads();
+        super::grant_package_read(&policy, &interior, sid.0, &mut guards)
+            .expect("interior unwalked read must not stamp");
+        assert_eq!(super::read_grant_dir_reads(), 0);
+        assert!(!super::read_stamp_cached(&interior));
+        assert_eq!(
+            super::file_dacl_bytes(&interior_file).expect("interior dacl"),
+            interior_before,
+            "interior file gained FILE_READ_EXECUTE"
+        );
+
+        let earlier = root.path().join("0-missing-rw");
+        assert!(!earlier.exists());
+        assert!(
+            super::normalize_win_path(&earlier) < super::normalize_win_path(&workspace),
+            "dead grant does not sort before the workspace"
+        );
+        policy.grants.insert(
+            0,
+            super::super::KernelGrant {
+                path: earlier.clone(),
+                access: super::super::KernelAccess::ReadWrite,
+            },
+        );
+        assert_eq!(
+            super::normalize_win_path(&policy.grants()[0].path),
+            super::normalize_win_path(&earlier),
+            "dead grant is not before the workspace"
+        );
+        assert_eq!(
+            policy.grants()[0].access,
+            super::super::KernelAccess::ReadWrite
+        );
+        assert_eq!(
+            super::unwalked_resolved_inside_read_write(&policy, &lib),
+            Some(false),
+            "a grant before the workspace hid the outside lib"
+        );
+        assert_eq!(
+            super::unwalked_resolved_inside_read_write(&policy, &interior),
+            Some(true),
+            "a grant before the workspace hid the interior directory"
+        );
+        super::drop_read_stamp_cache(&lib);
+        assert!(
+            !masks_for(&lib_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "drop left FILE_READ_EXECUTE on sibling lib"
+        );
+        super::pin_read_stamp_cache(&lib);
+        super::reset_read_grant_dir_reads();
+        let restamped = super::grant_package_read(&policy, &lib, sid.0, &mut guards);
+        let text = match &restamped {
+            Ok(()) => String::new(),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            !text.contains("inside a read-write grant"),
+            "sibling lib was called inside a read-write grant: {text}"
+        );
+        restamped.expect("sibling lib after a leading dead grant");
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "sibling lib was not stamped after a grant that does not open"
+        );
+        assert!(super::read_stamp_cached(&lib));
+        assert!(
+            masks_for(&lib_file, sid.0).contains(&super::FILE_READ_EXECUTE),
+            "sibling lib plain.txt was not granted after a leading dead grant"
+        );
+        super::reset_read_grant_dir_reads();
+        super::grant_package_read(&policy, &interior, sid.0, &mut guards)
+            .expect("interior unwalked read must not stamp after a leading dead grant");
+        assert_eq!(super::read_grant_dir_reads(), 0);
+        assert!(!super::read_stamp_cached(&interior));
+        assert_eq!(
+            super::file_dacl_bytes(&interior_file).expect("interior dacl"),
+            interior_before,
+            "interior file gained FILE_READ_EXECUTE after a leading dead grant"
+        );
+
+        assert!(crate::deny::directory_open_name(&blocked).capable);
+        let blocked_before = super::file_dacl_bytes(&blocked_file).expect("blocked dacl");
+        let hold = hold_directory_exclusive(&blocked);
+        assert!(
+            blocked.is_dir(),
+            "held unwalked directory is not a directory"
+        );
+        assert_eq!(
+            super::unwalked_resolved_inside_read_write(&policy, &blocked),
+            None,
+            "the unwalked directory's own final path resolved"
+        );
+        super::reset_read_grant_dir_reads();
+        let err = super::grant_package_read(&policy, &blocked, sid.0, &mut guards)
+            .expect_err("unresolved unwalked directory");
+        drop(hold);
+        let text = err.to_string();
+        assert!(
+            !text.contains("inside a read-write grant"),
+            "unresolved unwalked directory was called inside a read-write grant: {text}"
+        );
+        assert_unwalked_apply(err, &blocked, "unresolved unwalked directory");
+        assert_eq!(super::read_grant_dir_reads(), 0);
+        assert!(!super::read_stamp_cached(&blocked));
+        assert_eq!(
+            super::file_dacl_bytes(&blocked_file).expect("blocked dacl"),
+            blocked_before,
+            "unresolved unwalked directory was stamped"
         );
         drop(guards);
     }
