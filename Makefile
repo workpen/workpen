@@ -4,7 +4,7 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
 
-check: ## fmt, clippy, test, deny, trigger lock
+check: ## fmt, clippy, test, deny, trigger lock, feature graph
 	@command -v cargo-deny >/dev/null || { \
 		printf '%s\n' 'cargo-deny 0.20.2 is required, same as CI: cargo install cargo-deny --version 0.20.2 --locked'; \
 		exit 1; \
@@ -22,3 +22,4 @@ check: ## fmt, clippy, test, deny, trigger lock
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker --test unix_docker
 	cargo deny check
 	python3 scripts/test_workflow_triggers.py
+	python3 scripts/check_feature_graph.py
