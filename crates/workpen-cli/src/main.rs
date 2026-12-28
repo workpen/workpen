@@ -904,12 +904,13 @@ fn peel_run_flags(rest: &[String], policy_cmd: bool) -> Result<RunFlags<'_>, Str
             }
             "--net-proxy" => {
                 let raw = flag_value(rest, i, "--net-proxy")?;
+                let usage = if policy_cmd { POLICY_USAGE } else { RUN_USAGE };
                 let port: u16 = raw.parse().map_err(|_| {
-                    format!("--net-proxy needs a port from 1 through 65535 ({RUN_USAGE})")
+                    format!("--net-proxy needs a port from 1 through 65535 ({usage})")
                 })?;
                 if port == 0 {
                     return Err(format!(
-                        "--net-proxy needs a port from 1 through 65535 ({RUN_USAGE})"
+                        "--net-proxy needs a port from 1 through 65535 ({usage})"
                     ));
                 }
                 net_proxy = Some(port);
