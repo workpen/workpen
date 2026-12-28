@@ -986,17 +986,103 @@ enum TreeMtime {
 }
 
 fn index_mtime_at(index: Option<&Path>) -> Option<SystemTime> {
-    std::fs::metadata(index?).and_then(|m| m.modified()).ok()
+    let index = index?;
+    let meta = std::fs::metadata(index).ok();
+    let disk = meta.as_ref().and_then(|m| m.modified().ok());
+    if let Some(pin) = remembered_index_mtime(index) {
+        // `prev` is the pre-status stamp. It stays valid only while this
+        // file still has the mtime left by the failed `set_modified`.
+        let still_failed = meta.as_ref().is_some_and(|m| m.is_file()) && disk == Some(pin.observed);
+        if still_failed {
+            return Some(pin.prev);
+        }
+        forget_index_mtime(index);
+    }
+    disk
+}
+
+fn index_stamp_key(index: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(index) {
+        return canon;
+    }
+    // A missing index must still find the pin stored while the file existed.
+    let Some(name) = index.file_name() else {
+        return index.to_path_buf();
+    };
+    let Some(parent) = index
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return index.to_path_buf();
+    };
+    let Ok(parent) = std::fs::canonicalize(parent) else {
+        return index.to_path_buf();
+    };
+    parent.join(name)
+}
+
+/// `prev` is the stamp `set_modified` could not write. It applies only
+/// while the index file still has `observed`.
+#[derive(Clone, Copy)]
+struct FailedIndexMtime {
+    prev: SystemTime,
+    observed: SystemTime,
+}
+
+fn failed_index_mtimes()
+-> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, FailedIndexMtime>> {
+    static MAP: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, FailedIndexMtime>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    &MAP
+}
+
+fn remembered_index_mtime(index: &Path) -> Option<FailedIndexMtime> {
+    let map = failed_index_mtimes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    map.get(&index_stamp_key(index)).copied()
+}
+
+fn remember_index_mtime(index: &Path, prev: SystemTime, observed: SystemTime) {
+    let mut map = failed_index_mtimes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    map.insert(index_stamp_key(index), FailedIndexMtime { prev, observed });
+}
+
+fn forget_index_mtime(index: &Path) {
+    let mut map = failed_index_mtimes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    map.remove(&index_stamp_key(index));
 }
 
 /// `git status` refreshes the index. That must not bump last-used.
+/// Open failure does not pin a stamp. `set_modified` failure keeps
+/// `prev` only while the on-disk mtime stays the one observed then.
 fn restore_index_mtime_at(index: Option<&Path>, prev: SystemTime) {
     let Some(index) = index else {
         return;
     };
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(index) {
-        let _ = file.set_modified(prev);
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(index) else {
+        return;
+    };
+    if set_index_mtime(&file, prev).is_err() {
+        if let Ok(observed) = std::fs::metadata(index).and_then(|m| m.modified()) {
+            remember_index_mtime(index, prev, observed);
+        }
+        return;
     }
+    forget_index_mtime(index);
+}
+
+fn set_index_mtime(file: &std::fs::File, prev: SystemTime) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_INDEX_MTIME_RESTORE.with(|slot| slot.get()) {
+        return Err(std::io::Error::other("index mtime was not restored"));
+    }
+    file.set_modified(prev)
 }
 
 /// Finished walk of file mtimes. `Err` if `read_dir` failed or the
@@ -1426,6 +1512,7 @@ thread_local! {
     static CWD_PROBE_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static INDEX_RESOLVE_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static TREE_MTIME_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAIL_INDEX_MTIME_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, unix))]
@@ -2168,6 +2255,175 @@ mod parse_tests {
         );
         let walks = TREE_MTIME_COUNT.with(|slot| slot.get());
         assert_eq!(walks, 1, "one tree walk per age check, got {walks}");
+    }
+
+    struct ArmFailedMtimeRestore;
+
+    impl ArmFailedMtimeRestore {
+        fn arm() -> Self {
+            FAIL_INDEX_MTIME_RESTORE.with(|slot| slot.set(true));
+            Self
+        }
+    }
+
+    impl Drop for ArmFailedMtimeRestore {
+        fn drop(&mut self) {
+            FAIL_INDEX_MTIME_RESTORE.with(|slot| slot.set(false));
+        }
+    }
+
+    fn stamp_file(path: &Path, when: SystemTime) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap_or_else(|err| panic!("open {}: {err}", path.display()));
+        file.set_modified(when)
+            .unwrap_or_else(|err| panic!("stamp {}: {err}", path.display()));
+    }
+
+    /// Committer time and worktree mtimes are 2020-01-01. The index file
+    /// stamp starts there too, so a later `git status` bump is the only
+    /// new clock.
+    fn old_clean_repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("origin");
+        std::fs::create_dir(&repo).expect("origin");
+        let git = |args: &[&str]| {
+            super::git(&repo, args).unwrap_or_else(|err| panic!("{args:?}: {err:?}"));
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "dev"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join("README"), b"x").expect("readme");
+        git(&["add", "README"]);
+        let status = Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["commit", "-m", "init"])
+            .status()
+            .expect("spawn commit");
+        assert!(status.success(), "old commit failed: {status}");
+        let ct = super::git(&repo, &["log", "-1", "--format=%ct"]).expect("ct");
+        assert_eq!(
+            ct.trim(),
+            "1577836800",
+            "committer time must be 2020-01-01, got {ct}"
+        );
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        stamp_file(&repo.join("README"), old);
+        let index = super::index_file(&repo).expect("index");
+        stamp_file(&index, old);
+        repo
+    }
+
+    #[test]
+    fn failed_index_mtime_restore_ages_from_the_previous_stamp() {
+        let _armed = ArmFailedMtimeRestore::arm();
+        let dir = tempfile::tempdir().expect("tmp");
+        let repo = old_clean_repo(dir.path());
+        let index = super::index_file(&repo).expect("index");
+        let prev = super::index_mtime_at(Some(&index)).expect("prev stamp");
+        let now = SystemTime::now();
+        let first = classify_for_age_gc(&repo, false, Duration::from_secs(3_600), now);
+        assert!(
+            matches!(first, GcDecision::Reclaim { .. }),
+            "old clean tree must pass the age check before status refreshes the index, got {first:?}"
+        );
+        let bumped = std::fs::metadata(&index)
+            .and_then(|meta| meta.modified())
+            .expect("bumped stamp");
+        assert!(
+            bumped.duration_since(prev).unwrap_or_default() > Duration::from_secs(86_400),
+            "set_modified failure must leave the bumped index stamp, prev={prev:?} bumped={bumped:?}"
+        );
+        FAIL_INDEX_MTIME_RESTORE.with(|slot| slot.set(false));
+        let decision = classify_for_age_gc(&repo, false, Duration::from_secs(3_600), now);
+        match decision {
+            GcDecision::Reclaim { .. } => {}
+            other => panic!(
+                "age must use the previous index mtime {prev:?}, not the bumped stamp {bumped:?}, got {other:?}"
+            ),
+        }
+    }
+
+    /// The failed-restore pin is the bump left on disk. A later stamp is a
+    /// real index write and must not be aged from the old `prev`.
+    #[test]
+    fn newer_index_mtime_forgets_failed_restore_pin() {
+        let _armed = ArmFailedMtimeRestore::arm();
+        let dir = tempfile::tempdir().expect("tmp");
+        let repo = old_clean_repo(dir.path());
+        let index = super::index_file(&repo).expect("index");
+        let prev = super::index_mtime_at(Some(&index)).expect("prev stamp");
+        let now = SystemTime::now();
+        let first = classify_for_age_gc(&repo, false, Duration::from_secs(3_600), now);
+        assert!(
+            matches!(first, GcDecision::Reclaim { .. }),
+            "old clean tree must pass the age check before status refreshes the index, got {first:?}"
+        );
+        let bumped = std::fs::metadata(&index)
+            .and_then(|meta| meta.modified())
+            .expect("bumped stamp");
+        assert!(
+            bumped.duration_since(prev).unwrap_or_default() > Duration::from_secs(86_400),
+            "set_modified failure must leave the bumped index stamp, prev={prev:?} bumped={bumped:?}"
+        );
+        FAIL_INDEX_MTIME_RESTORE.with(|slot| slot.set(false));
+        let newer = bumped + Duration::from_secs(120);
+        stamp_file(&index, newer);
+        let stamped = std::fs::metadata(&index)
+            .and_then(|meta| meta.modified())
+            .expect("newer stamp");
+        assert_ne!(
+            stamped, bumped,
+            "the later stamp must differ from the failed-restore bump"
+        );
+        let decision =
+            classify_for_age_gc(&repo, false, Duration::from_secs(3_600), SystemTime::now());
+        match decision {
+            GcDecision::Keep {
+                reason: KeepReason::TooNew,
+            } => {}
+            other => panic!(
+                "a newer index stamp must forget the failed-restore pin {prev:?} and use {stamped:?}, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn unopened_index_mtime_is_not_a_restore_failure() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let repo = old_clean_repo(dir.path());
+        let index = super::index_file(&repo).expect("index");
+        let prev = super::index_mtime_at(Some(&index)).expect("prev stamp");
+        std::fs::remove_file(&index).expect("remove index");
+        std::fs::create_dir(&index).expect("index directory");
+        let opened = std::fs::OpenOptions::new().write(true).open(&index);
+        assert!(
+            opened.is_err(),
+            "a directory index must fail open before set_modified, got {opened:?}"
+        );
+        let bumped = std::fs::metadata(&index)
+            .and_then(|meta| meta.modified())
+            .expect("directory stamp");
+        assert!(
+            bumped.duration_since(prev).unwrap_or_default() > Duration::from_secs(86_400),
+            "the unopened index stamp must be newer than prev, prev={prev:?} bumped={bumped:?}"
+        );
+        super::restore_index_mtime_at(Some(&index), prev);
+        let decision =
+            classify_for_age_gc(&repo, false, Duration::from_secs(3_600), SystemTime::now());
+        match decision {
+            GcDecision::Keep {
+                reason: KeepReason::TooNew,
+            } => {}
+            other => panic!(
+                "open failure must age from the on-disk stamp {bumped:?}, not prev {prev:?}, got {other:?}"
+            ),
+        }
     }
 
     #[test]
