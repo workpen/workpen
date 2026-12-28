@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.19.7](https://github.com/workpen/workpen/compare/v0.19.6...v0.19.7) (2026-12-28)
+
+
+### Bug Fixes
+
+* dest-deny an attached interpreter -e body ([#728](https://github.com/workpen/workpen/issues/728)) ([7f1f824](https://github.com/workpen/workpen/commit/7f1f82484814047546e509890face4247dfc18c2))
+* honor a failed index restore and a failed seccomp deny ([#727](https://github.com/workpen/workpen/issues/727)) ([d1c278c](https://github.com/workpen/workpen/commit/d1c278c7ccfa299179c1f1a8713b7f227e48e7e1))
+* skip a read-write grant that does not open ([#721](https://github.com/workpen/workpen/issues/721)) ([8414660](https://github.com/workpen/workpen/commit/8414660e36ce6301d5acda3ed3fd17677dee0e86))
+
 ## [0.19.6](https://github.com/workpen/workpen/compare/v0.19.5...v0.19.6) (2026-12-27)
 
 
