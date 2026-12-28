@@ -80,6 +80,44 @@ read-write access, so a write outside the workspace needs
 `--extra-root` or `--write`. PathGuard still refuses `/` and `$HOME`
 as either root.
 
+A coding client can point its MCP config at workpen so the edit server
+may change one repo. The example server is `patchloom mcp-server`.
+Workpen does not install patchloom.
+
+```text
+workpen run --root <repo> -- patchloom mcp-server
+```
+
+```json
+{
+  "mcpServers": {
+    "patchloom": {
+      "command": "workpen",
+      "args": ["run", "--root", "<repo>", "--", "patchloom", "mcp-server"]
+    }
+  }
+}
+```
+
+That launch is the example. On Windows it is not, by itself, the write
+jail the fixture runs. With no `--windows-backend`, Windows uses `mxc`
+when that probe succeeds, and otherwise `workpen run` exits 3 and does
+not start the child. On Windows, `--windows-backend none` starts the
+child with no OS jail. The proved Windows command passes
+`--windows-backend token`.
+The fixture does not prove this snippet on `mxc`, `wslc`, `docker`, or
+`none`.
+
+`run_root_write_inside_keeps_child_bytes` checks a write inside
+`<repo>`. `run_root_write_outside_is_refused` writes into an existing
+directory outside the repo. The fixture child exits non-zero and does
+not create that file. The tests use a fixture child, not patchloom.
+They do not prove every outside path. The token jail can still create
+a new file in the private directory it sets as `TEMP` and `TMP`, and a
+new file directly in the platform temp directory. Linux and macOS run
+the default jail. The Windows test passes `--windows-backend token`
+only.
+
 `agent.lock` in the workspace adds dest-deny globs on top of the
 built-in list. One glob per line. A line that starts with `#` is a
 comment. Blank lines are skipped. A missing file means the built-in

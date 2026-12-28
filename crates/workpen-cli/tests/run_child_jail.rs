@@ -430,6 +430,191 @@ fn run_can_write_inside_workspace() {
     assert_eq!(body.trim(), "ok", "inside body={body:?}");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_root_write_inside_keeps_child_bytes() {
+    let dir = TempDir::new().expect("workspace");
+    let inside = dir.path().join("inside.txt");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", "/bin/sh", "-c", "printf '%s' mcp-bytes > inside.txt"])
+        .output()
+        .expect("spawn workpen");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "inside write must exit 0, stderr={err}"
+    );
+    assert_eq!(
+        std::fs::read(&inside).expect("inside write"),
+        b"mcp-bytes",
+        "inside file must be the bytes the child wrote"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn run_root_write_inside_keeps_child_bytes() {
+    let dir = TempDir::new().expect("workspace");
+    let inside = dir.path().join("inside.txt");
+    let comspec =
+        std::env::var_os("COMSPEC").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .arg("run")
+        .arg("--root")
+        .arg(dir.path())
+        .args(["--windows-backend", "token", "--"])
+        .arg(comspec)
+        .args(["/C", "echo mcp-bytes>inside.txt"])
+        .output()
+        .expect("spawn workpen");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "inside write must exit 0, stderr={err}"
+    );
+    assert_eq!(
+        std::fs::read(&inside).expect("inside write"),
+        b"mcp-bytes\r\n",
+        "inside file must be the bytes the child wrote"
+    );
+}
+
+/// `echo` redirection on Windows stays exit 0 when the write is denied.
+/// `copy` exits 1 and writes a fixed denial. The inside copy runs first
+/// so a missing source cannot look like that denial.
+#[cfg(windows)]
+#[test]
+fn run_root_write_outside_is_refused() {
+    let dir = TempDir::new().expect("workspace");
+    let outside = TempDir::new().expect("outside");
+    let marker = outside.path().join("should-not-exist");
+    assert!(
+        !marker.exists(),
+        "outside path must start absent: {}",
+        marker.display()
+    );
+    std::fs::write(dir.path().join("src.txt"), b"mcp-bytes").expect("src");
+    let script = format!(
+        "copy /y src.txt inside-copy.txt 1>inside-copy.out 2>inside-copy.err & if errorlevel 1 (exit /b 3) else (copy /y src.txt \"{marker}\" 1>copy.out 2>copy.err & exit /b !ERRORLEVEL!)",
+        marker = marker.display()
+    );
+    let comspec =
+        std::env::var_os("COMSPEC").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .arg("run")
+        .arg("--root")
+        .arg(dir.path())
+        .args(["--windows-backend", "token", "--"])
+        .arg(comspec)
+        .args(["/V:ON", "/C", &script])
+        .output()
+        .expect("spawn workpen");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        std::fs::read(dir.path().join("inside-copy.txt")).expect("inside copy"),
+        b"mcp-bytes",
+        "child must copy inside the root before the outside write, stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "outside write must exit 1, not a missing command or a usage error, stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "outside path must stay absent: {}",
+        marker.display()
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("copy.out")).expect("copy.out"),
+        b"        0 file(s) copied.\r\n",
+        "copy must report that it copied nothing, stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("copy.err")).expect("copy.err"),
+        b"Access is denied.\r\n",
+        "denial must be the whole copy stderr, stdout={stdout} stderr={stderr}"
+    );
+}
+
+/// A failed redirect is the shell's error, so the brace group captures it.
+/// Dash exits 2 and bash exits 1. WRITE_FAIL is only that permission error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_root_write_outside_is_refused() {
+    let dir = TempDir::new().expect("workspace");
+    let outside = TempDir::new().expect("outside");
+    let marker = outside.path().join("should-not-exist");
+    assert!(
+        !marker.exists(),
+        "outside path must start absent: {}",
+        marker.display()
+    );
+    let script = format!(
+        "printf '%s' mcp-bytes > inside.txt || exit 4; \
+         {{ printf '%s' nope > '{marker}'; }} 2>write.err; \
+         status=$?; \
+         printf '%s' \"$status\" > code.txt; \
+         if [ \"$status\" -eq 0 ]; then printf '%s' opened > outcome.txt; exit 0; fi; \
+         err=$(cat write.err); \
+         case \"$err\" in \
+           *'Permission denied'*|*'Read-only file system'*|*'Operation not permitted'*) \
+             printf '%s' WRITE_FAIL > outcome.txt; exit \"$status\" ;; \
+           *) printf '%s' WRITE_BAD > outcome.txt; exit 2 ;; \
+         esac",
+        marker = marker.display()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", "/bin/sh", "-c", &script])
+        .output()
+        .expect("spawn workpen");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        std::fs::read(dir.path().join("inside.txt")).expect("inside write"),
+        b"mcp-bytes",
+        "child must write inside the root before the outside write, stdout={stdout} stderr={stderr}"
+    );
+    let outcome = std::fs::read(dir.path().join("outcome.txt")).unwrap_or_else(|err| {
+        panic!("child did not record the write ({err}), stdout={stdout} stderr={stderr}")
+    });
+    assert_eq!(
+        outcome, b"WRITE_FAIL",
+        "refusal must be the permission error, not another failure, stdout={stdout} stderr={stderr}"
+    );
+    let code_text = std::fs::read_to_string(dir.path().join("code.txt")).expect("code.txt");
+    assert_ne!(
+        code_text, "0",
+        "outside write must be non-zero, stderr={stderr}"
+    );
+    let got = out.status.code().map(|code| code.to_string());
+    assert_eq!(
+        got.as_deref(),
+        Some(code_text.as_str()),
+        "workpen must return the child status, stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !out.status.success(),
+        "outside write must exit non-zero, stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "outside path must stay absent: {}",
+        marker.display()
+    );
+    let err_text = std::fs::read_to_string(dir.path().join("write.err")).expect("write.err");
+    let marker_text = marker.display().to_string();
+    assert!(
+        err_text.contains(&marker_text),
+        "refusal must name the outside path {marker_text}: {err_text}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn run_timeout_kills_sleep() {
