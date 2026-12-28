@@ -1065,7 +1065,23 @@ fn restore_index_mtime_at(index: Option<&Path>, prev: SystemTime) {
     let Some(index) = index else {
         return;
     };
-    let Ok(file) = std::fs::OpenOptions::new().write(true).open(index) else {
+    // Open failure returns before any pin. A test can force that error
+    // while the index stays a regular file.
+    let opened = {
+        #[cfg(test)]
+        {
+            if FAIL_INDEX_MTIME_OPEN.with(|slot| slot.get()) {
+                Err(std::io::Error::other("index was not opened"))
+            } else {
+                std::fs::OpenOptions::new().write(true).open(index)
+            }
+        }
+        #[cfg(not(test))]
+        {
+            std::fs::OpenOptions::new().write(true).open(index)
+        }
+    };
+    let Ok(file) = opened else {
         return;
     };
     if set_index_mtime(&file, prev).is_err() {
@@ -1513,6 +1529,7 @@ thread_local! {
     static INDEX_RESOLVE_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static TREE_MTIME_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FAIL_INDEX_MTIME_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_INDEX_MTIME_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, unix))]
@@ -2272,6 +2289,21 @@ mod parse_tests {
         }
     }
 
+    struct ArmFailedIndexOpen;
+
+    impl ArmFailedIndexOpen {
+        fn arm() -> Self {
+            FAIL_INDEX_MTIME_OPEN.with(|slot| slot.set(true));
+            Self
+        }
+    }
+
+    impl Drop for ArmFailedIndexOpen {
+        fn drop(&mut self) {
+            FAIL_INDEX_MTIME_OPEN.with(|slot| slot.set(false));
+        }
+    }
+
     fn stamp_file(path: &Path, when: SystemTime) {
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -2393,22 +2425,22 @@ mod parse_tests {
         }
     }
 
+    /// Open failure must not remember `prev`. The index stays a regular
+    /// file with a fresh stamp, so a pin of that stamp would reclaim.
     #[test]
     fn unopened_index_mtime_is_not_a_restore_failure() {
+        let _armed = ArmFailedIndexOpen::arm();
         let dir = tempfile::tempdir().expect("tmp");
         let repo = old_clean_repo(dir.path());
         let index = super::index_file(&repo).expect("index");
         let prev = super::index_mtime_at(Some(&index)).expect("prev stamp");
-        std::fs::remove_file(&index).expect("remove index");
-        std::fs::create_dir(&index).expect("index directory");
-        let opened = std::fs::OpenOptions::new().write(true).open(&index);
+        stamp_file(&index, SystemTime::now());
+        let meta = std::fs::metadata(&index).expect("index meta");
         assert!(
-            opened.is_err(),
-            "a directory index must fail open before set_modified, got {opened:?}"
+            meta.is_file(),
+            "the index must stay a regular file so a pin of its stamp would apply"
         );
-        let bumped = std::fs::metadata(&index)
-            .and_then(|meta| meta.modified())
-            .expect("directory stamp");
+        let bumped = meta.modified().expect("file stamp");
         assert!(
             bumped.duration_since(prev).unwrap_or_default() > Duration::from_secs(86_400),
             "the unopened index stamp must be newer than prev, prev={prev:?} bumped={bumped:?}"
