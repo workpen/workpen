@@ -1394,6 +1394,22 @@ fn dacl_from_bytes(sd: &[u8]) -> Result<Handle, KernelError> {
     Ok(dacl)
 }
 
+/// A temp reparse that denies even `WRITE_DAC` cannot be opened by this
+/// token. The journal would print the same error on every later start,
+/// including `--help`. That record is dropped. A path outside the
+/// platform temp directory stays so a later start can retry.
+fn abandoned_temp_reparse(wide: &[u16], err: &KernelError) -> bool {
+    if !err
+        .to_string()
+        .contains("open reparse point failed (win32 5)")
+    {
+        return false;
+    }
+    let units: Vec<u16> = wide.iter().copied().take_while(|unit| *unit != 0).collect();
+    let path = PathBuf::from(OsString::from_wide(&units));
+    path_is_under(&path, &platform_temp_dir())
+}
+
 fn apply_journal_record(
     record: &acl_journal::Record,
     force_same_pid: bool,
@@ -1429,14 +1445,28 @@ fn apply_journal_record(
             .collect();
         let path = PathBuf::from(OsString::from_wide(&units));
         let (body, sink) = split_reparse_journal(&record.sd);
-        write_reparse_bytes(&path, &body)?;
+        if let Err(err) = write_reparse_bytes(&path, &body) {
+            if abandoned_temp_reparse(&record.path, &err) {
+                if let Some(sink) = sink {
+                    let _ = remove_reparse_sink(&sink);
+                }
+                return Ok(true);
+            }
+            return Err(err);
+        }
         if let Some(sink) = sink {
             remove_reparse_sink(&sink)?;
         }
         return Ok(true);
     }
     let dacl = dacl_from_bytes(&record.sd)?;
-    apply_saved_dacl(&record.path, record.object_type, dacl)?;
+    if let Err(err) = apply_saved_dacl(&record.path, record.object_type, dacl) {
+        if record.object_type == FILE_REPARSE_NOFOLLOW && abandoned_temp_reparse(&record.path, &err)
+        {
+            return Ok(true);
+        }
+        return Err(err);
+    }
     apply_saved_attributes(&record.path, record.attributes)
 }
 
@@ -3671,6 +3701,69 @@ fn attribute_restore_failure_keeps_the_journal() {
         !gone_journal.exists(),
         "win32 2 deletes the record so replay can continue"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn reparse_journal_forgets_temp_open_denied() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = platform_temp_dir().join(format!("workpen-fr-reparse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp");
+    let target = dir.join("target");
+    std::fs::create_dir(&target).expect("target");
+    let link = dir.join("link");
+    std::os::windows::fs::symlink_dir(&target, &link).expect("link");
+    let original = file_dacl_bytes(&link).expect("sd");
+    let (dead, _cmd) = dead_cmd_pid();
+    let wide = wide_path(&link);
+    let dacl = acl_journal::write(dead, 2, &wide, FILE_REPARSE_NOFOLLOW, &original, None)
+        .expect("dacl journal");
+    let body =
+        acl_journal::write(dead, 1, &wide, FILE_REPARSE_BODY, b"body", None).expect("body journal");
+    let _fail = fail_reparse_opens(&dir, u32::MAX);
+    repair_abandoned_acl_journals().expect("temp deny is not a startup error");
+    drop(_fail);
+    assert!(!dacl.exists(), "temp dacl journal is forgotten");
+    assert!(!body.exists(), "temp reparse body journal is forgotten");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn reparse_journal_keeps_open_denied_outside_temp() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"))
+        .join("workpen-fr-reparse-keep");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("keep dir");
+    let file = root.join("note.txt");
+    std::fs::write(&file, b"keep").expect("note");
+    let original = file_dacl_bytes(&file).expect("sd");
+    let (dead, _cmd) = dead_cmd_pid();
+    let journal = acl_journal::write(
+        dead,
+        1,
+        &wide_path(&file),
+        FILE_REPARSE_NOFOLLOW,
+        &original,
+        None,
+    )
+    .expect("journal");
+    let _fail = fail_reparse_opens(&root, u32::MAX);
+    let err = repair_abandoned_acl_journals().expect_err("outside temp still reports");
+    drop(_fail);
+    let text = err.to_string();
+    assert!(
+        text.contains("open reparse point failed (win32 5)"),
+        "{text}"
+    );
+    assert!(
+        journal.is_file(),
+        "a non-temp record stays for a later retry"
+    );
+    acl_journal::forget(&journal);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(test)]
@@ -14938,6 +15031,40 @@ fn write_deny_file_should_fail(path: &Path) -> bool {
     })
 }
 
+/// Fails `open_reparse_share` for paths under `prefix`, `left` times.
+/// `Drop` disarms a failure the test did not consume.
+#[cfg(test)]
+struct ReparseOpenFail {
+    prefix: PathBuf,
+    left: u32,
+}
+
+#[cfg(test)]
+static FAIL_REPARSE_OPEN: Mutex<Option<ReparseOpenFail>> = Mutex::new(None);
+
+#[cfg(test)]
+struct FailReparseOpens;
+
+#[cfg(test)]
+fn fail_reparse_opens(prefix: &Path, times: u32) -> FailReparseOpens {
+    *FAIL_REPARSE_OPEN
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = Some(ReparseOpenFail {
+        prefix: prefix.to_path_buf(),
+        left: times,
+    });
+    FailReparseOpens
+}
+
+#[cfg(test)]
+impl Drop for FailReparseOpens {
+    fn drop(&mut self) {
+        *FAIL_REPARSE_OPEN
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = None;
+    }
+}
+
 /// Fails the next [`set_file_attributes`] once with `code`, then disarms.
 /// `Drop` clears a failure that the call never consumed.
 #[cfg(test)]
@@ -15032,6 +15159,24 @@ fn open_reparse_share(
     access: Dword,
     share: Dword,
 ) -> Result<CloseOnDrop, KernelError> {
+    #[cfg(test)]
+    {
+        let mut slot = FAIL_REPARSE_OPEN
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(fail) = slot.as_mut()
+            && path.starts_with(&fail.prefix)
+            && fail.left > 0
+        {
+            fail.left -= 1;
+            if fail.left == 0 {
+                *slot = None;
+            }
+            return Err(KernelError::Apply(
+                "open reparse point failed (win32 5)".into(),
+            ));
+        }
+    }
     let wide = wide_path(path);
     let handle = unsafe {
         CreateFileW(
