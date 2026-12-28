@@ -2221,6 +2221,49 @@ fn run_child_windows_stdio_cmd_echo_does_not_hang() {
     }
 }
 
+/// `run_child` writes to this process. Libtest cannot hand that stream
+/// back as a value, so a child of this harness calls `run_child` and the
+/// parent reads the pipe. An early return would pass without the write.
+#[cfg(all(windows, feature = "mxc"))]
+#[test]
+fn mxc_run_child_writes_captured_echo() {
+    const MARK: &str = "WORKPEN_MXC_RUN_CHILD_ECHO";
+    const TEXT: &str = "mxc-inherit-echo-ok";
+    if std::env::var_os(MARK).is_some() {
+        let dir = workspace();
+        let policy = process_jail(dir.path(), std::iter::empty::<&Path>())
+            .expect("policy")
+            .with_windows_backend(workpen::WindowsBackend::Mxc);
+        let mut cmd = Command::new(windows_comspec());
+        cmd.args(["/C", &format!("echo {TEXT}")])
+            .current_dir(dir.path());
+        let (applied, status) = policy.run_child(cmd).expect("mxc run_child must start");
+        assert_eq!(applied, KernelApply::Applied);
+        assert!(status.success(), "echo must succeed: {status:?}");
+        return;
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let output = Command::new(exe)
+        .args([
+            "mxc_run_child_writes_captured_echo",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(MARK, "1")
+        .output()
+        .expect("spawn mxc echo helper");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "mxc run_child helper failed: {stderr}{stdout}"
+    );
+    assert!(
+        stdout.contains(TEXT),
+        "run_child dropped mxc stdout: {stdout} stderr={stderr}"
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn run_child_windows_stdio_bash_does_not_hang() {
