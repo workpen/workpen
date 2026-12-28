@@ -4,7 +4,7 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
 
-check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizmor
+check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizmor; Windows also: cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests; cargo check -p workpen-cli --locked --features wslc --tests
 	@command -v cargo-deny >/dev/null || { \
 		printf '%s\n' 'cargo-deny 0.20.2 is required, same as CI: cargo install cargo-deny --version 0.20.2 --locked'; \
 		exit 1; \
@@ -32,6 +32,11 @@ check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizm
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,jail-corpus --test jail_corpus
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker,jail-corpus --test jail_corpus
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker --test unix_docker
+ifeq ($(OS),Windows_NT)
+	# MXC SDK compile job. Linux and macOS do not run these two.
+	RUSTFLAGS="-D warnings" cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
+	RUSTFLAGS="-D warnings" cargo check -p workpen-cli --locked --features wslc --tests
+endif
 	cargo deny check
 	python3 scripts/test_workflow_triggers.py
 	python3 scripts/check_feature_graph.py
