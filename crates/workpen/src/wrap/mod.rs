@@ -11948,7 +11948,7 @@ mod grant_object_matrix {
             GrantRow {
                 name: "existing-subdirectory",
                 deny_scan: "A real subdirectory is walked. A secret file inside it is dest-denied.",
-                token_stamp: "A real subdirectory outside a read-write root is opened, and an ordinary file there can receive a file allow. Inside a read-write root, grant_package_read returns Ok and does not stamp.",
+                token_stamp: "A real subdirectory outside a read-write root is opened, and an ordinary file there can receive a file allow. Inside a read-write root, grant_package_read returns Ok and does not stamp. A read-write grant whose final path does not resolve is skipped, and an outside directory is still stamped. The unwalked directory's own unresolved final path is the only None, and that error does not say inside a read-write grant.",
                 write_deny: "The existing subdirectory gets its own deny ACE, not only the top directory.",
                 locks: &[
                     (
@@ -11962,6 +11962,10 @@ mod grant_object_matrix {
                     (
                         "src/wrap/windows.rs",
                         "token_unwalked_child_of_workspace_is_not_stamped",
+                    ),
+                    (
+                        "src/wrap/windows.rs",
+                        "unwalked_inside_check_skips_a_grant_that_does_not_open",
                     ),
                 ],
             },
@@ -12274,6 +12278,16 @@ mod grant_object_matrix {
             "src/wrap/windows.rs",
             "token_unwalked_child_of_workspace_is_not_stamped",
             "dest deny was dropped after the stamp skip",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "unwalked_inside_check_skips_a_grant_that_does_not_open",
+            "sibling lib was not stamped after a grant that does not open",
+        );
+        require_expect(
+            "src/wrap/windows.rs",
+            "unwalked_inside_check_skips_a_grant_that_does_not_open",
+            "unresolved unwalked directory was called inside a read-write grant",
         );
         proved.push(("existing-subdirectory", "token_stamp"));
         require_expect(
