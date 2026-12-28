@@ -4,9 +4,21 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
 
-check: ## fmt, clippy, test, deny, trigger lock, feature graph
+check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizmor
 	@command -v cargo-deny >/dev/null || { \
 		printf '%s\n' 'cargo-deny 0.20.2 is required, same as CI: cargo install cargo-deny --version 0.20.2 --locked'; \
+		exit 1; \
+	}
+	@command -v actionlint >/dev/null || { \
+		printf '%s\n' 'actionlint 1.7.12 is required, same as CI: curl -sSfL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz (sha256 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8). Do not cargo-install actionlint.'; \
+		exit 1; \
+	}
+	@command -v shellcheck >/dev/null || { \
+		printf '%s\n' 'shellcheck is required, same as CI: apt-get install shellcheck'; \
+		exit 1; \
+	}
+	@command -v zizmor >/dev/null || { \
+		printf '%s\n' 'zizmor 1.16.0 is required, same as CI: install zizmor 1.16.0 (taiki-e/install-action tool zizmor@1.16.0)'; \
 		exit 1; \
 	}
 	cargo fmt --check
@@ -23,3 +35,5 @@ check: ## fmt, clippy, test, deny, trigger lock, feature graph
 	cargo deny check
 	python3 scripts/test_workflow_triggers.py
 	python3 scripts/check_feature_graph.py
+	actionlint
+	zizmor --min-severity=high .github/workflows

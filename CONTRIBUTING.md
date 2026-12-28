@@ -21,8 +21,9 @@ make check
 That runs fmt, clippy (`-D warnings`), rustdoc, tests with features
 `gc,nono`, the `nono,docker` lib and integration tests (including
 `unix_docker`), clippy with `nono,docker,jail-corpus`, the
-`jail_corpus` tests, `cargo deny`, the workflow-trigger lock, and
-`scripts/check_feature_graph.py`. CI installs
+`jail_corpus` tests, `cargo deny`, the workflow-trigger lock,
+`scripts/check_feature_graph.py`, `actionlint`, and
+`zizmor --min-severity=high .github/workflows`. CI installs
 `cargo-deny` 0.20.2. Install that pin before `make check`:
 
 ```bash
@@ -30,6 +31,16 @@ cargo install cargo-deny --version 0.20.2 --locked
 ```
 
 `make check` stops immediately when `cargo-deny` is not on `PATH`.
+It also stops when `actionlint`, `shellcheck`, or `zizmor` is missing.
+It does not download them. Install the same pins the Workflows job uses:
+
+- `actionlint` 1.7.12 from
+  `https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz`
+  (sha256 `8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8`).
+  This is a Go binary, not a cargo crate.
+- `shellcheck` on `PATH` (`apt-get install shellcheck`). `actionlint` runs it.
+- `zizmor` 1.16.0, then `zizmor --min-severity=high .github/workflows`.
+  CI installs that pin with `taiki-e/install-action` (`zizmor@1.16.0`).
 
 ## DCO
 
