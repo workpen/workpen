@@ -3149,29 +3149,20 @@ fn probe_runs_the_caller_command() {
         "exit",
     ];
     #[cfg(not(windows))]
-    let args = ["probe", "--", "/bin/true"];
+    let args = ["probe", "--", "/usr/bin/true"];
     let out = workpen().args(args).output().expect("spawn");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");
-    #[cfg(windows)]
     assert!(
         stdout.lines().any(|line| line == "probe: hidden"),
         "{stdout} {stderr}"
     );
-    #[cfg(not(windows))]
-    {
-        assert!(
-            stdout
-                .lines()
-                .any(|line| line == "probe: hidden" || line == "probe: not-started"),
-            "{stdout} {stderr}"
-        );
-        assert!(
-            !stdout.lines().any(|line| line == "probe: visible"),
-            "{stdout} {stderr}"
-        );
-    }
+    assert!(
+        !stdout.lines().any(|line| line == "probe: visible"),
+        "{stdout} {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(0), "{stdout} {stderr}");
 }
 
 #[test]
@@ -3193,8 +3184,40 @@ fn probe_prints_not_started_and_the_start_error() {
         stdout.lines().any(|line| line == "probe: not-started"),
         "{stdout} {stderr}"
     );
-    assert!(stderr.contains("workpen:"), "{stdout} {stderr}");
-    assert_ne!(out.status.code(), Some(2), "{stdout} {stderr}");
+    assert!(
+        stderr.contains("command not found") && stderr.contains("workpen-missing-probe-bin"),
+        "{stdout} {stderr}"
+    );
+    assert!(
+        !stderr.contains("kernel wrap"),
+        "missing probe command must not be a kernel wrap failure: {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{stdout} {stderr}");
+}
+
+#[test]
+fn probe_missing_absolute_names_command_not_found() {
+    let missing = "/no-such-workpen-cmd-xyz";
+    #[cfg(windows)]
+    let args = ["probe", "--windows-backend", "none", "--", missing];
+    #[cfg(not(windows))]
+    let args = ["probe", "--", missing];
+    let out = workpen().args(args).output().expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.lines().any(|line| line == "probe: not-started"),
+        "{stdout} {stderr}"
+    );
+    assert!(
+        stderr.contains("command not found") && stderr.contains(missing),
+        "{stdout} {stderr}"
+    );
+    assert!(
+        !stderr.contains("kernel wrap"),
+        "missing probe command must not be a kernel wrap failure: {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{stdout} {stderr}");
 }
 
 #[test]
