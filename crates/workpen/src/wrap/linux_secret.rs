@@ -18,6 +18,8 @@ use std::thread::JoinHandle;
 use libc::c_int;
 
 const CONTINUE: u32 = 1;
+/// `recv_notif` has already taken the id. Retry that id, then stop.
+const DENY_ATTEMPTS: u32 = 3;
 /// `openat2` is 437 on x86_64 and aarch64. libc does not always export it.
 const SYS_OPENAT2: i32 = 437;
 const SECCOMP_SET_MODE_FILTER: i64 = 1;
@@ -66,7 +68,7 @@ pub(super) struct Supervisor {
     shutdown_write: OwnedFd,
     /// Stays open through `spawn` so the child still has this end.
     _child_sock: OwnedFd,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Drop for Supervisor {
@@ -82,8 +84,17 @@ impl Drop for Supervisor {
                 libc::MSG_NOSIGNAL,
             );
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        // `prepare` is the parent that started this thread. Drop is where
+        // that parent joins. A failed reply must not look like success.
+        match thread.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                panic!("workpen: secret supervisor stopped with an unanswered open: {err}")
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
         }
     }
 }
@@ -172,9 +183,9 @@ fn serve(
     globs: Vec<String>,
     inodes: HashSet<(u64, u64)>,
     writes: Vec<String>,
-) {
+) -> io::Result<()> {
     let Some(listener) = recv_fd_or_shutdown(parent.as_raw_fd(), shutdown_read.as_raw_fd()) else {
-        return;
+        return Ok(());
     };
     // SAFETY: `listener` is the seccomp notification fd. Non-blocking
     // so shutdown can be noticed between opens.
@@ -188,28 +199,38 @@ fn serve(
             );
         }
     }
+    let fd = listener.as_raw_fd();
     loop {
-        match poll_two(listener.as_raw_fd(), shutdown_read.as_raw_fd()) {
-            Poll::Shutdown | Poll::Gone => break,
+        match poll_two(fd, shutdown_read.as_raw_fd()) {
+            Poll::Shutdown | Poll::Gone => return Ok(()),
             Poll::Ready => {}
         }
-        let Some(notif) = recv_notif(listener.as_raw_fd()) else {
+        let Some(notif) = recv_notif(fd) else {
             continue;
         };
         if notif.data.arch != AUDIT_ARCH {
-            let _ = deny(listener.as_raw_fd(), notif.id);
+            deny_or_stop(fd, notif.id)?;
             continue;
         }
         let secret = open_is_secret(&notif, &globs, &inodes, &writes);
         if secret {
-            let _ = deny(listener.as_raw_fd(), notif.id);
+            deny_or_stop(fd, notif.id)?;
             continue;
         }
         // Continue in the child. Sending a parent fd would skip Landlock.
-        if !respond(listener.as_raw_fd(), notif.id, 0, CONTINUE) {
-            let _ = deny(listener.as_raw_fd(), notif.id);
+        if !respond(fd, notif.id, 0, CONTINUE) {
+            deny_or_stop(fd, notif.id)?;
         }
     }
+}
+
+fn deny_or_stop(fd: i32, id: u64) -> io::Result<()> {
+    for _ in 0..DENY_ATTEMPTS {
+        if deny(fd, id) {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other("seccomp deny did not answer the open"))
 }
 
 fn open_is_secret(
@@ -423,7 +444,60 @@ fn poll_two(left: i32, right: i32) -> Poll {
     }
 }
 
+#[cfg(test)]
+struct NotifScript {
+    queue: std::collections::VecDeque<SeccompNotif>,
+    pulled: usize,
+    sends: Vec<(u64, i32, u32)>,
+    shutdown_fd: i32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static NOTIF_SCRIPT: std::cell::RefCell<Option<NotifScript>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `None` when this thread has no script. `Some(None)` means the queue
+/// is empty: wake shutdown so a loop that ignored the error cannot spin.
+#[cfg(test)]
+fn take_scripted_notif() -> Option<Option<SeccompNotif>> {
+    NOTIF_SCRIPT.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let script = guard.as_mut()?;
+        if let Some(notif) = script.queue.pop_front() {
+            script.pulled += 1;
+            return Some(Some(notif));
+        }
+        let byte = [1u8];
+        unsafe {
+            libc::send(
+                script.shutdown_fd,
+                byte.as_ptr().cast(),
+                1,
+                libc::MSG_NOSIGNAL,
+            );
+        }
+        Some(None)
+    })
+}
+
+#[cfg(test)]
+fn script_rejects_send(id: u64, error: i32, flags: u32) -> bool {
+    NOTIF_SCRIPT.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(script) = guard.as_mut() else {
+            return false;
+        };
+        script.sends.push((id, error, flags));
+        true
+    })
+}
+
 fn recv_notif(fd: i32) -> Option<SeccompNotif> {
+    #[cfg(test)]
+    if let Some(scripted) = take_scripted_notif() {
+        return scripted;
+    }
     let mut notif = SeccompNotif {
         id: 0,
         pid: 0,
@@ -447,6 +521,10 @@ fn deny(fd: i32, id: u64) -> bool {
 }
 
 fn respond(fd: i32, id: u64, error: i32, flags: u32) -> bool {
+    #[cfg(test)]
+    if script_rejects_send(id, error, flags) {
+        return false;
+    }
     let resp = SeccompResp {
         id,
         val: 0,
@@ -666,6 +744,7 @@ fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::os::fd::AsRawFd;
 
     use super::{blocks_open_bytes, name_is_secret};
     use crate::deny::default_secret_denies;
@@ -726,5 +805,212 @@ mod tests {
             Some((7, 11)),
             &writes
         ));
+    }
+
+    fn notif(id: u64, arch: u32, nr: i32, arg0: u64, arg1: u64) -> super::SeccompNotif {
+        super::SeccompNotif {
+            id,
+            pid: 0,
+            flags: 0,
+            data: super::SeccompData {
+                nr,
+                arch,
+                instruction_pointer: 0,
+                args: [arg0, arg1, 0, 0, 0, 0],
+            },
+        }
+    }
+
+    struct ClearNotifScript;
+
+    impl Drop for ClearNotifScript {
+        fn drop(&mut self) {
+            super::NOTIF_SCRIPT.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    fn unanswered(label: &str, first: super::SeccompNotif) -> Vec<(u64, i32, u32)> {
+        let _clear = ClearNotifScript;
+        let (serve_sock, setup_sock) = super::socket_pair().expect("serve socket");
+        let (shutdown_read, shutdown_write) = super::socket_pair().expect("shutdown socket");
+        let (listener, peer) = super::socket_pair().expect("listener");
+        let byte = [1u8];
+        let wrote = unsafe {
+            libc::send(
+                peer.as_raw_fd(),
+                byte.as_ptr().cast(),
+                1,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        assert_eq!(wrote, 1, "{label} listener must be readable");
+        super::send_fd(setup_sock.as_raw_fd(), listener.as_raw_fd()).expect("send listener");
+        drop(setup_sock);
+        let follower = notif(first.id + 1_000, super::AUDIT_ARCH, -1, 0, 0);
+        super::NOTIF_SCRIPT.with(|slot| {
+            *slot.borrow_mut() = Some(super::NotifScript {
+                queue: std::collections::VecDeque::from([first, follower]),
+                pulled: 0,
+                sends: Vec::new(),
+                shutdown_fd: shutdown_write.as_raw_fd(),
+            });
+        });
+        let result = super::serve(
+            serve_sock,
+            shutdown_read,
+            Vec::new(),
+            HashSet::new(),
+            Vec::new(),
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(()) => panic!("{label}: failed deny returned success and the loop continued"),
+        };
+        assert_eq!(
+            err.to_string(),
+            "seccomp deny did not answer the open",
+            "{label}"
+        );
+        super::NOTIF_SCRIPT.with(|slot| {
+            let script = slot.borrow();
+            let script = script.as_ref().expect("script");
+            assert_eq!(
+                script.pulled, 1,
+                "{label} must not read the next notification"
+            );
+            script.sends.clone()
+        })
+    }
+
+    #[test]
+    fn wrong_arch_deny_failure_stops_before_the_next_notification() {
+        let id = 11;
+        let sends = unanswered(
+            "wrong arch",
+            notif(
+                id,
+                super::AUDIT_ARCH.wrapping_add(1),
+                libc::SYS_openat as i32,
+                0,
+                0,
+            ),
+        );
+        assert_eq!(
+            sends,
+            vec![
+                (id, -libc::EACCES, 0),
+                (id, -libc::EACCES, 0),
+                (id, -libc::EACCES, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn secret_deny_failure_stops_before_the_next_notification() {
+        let id = 22;
+        let sends = unanswered("secret", notif(id, super::AUDIT_ARCH, -1, 0, 0));
+        assert_eq!(
+            sends,
+            vec![
+                (id, -libc::EACCES, 0),
+                (id, -libc::EACCES, 0),
+                (id, -libc::EACCES, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn continue_failure_deny_stops_before_the_next_notification() {
+        let id = 33;
+        let sends = unanswered(
+            "continue",
+            notif(id, super::AUDIT_ARCH, libc::SYS_openat as i32, 0, 0),
+        );
+        assert_eq!(
+            sends,
+            vec![
+                (id, 0, super::CONTINUE),
+                (id, -libc::EACCES, 0),
+                (id, -libc::EACCES, 0),
+                (id, -libc::EACCES, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_deny_is_visible_when_the_parent_joins() {
+        let id = 44;
+        let (serve_sock, setup_sock) = super::socket_pair().expect("serve socket");
+        let (shutdown_read, shutdown_write) = super::socket_pair().expect("shutdown socket");
+        let (listener, peer) = super::socket_pair().expect("listener");
+        let byte = [1u8];
+        let wrote = unsafe {
+            libc::send(
+                peer.as_raw_fd(),
+                byte.as_ptr().cast(),
+                1,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        assert_eq!(wrote, 1, "listener must be readable");
+        super::send_fd(setup_sock.as_raw_fd(), listener.as_raw_fd()).expect("send listener");
+        drop(setup_sock);
+        let shutdown_fd = shutdown_write.as_raw_fd();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("workpen-secret".to_string())
+            .spawn(move || {
+                super::NOTIF_SCRIPT.with(|slot| {
+                    *slot.borrow_mut() = Some(super::NotifScript {
+                        queue: std::collections::VecDeque::from([
+                            notif(
+                                id,
+                                super::AUDIT_ARCH.wrapping_add(1),
+                                libc::SYS_openat as i32,
+                                0,
+                                0,
+                            ),
+                            notif(id + 1_000, super::AUDIT_ARCH, -1, 0, 0),
+                        ]),
+                        pulled: 0,
+                        sends: Vec::new(),
+                        shutdown_fd,
+                    });
+                });
+                let result = super::serve(
+                    serve_sock,
+                    shutdown_read,
+                    Vec::new(),
+                    HashSet::new(),
+                    Vec::new(),
+                );
+                let _ = done_tx.send(result.as_ref().err().map(|err| err.to_string()));
+                result
+            })
+            .expect("spawn supervisor");
+        let message = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("supervisor did not finish");
+        assert_eq!(
+            message.as_deref(),
+            Some("seccomp deny did not answer the open")
+        );
+        let supervisor = super::Supervisor {
+            shutdown_write,
+            _child_sock: listener,
+            thread: Some(thread),
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(supervisor)));
+        let payload = panicked.expect_err("parent join must surface the unanswered open");
+        let text = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert_eq!(
+            text,
+            "workpen: secret supervisor stopped with an unanswered open: seccomp deny did not answer the open"
+        );
+        drop(peer);
     }
 }
