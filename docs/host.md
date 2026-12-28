@@ -273,6 +273,27 @@ and does not start the child. On Windows, `--windows-backend none`
 starts the child with no OS jail. The proved Windows command passes
 `--windows-backend token`.
 
+`mxc` keeps the server's output until the process exits, so a coding
+client gets no replies while the server is still running. Token
+forwards that output while the server runs. On Windows, paste:
+
+```text
+workpen run --windows-backend token --root <repo> -- patchloom mcp-server
+```
+
+Windows `mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "patchloom": {
+      "command": "workpen",
+      "args": ["run", "--windows-backend", "token", "--root", "<repo>", "--", "patchloom", "mcp-server"]
+    }
+  }
+}
+```
+
 `run_root_write_inside_keeps_child_bytes` and
 `run_root_write_outside_is_refused` in
 `crates/workpen-cli/tests/run_child_jail.rs` start a fixture child,
