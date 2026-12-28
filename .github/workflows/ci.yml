@@ -155,20 +155,6 @@ jobs:
             echo "filter matched nothing"
             exit 1
           fi
-          set +e
-          captured=$(cargo test -p workpen --locked --features gc,nono,mxc,docker --test nono_corpus mxc_run_child_writes_captured_echo -- --exact 2>&1)
-          captured_code=$?
-          set -e
-          printf '%s\n' "$captured"
-          if [[ "$captured_code" -ne 0 ]]; then
-            exit "$captured_code"
-          fi
-          grep -q "test mxc_run_child_writes_captured_echo ... ok" <<<"$captured"
-          grep -q "running 1 test" <<<"$captured"
-          if grep -q "running 0 tests" <<<"$captured"; then
-            echo "filter matched nothing"
-            exit 1
-          fi
           cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
           cargo check -p workpen-cli --locked --features wslc --tests
 
@@ -222,6 +208,20 @@ jobs:
           grep -q "windows_mxc_open_network_reaches_loopback ... ok" <<<"$jail"
           if grep -q "running 0 tests" <<<"$jail"; then
             echo "mxc jail filter matched nothing"
+            exit 1
+          fi
+          set +e
+          captured=$(cargo test -p workpen --locked --features gc,nono,mxc,docker --test nono_corpus mxc_run_child_writes_captured_echo -- --exact 2>&1)
+          captured_code=$?
+          set -e
+          printf '%s\n' "$captured"
+          if [[ "$captured_code" -ne 0 ]]; then
+            exit "$captured_code"
+          fi
+          grep -q "test mxc_run_child_writes_captured_echo ... ok" <<<"$captured"
+          grep -q "running 1 test" <<<"$captured"
+          if grep -q "running 0 tests" <<<"$captured"; then
+            echo "filter matched nothing"
             exit 1
           fi
 

@@ -4,7 +4,7 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
 
-check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizmor; Windows also: cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests; cargo test -p workpen --locked --features gc,nono,mxc,docker --test nono_corpus mxc_run_child_writes_captured_echo -- --exact; cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests; cargo check -p workpen-cli --locked --features wslc --tests
+check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizmor; Windows also: cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests; cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests; cargo check -p workpen-cli --locked --features wslc --tests
 	@command -v cargo-deny >/dev/null || { \
 		printf '%s\n' 'cargo-deny 0.20.2 is required, same as CI: cargo install cargo-deny --version 0.20.2 --locked'; \
 		exit 1; \
@@ -35,7 +35,6 @@ check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizm
 ifeq ($(OS),Windows_NT)
 	# MXC SDK compile (windows-latest), then jail-corpus and wslc. Linux and macOS do not run these.
 	RUSTFLAGS="-D warnings" cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests
-	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features gc,nono,mxc,docker --test nono_corpus mxc_run_child_writes_captured_echo -- --exact
 	RUSTFLAGS="-D warnings" cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
 	RUSTFLAGS="-D warnings" cargo check -p workpen-cli --locked --features wslc --tests
 endif
