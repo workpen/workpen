@@ -3477,14 +3477,16 @@ impl KernelPolicy {
     /// read-write mount. A later read-only mount covers that name, or
     /// the child is not started. It is not the default backend.
     ///
-    /// Windows spawn inherits parent stdio or grants NUL so console
-    /// children do not block on null handles. [`Command`]
+    /// Windows token and userspace spawn inherit parent stdio, or grant
+    /// NUL so a console child does not block on a null handle. `Mxc`
+    /// writes those captured bytes when the child exits, and does not
+    /// inherit the console live. [`Command`]
     /// [`std::process::Stdio::piped`] is not readable after this wait.
-    /// Hosts that need captured stdout call [`Self::run_child_output`].
+    /// Hosts that need the bytes as a value still use
+    /// [`Self::run_child_output`].
     ///
     /// Blocking wait has no host-visible kill; use
-    /// [`Self::run_child_timeout`]. Hosts that need captured stdout use
-    /// [`Self::run_child_output`].
+    /// [`Self::run_child_timeout`].
     pub fn run_child(&self, cmd: Command) -> Result<(KernelApply, ExitStatus), KernelError> {
         self.dest_deny_command(&cmd)?;
         #[cfg(unix)]
@@ -3520,8 +3522,16 @@ impl KernelPolicy {
         #[cfg(windows)]
         {
             let mut cmd = cmd;
-            dispatch_windows_child(self, &mut cmd, None, WindowsChildIo::Inherit)
-                .map(|(applied, status, _, _)| (applied, status))
+            dispatch_windows_child(self, &mut cmd, None, WindowsChildIo::Inherit).map(
+                |(applied, status, output, _)| {
+                    // MXC returns the child's bytes. Token inherit is None
+                    // and already inherited the console.
+                    if let Some(output) = output.as_ref() {
+                        write_captured_stdio(output);
+                    }
+                    (applied, status)
+                },
+            )
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -3748,7 +3758,7 @@ impl KernelPolicy {
             let mut cmd = cmd;
             dispatch_windows_child(self, &mut cmd, None, WindowsChildIo::Forward).map(
                 |(applied, status, output, _)| {
-                    // MXC and WSLC return the child's bytes. Token and
+                    // MXC returns the child's bytes. Token, WSLC, and
                     // Docker forward already copied them and return None.
                     if let Some(output) = output.as_ref() {
                         write_captured_stdio(output);
@@ -4010,8 +4020,13 @@ impl KernelPolicy {
         #[cfg(windows)]
         {
             let mut cmd = cmd;
-            let (applied, status, _, timed_out) =
+            let (applied, status, output, timed_out) =
                 dispatch_windows_child(self, &mut cmd, Some(timeout), WindowsChildIo::Inherit)?;
+            // Same captured bytes as run_child, including when the wait
+            // times out. Write them before Timeout. Token inherit is None.
+            if let Some(output) = output.as_ref() {
+                write_captured_stdio(output);
+            }
             if timed_out {
                 return Err(KernelError::Timeout);
             }

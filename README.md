@@ -108,6 +108,27 @@ child with no OS jail. The proved Windows command passes
 The fixture does not prove this snippet on `mxc`, `wslc`, `docker`, or
 `none`.
 
+`mxc` keeps the server's output until the process exits, so a coding
+client gets no replies while the server is still running. Token
+forwards that output while the server runs. On Windows, paste:
+
+```text
+workpen run --windows-backend token --root <repo> -- patchloom mcp-server
+```
+
+Windows `mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "patchloom": {
+      "command": "workpen",
+      "args": ["run", "--windows-backend", "token", "--root", "<repo>", "--", "patchloom", "mcp-server"]
+    }
+  }
+}
+```
+
 `run_root_write_inside_keeps_child_bytes` checks a write inside
 `<repo>`. `run_root_write_outside_is_refused` writes into an existing
 directory outside the repo. The fixture child exits non-zero and does
