@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.19.8](https://github.com/workpen/workpen/compare/v0.19.7...v0.19.8) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cli:** cite one-line usage for doctor errors ([#740](https://github.com/workpen/workpen/issues/740)) ([e569bd0](https://github.com/workpen/workpen/commit/e569bd0f9535278902fe9cddbd87d569a87682a1))
+* **cli:** cite one-line usage for probe errors ([#739](https://github.com/workpen/workpen/issues/739)) ([6fe75e0](https://github.com/workpen/workpen/commit/6fe75e012e85cc4927e716ccd3d9a1d177bc4252))
+* **cli:** cite policy usage for policy --net-proxy 0 ([#735](https://github.com/workpen/workpen/issues/735)) ([13d9478](https://github.com/workpen/workpen/commit/13d947800ea7208f58f8a75149e9ba7ee5566b3b))
+* **cli:** name a missing probe command as command not found ([#736](https://github.com/workpen/workpen/issues/736)) ([0c23628](https://github.com/workpen/workpen/commit/0c23628044b890bd3b742b4ac36d9da4d7a96766))
+* **cli:** name filesystem-root PathGuard by flag ([#738](https://github.com/workpen/workpen/issues/738)) ([1d2796c](https://github.com/workpen/workpen/commit/1d2796c13a915bf1202bec52fda2a8b2bff587a3))
+* **cli:** print only JSON from policy --json ([#734](https://github.com/workpen/workpen/issues/734)) ([747e368](https://github.com/workpen/workpen/commit/747e3684a02d6b95a0926defa00f2a8e6ba70f6a))
+* drop an unrestorable temp reparse ACL journal ([#733](https://github.com/workpen/workpen/issues/733)) ([a47b019](https://github.com/workpen/workpen/commit/a47b01953c228bc8ef02c185061a7eea7dc479c1))
+* **linux:** name remount when write-deny cannot enter a namespace ([#741](https://github.com/workpen/workpen/issues/741)) ([78677af](https://github.com/workpen/workpen/commit/78677af435fa5586ecccaa346c622a49072bcd41))
+* **macos:** resolve Apple CLT python3 stub under Seatbelt ([#742](https://github.com/workpen/workpen/issues/742)) ([485240e](https://github.com/workpen/workpen/commit/485240ea1c37a3fad76e36f0a7f94f1679461e3b))
+* print captured mxc output from run_child ([#731](https://github.com/workpen/workpen/issues/731)) ([fed2891](https://github.com/workpen/workpen/commit/fed289158daa2ebaca830dd5a98ff997ef34827a))
+
 ## [0.19.7](https://github.com/workpen/workpen/compare/v0.19.6...v0.19.7) (2026-12-28)
 
 
