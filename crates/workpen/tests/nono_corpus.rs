@@ -2789,7 +2789,7 @@ fn run_child_write_deny_keeps_the_file_readable() {
     let started = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
     let policy = match started.with_write_deny(&note) {
         Err(KernelError::FileGrant {
-            reason: workpen::FileGrantReason::Unsupported,
+            reason: workpen::FileGrantReason::RemountUnavailable,
             ..
         }) => {
             let again = process_jail(dir.path(), std::iter::empty::<&Path>())
@@ -2799,7 +2799,7 @@ fn run_child_write_deny_keeps_the_file_readable() {
                 matches!(
                     again,
                     Err(KernelError::FileGrant {
-                        reason: workpen::FileGrantReason::Unsupported,
+                        reason: workpen::FileGrantReason::RemountUnavailable,
                         ..
                     })
                 ),
@@ -2871,7 +2871,7 @@ fn a_linux_symlink_write_deny_keeps_the_target_read_only() {
     let started = process_jail(dir.path(), std::iter::empty::<&Path>()).expect("jail");
     let policy = match started.with_write_deny(&link) {
         Err(KernelError::FileGrant {
-            reason: workpen::FileGrantReason::Unsupported,
+            reason: workpen::FileGrantReason::RemountUnavailable,
             ..
         }) => {
             assert!(!missing.exists(), "a missing write deny is not created");
@@ -2882,7 +2882,7 @@ fn a_linux_symlink_write_deny_keeps_the_target_read_only() {
                 matches!(
                     again,
                     Err(KernelError::FileGrant {
-                        reason: workpen::FileGrantReason::Unsupported,
+                        reason: workpen::FileGrantReason::RemountUnavailable,
                         ..
                     })
                 ),

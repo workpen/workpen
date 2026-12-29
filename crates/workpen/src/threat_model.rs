@@ -105,7 +105,7 @@
 //!   inside check is not a containment proof. A missing write-deny
 //!   path is skipped and is not
 //!   created. No private mount namespace returns
-//!   [`crate::FileGrantReason::Unsupported`] and does not start the
+//!   [`crate::FileGrantReason::RemountUnavailable`] and does not start the
 //!   child. A dest-deny path, including the symlink path itself, stays
 //!   the empty hide. Landlock does not subtract the write. On Windows,
 //!   `with_write_deny` sets the read-only attribute on a file before the
@@ -260,7 +260,7 @@
 //!   not start the child. A lexical inside check is not a containment
 //!   proof. A missing write-deny path is skipped
 //!   and is not created. No private mount namespace returns
-//!   [`crate::FileGrantReason::Unsupported`] and does not start the
+//!   [`crate::FileGrantReason::RemountUnavailable`] and does not start the
 //!   child. A dest-deny path, including the symlink path itself, stays
 //!   the empty hide. Landlock does not subtract the write.
 //!   In-child open of a planted `/tmp/proj/sub/leaked` is the same
