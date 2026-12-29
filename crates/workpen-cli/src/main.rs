@@ -74,6 +74,9 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
 const INIT_USAGE: &str = "usage: workpen init [--root DIR]";
 
 const DOCTOR_USAGE: &str = "\
+usage: workpen doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]";
+
+const DOCTOR_HELP: &str = "\
 usage: workpen doctor [--windows-backend docker|wslc] [--docker-image NAME] [--wslc-image NAME]
 Prints the kernel probe and enforcement: full or partial. partial is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named wslc or docker backend whose doctor probe fails. The enforcement line follows that probe. Does not start a command.
 Exit 0 means the kernel probe succeeded, including when Windows WFP is skipped.
@@ -95,7 +98,7 @@ const REMOUNT_UNAVAILABLE: &str =
 
 fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
     if wants_help(args) {
-        println!("{DOCTOR_USAGE}");
+        println!("{DOCTOR_HELP}");
         return Ok(ExitCode::SUCCESS);
     }
     let mut backend = None;
@@ -2080,7 +2083,7 @@ mod spawn_failure_tests {
 
     #[test]
     fn help_text_matches_doctor_and_env_clear() {
-        use super::{DOCTOR_USAGE, RUN_HELP, TOP_USAGE};
+        use super::{DOCTOR_HELP, DOCTOR_USAGE, RUN_HELP, TOP_USAGE};
 
         assert!(
             TOP_USAGE.contains("a write outside the workspace needs --extra-root or --write"),
@@ -2100,31 +2103,36 @@ mod spawn_failure_tests {
             "{RUN_HELP}"
         );
         assert!(DOCTOR_USAGE.contains("windows-backend"), "{DOCTOR_USAGE}");
-        assert!(DOCTOR_USAGE.contains("none"), "{DOCTOR_USAGE}");
         assert!(
-            !DOCTOR_USAGE.contains("none, mxc, and token are not probed."),
+            !DOCTOR_USAGE.contains("Prints the kernel probe"),
             "{DOCTOR_USAGE}"
         );
+        assert!(DOCTOR_HELP.contains("windows-backend"), "{DOCTOR_HELP}");
+        assert!(DOCTOR_HELP.contains("none"), "{DOCTOR_HELP}");
         assert!(
-            !DOCTOR_USAGE.contains("a child can be jailed"),
-            "{DOCTOR_USAGE}"
-        );
-        assert!(DOCTOR_USAGE.contains("kernel: supported"), "{DOCTOR_USAGE}");
-        assert!(
-            !DOCTOR_USAGE.contains("does not apply an OS jail"),
-            "{DOCTOR_USAGE}"
+            !DOCTOR_HELP.contains("none, mxc, and token are not probed."),
+            "{DOCTOR_HELP}"
         );
         assert!(
-            DOCTOR_USAGE.contains(
+            !DOCTOR_HELP.contains("a child can be jailed"),
+            "{DOCTOR_HELP}"
+        );
+        assert!(DOCTOR_HELP.contains("kernel: supported"), "{DOCTOR_HELP}");
+        assert!(
+            !DOCTOR_HELP.contains("does not apply an OS jail"),
+            "{DOCTOR_HELP}"
+        );
+        assert!(
+            DOCTOR_HELP.contains(
                 "none means the next run without --windows-backend does not start the child and exits 3."
             ),
-            "{DOCTOR_USAGE}"
+            "{DOCTOR_HELP}"
         );
         assert!(
-            DOCTOR_USAGE.contains(
+            DOCTOR_HELP.contains(
                 "Explicit --windows-backend none still starts the child and prints windows-backend: none."
             ),
-            "{DOCTOR_USAGE}"
+            "{DOCTOR_HELP}"
         );
         assert!(
             TOP_USAGE.contains("exits 3, and prints windows-backend: none"),
@@ -2140,10 +2148,10 @@ mod spawn_failure_tests {
         );
         assert!(TOP_USAGE.contains("jailed child"), "{TOP_USAGE}");
         assert!(
-            DOCTOR_USAGE.contains(
+            DOCTOR_HELP.contains(
                 "A spawn or wait error after docker is found prints docker: spawn failed or docker: wait failed and is also exit 1."
             ),
-            "{DOCTOR_USAGE}"
+            "{DOCTOR_HELP}"
         );
     }
 }
