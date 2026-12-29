@@ -439,7 +439,7 @@ usage: workpen run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [-
 [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
 workpen run --timeout 30s -- python3 plugin.py
 The working directory is the script directory or a scratch directory. Middle adds --read for a directory outside that root, --write-deny for a file inside it, --timeout, and --env-clear.
-The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. Windows rejects the flag and does not allow the port. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux bind-mounts the path read-only when a private mount namespace is available, and does not start the child when it is not. Windows accepts it when the path sits inside a read-write root. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. It exits 3 when that command would be refused. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, and on Windows also SystemRoot, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, an omitted backend that is none does not start the child, exits 3, and prints windows-backend: none. Explicit --windows-backend none still starts the child and prints that line. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail.";
+The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. Windows rejects the flag and does not allow the port. --net and --net-proxy together are a usage error. --extra-root and --write are read-write. --read is read-only. A --read directory inside the workspace or another writable directory is refused, because it would still be writable. --write-deny PATH stays readable and refuses writes. It must sit inside a read-write root. Linux bind-mounts the path read-only when a private mount namespace is available, and does not start the child when it is not. Windows accepts it when the path sits inside a read-write root. Dest-deny runs before the child starts, and on Linux the child is not started when secret names cannot be hidden. --policy prints the jail and does not start the child. It exits 3 when that command would be refused. Exit 124 means the timeout fired. --env opts a name back in. A name with no equals sign must already be set. --env-clear drops inherited names except PATH, and on Windows also SystemRoot, then applies every --env. Loaders such as LD_PRELOAD stay removed. --windows-backend selects none, mxc, wslc, docker, or token. Omitted uses that auto choice. On Windows, an omitted backend that is none does not start the child, exits 3, and prints windows-backend: none. Explicit --windows-backend none still starts the child and prints that line. On Windows, none prints network: not applied and keeps the host network. On non-Windows, docker runs the guest and the other names print one stderr line and still use the Unix jail. On macOS, Apple's /usr/bin/python3 is a Command Line Tools stub. run uses /Library/Developer/CommandLineTools/usr/bin/python3 when that file exists, and otherwise does not start the child; use python3 on PATH or Homebrew.";
 
 const POLICY_USAGE: &str = "\
 usage: workpen policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]";
@@ -722,6 +722,19 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
             }
             return Ok(ExitCode::from(3));
         }
+        #[cfg(target_os = "macos")]
+        if !cmd.is_empty()
+            && !docker_effective
+            && let Err(ChildProgramError::AppleCltPythonStub) =
+                resolve_child_program(&cmd[0], guard.canon_root())
+        {
+            if json {
+                println!("{}", json_line("denied", 3, None, None, None));
+            } else {
+                println!("would-deny: {APPLE_CLT_PYTHON_STUB}");
+            }
+            return Ok(ExitCode::from(3));
+        }
         if json {
             println!("{}", json_line("allowed", 0, None, None, None));
         }
@@ -745,9 +758,14 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     } else {
         let resolved = match resolve_child_program(&cmd[0], guard.canon_root()) {
             Ok(path) => path,
-            Err(()) => {
+            Err(ChildProgramError::NotFound) => {
                 eprintln!("command not found: {}", cmd[0]);
                 return Ok(ExitCode::from(127));
+            }
+            #[cfg(target_os = "macos")]
+            Err(ChildProgramError::AppleCltPythonStub) => {
+                eprintln!("{APPLE_CLT_PYTHON_STUB}");
+                return Ok(ExitCode::from(3));
             }
         };
         program_path = resolved;
@@ -1109,8 +1127,14 @@ fn cmd_probe(args: &[String]) -> Result<ExitCode, String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
         let program = match resolve_child_program(&argv[0], &cwd) {
             Ok(path) => path,
-            Err(()) => {
+            Err(ChildProgramError::NotFound) => {
                 eprintln!("workpen: command not found: {}", argv[0]);
+                println!("probe: not-started");
+                return Ok(ExitCode::from(1));
+            }
+            #[cfg(target_os = "macos")]
+            Err(ChildProgramError::AppleCltPythonStub) => {
+                eprintln!("workpen: {APPLE_CLT_PYTHON_STUB}");
                 println!("probe: not-started");
                 return Ok(ExitCode::from(1));
             }
@@ -1612,8 +1636,6 @@ fn spawn_failure_message(program: &Path, err: &workpen::KernelError, outside: bo
     msg
 }
 
-/// Find the program in the parent. A slash path is relative to the child cwd.
-/// A bare name uses the parent's `PATH`, keeping the first match's spelling.
 fn program_outside_roots(
     program: &Path,
     root: &Path,
@@ -1641,36 +1663,82 @@ fn program_outside_roots(
     !bases.iter().any(|base| canon.starts_with(base))
 }
 
-fn resolve_child_program(argv0: &str, child_cwd: &Path) -> Result<PathBuf, ()> {
+#[cfg(target_os = "macos")]
+const APPLE_CLT_PYTHON_STUB: &str = "\
+Apple's /usr/bin/python3 is a Command Line Tools stub; it runs xcode-select inside the jail. Use a real interpreter (python3 on PATH or Homebrew).";
+
+enum ChildProgramError {
+    NotFound,
+    #[cfg(target_os = "macos")]
+    AppleCltPythonStub,
+}
+
+/// Find the program in the parent. A slash path is relative to the child cwd.
+/// A bare name uses the parent's `PATH`, keeping the first match's spelling.
+///
+/// Apple's `/usr/bin/python3` is a CLT stub. Mapping it here keeps
+/// `xcode-select` out of the Seatbelt child.
+fn resolve_child_program(argv0: &str, child_cwd: &Path) -> Result<PathBuf, ChildProgramError> {
     let raw = Path::new(argv0);
     let has_sep = argv0.contains('/') || argv0.contains('\\');
-    if raw.is_absolute() || has_sep {
+    let found = if raw.is_absolute() || has_sep {
         let candidate = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
             child_cwd.join(raw)
         };
-        return first_existing_name(&candidate);
-    }
-    let path_var = std::env::var_os("PATH").unwrap_or_else(|| OsStr::new("").to_os_string());
-    for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        if let Ok(found) = first_existing_name(&dir.join(argv0)) {
-            return Ok(found);
-        }
-    }
-    #[cfg(windows)]
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        let root = PathBuf::from(root);
-        for dir in [root.join("System32"), root] {
-            if let Ok(found) = first_existing_name(&dir.join(argv0)) {
-                return Ok(found);
+        first_existing_name(&candidate).map_err(|_| ChildProgramError::NotFound)?
+    } else {
+        let path_var = std::env::var_os("PATH").unwrap_or_else(|| OsStr::new("").to_os_string());
+        let mut found = None;
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(path) = first_existing_name(&dir.join(argv0)) {
+                found = Some(path);
+                break;
             }
         }
+        #[cfg(windows)]
+        if found.is_none()
+            && let Some(root) = std::env::var_os("SystemRoot")
+        {
+            let root = PathBuf::from(root);
+            for dir in [root.join("System32"), root] {
+                if let Ok(path) = first_existing_name(&dir.join(argv0)) {
+                    found = Some(path);
+                    break;
+                }
+            }
+        }
+        found.ok_or(ChildProgramError::NotFound)?
+    };
+    #[cfg(target_os = "macos")]
+    let found = map_macos_clt_python_stub(found)?;
+    Ok(found)
+}
+
+#[cfg(target_os = "macos")]
+fn map_macos_clt_python_stub(program: PathBuf) -> Result<PathBuf, ChildProgramError> {
+    if !is_apple_clt_python_stub(&program) {
+        return Ok(program);
     }
-    Err(())
+    let name = program.file_name().unwrap_or_else(|| OsStr::new("python3"));
+    let clt = Path::new("/Library/Developer/CommandLineTools/usr/bin").join(name);
+    if clt.is_file() {
+        Ok(clt)
+    } else {
+        Err(ChildProgramError::AppleCltPythonStub)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_apple_clt_python_stub(program: &Path) -> bool {
+    let canon = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    let name = canon.file_name().and_then(|n| n.to_str());
+    matches!(name, Some("python") | Some("python3"))
+        && canon.parent() == Some(Path::new("/usr/bin"))
 }
 
 /// `cmd` on Windows is `cmd.exe`. Keep the first spelling that exists.
@@ -2146,6 +2214,15 @@ mod spawn_failure_tests {
             RUN_HELP.contains("workpen run --timeout 30s -- python3 plugin.py"),
             "{RUN_HELP}"
         );
+        assert!(
+            RUN_HELP.contains("Apple's /usr/bin/python3 is a Command Line Tools stub"),
+            "{RUN_HELP}"
+        );
+        assert!(
+            RUN_HELP.contains("python3 on PATH or Homebrew"),
+            "{RUN_HELP}"
+        );
+        assert!(!RUN_HELP.contains("/Applications/Xcode.app"), "{RUN_HELP}");
         assert!(TOP_USAGE.contains("jailed child"), "{TOP_USAGE}");
         assert!(
             DOCTOR_HELP.contains(
@@ -2196,6 +2273,116 @@ mod check_dest_json_tests {
             r#"{"result":"denied","exit":3,"path":null,"matched":null,"kind":"non_utf8"}"#
         );
     }
+}
+
+#[cfg(test)]
+mod clt_python_stub_tests {
+    #[cfg(target_os = "macos")]
+    use super::APPLE_CLT_PYTHON_STUB;
+    use super::RUN_HELP;
+    #[cfg(target_os = "macos")]
+    use std::path::Path;
+
+    #[test]
+    fn stub_message_names_the_stub_and_a_real_interpreter() {
+        assert!(RUN_HELP.contains("/usr/bin/python3"));
+        assert!(RUN_HELP.contains("Command Line Tools stub"));
+        assert!(RUN_HELP.contains("python3 on PATH or Homebrew"));
+        assert!(!RUN_HELP.contains("/Applications/Xcode.app"));
+        assert!(
+            RUN_HELP.contains("/Library/Developer/CommandLineTools/usr/bin/python3"),
+            "{RUN_HELP}"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(APPLE_CLT_PYTHON_STUB.contains("/usr/bin/python3"));
+            assert!(APPLE_CLT_PYTHON_STUB.contains("Command Line Tools stub"));
+            assert!(APPLE_CLT_PYTHON_STUB.contains("python3 on PATH or Homebrew"));
+            assert!(!APPLE_CLT_PYTHON_STUB.contains("/Applications/Xcode.app"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_usr_bin_python_is_the_apple_stub() {
+        assert!(super::is_apple_clt_python_stub(Path::new(
+            "/usr/bin/python"
+        )));
+        assert!(super::is_apple_clt_python_stub(Path::new(
+            "/usr/bin/python3"
+        )));
+        assert!(!super::is_apple_clt_python_stub(Path::new(
+            "/opt/homebrew/bin/python3"
+        )));
+        assert!(!super::is_apple_clt_python_stub(Path::new("/usr/bin/git")));
+        assert!(!super::is_apple_clt_python_stub(Path::new(
+            "/Library/Developer/CommandLineTools/usr/bin/python3"
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_rewrites_or_refuses_the_stub() {
+        let cwd = Path::new("/");
+        let clt = Path::new("/Library/Developer/CommandLineTools/usr/bin/python3");
+        match super::resolve_child_program("/usr/bin/python3", cwd) {
+            Ok(path) => {
+                assert!(
+                    clt.is_file(),
+                    "rewrite must only happen when CLT python exists"
+                );
+                assert_eq!(path, clt, "rewrite must be the CLT interpreter");
+            }
+            Err(super::ChildProgramError::AppleCltPythonStub) => {
+                assert!(
+                    !clt.is_file(),
+                    "CLT python exists, so /usr/bin/python3 must rewrite"
+                );
+            }
+            Err(super::ChildProgramError::NotFound) => {
+                panic!("/usr/bin/python3 must exist or refuse as a CLT stub")
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn path_usr_bin_python3_maps_the_stub() {
+        if !Path::new("/usr/bin/python3").is_file() {
+            return;
+        }
+        let _g = PATH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("PATH");
+        // Isolated PATH so the first hit is the Apple stub. Restored below.
+        unsafe { std::env::set_var("PATH", "/usr/bin") };
+        let got = super::resolve_child_program("python3", Path::new("/"));
+        unsafe {
+            if let Some(old) = old {
+                std::env::set_var("PATH", old);
+            } else {
+                std::env::remove_var("PATH");
+            }
+        }
+        let clt = Path::new("/Library/Developer/CommandLineTools/usr/bin/python3");
+        match got {
+            Ok(path) => {
+                assert!(clt.is_file(), "PATH stub rewrite needs CLT python");
+                assert_eq!(path, clt);
+            }
+            Err(super::ChildProgramError::AppleCltPythonStub) => {
+                assert!(
+                    !clt.is_file(),
+                    "PATH stub must rewrite when CLT python exists"
+                );
+            }
+            Err(super::ChildProgramError::NotFound) => {
+                panic!("PATH=/usr/bin python3 must find the stub")
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    static PATH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
 
 #[cfg(test)]

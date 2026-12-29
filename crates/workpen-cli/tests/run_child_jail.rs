@@ -701,6 +701,127 @@ fn python3_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Homebrew / PATH `python3` already works under the jail. Keep that path.
+#[cfg(unix)]
+#[test]
+fn run_path_python3_print_still_works() {
+    if !python3_available() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", "python3", "-c", "print(1)"])
+        .output()
+        .expect("spawn workpen");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "PATH python3 must still print 1, stderr={err}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "1",
+        "PATH python3 stdout must be 1, stderr={err}"
+    );
+}
+
+/// Apple's `/usr/bin/python3` is a CLT stub. Rewrite to the Command Line
+/// Tools copy when it exists; otherwise refuse before spawn.
+#[cfg(target_os = "macos")]
+#[test]
+fn run_usr_bin_python3_clt_stub_meets_ac() {
+    if !std::path::Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", "/usr/bin/python3", "-c", "print(1)"])
+        .output()
+        .expect("spawn workpen");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let clt = std::path::Path::new("/Library/Developer/CommandLineTools/usr/bin/python3");
+    if clt.is_file() {
+        assert!(
+            out.status.success(),
+            "CLT python must print 1, stderr={err}"
+        );
+        assert_eq!(
+            stdout.trim(),
+            "1",
+            "resolved CLT python must print 1, stderr={err}"
+        );
+        assert!(
+            !err.contains("xcode-select"),
+            "child must not run xcode-select inside Seatbelt: {err}"
+        );
+        return;
+    }
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "CLT stub refusal must be exit 3, status={:?} stdout={stdout} stderr={err}",
+        out.status.code()
+    );
+    let lower = err.to_ascii_lowercase();
+    assert!(
+        err.contains("/usr/bin/python3")
+            && (lower.contains("stub")
+                || lower.contains("command line tools")
+                || lower.contains("clt")),
+        "refusal must name Apple's CLT stub: {err}"
+    );
+    assert!(
+        lower.contains("path") || lower.contains("homebrew"),
+        "refusal must point at a real interpreter: {err}"
+    );
+}
+
+/// Dest-deny of argv still runs before the stub is rewritten or refused.
+#[cfg(target_os = "macos")]
+#[test]
+fn run_usr_bin_python3_dest_denies_env_before_stub() {
+    if !std::path::Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    std::fs::write(dir.path().join(".env"), "SECRET=1\n").expect("env");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", "/usr/bin/python3", "-c", "print(open('.env').read())"])
+        .output()
+        .expect("spawn workpen");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "dest-deny must be exit 3, stdout={stdout} stderr={err}"
+    );
+    let text = format!("{stdout}{err}");
+    assert!(
+        !text.contains("SECRET"),
+        "dest-deny must not spawn the stub: {text}"
+    );
+    assert!(
+        text.contains(".env") || text.to_ascii_lowercase().contains("dest-deny"),
+        "dest-deny must name the dest, stdout={stdout} stderr={err}"
+    );
+    assert!(
+        !err.contains("xcode-select"),
+        "dest-deny must not spawn xcode-select: {err}"
+    );
+    assert!(
+        !err.contains("Command Line Tools stub"),
+        "dest-deny must win over the stub refusal: {err}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn run_timeout_large_stdout_is_captured() {
