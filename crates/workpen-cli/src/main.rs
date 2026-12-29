@@ -271,7 +271,9 @@ fn cmd_init(args: &[String]) -> Result<ExitCode, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let root = match resolve_workspace_root(&cwd, &root.to_string_lossy()) {
         Ok(root) => root,
-        Err(err @ PathGuardError::Home(_)) => return refuse(err),
+        Err(err @ PathGuardError::Home(_)) | Err(err @ PathGuardError::FsRoot(_)) => {
+            return refuse(err);
+        }
         Err(err) => return Err(err.to_string()),
     };
     if path_is_filesystem_root(&root) {
@@ -386,6 +388,13 @@ fn cmd_why(args: &[String]) -> Result<ExitCode, String> {
                 return json_guard(1, &path);
             }
             println!("{}", PathGuardError::Home(path));
+            return Ok(ExitCode::from(1));
+        }
+        Err(PathGuardError::FsRoot(path)) => {
+            if json {
+                return json_guard(1, &path);
+            }
+            println!("{}", PathGuardError::FsRoot(path));
             return Ok(ExitCode::from(1));
         }
         Err(err) => return Err(err.to_string()),
@@ -515,6 +524,12 @@ fn cmd_run(args: &[String], force_report: bool) -> Result<ExitCode, String> {
     let root = match resolve_workspace_root(&cwd, &root.to_string_lossy()) {
         Ok(root) => root,
         Err(PathGuardError::Home(path)) => return refuse_home(json, path),
+        Err(PathGuardError::FsRoot(path)) => {
+            if json {
+                return json_guard(3, &path);
+            }
+            return refuse(PathGuardError::FsRoot(path));
+        }
         Err(err) => return Err(err.to_string()),
     };
     let (mut extras, mut presented) = match resolve_extras(&cwd, &extras) {
@@ -1409,7 +1424,7 @@ fn finish_extra(
 ) -> Result<ExitCode, String> {
     let text = extra_message(&err, read);
     match err {
-        ExtraRootError::Home(path) => {
+        ExtraRootError::Home(path) | ExtraRootError::FsRoot(path) => {
             if json {
                 json_guard(policy_code, &path)
             } else {
@@ -1469,7 +1484,8 @@ fn check_dest_json(code: u8, err: &CheckDestError) -> String {
                 Some(kind),
             )
         }
-        CheckDestError::PathGuard(PathGuardError::Home(path)) => {
+        CheckDestError::PathGuard(PathGuardError::Home(path))
+        | CheckDestError::PathGuard(PathGuardError::FsRoot(path)) => {
             let shown = path.display().to_string();
             json_line("denied", code, Some(&shown), None, Some("path_guard"))
         }
