@@ -558,6 +558,46 @@ fn resolve_extra_root_rejects_home() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn resolve_extra_root_rejects_explicit_filesystem_root() {
+    let dir = workspace();
+    match resolve_extra_root(dir.path(), "/") {
+        Err(ExtraRootError::FsRoot(path)) => {
+            let msg = ExtraRootError::FsRoot(path.clone()).to_string();
+            assert!(
+                msg.contains("extra write dir"),
+                "explicit / extra must name extra write dir: {msg}"
+            );
+            assert!(
+                msg.contains(&path.display().to_string()),
+                "explicit / extra must name refused path: {msg}"
+            );
+        }
+        other => panic!("explicit / extra must be ExtraRootError::FsRoot, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_workspace_root_rejects_explicit_filesystem_root() {
+    let dir = workspace();
+    match resolve_workspace_root(dir.path(), "/") {
+        Err(PathGuardError::FsRoot(path)) => {
+            let msg = PathGuardError::FsRoot(path.clone()).to_string();
+            assert!(
+                msg.contains("workspace root"),
+                "explicit / workspace must name workspace root: {msg}"
+            );
+            assert!(
+                msg.contains(&path.display().to_string()),
+                "explicit / workspace must name refused path: {msg}"
+            );
+        }
+        other => panic!("explicit / workspace must be PathGuardError::FsRoot, got {other:?}"),
+    }
+}
+
 #[test]
 fn resolve_workspace_root_rejects_home() {
     let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {

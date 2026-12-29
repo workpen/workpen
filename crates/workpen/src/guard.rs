@@ -73,6 +73,8 @@ pub enum PathGuardError {
     Root(String),
     #[error("workspace root is the home directory {0}; use a project subdirectory, not $HOME")]
     Home(PathBuf),
+    #[error("workspace root is the filesystem root {0}; use a subdirectory, not `/`")]
+    FsRoot(PathBuf),
     #[error("failed to canonicalize path: {path}: {source}")]
     Canonicalize {
         path: String,
@@ -98,6 +100,8 @@ pub enum ExtraRootError {
     EscapedToRoot { requested: String, resolved: String },
     #[error("extra write dir is the home directory {0}; use a project subdirectory, not $HOME")]
     Home(PathBuf),
+    #[error("extra write dir is the filesystem root {0}; use a subdirectory, not `/`")]
+    FsRoot(PathBuf),
 }
 
 /// Builder default policy is [`AbsolutePathPolicy::Reject`].
@@ -324,11 +328,14 @@ pub fn resolve_workspace_root(cwd: &Path, root: &str) -> Result<PathBuf, PathGua
         )));
     }
     let canon = canonicalize_root(&abs)?;
-    if is_filesystem_root(&canon) && !requested_is_explicit_root(requested) {
-        return Err(PathGuardError::Root(format!(
-            "workspace root {requested} escaped after canonicalize to {}",
-            canon.display()
-        )));
+    if is_filesystem_root(&canon) {
+        if !requested_is_explicit_root(requested) {
+            return Err(PathGuardError::Root(format!(
+                "workspace root {requested} escaped after canonicalize to {}",
+                canon.display()
+            )));
+        }
+        return Err(PathGuardError::FsRoot(canon));
     }
     if is_host_temp_root(&canon) && !requested_is_explicit_temp(requested) {
         return Err(PathGuardError::Root(format!(
@@ -344,9 +351,9 @@ pub fn resolve_workspace_root(cwd: &Path, root: &str) -> Result<PathBuf, PathGua
 
 /// Resolve one extra write dir against `cwd`. Fail closed on missing,
 /// not-a-dir, canonicalize failure, the current user's home directory,
-/// or implicit escape to `/` or host temp unless the caller named that
-/// root explicitly. A subdirectory of home (for example `~/.cache`) is
-/// still allowed.
+/// filesystem root (`/` or a drive root), or implicit escape to `/` or
+/// host temp unless the caller named that temp root explicitly. A
+/// subdirectory of home (for example `~/.cache`) is still allowed.
 pub fn resolve_extra_root(cwd: &Path, extra: &str) -> Result<PathBuf, ExtraRootError> {
     resolve_extra_root_pair(cwd, extra).map(|(_, canon)| canon)
 }
@@ -383,11 +390,14 @@ pub fn resolve_extra_root_pair(
         path: presented.display().to_string(),
         detail: e.to_string(),
     })?;
-    if is_filesystem_root(&canon) && !requested_is_explicit_root(extra) {
-        return Err(ExtraRootError::EscapedToRoot {
-            requested: extra.to_owned(),
-            resolved: canon.display().to_string(),
-        });
+    if is_filesystem_root(&canon) {
+        if !requested_is_explicit_root(extra) {
+            return Err(ExtraRootError::EscapedToRoot {
+                requested: extra.to_owned(),
+                resolved: canon.display().to_string(),
+            });
+        }
+        return Err(ExtraRootError::FsRoot(canon));
     }
     if is_host_temp_root(&canon) && !requested_is_explicit_temp(extra) {
         return Err(ExtraRootError::EscapedToRoot {

@@ -1024,6 +1024,36 @@ fn why_extra_root_home_is_refused() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn why_extra_root_slash_is_refused() {
+    let ws = TempDir::new().expect("workspace");
+    std::fs::write(ws.path().join("readme.md"), "ok\n").expect("readme");
+    let out = workpen()
+        .args(["why", "--root"])
+        .arg(ws.path())
+        .args(["--extra-root", "/", "readme.md"])
+        .output()
+        .expect("spawn workpen");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "why --extra-root / must deny, stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("extra write dir"),
+        "why --extra-root / must name extra write dir: {err}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("allowed"),
+        "why --extra-root / must not print allowed: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
 #[test]
 fn why_missing_root_is_clear_error_not_escape() {
     let cwd = TempDir::new().expect("cwd");
@@ -1208,6 +1238,106 @@ fn run_write_home_still_names_write_dir() {
     assert!(
         err.contains("extra write dir"),
         "--write HOME must name a write dir: {err}"
+    );
+}
+
+/// Explicit `/` is the same class as `$HOME`: name the flag, not kernel wrap.
+#[cfg(unix)]
+#[test]
+fn run_read_slash_names_read_dir_and_exits_3() {
+    let ws = TempDir::new().expect("workspace");
+    std::fs::write(ws.path().join("readme.md"), "ok\n").expect("readme");
+    let out = workpen()
+        .args(["run", "--root"])
+        .arg(ws.path())
+        .args(["--read", "/", "--", "/usr/bin/true"])
+        .output()
+        .expect("spawn");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "--read / is a policy refusal, stdout={stdout} stderr={err}"
+    );
+    assert!(
+        err.contains("extra read dir"),
+        "--read / must name a read dir: {err}"
+    );
+    assert!(
+        !err.contains("extra write dir"),
+        "--read / must not say write: {err}"
+    );
+    assert!(
+        !err.contains("kernel wrap"),
+        "--read / must not look like a kernel wrap: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_write_slash_names_write_dir_and_exits_3() {
+    let ws = TempDir::new().expect("workspace");
+    std::fs::write(ws.path().join("readme.md"), "ok\n").expect("readme");
+    let out = workpen()
+        .args(["run", "--root"])
+        .arg(ws.path())
+        .args(["--write", "/", "--", "/usr/bin/true"])
+        .output()
+        .expect("spawn");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr={err}");
+    assert!(
+        err.contains("extra write dir"),
+        "--write / must name a write dir: {err}"
+    );
+    assert!(
+        !err.contains("kernel wrap"),
+        "--write / must not look like a kernel wrap: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_root_slash_names_workspace_root_and_exits_3() {
+    let out = workpen()
+        .args(["run", "--root", "/", "--", "/usr/bin/true"])
+        .output()
+        .expect("spawn");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr={err}");
+    assert!(
+        err.contains("workspace root"),
+        "--root / must name workspace root: {err}"
+    );
+    assert!(
+        !err.contains("kernel wrap"),
+        "--root / must not look like a kernel wrap: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn why_root_slash_is_a_denial() {
+    let out = workpen()
+        .args(["why", "--root", "/", "/etc/passwd"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "why --root / must deny, stdout={stdout} stderr={stderr}"
+    );
+    let text = format!("{stdout}{stderr}");
+    assert!(
+        text.contains("filesystem root") || text.contains("workspace root"),
+        "why --root / must name the filesystem root: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("allowed"),
+        "why --root / must not allow /etc/passwd: {stdout}"
     );
 }
 
