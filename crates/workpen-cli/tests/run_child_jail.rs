@@ -727,8 +727,8 @@ fn run_path_python3_print_still_works() {
     );
 }
 
-/// Apple's `/usr/bin/python3` is a CLT stub. Parent resolve or a named
-/// refusal both meet the issue; xcode-select inside Seatbelt does not.
+/// Apple's `/usr/bin/python3` is a CLT stub. Rewrite to the Command Line
+/// Tools copy when it exists; otherwise refuse before spawn.
 #[cfg(target_os = "macos")]
 #[test]
 fn run_usr_bin_python3_clt_stub_meets_ac() {
@@ -744,7 +744,12 @@ fn run_usr_bin_python3_clt_stub_meets_ac() {
         .expect("spawn workpen");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let err = String::from_utf8_lossy(&out.stderr);
-    if out.status.success() {
+    let clt = std::path::Path::new("/Library/Developer/CommandLineTools/usr/bin/python3");
+    if clt.is_file() {
+        assert!(
+            out.status.success(),
+            "CLT python must print 1, stderr={err}"
+        );
         assert_eq!(
             stdout.trim(),
             "1",
@@ -756,9 +761,10 @@ fn run_usr_bin_python3_clt_stub_meets_ac() {
         );
         return;
     }
-    assert!(
-        matches!(out.status.code(), Some(2) | Some(3)),
-        "CLT stub refusal must be exit 2 or 3, status={:?} stdout={stdout} stderr={err}",
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "CLT stub refusal must be exit 3, status={:?} stdout={stdout} stderr={err}",
         out.status.code()
     );
     let lower = err.to_ascii_lowercase();
@@ -772,6 +778,47 @@ fn run_usr_bin_python3_clt_stub_meets_ac() {
     assert!(
         lower.contains("path") || lower.contains("homebrew"),
         "refusal must point at a real interpreter: {err}"
+    );
+}
+
+/// Dest-deny of argv still runs before the stub is rewritten or refused.
+#[cfg(target_os = "macos")]
+#[test]
+fn run_usr_bin_python3_dest_denies_env_before_stub() {
+    if !std::path::Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    std::fs::write(dir.path().join(".env"), "SECRET=1\n").expect("env");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", "/usr/bin/python3", "-c", "print(open('.env').read())"])
+        .output()
+        .expect("spawn workpen");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "dest-deny must be exit 3, stdout={stdout} stderr={err}"
+    );
+    let text = format!("{stdout}{err}");
+    assert!(
+        !text.contains("SECRET"),
+        "dest-deny must not spawn the stub: {text}"
+    );
+    assert!(
+        text.contains(".env") || text.to_ascii_lowercase().contains("dest-deny"),
+        "dest-deny must name the dest, stdout={stdout} stderr={err}"
+    );
+    assert!(
+        !err.contains("xcode-select"),
+        "dest-deny must not spawn xcode-select: {err}"
+    );
+    assert!(
+        !err.contains("Command Line Tools stub"),
+        "dest-deny must win over the stub refusal: {err}"
     );
 }
 

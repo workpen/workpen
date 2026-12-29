@@ -2734,6 +2734,83 @@ fn run_help_names_network_and_not_always_start() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn policy_usr_bin_python3_uses_the_same_resolve() {
+    if !std::path::Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    let out = workpen()
+        .args(["policy", "--root"])
+        .arg(dir.path())
+        .args(["--", "/usr/bin/python3", "-c", "print(1)"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let clt = std::path::Path::new("/Library/Developer/CommandLineTools/usr/bin/python3");
+    if clt.is_file() {
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "policy must allow a rewritable stub: stdout={stdout} stderr={err}"
+        );
+        assert!(!stdout.contains("would-deny"), "{stdout}");
+        return;
+    }
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "policy stub refusal must be exit 3, stdout={stdout} stderr={err}"
+    );
+    assert!(
+        stdout.contains("would-deny") && stdout.contains("Command Line Tools stub"),
+        "policy must name the stub: {stdout} {err}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn probe_usr_bin_python3_rewrites_or_names_the_stub() {
+    if !std::path::Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let out = workpen()
+        .args(["probe", "--", "/usr/bin/python3", "-c", "print(1)"])
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let clt = std::path::Path::new("/Library/Developer/CommandLineTools/usr/bin/python3");
+    if clt.is_file() {
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "probe must start rewritten python: stdout={stdout} stderr={err}"
+        );
+        assert!(
+            stdout.lines().any(|line| line == "probe: hidden"),
+            "{stdout} {err}"
+        );
+        assert!(!err.contains("xcode-select"), "{err}");
+        return;
+    }
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "probe stub refusal is not-started: stdout={stdout} stderr={err}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "probe: not-started"),
+        "{stdout} {err}"
+    );
+    assert!(
+        err.contains("Command Line Tools stub"),
+        "probe must name the stub: {err}"
+    );
+}
+
 #[test]
 fn gc_empty_names_leftover_dir_and_max_age_token() {
     let repo = init_git_repo();
