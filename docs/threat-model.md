@@ -201,7 +201,7 @@ The parent is trusted. The child is not.
   symlink ancestor inside the grant, a missing target, or a target
   outside the grant does not start the child. A lexical inside check is
   not a containment proof. A missing write-deny path is skipped and is not created. No
-  private mount namespace returns `FileGrantReason::Unsupported` and
+  private mount namespace returns `FileGrantReason::RemountUnavailable` and
   does not start the child. A dest-deny path, including the symlink path
   itself, stays the empty hide. Landlock does not subtract the write.
   In-child open of a planted `/tmp/proj/sub/leaked`
@@ -568,7 +568,7 @@ The parent is trusted. The child is not.
   check is not a containment proof. A missing
   write-deny path is skipped and is
   not created. No private mount namespace returns
-  `FileGrantReason::Unsupported` and does not start the child. A
+  `FileGrantReason::RemountUnavailable` and does not start the child. A
   dest-deny path, including the symlink path itself, stays the empty
   hide. Landlock does not subtract the write. On Windows,
   `with_write_deny` sets the read-only attribute on a file before the

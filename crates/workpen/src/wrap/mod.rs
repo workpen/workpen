@@ -371,6 +371,9 @@ pub enum FileGrantReason {
     /// This kernel cannot grant new names in one directory without also
     /// granting the files beneath it. Linux Landlock is that kernel.
     Unsupported,
+    /// Linux write-deny needs a private mount namespace. The host
+    /// could not enter one, so the child is not started.
+    RemountUnavailable,
 }
 
 impl std::fmt::Display for FileGrantReason {
@@ -384,6 +387,9 @@ impl std::fmt::Display for FileGrantReason {
             Self::ParentNotDirectory => "parent is not a directory",
             Self::Unsupported => {
                 "this kernel cannot create new files in one directory without granting the files beneath it"
+            }
+            Self::RemountUnavailable => {
+                "write-deny remount unavailable; child was not started"
             }
         })
     }
@@ -2230,7 +2236,7 @@ impl KernelPolicy {
     /// a target outside the grant does not start the child. A lexical
     /// inside check is not a containment proof.
     /// A missing write-deny path is skipped and is not created. No private
-    /// mount namespace returns [`FileGrantReason::Unsupported`] and does
+    /// mount namespace returns [`FileGrantReason::RemountUnavailable`] and does
     /// not start the child. A dest-deny path, including the symlink path
     /// itself, stays the empty hide. Landlock does not subtract the write.
     /// On Windows, the read-only attribute is set on a file before the
@@ -2254,7 +2260,7 @@ impl KernelPolicy {
             if !linux::write_deny_namespace_available() {
                 return Err(KernelError::FileGrant {
                     path: path.to_path_buf(),
-                    reason: FileGrantReason::Unsupported,
+                    reason: FileGrantReason::RemountUnavailable,
                 });
             }
             let mut policy = self;
@@ -8484,6 +8490,14 @@ mod write_file_grant_tests {
     }
 
     #[test]
+    fn remount_unavailable_names_the_mount_namespace() {
+        assert_eq!(
+            super::FileGrantReason::RemountUnavailable.to_string(),
+            "write-deny remount unavailable; child was not started"
+        );
+    }
+
+    #[test]
     fn write_file_clears_a_deny_glob_on_that_file() {
         let root = tempfile::tempdir().expect("temp");
         let workspace = root.path().join("ws");
@@ -9497,7 +9511,7 @@ mod write_file_grant_tests {
                 matches!(
                     err,
                     super::KernelError::FileGrant {
-                        reason: super::FileGrantReason::Unsupported,
+                        reason: super::FileGrantReason::RemountUnavailable,
                         ..
                     }
                 ),
@@ -9717,7 +9731,7 @@ mod write_file_grant_tests {
                     matches!(
                         err,
                         super::KernelError::FileGrant {
-                            reason: super::FileGrantReason::Unsupported,
+                            reason: super::FileGrantReason::RemountUnavailable,
                             ..
                         }
                     ),
@@ -9815,7 +9829,7 @@ mod write_file_grant_tests {
                     matches!(
                         err,
                         super::KernelError::FileGrant {
-                            reason: super::FileGrantReason::Unsupported,
+                            reason: super::FileGrantReason::RemountUnavailable,
                             ..
                         }
                     ),
