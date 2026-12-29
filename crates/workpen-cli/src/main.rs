@@ -1083,7 +1083,18 @@ fn cmd_probe(args: &[String]) -> Result<ExitCode, String> {
         workpen::policy_enforcement(jail.windows_backend()).as_str()
     );
     let child = if let Some(argv) = command {
-        let mut cmd = Command::new(&argv[0]);
+        // Same parent lookup as `run`. A missing program is not-started,
+        // not a kernel wrap apply failure.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let program = match resolve_child_program(&argv[0], &cwd) {
+            Ok(path) => path,
+            Err(()) => {
+                eprintln!("workpen: command not found: {}", argv[0]);
+                println!("probe: not-started");
+                return Ok(ExitCode::from(1));
+            }
+        };
+        let mut cmd = Command::new(program);
         cmd.args(&argv[1..]);
         cmd
     } else {
