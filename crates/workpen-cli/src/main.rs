@@ -1663,6 +1663,7 @@ fn program_outside_roots(
     !bases.iter().any(|base| canon.starts_with(base))
 }
 
+#[cfg(target_os = "macos")]
 const APPLE_CLT_PYTHON_STUB: &str = "\
 Apple's /usr/bin/python3 is a Command Line Tools stub; it runs xcode-select inside the jail. Use a real interpreter (python3 on PATH or Homebrew).";
 
@@ -2276,21 +2277,29 @@ mod check_dest_json_tests {
 
 #[cfg(test)]
 mod clt_python_stub_tests {
-    use super::{APPLE_CLT_PYTHON_STUB, RUN_HELP};
+    #[cfg(target_os = "macos")]
+    use super::APPLE_CLT_PYTHON_STUB;
+    use super::RUN_HELP;
     #[cfg(target_os = "macos")]
     use std::path::Path;
 
     #[test]
     fn stub_message_names_the_stub_and_a_real_interpreter() {
-        assert!(APPLE_CLT_PYTHON_STUB.contains("/usr/bin/python3"));
-        assert!(APPLE_CLT_PYTHON_STUB.contains("Command Line Tools stub"));
-        assert!(APPLE_CLT_PYTHON_STUB.contains("python3 on PATH or Homebrew"));
-        assert!(!APPLE_CLT_PYTHON_STUB.contains("/Applications/Xcode.app"));
+        assert!(RUN_HELP.contains("/usr/bin/python3"));
+        assert!(RUN_HELP.contains("Command Line Tools stub"));
+        assert!(RUN_HELP.contains("python3 on PATH or Homebrew"));
         assert!(!RUN_HELP.contains("/Applications/Xcode.app"));
         assert!(
             RUN_HELP.contains("/Library/Developer/CommandLineTools/usr/bin/python3"),
             "{RUN_HELP}"
         );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(APPLE_CLT_PYTHON_STUB.contains("/usr/bin/python3"));
+            assert!(APPLE_CLT_PYTHON_STUB.contains("Command Line Tools stub"));
+            assert!(APPLE_CLT_PYTHON_STUB.contains("python3 on PATH or Homebrew"));
+            assert!(!APPLE_CLT_PYTHON_STUB.contains("/Applications/Xcode.app"));
+        }
     }
 
     #[cfg(target_os = "macos")]
