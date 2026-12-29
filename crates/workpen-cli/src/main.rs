@@ -1043,6 +1043,9 @@ fn print_policy(jail: &workpen::KernelPolicy, policy: &DenyPolicy) {
 }
 
 const PROBE_USAGE: &str = "\
+usage: workpen probe [--windows-backend none|mxc|wslc|docker|token] [-- CMD...]";
+
+const PROBE_HELP: &str = "\
 usage: workpen probe [--windows-backend none|mxc|wslc|docker|token] [-- CMD...]
 Starts one child. Calls probe_policy. The child is the program after --. When -- is omitted, the child reads one file outside the workspace.
 The policy is the caller's KernelPolicy (grants, write-denies, network, and Windows backend). This command builds that policy for a private workspace and applies --windows-backend when it is set.
@@ -1054,7 +1057,7 @@ doctor does not start this child.";
 
 fn cmd_probe(args: &[String]) -> Result<ExitCode, String> {
     if wants_help(args) {
-        println!("{PROBE_USAGE}");
+        println!("{PROBE_HELP}");
         return Ok(ExitCode::SUCCESS);
     }
     let mut backend = None;

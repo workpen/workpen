@@ -3101,6 +3101,33 @@ fn probe_help_says_it_starts_a_child() {
 }
 
 #[test]
+fn probe_extra_arg_cites_usage_not_help_body() {
+    let out = workpen()
+        .args(["probe", "not-a-flag"])
+        .output()
+        .expect("spawn");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "probe extra arg must be usage, stdout={stdout} stderr={err}"
+    );
+    assert!(
+        err.contains("probe does not take that argument"),
+        "stderr={err}"
+    );
+    assert!(
+        err.contains("usage: workpen probe"),
+        "extra arg must cite probe usage: {err}"
+    );
+    assert!(
+        !err.contains("Starts one child"),
+        "extra arg must not dump the help body: {err}"
+    );
+}
+
+#[test]
 fn probe_starts_a_child_and_keeps_the_verdict() {
     let out = workpen()
         .args(["probe", "--windows-backend", "none"])
