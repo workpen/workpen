@@ -2722,6 +2722,16 @@ fn run_help_names_network_and_not_always_start() {
         "run help must say the child is not always started: {stdout}"
     );
     assert!(!stdout.contains("always means"));
+    assert!(
+        stdout.contains("/usr/bin/python3")
+            && stdout.contains("stub")
+            && (stdout.contains("PATH") || stdout.contains("Homebrew")),
+        "run help must name Apple's CLT python stub: {stdout}"
+    );
+    assert!(
+        !stdout.contains("/Applications/Xcode.app"),
+        "run help must not catalog Xcode.app: {stdout}"
+    );
 }
 
 #[test]

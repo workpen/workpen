@@ -701,6 +701,80 @@ fn python3_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Homebrew / PATH `python3` already works under the jail. Keep that path.
+#[cfg(unix)]
+#[test]
+fn run_path_python3_print_still_works() {
+    if !python3_available() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", "python3", "-c", "print(1)"])
+        .output()
+        .expect("spawn workpen");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "PATH python3 must still print 1, stderr={err}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "1",
+        "PATH python3 stdout must be 1, stderr={err}"
+    );
+}
+
+/// Apple's `/usr/bin/python3` is a CLT stub. Parent resolve or a named
+/// refusal both meet the issue; xcode-select inside Seatbelt does not.
+#[cfg(target_os = "macos")]
+#[test]
+fn run_usr_bin_python3_clt_stub_meets_ac() {
+    if !std::path::Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let dir = TempDir::new().expect("workspace");
+    let out = Command::new(env!("CARGO_BIN_EXE_workpen"))
+        .args(["run", "--root"])
+        .arg(dir.path())
+        .args(["--", "/usr/bin/python3", "-c", "print(1)"])
+        .output()
+        .expect("spawn workpen");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        assert_eq!(
+            stdout.trim(),
+            "1",
+            "resolved CLT python must print 1, stderr={err}"
+        );
+        assert!(
+            !err.contains("xcode-select"),
+            "child must not run xcode-select inside Seatbelt: {err}"
+        );
+        return;
+    }
+    assert!(
+        matches!(out.status.code(), Some(2) | Some(3)),
+        "CLT stub refusal must be exit 2 or 3, status={:?} stdout={stdout} stderr={err}",
+        out.status.code()
+    );
+    let lower = err.to_ascii_lowercase();
+    assert!(
+        err.contains("/usr/bin/python3")
+            && (lower.contains("stub")
+                || lower.contains("command line tools")
+                || lower.contains("clt")),
+        "refusal must name Apple's CLT stub: {err}"
+    );
+    assert!(
+        lower.contains("path") || lower.contains("homebrew"),
+        "refusal must point at a real interpreter: {err}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn run_timeout_large_stdout_is_captured() {
