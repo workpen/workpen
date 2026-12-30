@@ -4,8 +4,9 @@
 //! The jail CI build denies unused code, and x64 still calls them.
 #![cfg_attr(all(target_arch = "aarch64", feature = "mxc"), allow(dead_code))]
 
+use std::cell::Cell;
 #[cfg(test)]
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -846,6 +847,8 @@ struct AclRestore {
     /// Set when this guard's tree revoke lives outside `tree_revokes`.
     /// Live drop removes that id and walks with no clock.
     stamp_id: Option<u64>,
+    /// SID this jail added. Restore deletes it from the live DACL.
+    revoke_sid: Option<Vec<u8>>,
 }
 impl AclRestore {
     fn restore(&mut self) -> Result<(), KernelError> {
@@ -914,6 +917,25 @@ impl AclRestore {
                     }
                 }
             }
+            self.mark_restored();
+            return Ok(());
+        }
+        if let Some(sid) = self.revoke_sid.as_deref() {
+            // Delete this jail's SID from the live DACL. A snapshot of
+            // the preimage would drop a SID another jail just added.
+            if let Err(err) = revoke_sid_from_current_dacl(&self.path, self.object_type, sid) {
+                if self.object_type == FILE_NO_PROPAGATE && missing_create_files_dir(&err) {
+                    self.mark_restored();
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            if let Some(attributes) = self.restore_attributes {
+                set_file_attributes(&self.path, attributes)?;
+                self.restore_attributes = None;
+            }
+            self.finish_reparse_cover()?;
+            clear_kept_attr_journals(&self.path)?;
             self.mark_restored();
             return Ok(());
         }
@@ -1164,6 +1186,159 @@ fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), 
     Ok(())
 }
 
+fn revoke_sid_from_current_dacl(
+    path: &[u16],
+    object_type: u32,
+    sid_bytes: &[u8],
+) -> Result<(), KernelError> {
+    let _hold = lock_msys_grant()?;
+    if sid_bytes.is_empty() || sid_bytes.len() > 256 {
+        return Err(KernelError::Restore("revoke SID is not usable".into()));
+    }
+    let mut words = vec![0u32; sid_bytes.len().div_ceil(4)];
+    unsafe {
+        ptr::copy_nonoverlapping(
+            sid_bytes.as_ptr(),
+            words.as_mut_ptr().cast(),
+            sid_bytes.len(),
+        );
+    }
+    let sid = words.as_mut_ptr().cast();
+    let mut entry = ExplicitAccessW {
+        grf_access_permissions: 0,
+        grf_access_mode: REVOKE_ACCESS,
+        grf_inheritance: NO_INHERITANCE,
+        trustee: TrusteeW {
+            p_multiple_trustee: ptr::null_mut(),
+            multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+            trustee_form: TRUSTEE_IS_SID,
+            trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstr_name: sid,
+        },
+    };
+    let (current_sd, current_dacl) = current_named_dacl(path, object_type)?;
+    let mut new_acl = ptr::null_mut();
+    let set = unsafe { SetEntriesInAclW(1, &mut entry, current_dacl, &mut new_acl) };
+    if set != 0 {
+        return Err(win32_error("SetEntriesInAclW revoke", set));
+    }
+    let new_acl = LocalMem(new_acl);
+    apply_saved_dacl(path, object_type, new_acl.0)?;
+    drop(current_sd);
+    Ok(())
+}
+
+fn current_named_dacl(path: &[u16], object_type: u32) -> Result<(LocalMem, Handle), KernelError> {
+    const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
+    if object_type == FILE_NO_PROPAGATE {
+        let dir = open_create_files_dir(path).map_err(|err| {
+            let shown =
+                String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
+            KernelError::Restore(format!("{shown}: {err}"))
+        })?;
+        let mut dacl = ptr::null_mut();
+        let mut sd = ptr::null_mut();
+        let got = unsafe {
+            GetSecurityInfo(
+                dir.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if got != 0 {
+            return Err(win32_error("GetSecurityInfo revoke", got));
+        }
+        return Ok((LocalMem(sd), dacl));
+    }
+    if object_type == FILE_REPARSE_NOFOLLOW {
+        let units: Vec<u16> = path.iter().copied().take_while(|unit| *unit != 0).collect();
+        let file_path = PathBuf::from(OsString::from_wide(&units));
+        let file = open_reparse(&file_path, READ_CONTROL | WRITE_DAC)
+            .map_err(|err| KernelError::Restore(format!("{}: {err}", file_path.display())))?;
+        let mut dacl = ptr::null_mut();
+        let mut sd = ptr::null_mut();
+        let got = unsafe {
+            GetSecurityInfo(
+                file.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if got != 0 {
+            return Err(win32_error("GetSecurityInfo revoke", got));
+        }
+        return Ok((LocalMem(sd), dacl));
+    }
+    if object_type == SE_KERNEL_OBJECT {
+        let name = String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
+        let dir = open_object_directory(&name).map_err(|_| {
+            KernelError::Apply("revoke could not reopen the object directory".into())
+        })?;
+        let mut dacl = ptr::null_mut();
+        let mut sd = ptr::null_mut();
+        let got = unsafe {
+            GetSecurityInfo(
+                dir,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        unsafe { CloseHandle(dir) };
+        if got != 0 {
+            return Err(win32_error("GetSecurityInfo revoke", got));
+        }
+        return Ok((LocalMem(sd), dacl));
+    }
+    let wide = path.to_vec();
+    let mut dacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let mut got = 0;
+    for _ in 0..5 {
+        got = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                object_type,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if got != ERROR_INSUFFICIENT_BUFFER {
+            break;
+        }
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+            sd = ptr::null_mut();
+        }
+        std::thread::yield_now();
+    }
+    if got != 0 {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+        return Err(win32_error("GetNamedSecurityInfoW revoke", got));
+    }
+    Ok((LocalMem(sd), dacl))
+}
+
 fn same_journal_path(left: &[u16], right: &[u16]) -> bool {
     let text = |path: &[u16]| {
         String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path))
@@ -1260,6 +1435,7 @@ fn join_live_world_deny(path: &Path) -> Result<Option<AclRestore>, KernelError> 
         restore_attributes: record.attributes,
         journal: Some(journal),
         cover: None,
+        revoke_sid: None,
         stamp_id: None,
     }))
 }
@@ -1288,8 +1464,8 @@ fn dacl_from_mem(mem: &LocalMem) -> Result<Handle, KernelError> {
 }
 
 /// The earliest live journal for `path` saved the DACL from before any
-/// overlapping deny. A later jail restores that snapshot, so a deny
-/// whose journal is already gone is not written back.
+/// overlapping deny. SID-delete restore uses the live DACL. This
+/// snapshot is the fallback for a record that has no SID trailer.
 fn earliest_live_saved_sd(path: &[u16]) -> Option<Vec<u8>> {
     let mut records: Vec<_> = acl_journal::read_records()
         .into_iter()
@@ -1310,17 +1486,28 @@ fn journal_saved_dacl(
     sd: Handle,
     attributes: Option<u32>,
 ) -> Result<Option<PathBuf>, KernelError> {
+    journal_saved_dacl_sid(path, object_type, sd, attributes, None)
+}
+
+fn journal_saved_dacl_sid(
+    path: &[u16],
+    object_type: u32,
+    sd: Handle,
+    attributes: Option<u32>,
+    sid: Option<&[u8]>,
+) -> Result<Option<PathBuf>, KernelError> {
     if sd.is_null() {
         return Ok(None);
     }
     let bytes = security_descriptor_bytes(sd)?;
-    let record = acl_journal::write(
+    let record = acl_journal::write_sid(
         std::process::id(),
         acl_journal::next_order(),
         path,
         object_type,
         &bytes,
         attributes,
+        sid,
     )?;
     Ok(Some(record))
 }
@@ -1415,6 +1602,20 @@ fn apply_journal_record(
     force_same_pid: bool,
 ) -> Result<bool, KernelError> {
     let ignore_pid = force_same_pid.then_some(record.pid);
+    if let Some(sid) = record.sid.as_deref() {
+        if let Err(err) = revoke_sid_from_current_dacl(&record.path, record.object_type, sid) {
+            if record.object_type == FILE_REPARSE_NOFOLLOW
+                && abandoned_temp_reparse(&record.path, &err)
+            {
+                return Ok(true);
+            }
+            if record.object_type == FILE_NO_PROPAGATE && missing_create_files_dir(&err) {
+                return Ok(true);
+            }
+            return Err(err);
+        }
+        return apply_saved_attributes(&record.path, record.attributes);
+    }
     if other_live_journal_holder(&record.path, Some(&record.file), ignore_pid) {
         // Keep the file. The live holder may have saved a later copy.
         return Ok(false);
@@ -1582,11 +1783,10 @@ unsafe extern "system" fn acl_ctrl_handler(kind: u32) -> i32 {
     0
 }
 
-// Unwind in reverse. Two ACEs on one path each saved the DACL from
-// before that ACE. Restoring the later save first would put the earlier
-// ACE back. The grant mutex is not held while the child runs, so two
-// jails can exit together. Their restores must not edit one DACL at once.
-// Drop only eprintln-swallows leftovers.
+// Unwind in reverse. Two ACEs on one path still restore last-in first-out.
+// Each file DACL update holds Local\workpen-msys-grant. Restore deletes
+// this jail's SID from the live DACL. The mutex is not held while the
+// child runs. Drop only eprintln-swallows leftovers.
 fn restore_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
     let _hold = lock_msys_grant()?;
     for guard in guards.iter_mut().rev() {
@@ -1925,6 +2125,7 @@ fn set_create_dir_aces(
     sid: Handle,
     dir_rights: Dword,
 ) -> Result<AclRestore, KernelError> {
+    let _hold = lock_msys_grant()?;
     let wide = wide_path(dir);
     let file = open_create_files_dir(&wide)?;
     let mut owner = ptr::null_mut();
@@ -1976,7 +2177,9 @@ fn set_create_dir_aces(
     }
     let new_acl = LocalMem(new_acl);
     set_kernel_dacl(file.0, new_acl.0)?;
-    let journal = journal_saved_dacl(&wide, FILE_NO_PROPAGATE, sd.0, None)?;
+    let revoke_sid = sid_bytes(sid).ok();
+    let journal =
+        journal_saved_dacl_sid(&wide, FILE_NO_PROPAGATE, sd.0, None, revoke_sid.as_deref())?;
     if let Err(err) = set_kernel_dacl(file.0, new_acl.0) {
         if let Some(path) = &journal {
             acl_journal::forget(path);
@@ -1992,6 +2195,7 @@ fn set_create_dir_aces(
         restore_attributes: None,
         journal,
         cover: None,
+        revoke_sid,
         stamp_id: None,
     })
 }
@@ -2308,6 +2512,7 @@ fn set_kernel_read_entries_at(
     inherit_new: bool,
     remember: bool,
 ) -> Result<Option<AclRestore>, KernelError> {
+    let _hold = lock_msys_grant()?;
     let file = open_create_files_dir(wide)?;
     let mut owner = ptr::null_mut();
     let mut group = ptr::null_mut();
@@ -2359,9 +2564,10 @@ fn set_kernel_read_entries_at(
     }
     let new_acl = LocalMem(new_acl);
     // Child allows stay in this process without a journal file each.
+    let revoke_sid = sid_bytes(sid).ok();
     // One tree record covers a kill. `remember` is the directory itself.
     let journal = if remember {
-        journal_saved_dacl(wide, FILE_NO_PROPAGATE, sd.0, None)?
+        journal_saved_dacl_sid(wide, FILE_NO_PROPAGATE, sd.0, None, revoke_sid.as_deref())?
     } else {
         None
     };
@@ -2392,6 +2598,7 @@ fn set_kernel_read_entries_at(
         restore_attributes: None,
         journal,
         cover: None,
+        revoke_sid,
         stamp_id: None,
     }))
 }
@@ -2509,6 +2716,7 @@ fn tree_revoke_guard(dir: &Path, sid: Handle, skip: &[PathBuf]) -> Result<AclRes
         restore_attributes: None,
         journal: Some(record),
         cover: None,
+        revoke_sid: None,
         stamp_id: None,
     })
 }
@@ -2616,6 +2824,7 @@ fn write_tree_revoke_guard(
         restore_attributes: None,
         journal: Some(record),
         cover: None,
+        revoke_sid: None,
         stamp_id: None,
     })
 }
@@ -3288,6 +3497,7 @@ fn create_files_restore_skips_a_missing_directory() {
         restore_attributes: None,
         journal: None,
         cover: None,
+        revoke_sid: None,
         stamp_id: None,
     };
     restore
@@ -3852,6 +4062,7 @@ fn repair_keeps_the_only_attr_while_another_jail_is_live() {
         restore_attributes: Some(copied_before),
         journal: Some(first.clone()),
         cover: None,
+        revoke_sid: None,
         stamp_id: None,
     };
     guard.restore().expect("overlap");
@@ -5733,6 +5944,7 @@ fn grant_directory_object(
     sid: Handle,
     rights: Dword,
 ) -> Result<AclRestore, KernelError> {
+    let _hold = lock_msys_grant()?;
     let dir = open_object_directory(name)?;
     let mut owner = ptr::null_mut();
     let mut group = ptr::null_mut();
@@ -5778,7 +5990,9 @@ fn grant_directory_object(
     }
     let new_acl = LocalMem(new_acl);
     let wide = wide_os(OsStr::new(name));
-    let journal = journal_saved_dacl(&wide, SE_KERNEL_OBJECT, sd.0, None)?;
+    let revoke_sid = sid_bytes(sid).ok();
+    let journal =
+        journal_saved_dacl_sid(&wide, SE_KERNEL_OBJECT, sd.0, None, revoke_sid.as_deref())?;
     let applied = unsafe {
         SetSecurityInfo(
             dir,
@@ -5806,6 +6020,7 @@ fn grant_directory_object(
         restore_attributes: None,
         journal,
         cover: None,
+        revoke_sid,
         stamp_id: None,
     })
 }
@@ -5892,6 +6107,7 @@ fn null_directory_dacl(
     _restricted: Handle,
     _world: Handle,
 ) -> Result<Option<AclRestore>, KernelError> {
+    let _hold = lock_msys_grant()?;
     let dir = open_directory_for_dacl(name)?;
     let mut owner = ptr::null_mut();
     let mut group = ptr::null_mut();
@@ -5946,6 +6162,7 @@ fn null_directory_dacl(
         restore_attributes: None,
         journal,
         cover: None,
+        revoke_sid: None,
         stamp_id: None,
     }))
 }
@@ -6307,6 +6524,7 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
         restore_attributes: None,
         journal,
         cover: None,
+        revoke_sid: None,
         stamp_id: None,
     }))
 }
@@ -10066,8 +10284,19 @@ fn secure_msys_directory(
     Ok(())
 }
 
+thread_local! {
+    static MSYS_GRANT_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
 fn lock_msys_grant() -> Result<MsysGrantLock, KernelError> {
-    lock_named_mutex(r"Local\workpen-msys-grant")
+    // Same-thread SetNamedSecurityInfo error paths restore under this
+    // mutex. A Windows mutex is not recursive.
+    if MSYS_GRANT_HELD.with(|held| held.get()) {
+        return Ok(MsysGrantLock(ptr::null_mut()));
+    }
+    let lock = lock_named_mutex(r"Local\workpen-msys-grant")?;
+    MSYS_GRANT_HELD.with(|held| held.set(true));
+    Ok(lock)
 }
 
 /// One private MSYS image is debugged at a time. `WaitForDebugEvent` is
@@ -10106,6 +10335,7 @@ impl Drop for MsysGrantLock {
         if self.0.is_null() {
             return;
         }
+        MSYS_GRANT_HELD.with(|held| held.set(false));
         unsafe {
             ReleaseMutex(self.0);
             CloseHandle(self.0);
@@ -11998,6 +12228,7 @@ fn stamp_tree_revoke_guard(
         restore_attributes: None,
         journal: Some(record),
         cover: None,
+        revoke_sid: None,
         stamp_id: Some(id),
     })
 }
@@ -12958,6 +13189,7 @@ fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
         restore_attributes: None,
         journal: None,
         cover: None,
+        revoke_sid: None,
         stamp_id: None,
     }
 }
@@ -13009,6 +13241,7 @@ fn temp_grant_guard(key: &str) -> AclRestore {
         restore_attributes: None,
         journal: None,
         cover: None,
+        revoke_sid: None,
         stamp_id: None,
     }
 }
@@ -15488,6 +15721,7 @@ fn reparse_cover_guard(path: &Path, cover: ReparseCover) -> AclRestore {
         restore_attributes: None,
         journal: None,
         cover: Some(cover),
+        revoke_sid: None,
         stamp_id: None,
     }
 }
@@ -16387,7 +16621,14 @@ fn set_reparse_aces(
         let saved = dacl_from_mem(&current_sd)?;
         (current_sd, saved)
     };
-    let journal = journal_saved_dacl(&wide, FILE_REPARSE_NOFOLLOW, restore_sd.0, attributes)?;
+    let revoke_sid = sid_bytes(sid).ok();
+    let journal = journal_saved_dacl_sid(
+        &wide,
+        FILE_REPARSE_NOFOLLOW,
+        restore_sd.0,
+        attributes,
+        revoke_sid.as_deref(),
+    )?;
     let applied = unsafe {
         SetSecurityInfo(
             file.0,
@@ -16414,6 +16655,7 @@ fn set_reparse_aces(
         restore_attributes: None,
         journal,
         cover: None,
+        revoke_sid,
         stamp_id: None,
     })
 }
@@ -16426,6 +16668,7 @@ fn set_security_aces(
     propagate: bool,
     attributes: Option<u32>,
 ) -> Result<AclRestore, KernelError> {
+    let _hold = lock_msys_grant()?;
     if object_type == SE_FILE_OBJECT {
         let units: Vec<u16> = wide.iter().copied().take_while(|unit| *unit != 0).collect();
         let path = PathBuf::from(OsString::from_wide(&units));
@@ -16515,7 +16758,14 @@ fn set_security_aces(
     } else {
         (current_sd, current_dacl)
     };
-    let journal = journal_saved_dacl(&wide, stored_type, restore_sd.0, attributes)?;
+    let revoke_sid = sid_bytes(sid).ok();
+    let journal = journal_saved_dacl_sid(
+        &wide,
+        stored_type,
+        restore_sd.0,
+        attributes,
+        revoke_sid.as_deref(),
+    )?;
     let forget_journal = |journal: &Option<PathBuf>| {
         if let Some(path) = journal {
             acl_journal::forget(path);
@@ -16548,6 +16798,7 @@ fn set_security_aces(
         restore_attributes: None,
         journal,
         cover: None,
+        revoke_sid,
         stamp_id: None,
     })
 }

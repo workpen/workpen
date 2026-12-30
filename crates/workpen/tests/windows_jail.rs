@@ -3527,6 +3527,164 @@ fn windows_jail_two_git_bash_overlap() {
     });
 }
 
+/// Two processes so each jail has its own package SID.
+fn overlap_git_version_child(ws: &Path, ready: &Path, go: &Path, out: &Path) {
+    let Some(bash) = git_bash() else {
+        fs::write(out, "skip: Git usr\\bin\\bash.exe is not installed").expect("out");
+        return;
+    };
+    fs::write(ready, b"ready").expect("ready");
+    let wait_go = Instant::now();
+    while !go.is_file() {
+        if wait_go.elapsed() > Duration::from_secs(20) {
+            fs::write(out, "go file was not created").expect("out");
+            std::process::exit(1);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let policy = token_jail(ws, std::iter::empty::<&Path>())
+        .expect("jail")
+        .with_network(true);
+    let mut command = bash_cmd(&bash, "git --version");
+    command.env("PATH", overlap_git_path(bash.parent().expect("usr bin")));
+    command.current_dir(ws);
+    let result = policy.run_child_timeout_output(command, Duration::from_secs(45));
+    match result {
+        Ok((_applied, output, timed_out)) => {
+            let text = output_text(&output);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let body = format!(
+                "timed_out={timed_out} status={:?}\nstdout:{stdout}\ntext:{text}",
+                output.status.code()
+            );
+            fs::write(out, &body).expect("out");
+            if timed_out
+                || !output.status.success()
+                || code_is_av(&output.status)
+                || !stdout.contains("git version")
+            {
+                std::process::exit(1);
+            }
+        }
+        Err(err) => {
+            fs::write(out, format!("run_child: {err}")).expect("out");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn overlap_git_path(usr: &Path) -> std::ffi::OsString {
+    let mut path = std::ffi::OsString::from(usr);
+    path.push(";");
+    if let Some(root) = usr.parent().and_then(Path::parent) {
+        path.push(root.join("mingw64").join("bin"));
+        path.push(";");
+        path.push(root.join("cmd"));
+        path.push(";");
+    }
+    if let Some(rest) = std::env::var_os("PATH") {
+        path.push(rest);
+    }
+    path
+}
+
+fn spawn_overlap_git_helper(ws: &Path, ready: &Path, go: &Path, out: &Path) -> std::process::Child {
+    let exe = std::env::current_exe().expect("test exe");
+    let mut child = Command::new(&exe);
+    child.env("WORKPEN_TEST_OVERLAP_GIT_WS", ws);
+    child.env("WORKPEN_TEST_OVERLAP_GIT_READY", ready);
+    child.env("WORKPEN_TEST_OVERLAP_GIT_GO", go);
+    child.env("WORKPEN_TEST_OVERLAP_GIT_OUT", out);
+    child.args([
+        "windows_jail_two_processes_overlap_git_version",
+        "--exact",
+        "--test-threads=1",
+        "--nocapture",
+    ]);
+    child.spawn().expect("spawn overlap helper")
+}
+
+/// Two processes overlap `git --version` in Git bash. Both must exit 0
+/// with a git version line. Permission denied on /mingw64/bin/git is a
+/// failure.
+#[test]
+fn windows_jail_two_processes_overlap_git_version() {
+    if let (Some(ws), Some(ready), Some(go), Some(out)) = (
+        std::env::var_os("WORKPEN_TEST_OVERLAP_GIT_WS"),
+        std::env::var_os("WORKPEN_TEST_OVERLAP_GIT_READY"),
+        std::env::var_os("WORKPEN_TEST_OVERLAP_GIT_GO"),
+        std::env::var_os("WORKPEN_TEST_OVERLAP_GIT_OUT"),
+    ) {
+        overlap_git_version_child(
+            Path::new(&ws),
+            Path::new(&ready),
+            Path::new(&go),
+            Path::new(&out),
+        );
+        return;
+    }
+    with_jail_lock(|| {
+        let Some(bash) = git_bash() else {
+            eprintln!("skip: Git usr\\bin\\bash.exe is not installed");
+            return;
+        };
+        let dll = bash.parent().expect("usr bin").join("msys-2.0.dll");
+        if !dll.is_file() {
+            eprintln!("skip: msys-2.0.dll is not installed");
+            return;
+        }
+        for round in 0..8 {
+            let left = TempDir::new().expect("left workspace");
+            let right = TempDir::new().expect("right workspace");
+            let ready_a = left.path().join("ready.txt");
+            let ready_b = right.path().join("ready.txt");
+            let go = left.path().join("go.txt");
+            let out_a = left.path().join("out.txt");
+            let out_b = right.path().join("out.txt");
+            let mut child_a = spawn_overlap_git_helper(left.path(), &ready_a, &go, &out_a);
+            let mut child_b = spawn_overlap_git_helper(right.path(), &ready_b, &go, &out_b);
+            let wait_ready = Instant::now();
+            while !ready_a.is_file() || !ready_b.is_file() {
+                if wait_ready.elapsed() > Duration::from_secs(30) {
+                    let _ = child_a.kill();
+                    let _ = child_b.kill();
+                    panic!("round {round}: helper did not become ready");
+                }
+                if let Some(status) = child_a.try_wait().expect("try_wait a") {
+                    let _ = child_b.kill();
+                    panic!(
+                        "round {round}: helper a exited before go ({status}): {}",
+                        fs::read_to_string(&out_a).unwrap_or_default()
+                    );
+                }
+                if let Some(status) = child_b.try_wait().expect("try_wait b") {
+                    let _ = child_a.kill();
+                    panic!(
+                        "round {round}: helper b exited before go ({status}): {}",
+                        fs::read_to_string(&out_b).unwrap_or_default()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            fs::write(&go, b"go").expect("go");
+            let status_a = child_a.wait().expect("wait a");
+            let status_b = child_b.wait().expect("wait b");
+            let text_a = fs::read_to_string(&out_a).unwrap_or_default();
+            let text_b = fs::read_to_string(&out_b).unwrap_or_default();
+            assert!(status_a.success(), "round {round} a: {status_a} {text_a}");
+            assert!(status_b.success(), "round {round} b: {status_b} {text_b}");
+            assert!(
+                text_a.contains("git version"),
+                "round {round} a stdout must contain a git version line: {text_a}"
+            );
+            assert!(
+                text_b.contains("git version"),
+                "round {round} b stdout must contain a git version line: {text_b}"
+            );
+        }
+    });
+}
+
 #[test]
 fn windows_jail_msys_copy_failure_does_not_start() {
     with_jail_lock(|| {

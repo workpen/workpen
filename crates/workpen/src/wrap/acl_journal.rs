@@ -28,6 +28,9 @@ pub(super) struct Record {
     /// Previous file attributes when this record carries an `ATTR` trailer.
     /// `None` is a record with no trailer, including every 0.17.0 journal.
     pub attributes: Option<u32>,
+    /// Package SID this pid added. Restore deletes this SID from the
+    /// live DACL. `None` is a snapshot record from before SID delete.
+    pub sid: Option<Vec<u8>>,
     pub file: PathBuf,
 }
 
@@ -53,11 +56,23 @@ pub(super) fn write(
     sd: &[u8],
     attributes: Option<u32>,
 ) -> Result<PathBuf, KernelError> {
+    write_sid(pid, order, path, object_type, sd, attributes, None)
+}
+
+pub(super) fn write_sid(
+    pid: u32,
+    order: u64,
+    path: &[u16],
+    object_type: u32,
+    sd: &[u8],
+    attributes: Option<u32>,
+    sid: Option<&[u8]>,
+) -> Result<PathBuf, KernelError> {
     let dir = super::ensure_acl_journal_dir()?;
     let name = format!("{pid:010}-{order:016x}.wpacl");
     let final_path = dir.join(&name);
     let partial = dir.join(format!("{name}.partial"));
-    let bytes = encode(pid, order, object_type, path, sd, attributes);
+    let bytes = encode(pid, order, object_type, path, sd, attributes, sid);
     {
         let mut file = File::create(&partial).map_err(|err| {
             KernelError::Apply(format!("acl journal {}: {err}", partial.display()))
@@ -174,6 +189,7 @@ fn encode(
     path: &[u16],
     sd: &[u8],
     attributes: Option<u32>,
+    sid: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + path.len() * 2 + sd.len() + 8);
     out.extend_from_slice(MAGIC);
@@ -192,6 +208,12 @@ fn encode(
     if let Some(attributes) = attributes {
         out.extend_from_slice(b"ATTR");
         out.extend_from_slice(&attributes.to_le_bytes());
+    }
+    if let Some(sid) = sid {
+        out.extend_from_slice(b"SID1");
+        let sid_len = u32::try_from(sid.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&sid_len.to_le_bytes());
+        out.extend_from_slice(&sid[..sid_len as usize]);
     }
     out
 }
@@ -225,6 +247,10 @@ fn decode(bytes: &[u8]) -> Option<Record> {
     at += sd_len;
     // A short or absent trailer is a DACL-only record. Do not reject it.
     let attributes = decode_attr_trailer(bytes, at);
+    if attributes.is_some() {
+        at += 8;
+    }
+    let sid = decode_sid_trailer(bytes, at);
     Some(Record {
         pid,
         order,
@@ -232,6 +258,7 @@ fn decode(bytes: &[u8]) -> Option<Record> {
         path,
         sd,
         attributes,
+        sid,
         file: PathBuf::new(),
     })
 }
@@ -243,6 +270,15 @@ fn decode_attr_trailer(bytes: &[u8], at: usize) -> Option<u32> {
         return None;
     }
     Some(u32::from_le_bytes(rest[4..8].try_into().ok()?))
+}
+
+fn decode_sid_trailer(bytes: &[u8], at: usize) -> Option<Vec<u8>> {
+    let rest = bytes.get(at..)?;
+    if rest.len() < 8 || &rest[..4] != b"SID1" {
+        return None;
+    }
+    let len = u32::from_le_bytes(rest[4..8].try_into().ok()?) as usize;
+    rest.get(8..8 + len).map(|sid| sid.to_vec())
 }
 
 fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {

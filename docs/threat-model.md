@@ -257,9 +257,12 @@ The parent is trusted. The child is not.
   `Local\workpen-msys-grant` for that update, so one write cannot
   drop another jail's ACE. Every existing section and mutant in
   that directory, including `shared.5` and `tty_list::mutex.0`,
-  gets the same allow. That mutex covers the DACL update only.
-  It is not held until the Git bash process exits, so a second
-  jail can open `shared.5` while the first bash is still running.
+  gets the same allow. That mutex also covers each file DACL
+  read-modify-write. Restore deletes only this jail's SID from the
+  DACL that is current at restore time. It does not write a saved
+  preimage over a newer descriptor. The mutex is not held until the
+  Git bash process exits, so a second jail can open `shared.5`
+  while the first bash is still running.
   MSYS then creates its
   signal pipe during `msys-2.0.dll` startup with a user security
   descriptor that does not name `S-1-5-12`, then opens the write end.
@@ -385,6 +388,8 @@ The parent is trusted. The child is not.
   is left on `WinSta0`. A second jail starts while the first is still
   running. Two overlapping Git bash processes must both exit 0, and
   `CreateFileMapping shared.5` must not return Win32 error 5.
+  Restore removes only this jail's SID from the current DACL.
+  `Local\workpen-msys-grant` covers each file DACL update.
   It does not wait for that jail to leave the window station.
   A program that issues the win32k syscall itself
   skips a user32 stub. The job limit still covers that call when
