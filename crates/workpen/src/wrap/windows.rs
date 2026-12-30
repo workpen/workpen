@@ -3663,10 +3663,7 @@ fn msys_grant_lock_nests_on_the_same_thread() {
 }
 
 #[cfg(test)]
-fn dacl_has_sid(path: &Path, sid: &[u8]) -> bool {
-    let Ok(acl) = file_acl_bytes(path) else {
-        return false;
-    };
+fn acl_bytes_have_sid(acl: &[u8], sid: &[u8]) -> bool {
     if acl.len() < 8 {
         return false;
     }
@@ -3686,6 +3683,35 @@ fn dacl_has_sid(path: &Path, sid: &[u8]) -> bool {
         offset += ace_size;
     }
     false
+}
+
+#[cfg(test)]
+fn dacl_has_sid(path: &Path, sid: &[u8]) -> bool {
+    let Ok(acl) = file_acl_bytes(path) else {
+        return false;
+    };
+    acl_bytes_have_sid(&acl, sid)
+}
+
+#[cfg(test)]
+fn reparse_dacl_has_sid(path: &Path, sid: &[u8]) -> bool {
+    let wide = wide_path(path);
+    let Ok((sd, dacl)) = current_named_dacl(&wide, FILE_REPARSE_NOFOLLOW) else {
+        return false;
+    };
+    if dacl.is_null() {
+        return false;
+    }
+    let size = unsafe { dacl.cast::<u8>().add(2).cast::<u16>().read_unaligned() } as usize;
+    if size < 8 || size > 1_048_576 {
+        return false;
+    }
+    let mut bytes = vec![0u8; size];
+    unsafe {
+        ptr::copy_nonoverlapping(dacl.cast::<u8>(), bytes.as_mut_ptr(), size);
+    }
+    drop(sd);
+    acl_bytes_have_sid(&bytes, sid)
 }
 
 #[cfg(test)]
@@ -3809,9 +3835,7 @@ fn repair_dead_sid_on_a_temp_reparse() {
     let target = dir.path().join("target.txt");
     std::fs::write(&target, b"x").expect("target");
     let link = dir.path().join("link.txt");
-    if std::os::windows::fs::symlink_file(&target, &link).is_err() {
-        return;
-    }
+    std::os::windows::fs::symlink_file(&target, &link).expect("symlink");
     let sid = RestrictedSid::isolated(0x57C3).expect("sid");
     let mut guard = set_acl_entry(
         &link,
@@ -3821,15 +3845,24 @@ fn repair_dead_sid_on_a_temp_reparse() {
         NO_INHERITANCE,
     )
     .expect("reparse ace");
+    assert_eq!(
+        guard.object_type, FILE_REPARSE_NOFOLLOW,
+        "grant must stamp the reparse, not the target"
+    );
     let bytes = sid_bytes(sid.0).expect("bytes");
-    let sd = file_dacl_bytes(&link).unwrap_or_default();
+    assert!(
+        reparse_dacl_has_sid(&link, &bytes),
+        "grant must put the SID on the reparse DACL"
+    );
+    let wide = wide_path(&link);
+    let (sd_mem, _) = current_named_dacl(&wide, FILE_REPARSE_NOFOLLOW).expect("reparse sd");
+    let sd = security_descriptor_bytes(sd_mem.0).expect("sd bytes");
     if let Some(path) = guard.journal.take() {
         acl_journal::forget(&path);
     }
     guard.restored = true;
     let (dead, _cmd) = dead_cmd_pid();
-    let wide = wide_path(&link);
-    acl_journal::write_sid(
+    let journal = acl_journal::write_sid(
         dead,
         1,
         &wide,
@@ -3840,6 +3873,14 @@ fn repair_dead_sid_on_a_temp_reparse() {
     )
     .expect("dead reparse");
     repair_abandoned_acl_journals().expect("repair");
+    assert!(
+        !reparse_dacl_has_sid(&link, &bytes),
+        "dead SID must be gone from the reparse DACL"
+    );
+    assert!(
+        !journal.is_file(),
+        "dead FILE_REPARSE_NOFOLLOW journal must be gone"
+    );
 }
 
 #[cfg(test)]
