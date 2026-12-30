@@ -259,6 +259,9 @@ The parent is trusted. The child is not.
   that directory, including `shared.5` and `tty_list::mutex.0`,
   gets the same allow. That mutex also covers each file DACL
   read-modify-write, NPFS, and object-directory DACL updates.
+  `Local\workpen-temp-grant` is taken before `Local\workpen-msys-grant`
+  when both are needed. Restore never waits on temp-grant while
+  msys-grant is held, including same-thread msys re-entry.
   Restore deletes this jail's SID from the current file DACL when
   no live journal still names that SID. Named-pipe and
   `\BaseNamedObjects\Restricted` restores wait for the last live

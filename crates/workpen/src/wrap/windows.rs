@@ -1066,6 +1066,15 @@ impl Drop for AclRestore {
         if self.restored {
             return;
         }
+        // TEMP_GRANT takes Local\workpen-temp-grant. Holding
+        // Local\workpen-msys-grant across that wait deadlocks a
+        // grant that already holds temp-grant and waits for msys.
+        if self.object_type == TEMP_GRANT {
+            if let Err(err) = self.restore() {
+                eprintln!("workpen: {err}");
+            }
+            return;
+        }
         // Another jail may be restoring the same shared directory.
         let _hold = lock_msys_grant();
         if let Err(err) = self.restore() {
@@ -1822,10 +1831,25 @@ unsafe extern "system" fn acl_ctrl_handler(kind: u32) -> i32 {
 // Each file DACL update holds Local\workpen-msys-grant. Restore deletes
 // this jail's SID from the live DACL. The mutex is not held while the
 // child runs. Drop only eprintln-swallows leftovers.
+// TEMP_GRANT takes Local\workpen-temp-grant. Never wait on that mutex
+// while msys-grant is held: grant_platform_temp holds temp-grant, then
+// waits on msys-grant.
 fn restore_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
+    restore_temp_grant_guards(guards)?;
     let _hold = lock_msys_grant()?;
     for guard in guards.iter_mut().rev() {
-        guard.restore()?;
+        if guard.object_type != TEMP_GRANT {
+            guard.restore()?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_temp_grant_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
+    for guard in guards.iter_mut().rev() {
+        if guard.object_type == TEMP_GRANT {
+            guard.restore()?;
+        }
     }
     Ok(())
 }
@@ -3660,6 +3684,92 @@ fn msys_grant_lock_nests_on_the_same_thread() {
     let after = lock_msys_grant().expect("after");
     assert!(!after.mutex.is_null());
     drop(after);
+}
+
+#[cfg(test)]
+#[test]
+fn lock_temp_grant_refuses_while_msys_grant_is_held() {
+    let _msys = lock_msys_grant().expect("msys");
+    let err = match lock_temp_grant() {
+        Ok(_) => panic!("must not wait on temp grant while msys grant is held"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("msys grant is held"), "{err}");
+}
+
+#[cfg(test)]
+#[test]
+fn nested_msys_grant_still_blocks_temp_grant() {
+    let outer = lock_msys_grant().expect("outer");
+    let inner = lock_msys_grant().expect("inner");
+    let err = match lock_temp_grant() {
+        Ok(_) => panic!("nested msys still holds the named mutex"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("msys grant is held"), "{err}");
+    drop(inner);
+    drop(outer);
+}
+
+#[cfg(test)]
+fn lock_order_probe_path(pid: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("workpen-lock-order-{pid}.txt"))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "spawned by restore_guards_temp_grant_does_not_deadlock_with_temp_then_msys"]
+fn hold_temp_grant_then_msys_briefly() {
+    let pid = std::process::id();
+    let probe = lock_order_probe_path(pid);
+    let _temp = lock_temp_grant().expect("temp");
+    std::fs::write(&probe, b"temp").expect("ready");
+    std::thread::sleep(Duration::from_millis(1000));
+    let _msys = lock_msys_grant().expect("msys");
+    std::fs::write(&probe, b"both").expect("both");
+}
+
+#[cfg(test)]
+#[test]
+fn restore_guards_temp_grant_does_not_deadlock_with_temp_then_msys() {
+    let exe = std::env::current_exe().expect("test exe");
+    let mut child = Command::new(exe)
+        .args([
+            "hold_temp_grant_then_msys_briefly",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .spawn()
+        .expect("helper");
+    let pid = child.id();
+    let probe = lock_order_probe_path(pid);
+    let started = std::time::Instant::now();
+    let mut ready = false;
+    while started.elapsed() < Duration::from_secs(10) {
+        if std::fs::read(&probe).ok().as_deref() == Some(&b"temp"[..]) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&probe);
+        panic!("helper did not take temp grant");
+    }
+    let mut guards = vec![temp_grant_guard("deadlockprobe")];
+    let restore_started = std::time::Instant::now();
+    let restored = restore_guards(&mut guards);
+    let restore_wait = restore_started.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&probe);
+    restored.expect("restore");
+    assert!(
+        restore_wait < Duration::from_secs(10),
+        "restore_guards waited on temp grant while msys grant was held: {restore_wait:?}"
+    );
 }
 
 #[cfg(test)]
@@ -13642,6 +13752,11 @@ impl TempGrantFile {
 }
 
 fn lock_temp_grant() -> Result<TempGrantLock, KernelError> {
+    if MSYS_GRANT_HELD.with(|held| held.get()) {
+        return Err(KernelError::Apply(
+            "temp grant lock taken while msys grant is held".into(),
+        ));
+    }
     let name = wide_os(OsStr::new(r"Local\workpen-temp-grant"));
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
     if mutex.is_null() {
@@ -16709,9 +16824,22 @@ impl Drop for WslcWriteSession {
 
 #[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
 fn restore_each(guards: &mut [AclRestore]) -> Result<(), KernelError> {
-    let _hold = lock_msys_grant()?;
     let mut first = None;
     for guard in guards.iter_mut().rev() {
+        if guard.object_type != TEMP_GRANT {
+            continue;
+        }
+        if let Err(err) = guard.restore()
+            && first.is_none()
+        {
+            first = Some(err);
+        }
+    }
+    let _hold = lock_msys_grant()?;
+    for guard in guards.iter_mut().rev() {
+        if guard.object_type == TEMP_GRANT {
+            continue;
+        }
         if let Err(err) = guard.restore()
             && first.is_none()
         {
