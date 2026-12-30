@@ -965,7 +965,11 @@ const CELLS: &[Cell] = &[
         Column::TokenRunChild,
         Expect::Allow,
         Job::Overlap,
-        None,
+        cite(
+            JAIL,
+            "windows_jail_two_processes_overlap_git_version",
+            "git version",
+        ),
         false,
     ),
     cell(

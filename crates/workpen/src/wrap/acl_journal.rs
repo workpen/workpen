@@ -28,6 +28,9 @@ pub(super) struct Record {
     /// Previous file attributes when this record carries an `ATTR` trailer.
     /// `None` is a record with no trailer, including every 0.17.0 journal.
     pub attributes: Option<u32>,
+    /// Package SID this pid added. Restore deletes this SID from the
+    /// live DACL. `None` is a snapshot record from before SID delete.
+    pub sid: Option<Vec<u8>>,
     pub file: PathBuf,
 }
 
@@ -53,11 +56,23 @@ pub(super) fn write(
     sd: &[u8],
     attributes: Option<u32>,
 ) -> Result<PathBuf, KernelError> {
+    write_sid(pid, order, path, object_type, sd, attributes, None)
+}
+
+pub(super) fn write_sid(
+    pid: u32,
+    order: u64,
+    path: &[u16],
+    object_type: u32,
+    sd: &[u8],
+    attributes: Option<u32>,
+    sid: Option<&[u8]>,
+) -> Result<PathBuf, KernelError> {
     let dir = super::ensure_acl_journal_dir()?;
     let name = format!("{pid:010}-{order:016x}.wpacl");
     let final_path = dir.join(&name);
     let partial = dir.join(format!("{name}.partial"));
-    let bytes = encode(pid, order, object_type, path, sd, attributes);
+    let bytes = encode(pid, order, object_type, path, sd, attributes, sid);
     {
         let mut file = File::create(&partial).map_err(|err| {
             KernelError::Apply(format!("acl journal {}: {err}", partial.display()))
@@ -174,6 +189,7 @@ fn encode(
     path: &[u16],
     sd: &[u8],
     attributes: Option<u32>,
+    sid: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + path.len() * 2 + sd.len() + 8);
     out.extend_from_slice(MAGIC);
@@ -192,6 +208,12 @@ fn encode(
     if let Some(attributes) = attributes {
         out.extend_from_slice(b"ATTR");
         out.extend_from_slice(&attributes.to_le_bytes());
+    }
+    if let Some(sid) = sid {
+        out.extend_from_slice(b"SID1");
+        let sid_len = u32::try_from(sid.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&sid_len.to_le_bytes());
+        out.extend_from_slice(&sid[..sid_len as usize]);
     }
     out
 }
@@ -225,6 +247,14 @@ fn decode(bytes: &[u8]) -> Option<Record> {
     at += sd_len;
     // A short or absent trailer is a DACL-only record. Do not reject it.
     let attributes = decode_attr_trailer(bytes, at);
+    if attributes.is_some() {
+        at += 8;
+    }
+    let sid = match parse_sid_trailer(bytes, at) {
+        SidTrailer::Absent => None,
+        SidTrailer::Present(sid) => Some(sid),
+        SidTrailer::Corrupt => return None,
+    };
     Some(Record {
         pid,
         order,
@@ -232,6 +262,7 @@ fn decode(bytes: &[u8]) -> Option<Record> {
         path,
         sd,
         attributes,
+        sid,
         file: PathBuf::new(),
     })
 }
@@ -245,11 +276,94 @@ fn decode_attr_trailer(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(rest[4..8].try_into().ok()?))
 }
 
+enum SidTrailer {
+    Absent,
+    Present(Vec<u8>),
+    Corrupt,
+}
+
+fn parse_sid_trailer(bytes: &[u8], at: usize) -> SidTrailer {
+    let Some(rest) = bytes.get(at..) else {
+        return SidTrailer::Absent;
+    };
+    if rest.len() < 4 || &rest[..4] != b"SID1" {
+        return SidTrailer::Absent;
+    }
+    if rest.len() < 8 {
+        return SidTrailer::Corrupt;
+    }
+    let Ok(len_bytes) = rest[4..8].try_into() else {
+        return SidTrailer::Corrupt;
+    };
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if !(8..=256).contains(&len) {
+        return SidTrailer::Corrupt;
+    }
+    match rest.get(8..8 + len) {
+        Some(sid) => SidTrailer::Present(sid.to_vec()),
+        None => SidTrailer::Corrupt,
+    }
+}
+
 fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
     let end = at.checked_add(4)?;
     let chunk = bytes.get(*at..end)?;
     *at = end;
     Some(u32::from_le_bytes(chunk.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod trailer_tests {
+    use super::*;
+
+    const PATH: &[u16] = &[b'C' as u16, b':' as u16];
+    const SD: &[u8] = &[1, 0, 4, 0];
+    const SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0];
+
+    #[test]
+    fn decode_sid_only() {
+        let bytes = encode(7, 3, 1, PATH, SD, None, Some(SID));
+        let rec = decode(&bytes).expect("decode");
+        assert_eq!(rec.pid, 7);
+        assert_eq!(rec.order, 3);
+        assert_eq!(rec.sd, SD);
+        assert_eq!(rec.attributes, None);
+        assert_eq!(rec.sid.as_deref(), Some(SID));
+    }
+
+    #[test]
+    fn decode_attr_and_sid() {
+        let bytes = encode(1, 1, 1, PATH, SD, Some(32), Some(SID));
+        let rec = decode(&bytes).expect("decode");
+        assert_eq!(rec.attributes, Some(32));
+        assert_eq!(rec.sid.as_deref(), Some(SID));
+    }
+
+    #[test]
+    fn decode_attr_only() {
+        let bytes = encode(1, 1, 1, PATH, SD, Some(32), None);
+        let rec = decode(&bytes).expect("decode");
+        assert_eq!(rec.attributes, Some(32));
+        assert_eq!(rec.sid, None);
+    }
+
+    #[test]
+    fn decode_no_trailer() {
+        let bytes = encode(1, 1, 1, PATH, SD, None, None);
+        let rec = decode(&bytes).expect("decode");
+        assert_eq!(rec.attributes, None);
+        assert_eq!(rec.sid, None);
+        assert_eq!(rec.sd, SD);
+    }
+
+    #[test]
+    fn decode_truncated_sid1_is_rejected() {
+        let mut bytes = encode(1, 1, 1, PATH, SD, None, None);
+        bytes.extend_from_slice(b"SID1");
+        bytes.extend_from_slice(&20u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 3]);
+        assert!(decode(&bytes).is_none());
+    }
 }
 
 fn read_u64(bytes: &[u8], at: &mut usize) -> Option<u64> {
