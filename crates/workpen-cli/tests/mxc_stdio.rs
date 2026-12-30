@@ -27,10 +27,10 @@ fn mxc_run_forwards_child_stdout() {
     let text = format!("{stdout}{stderr}");
     // GitHub's Windows runner cannot load the process-container DLL.
     // The library MXC tests return before spawn in that case.
-    if text.contains("processmodel.dll did not load")
-        || text.contains("not available")
-        || text.contains("WindowsBackend")
-    {
+    if text.contains("processmodel.dll did not load") {
+        if std::env::var_os("WORKPEN_MXC_CI").is_some() {
+            panic!("WORKPEN_MXC_CI is set but the process container probe did not select Mxc");
+        }
         return;
     }
     assert!(

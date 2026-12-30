@@ -1835,23 +1835,43 @@ unsafe extern "system" fn acl_ctrl_handler(kind: u32) -> i32 {
 // while msys-grant is held: grant_platform_temp holds temp-grant, then
 // waits on msys-grant.
 fn restore_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
-    restore_temp_grant_guards(guards)?;
+    let mut first = None;
+    if let Err(err) = restore_temp_grant_guards(guards) {
+        first = Some(err);
+    }
     let _hold = lock_msys_grant()?;
     for guard in guards.iter_mut().rev() {
-        if guard.object_type != TEMP_GRANT {
-            guard.restore()?;
+        if guard.object_type == TEMP_GRANT {
+            continue;
+        }
+        if let Err(err) = guard.restore()
+            && first.is_none()
+        {
+            first = Some(err);
         }
     }
-    Ok(())
+    match first {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn restore_temp_grant_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
+    let mut first = None;
     for guard in guards.iter_mut().rev() {
-        if guard.object_type == TEMP_GRANT {
-            guard.restore()?;
+        if guard.object_type != TEMP_GRANT {
+            continue;
+        }
+        if let Err(err) = guard.restore()
+            && first.is_none()
+        {
+            first = Some(err);
         }
     }
-    Ok(())
+    match first {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 pub(super) unsafe fn free_sid(sid: Handle) {
@@ -3695,6 +3715,36 @@ fn lock_temp_grant_refuses_while_msys_grant_is_held() {
         Err(err) => err,
     };
     assert!(err.to_string().contains("msys grant is held"), "{err}");
+}
+
+#[cfg(test)]
+#[test]
+fn restore_guards_restores_later_guards_after_temp_error() {
+    let _msys = lock_msys_grant().expect("msys");
+    let mut guards = vec![
+        temp_grant_guard("qa-temp-miss"),
+        AclRestore {
+            path: Vec::new(),
+            object_type: REPARSE_COVER_ONLY,
+            _sd: LocalMem(ptr::null_mut()),
+            dacl: ptr::null_mut(),
+            restored: false,
+            restore_attributes: None,
+            journal: None,
+            cover: None,
+            stamp_id: None,
+            revoke_sid: None,
+        },
+    ];
+    let err = match restore_guards(&mut guards) {
+        Ok(()) => panic!("TEMP restore must fail while msys grant is held"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("msys grant is held"), "{err}");
+    assert!(
+        guards[1].restored,
+        "REPARSE_COVER_ONLY must restore after TEMP error"
+    );
 }
 
 #[cfg(test)]
@@ -10726,7 +10776,7 @@ fn lock_named_mutex(name: &str) -> Result<Handle, KernelError> {
     if wait == WAIT_TIMEOUT {
         unsafe { CloseHandle(mutex) };
         return Err(KernelError::Apply(
-            "msys grant lock busy; child was not started".into(),
+            "msys grant lock busy; child was not started; wait for the other workpen Git jail to exit and retry".into(),
         ));
     }
     if wait != 0 && wait != 0x80 {
@@ -13754,7 +13804,7 @@ impl TempGrantFile {
 fn lock_temp_grant() -> Result<TempGrantLock, KernelError> {
     if MSYS_GRANT_HELD.with(|held| held.get()) {
         return Err(KernelError::Apply(
-            "temp grant lock taken while msys grant is held".into(),
+            "temp grant lock taken while msys grant is held; TEMP restore runs after that grant is dropped".into(),
         ));
     }
     let name = wide_os(OsStr::new(r"Local\workpen-temp-grant"));
@@ -13766,7 +13816,7 @@ fn lock_temp_grant() -> Result<TempGrantLock, KernelError> {
     if wait == WAIT_TIMEOUT {
         unsafe { CloseHandle(mutex) };
         return Err(KernelError::Apply(
-            "temp grant lock busy; child was not started".into(),
+            "temp grant lock busy; child was not started; wait for the other workpen temp grant to exit and retry".into(),
         ));
     }
     if wait != 0 && wait != 0x80 {
@@ -16824,32 +16874,7 @@ impl Drop for WslcWriteSession {
 
 #[cfg(all(feature = "mxc", any(test, feature = "wslc")))]
 fn restore_each(guards: &mut [AclRestore]) -> Result<(), KernelError> {
-    let mut first = None;
-    for guard in guards.iter_mut().rev() {
-        if guard.object_type != TEMP_GRANT {
-            continue;
-        }
-        if let Err(err) = guard.restore()
-            && first.is_none()
-        {
-            first = Some(err);
-        }
-    }
-    let _hold = lock_msys_grant()?;
-    for guard in guards.iter_mut().rev() {
-        if guard.object_type == TEMP_GRANT {
-            continue;
-        }
-        if let Err(err) = guard.restore()
-            && first.is_none()
-        {
-            first = Some(err);
-        }
-    }
-    match first {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    restore_guards(guards)
 }
 
 #[cfg(all(feature = "mxc", any(test, feature = "wslc")))]

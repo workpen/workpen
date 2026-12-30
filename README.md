@@ -70,7 +70,8 @@ workpen run --root . -- /bin/cat notes.md
 `.env` is dest-deny. `notes.txt` is a hardlink of `.env`, so dest-deny
 too. `workpen run` on `.env` refuses and does not print the secret.
 `notes.md` is ordinary: `why` prints allowed, `run` prints
-`hello notes`. From this repo, `bash examples/dest-deny.sh` is the
+`hello notes`. `workpen why --json --root . .env` prints one object
+(`result`, `exit`, `path`). From this repo, `bash examples/dest-deny.sh` is the
 same commands.
 
 `workpen run` checks dest-deny before it starts the child. By default
@@ -167,7 +168,7 @@ ordinary file.
 returns. A startup that never reaches apply still ends at that limit.
 The process exits 124. Units are `s`, `m`, `h`, and `d`.
 
-Commands: `why`, `run`, `policy`, `gc`, `init`, `doctor`, `probe`. `workpen --help` prints usage. `workpen doctor` reports whether this machine can jail a child and does not start one. It prints `enforcement: full` or `enforcement: partial`. `partial` is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named `wslc` or `docker` backend whose doctor probe fails. A quoted secret path stays denied when the call has another argument, such as `open('.env','r')`. Node `String.fromCharCode`, `Buffer.from` with a base64 argument, Ruby `Integer#chr`, and Perl `chr` are denied the same way as Python `chr` and `base64`. A visible plus-join such as `open('.' + 'env')` stays allowed. `workpen probe` calls `probe_policy`. The child is the program after `--`. When `--` is omitted, the child reads one file outside the workspace. The policy is the caller's `KernelPolicy` (grants, write-denies, network, and Windows backend). When the child does not run, workpen prints the start error on stderr.
+Commands: `why`, `run`, `policy`, `gc`, `init`, `doctor`, `probe`. `workpen --help` prints usage. `why --json` prints one object. `workpen doctor` reports whether this machine can jail a child and does not start one. It prints `enforcement: full` or `enforcement: partial`. `partial` is no OS jail, the Windows ACL token, a Landlock ABI below V6, or a named `wslc` or `docker` backend whose doctor probe fails. A quoted secret path stays denied when the call has another argument, such as `open('.env','r')`. Node `String.fromCharCode`, `Buffer.from` with a base64 argument, Ruby `Integer#chr`, and Perl `chr` are denied the same way as Python `chr` and `base64`. A visible plus-join such as `open('.' + 'env')` stays allowed. `workpen probe` calls `probe_policy`. The child is the program after `--`. When `--` is omitted, the child reads one file outside the workspace. The policy is the caller's `KernelPolicy` (grants, write-denies, network, and Windows backend). When the child does not run, workpen prints the start error on stderr.
 
 `workpen gc --max-age 7d` looks under `.workpen-worktrees`. A registered worktree from `git worktree add` that lives outside that directory is left alone. `--dry-run` prints what it would remove and does not delete. It does not clean `target/`.
 
@@ -188,8 +189,8 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 A closed network does not pull an image. The error is `wslc image is not cached`. `--net` is bridged. `policy` prints `wslc-network: blocked` or `wslc-network: bridged`, plus `wslc-mount`, `wslc-omit`, and `wslc-projection` when a grant contains a secret name. On Windows, `doctor --windows-backend wslc` prints `wslc-feature`, `wslc-dll`, and `wslc-components`. On other platforms it prints `wslc-error: wslc sdk is not linked` and exits 1. It does not open a session and does not pull. `sign-release.yml` does not ship a Windows archive, so a Windows build that wants this backend passes `--features wslc` and keeps `wslcsdk.dll` beside `workpen.exe`.
 
 ```text
-workpen run --windows-backend wslc --root <workspace> --wslc-image <image> -- -- <argv>
-workpen run --windows-backend mxc --root <workspace> -- -- <argv>
+workpen run --windows-backend wslc --root <workspace> --wslc-image <image> -- <argv>
+workpen run --windows-backend mxc --root <workspace> -- <argv>
 ```
 
 The first line is for a Linux program such as `sh`. `cmd`, `powershell`, `pwsh`, and a Windows program path stay on `mxc`. Do not start an unsandboxed child when the WSLC command exits 2.
