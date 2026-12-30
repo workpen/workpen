@@ -258,11 +258,14 @@ The parent is trusted. The child is not.
   drop another jail's ACE. Every existing section and mutant in
   that directory, including `shared.5` and `tty_list::mutex.0`,
   gets the same allow. That mutex also covers each file DACL
-  read-modify-write. Restore deletes only this jail's SID from the
-  DACL that is current at restore time. It does not write a saved
-  preimage over a newer descriptor. The mutex is not held until the
-  Git bash process exits, so a second jail can open `shared.5`
-  while the first bash is still running.
+  read-modify-write, NPFS, and object-directory DACL updates.
+  Restore deletes this jail's SID from the current file DACL when
+  no live journal still names that SID. Named-pipe and
+  `\BaseNamedObjects\Restricted` restores wait for the last live
+  journal, then write the earliest saved DACL. A journal with no
+  SID trailer still uses that last-out snapshot. The mutex is not
+  held until the Git bash process exits, so a second jail can open
+  `shared.5` while the first bash is still running.
   MSYS then creates its
   signal pipe during `msys-2.0.dll` startup with a user security
   descriptor that does not name `S-1-5-12`, then opens the write end.
@@ -388,8 +391,10 @@ The parent is trusted. The child is not.
   is left on `WinSta0`. A second jail starts while the first is still
   running. Two overlapping Git bash processes must both exit 0, and
   `CreateFileMapping shared.5` must not return Win32 error 5.
-  Restore removes only this jail's SID from the current DACL.
-  `Local\workpen-msys-grant` covers each file DACL update.
+  Restore removes this jail's SID from the current file DACL when
+  no live journal still names that SID. Named-pipe and Restricted
+  object-directory restores wait for the last live journal.
+  `Local\workpen-msys-grant` covers each of those DACL updates.
   It does not wait for that jail to leave the window station.
   A program that issues the win32k syscall itself
   skips a user32 stub. The job limit still covers that call when

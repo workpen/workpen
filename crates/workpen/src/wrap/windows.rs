@@ -677,6 +677,7 @@ unsafe extern "system" {
     ) -> Bool;
     fn GetLengthSid(sid: Handle) -> Dword;
     fn CopySid(len: Dword, dest: *mut u8, src: Handle) -> Bool;
+    fn IsValidSid(sid: Handle) -> Bool;
 }
 
 #[link(name = "kernel32")]
@@ -921,6 +922,21 @@ impl AclRestore {
             return Ok(());
         }
         if let Some(sid) = self.revoke_sid.as_deref() {
+            // Same SID in this process, or an old snapshot journal, still
+            // needs this ACE. Drop only this record.
+            if other_live_same_sid_holder(&self.path, self.journal.as_deref(), None, sid) {
+                let only_attr = self.restore_attributes.is_some()
+                    && !other_live_attr_holder(&self.path, self.journal.as_deref());
+                if only_attr {
+                    self.keep_attr_only()?;
+                    self.cover.take();
+                    self.restored = true;
+                    return Ok(());
+                }
+                self.cover.take();
+                self.mark_restored();
+                return Ok(());
+            }
             // Delete this jail's SID from the live DACL. A snapshot of
             // the preimage would drop a SID another jail just added.
             if let Err(err) = revoke_sid_from_current_dacl(&self.path, self.object_type, sid) {
@@ -1192,7 +1208,7 @@ fn revoke_sid_from_current_dacl(
     sid_bytes: &[u8],
 ) -> Result<(), KernelError> {
     let _hold = lock_msys_grant()?;
-    if sid_bytes.is_empty() || sid_bytes.len() > 256 {
+    if sid_bytes.len() < 8 || sid_bytes.len() > 256 {
         return Err(KernelError::Restore("revoke SID is not usable".into()));
     }
     let mut words = vec![0u32; sid_bytes.len().div_ceil(4)];
@@ -1204,26 +1220,21 @@ fn revoke_sid_from_current_dacl(
         );
     }
     let sid = words.as_mut_ptr().cast();
-    let mut entry = ExplicitAccessW {
-        grf_access_permissions: 0,
-        grf_access_mode: REVOKE_ACCESS,
-        grf_inheritance: NO_INHERITANCE,
-        trustee: TrusteeW {
-            p_multiple_trustee: ptr::null_mut(),
-            multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
-            trustee_form: TRUSTEE_IS_SID,
-            trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
-            ptstr_name: sid,
-        },
-    };
-    let (current_sd, current_dacl) = current_named_dacl(path, object_type)?;
-    let mut new_acl = ptr::null_mut();
-    let set = unsafe { SetEntriesInAclW(1, &mut entry, current_dacl, &mut new_acl) };
-    if set != 0 {
-        return Err(win32_error("SetEntriesInAclW revoke", set));
+    if unsafe { IsValidSid(sid) } == 0 {
+        return Err(KernelError::Restore("revoke SID is not usable".into()));
     }
-    let new_acl = LocalMem(new_acl);
-    apply_saved_dacl(path, object_type, new_acl.0)?;
+    let (current_sd, current_dacl) = current_named_dacl(path, object_type)?;
+    if current_dacl.is_null() {
+        return Ok(());
+    }
+    let indexes = ace_indexes_for_sid(current_dacl, sid_bytes, false)?;
+    for index in indexes.into_iter().rev() {
+        let deleted = unsafe { DeleteAce(current_dacl, index) };
+        if deleted == 0 {
+            return Err(last_error("DeleteAce"));
+        }
+    }
+    apply_saved_dacl(path, object_type, current_dacl)?;
     drop(current_sd);
     Ok(())
 }
@@ -1350,6 +1361,8 @@ fn file_dacl_journal(record: &acl_journal::Record) -> bool {
     record.object_type == SE_FILE_OBJECT
         || record.object_type == FILE_NO_PROPAGATE
         || record.object_type == FILE_REPARSE_NOFOLLOW
+        || record.object_type == NPFS_RESTORE
+        || record.object_type == SE_KERNEL_OBJECT
 }
 
 fn other_live_journal_holder(path: &[u16], own: Option<&Path>, ignore_pid: Option<u32>) -> bool {
@@ -1359,6 +1372,25 @@ fn other_live_journal_holder(path: &[u16], own: Option<&Path>, ignore_pid: Optio
             && ignore_pid.is_none_or(|pid| record.pid != pid)
             && acl_journal::pid_is_running(record.pid)
             && own.is_none_or(|own| record.file != own)
+    })
+}
+
+fn other_live_same_sid_holder(
+    path: &[u16],
+    own: Option<&Path>,
+    ignore_pid: Option<u32>,
+    sid: &[u8],
+) -> bool {
+    acl_journal::read_records().into_iter().any(|record| {
+        file_dacl_journal(&record)
+            && same_journal_path(&record.path, path)
+            && ignore_pid.is_none_or(|pid| record.pid != pid)
+            && acl_journal::pid_is_running(record.pid)
+            && own.is_none_or(|own| record.file != own)
+            && match record.sid.as_deref() {
+                None => true,
+                Some(other) => other == sid,
+            }
     })
 }
 
@@ -1603,6 +1635,9 @@ fn apply_journal_record(
 ) -> Result<bool, KernelError> {
     let ignore_pid = force_same_pid.then_some(record.pid);
     if let Some(sid) = record.sid.as_deref() {
+        if other_live_same_sid_holder(&record.path, Some(&record.file), ignore_pid, sid) {
+            return Ok(true);
+        }
         if let Err(err) = revoke_sid_from_current_dacl(&record.path, record.object_type, sid) {
             if record.object_type == FILE_REPARSE_NOFOLLOW
                 && abandoned_temp_reparse(&record.path, &err)
@@ -2176,8 +2211,7 @@ fn set_create_dir_aces(
         return Err(win32_error("SetEntriesInAclW create-files", set));
     }
     let new_acl = LocalMem(new_acl);
-    set_kernel_dacl(file.0, new_acl.0)?;
-    let revoke_sid = sid_bytes(sid).ok();
+    let revoke_sid = Some(sid_bytes(sid)?);
     let journal =
         journal_saved_dacl_sid(&wide, FILE_NO_PROPAGATE, sd.0, None, revoke_sid.as_deref())?;
     if let Err(err) = set_kernel_dacl(file.0, new_acl.0) {
@@ -2564,7 +2598,7 @@ fn set_kernel_read_entries_at(
     }
     let new_acl = LocalMem(new_acl);
     // Child allows stay in this process without a journal file each.
-    let revoke_sid = sid_bytes(sid).ok();
+    let revoke_sid = Some(sid_bytes(sid)?);
     // One tree record covers a kill. `remember` is the directory itself.
     let journal = if remember {
         journal_saved_dacl_sid(wide, FILE_NO_PROPAGATE, sd.0, None, revoke_sid.as_deref())?
@@ -3612,6 +3646,200 @@ fn msys_grant_lock_can_be_taken_again_after_drop() {
     drop(first);
     let second = lock_msys_grant().expect("relock");
     drop(second);
+}
+
+#[cfg(test)]
+#[test]
+fn msys_grant_lock_nests_on_the_same_thread() {
+    let outer = lock_msys_grant().expect("outer");
+    let inner = lock_msys_grant().expect("inner");
+    assert!(inner.mutex.is_null(), "nested lock must not wait again");
+    assert!(!inner.clears_grant);
+    drop(inner);
+    drop(outer);
+    let after = lock_msys_grant().expect("after");
+    assert!(!after.mutex.is_null());
+    drop(after);
+}
+
+#[cfg(test)]
+fn dacl_has_sid(path: &Path, sid: &[u8]) -> bool {
+    let Ok(acl) = file_acl_bytes(path) else {
+        return false;
+    };
+    if acl.len() < 8 {
+        return false;
+    }
+    let count = u16::from_le_bytes([acl[4], acl[5]]) as usize;
+    let mut offset = 8usize;
+    for _ in 0..count {
+        if offset + 4 > acl.len() {
+            break;
+        }
+        let ace_size = u16::from_le_bytes([acl[offset + 2], acl[offset + 3]]) as usize;
+        if ace_size < 4 || offset + ace_size > acl.len() {
+            break;
+        }
+        if ace_has_sid(&acl[offset..offset + ace_size], sid) {
+            return true;
+        }
+        offset += ace_size;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn sid_delete_restore_keeps_the_other_sid() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = tempfile::TempDir::new().expect("temp");
+    let file = dir.path().join("grant.txt");
+    std::fs::write(&file, b"x").expect("write");
+    let a = RestrictedSid::isolated(0x57D1).expect("sid a");
+    let b = RestrictedSid::isolated(0x57D2).expect("sid b");
+    let mut ga = set_acl_entry(&file, a.0, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE)
+        .expect("grant a");
+    let mut gb = set_acl_entry(&file, b.0, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE)
+        .expect("grant b");
+    let a_bytes = sid_bytes(a.0).expect("a bytes");
+    let b_bytes = sid_bytes(b.0).expect("b bytes");
+    assert!(dacl_has_sid(&file, &a_bytes), "A must be present");
+    assert!(dacl_has_sid(&file, &b_bytes), "B must be present");
+    ga.restore().expect("restore a");
+    assert!(!dacl_has_sid(&file, &a_bytes), "A must be gone");
+    assert!(dacl_has_sid(&file, &b_bytes), "B must remain");
+    gb.restore().expect("restore b");
+    assert!(!dacl_has_sid(&file, &b_bytes), "B must be gone");
+}
+
+#[cfg(test)]
+#[test]
+fn same_sid_dest_deny_waits_for_the_last_holder() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = tempfile::TempDir::new().expect("temp");
+    let file = dir.path().join("secret.env");
+    std::fs::write(&file, b"secret").expect("write");
+    let sid = RestrictedSid::isolated(0x57C1).expect("sid");
+    let mut first =
+        set_acl_entry(&file, sid.0, GENERIC_ALL, DENY_ACCESS, NO_INHERITANCE).expect("deny first");
+    let mut second =
+        set_acl_entry(&file, sid.0, GENERIC_ALL, DENY_ACCESS, NO_INHERITANCE).expect("deny second");
+    let bytes = sid_bytes(sid.0).expect("bytes");
+    assert!(dacl_has_sid(&file, &bytes), "deny ACE must exist");
+    first.restore().expect("first restore");
+    assert!(
+        dacl_has_sid(&file, &bytes),
+        "same SID dest-deny must stay until the last jail leaves"
+    );
+    second.restore().expect("second restore");
+    assert!(
+        !dacl_has_sid(&file, &bytes),
+        "last restore removes the shared dest-deny"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn repair_dead_sid_keeps_a_live_sid() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = tempfile::TempDir::new().expect("temp");
+    let file = dir.path().join("pair.txt");
+    std::fs::write(&file, b"x").expect("write");
+    let a = RestrictedSid::isolated(0x57D3).expect("sid a");
+    let b = RestrictedSid::isolated(0x57D4).expect("sid b");
+    let mut ga = set_acl_entry(&file, a.0, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE)
+        .expect("grant a");
+    let mut gb = set_acl_entry(&file, b.0, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE)
+        .expect("grant b");
+    let a_bytes = sid_bytes(a.0).expect("a bytes");
+    let b_bytes = sid_bytes(b.0).expect("b bytes");
+    let sd = file_dacl_bytes(&file).expect("sd");
+    if let Some(path) = ga.journal.take() {
+        acl_journal::forget(&path);
+    }
+    ga.restored = true;
+    let (dead, _cmd) = dead_cmd_pid();
+    let wide = wide_path(&file);
+    acl_journal::write_sid(
+        dead,
+        1,
+        &wide,
+        SE_FILE_OBJECT,
+        &sd,
+        None,
+        Some(a_bytes.as_slice()),
+    )
+    .expect("dead A");
+    repair_abandoned_acl_journals().expect("repair");
+    assert!(!dacl_has_sid(&file, &a_bytes), "dead SID must be gone");
+    assert!(dacl_has_sid(&file, &b_bytes), "live SID must remain");
+    gb.restore().expect("restore b");
+    assert!(!dacl_has_sid(&file, &b_bytes));
+}
+
+#[cfg(test)]
+#[test]
+fn create_files_sid_restore_skips_a_missing_directory() {
+    let sid = RestrictedSid::isolated(0x57C2).expect("sid");
+    let bytes = sid_bytes(sid.0).expect("bytes");
+    let path = wide_path(Path::new(r"C:\missing-workpen-create-files-sid"));
+    let mut restore = AclRestore {
+        path,
+        object_type: FILE_NO_PROPAGATE,
+        _sd: LocalMem(ptr::null_mut()),
+        dacl: ptr::null_mut(),
+        restored: false,
+        restore_attributes: None,
+        journal: None,
+        cover: None,
+        revoke_sid: Some(bytes),
+        stamp_id: None,
+    };
+    restore
+        .restore()
+        .expect("missing directory is already gone");
+    assert!(restore.restored);
+}
+
+#[cfg(test)]
+#[test]
+fn repair_dead_sid_on_a_temp_reparse() {
+    let _lock = hold_acl_journal_test_lock().expect("journal lock");
+    let dir = tempfile::TempDir::new().expect("temp");
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, b"x").expect("target");
+    let link = dir.path().join("link.txt");
+    if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+        return;
+    }
+    let sid = RestrictedSid::isolated(0x57C3).expect("sid");
+    let mut guard = set_acl_entry(
+        &link,
+        sid.0,
+        FILE_READ_EXECUTE,
+        GRANT_ACCESS,
+        NO_INHERITANCE,
+    )
+    .expect("reparse ace");
+    let bytes = sid_bytes(sid.0).expect("bytes");
+    let sd = file_dacl_bytes(&link).unwrap_or_default();
+    if let Some(path) = guard.journal.take() {
+        acl_journal::forget(&path);
+    }
+    guard.restored = true;
+    let (dead, _cmd) = dead_cmd_pid();
+    let wide = wide_path(&link);
+    acl_journal::write_sid(
+        dead,
+        1,
+        &wide,
+        FILE_REPARSE_NOFOLLOW,
+        &sd,
+        None,
+        Some(bytes.as_slice()),
+    )
+    .expect("dead reparse");
+    repair_abandoned_acl_journals().expect("repair");
 }
 
 #[cfg(test)]
@@ -5990,7 +6218,7 @@ fn grant_directory_object(
     }
     let new_acl = LocalMem(new_acl);
     let wide = wide_os(OsStr::new(name));
-    let revoke_sid = sid_bytes(sid).ok();
+    let revoke_sid = Some(sid_bytes(sid)?);
     let journal =
         journal_saved_dacl_sid(&wide, SE_KERNEL_OBJECT, sd.0, None, revoke_sid.as_deref())?;
     let applied = unsafe {
@@ -6132,9 +6360,19 @@ fn null_directory_dacl(
     }
     let sd = LocalMem(sd);
     // DACL_SECURITY_INFORMATION plus a null DACL pointer installs a
-    // null DACL. The saved DACL above is restored after the child exits.
+    // null DACL. The earliest live journal is the original descriptor.
     let wide = wide_os(OsStr::new(name));
-    let journal = journal_saved_dacl(&wide, SE_KERNEL_OBJECT, sd.0, None)?;
+    let (restore_sd, restore_dacl) = if let Some(bytes) = earliest_live_saved_sd(&wide) {
+        let mem = sd_local(&bytes)?;
+        let saved = dacl_from_mem(&mem)?;
+        (mem, saved)
+    } else if dacl.is_null() {
+        (sd, ptr::null_mut())
+    } else {
+        let saved = dacl_from_mem(&sd)?;
+        (sd, saved)
+    };
+    let journal = journal_saved_dacl(&wide, SE_KERNEL_OBJECT, restore_sd.0, None)?;
     let applied = unsafe {
         SetSecurityInfo(
             dir,
@@ -6156,8 +6394,8 @@ fn null_directory_dacl(
     Ok(Some(AclRestore {
         path: wide,
         object_type: SE_KERNEL_OBJECT,
-        _sd: sd,
-        dacl,
+        _sd: restore_sd,
+        dacl: restore_dacl,
         restored: false,
         restore_attributes: None,
         journal,
@@ -6439,6 +6677,7 @@ fn grant_npfs_inherit(file: Handle, sid: Handle) -> Result<Option<AclRestore>, K
 }
 
 fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclRestore>, KernelError> {
+    let _hold = lock_msys_grant()?;
     let mut owner = ptr::null_mut();
     let mut group = ptr::null_mut();
     let mut dacl = ptr::null_mut();
@@ -6497,7 +6736,17 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
     }
     let new_acl = LocalMem(new_acl);
     let wide = wide_os(OsStr::new(r"\Device\NamedPipe"));
-    let journal = journal_saved_dacl(&wide, NPFS_RESTORE, sd.0, None)?;
+    // Restricted is shared across jails. Last-out restores the earliest
+    // saved DACL. SID-delete would drop the ACE the peer still needs.
+    let (restore_sd, restore_dacl) = if let Some(bytes) = earliest_live_saved_sd(&wide) {
+        let mem = sd_local(&bytes)?;
+        let saved = dacl_from_mem(&mem)?;
+        (mem, saved)
+    } else {
+        let saved = dacl_from_mem(&sd)?;
+        (sd, saved)
+    };
+    let journal = journal_saved_dacl(&wide, NPFS_RESTORE, restore_sd.0, None)?;
     let applied = unsafe {
         SetSecurityInfo(
             file,
@@ -6518,8 +6767,8 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
     Ok(Some(AclRestore {
         path: wide,
         object_type: NPFS_RESTORE,
-        _sd: sd,
-        dacl,
+        _sd: restore_sd,
+        dacl: restore_dacl,
         restored: false,
         restore_attributes: None,
         journal,
@@ -10292,21 +10541,31 @@ fn lock_msys_grant() -> Result<MsysGrantLock, KernelError> {
     // Same-thread SetNamedSecurityInfo error paths restore under this
     // mutex. A Windows mutex is not recursive.
     if MSYS_GRANT_HELD.with(|held| held.get()) {
-        return Ok(MsysGrantLock(ptr::null_mut()));
+        return Ok(MsysGrantLock {
+            mutex: ptr::null_mut(),
+            clears_grant: false,
+        });
     }
-    let lock = lock_named_mutex(r"Local\workpen-msys-grant")?;
+    let mutex = lock_named_mutex(r"Local\workpen-msys-grant")?;
     MSYS_GRANT_HELD.with(|held| held.set(true));
-    Ok(lock)
+    Ok(MsysGrantLock {
+        mutex,
+        clears_grant: true,
+    })
 }
 
 /// One private MSYS image is debugged at a time. `WaitForDebugEvent` is
 /// one queue per process, and six overlapping copies close each other's
 /// thread handles. Other programs still overlap.
 fn lock_msys_debug() -> Result<MsysGrantLock, KernelError> {
-    lock_named_mutex(r"Local\workpen-msys-debug")
+    let mutex = lock_named_mutex(r"Local\workpen-msys-debug")?;
+    Ok(MsysGrantLock {
+        mutex,
+        clears_grant: false,
+    })
 }
 
-fn lock_named_mutex(name: &str) -> Result<MsysGrantLock, KernelError> {
+fn lock_named_mutex(name: &str) -> Result<Handle, KernelError> {
     let name = wide_os(OsStr::new(name));
     let mutex = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
     if mutex.is_null() {
@@ -10325,22 +10584,27 @@ fn lock_named_mutex(name: &str) -> Result<MsysGrantLock, KernelError> {
             "msys grant lock failed ({wait})"
         )));
     }
-    Ok(MsysGrantLock(mutex))
+    Ok(mutex)
 }
 
-struct MsysGrantLock(Handle);
+struct MsysGrantLock {
+    mutex: Handle,
+    clears_grant: bool,
+}
 
 impl Drop for MsysGrantLock {
     fn drop(&mut self) {
-        if self.0.is_null() {
+        if self.mutex.is_null() {
             return;
         }
-        MSYS_GRANT_HELD.with(|held| held.set(false));
-        unsafe {
-            ReleaseMutex(self.0);
-            CloseHandle(self.0);
+        if self.clears_grant {
+            MSYS_GRANT_HELD.with(|held| held.set(false));
         }
-        self.0 = ptr::null_mut();
+        unsafe {
+            ReleaseMutex(self.mutex);
+            CloseHandle(self.mutex);
+        }
+        self.mutex = ptr::null_mut();
     }
 }
 
@@ -16621,7 +16885,7 @@ fn set_reparse_aces(
         let saved = dacl_from_mem(&current_sd)?;
         (current_sd, saved)
     };
-    let revoke_sid = sid_bytes(sid).ok();
+    let revoke_sid = Some(sid_bytes(sid)?);
     let journal = journal_saved_dacl_sid(
         &wide,
         FILE_REPARSE_NOFOLLOW,
@@ -16758,7 +17022,7 @@ fn set_security_aces(
     } else {
         (current_sd, current_dacl)
     };
-    let revoke_sid = sid_bytes(sid).ok();
+    let revoke_sid = Some(sid_bytes(sid)?);
     let journal = journal_saved_dacl_sid(
         &wide,
         stored_type,

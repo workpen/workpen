@@ -701,8 +701,7 @@ fn overlap(column: Column) -> (Observed, String) {
             Err(_) => (Observed::Deny, "mxc corpus lock is poisoned".to_string()),
         };
     }
-    // Token overlapping_jails cites the two-process git --version DACL
-    // race. This sleeper still covers the window-station wait.
+    // The second jail must start before this holder exits.
     let left = fresh_dir("over-a");
     let right = fresh_dir("over-b");
     let ready = left.join("ready.txt");

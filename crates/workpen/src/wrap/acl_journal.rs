@@ -250,7 +250,11 @@ fn decode(bytes: &[u8]) -> Option<Record> {
     if attributes.is_some() {
         at += 8;
     }
-    let sid = decode_sid_trailer(bytes, at);
+    let sid = match parse_sid_trailer(bytes, at) {
+        SidTrailer::Absent => None,
+        SidTrailer::Present(sid) => Some(sid),
+        SidTrailer::Corrupt => return None,
+    };
     Some(Record {
         pid,
         order,
@@ -272,13 +276,33 @@ fn decode_attr_trailer(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(rest[4..8].try_into().ok()?))
 }
 
-fn decode_sid_trailer(bytes: &[u8], at: usize) -> Option<Vec<u8>> {
-    let rest = bytes.get(at..)?;
-    if rest.len() < 8 || &rest[..4] != b"SID1" {
-        return None;
+enum SidTrailer {
+    Absent,
+    Present(Vec<u8>),
+    Corrupt,
+}
+
+fn parse_sid_trailer(bytes: &[u8], at: usize) -> SidTrailer {
+    let Some(rest) = bytes.get(at..) else {
+        return SidTrailer::Absent;
+    };
+    if rest.len() < 4 || &rest[..4] != b"SID1" {
+        return SidTrailer::Absent;
     }
-    let len = u32::from_le_bytes(rest[4..8].try_into().ok()?) as usize;
-    rest.get(8..8 + len).map(|sid| sid.to_vec())
+    if rest.len() < 8 {
+        return SidTrailer::Corrupt;
+    }
+    let Ok(len_bytes) = rest[4..8].try_into() else {
+        return SidTrailer::Corrupt;
+    };
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if !(8..=256).contains(&len) {
+        return SidTrailer::Corrupt;
+    }
+    match rest.get(8..8 + len) {
+        Some(sid) => SidTrailer::Present(sid.to_vec()),
+        None => SidTrailer::Corrupt,
+    }
 }
 
 fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
@@ -286,6 +310,60 @@ fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
     let chunk = bytes.get(*at..end)?;
     *at = end;
     Some(u32::from_le_bytes(chunk.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod trailer_tests {
+    use super::*;
+
+    const PATH: &[u16] = &[b'C' as u16, b':' as u16];
+    const SD: &[u8] = &[1, 0, 4, 0];
+    const SID: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0];
+
+    #[test]
+    fn decode_sid_only() {
+        let bytes = encode(7, 3, 1, PATH, SD, None, Some(SID));
+        let rec = decode(&bytes).expect("decode");
+        assert_eq!(rec.pid, 7);
+        assert_eq!(rec.order, 3);
+        assert_eq!(rec.sd, SD);
+        assert_eq!(rec.attributes, None);
+        assert_eq!(rec.sid.as_deref(), Some(SID));
+    }
+
+    #[test]
+    fn decode_attr_and_sid() {
+        let bytes = encode(1, 1, 1, PATH, SD, Some(32), Some(SID));
+        let rec = decode(&bytes).expect("decode");
+        assert_eq!(rec.attributes, Some(32));
+        assert_eq!(rec.sid.as_deref(), Some(SID));
+    }
+
+    #[test]
+    fn decode_attr_only() {
+        let bytes = encode(1, 1, 1, PATH, SD, Some(32), None);
+        let rec = decode(&bytes).expect("decode");
+        assert_eq!(rec.attributes, Some(32));
+        assert_eq!(rec.sid, None);
+    }
+
+    #[test]
+    fn decode_no_trailer() {
+        let bytes = encode(1, 1, 1, PATH, SD, None, None);
+        let rec = decode(&bytes).expect("decode");
+        assert_eq!(rec.attributes, None);
+        assert_eq!(rec.sid, None);
+        assert_eq!(rec.sd, SD);
+    }
+
+    #[test]
+    fn decode_truncated_sid1_is_rejected() {
+        let mut bytes = encode(1, 1, 1, PATH, SD, None, None);
+        bytes.extend_from_slice(b"SID1");
+        bytes.extend_from_slice(&20u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 3]);
+        assert!(decode(&bytes).is_none());
+    }
 }
 
 fn read_u64(bytes: &[u8], at: &mut usize) -> Option<u64> {
