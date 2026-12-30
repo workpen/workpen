@@ -27,7 +27,7 @@ fn main() -> ExitCode {
 
 const TOP_USAGE: &str = "\
 usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor|probe> ...
-  why [--root DIR] [--extra-root DIR] PATH
+  why [--root DIR] [--extra-root DIR] [--json] PATH
   run [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--policy] [--json] [--timeout DUR] [--tty] [--env NAME[=VALUE]] [--env-clear] [--] CMD...
   policy [--root DIR] [--extra-root DIR] [--read DIR] [--write DIR] [--write-deny PATH] [--net] [--net-proxy PORT] [--windows-backend none|mxc|wslc|docker|token] [--docker-image NAME] [--docker-user UID[:GID]] [--wslc-image NAME] [--wslc-image-tar PATH] [--json] [--] [CMD...]
   gc  [--root DIR] --max-age DUR [--dry-run] [--leftover DIR]
@@ -36,13 +36,13 @@ usage: workpen [--version] [--help] <why|run|policy|gc|init|doctor|probe> ...
   probe [--windows-backend none|mxc|wslc|docker|token] [-- CMD...]
 
 The network is blocked unless --net is set. --net-proxy PORT allows TCP only to that localhost port and does not start a proxy. Windows rejects the flag and does not allow the port. The child may read system paths and write inside the workspace. --extra-root and --write are read-write, so a write outside the workspace needs --extra-root or --write. Secret files are dest-denied before the child starts. / and $HOME are not roots. On Windows, auto uses a process container when the host reports one, and otherwise run does not start the child, exits 3, and prints windows-backend: none. On Windows, policy with --windows-backend none prints network: not applied, because that run keeps the host network. --windows-backend token selects the ACL journal.
-why reports whether one path is dest-denied under the root. It does not spawn.
+why reports whether one path is dest-denied under the root. --json prints one object. It does not spawn.
 run dest-denies argv, then starts one jailed child when the jail applies. On Windows, auto uses a process container when the host reports one, and otherwise that run exits 3 and does not start the child.
 probe calls probe_policy. The child is the program after --. The policy is that command's KernelPolicy. doctor does not.
 gc reclaims leftover worktrees under .workpen-worktrees. It does not clean target/.
 Exit status 0 is success. 1 is a why denial or a failed doctor probe. 2 is usage or a setup failure. 3 is a policy refusal before the child starts. 4 means descendants were not fully stopped. 124 is a timeout. 127 means the program was not found. The child status is passed through, including 2, 3, and 127.";
 
-const WHY_USAGE: &str = "usage: workpen why [--root DIR] [--extra-root DIR] PATH";
+const WHY_USAGE: &str = "usage: workpen why [--root DIR] [--extra-root DIR] [--json] PATH";
 
 fn run(args: Vec<String>) -> Result<ExitCode, String> {
     if args.is_empty() {

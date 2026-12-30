@@ -188,8 +188,8 @@ Library hosts that still want those registered worktrees set `GcConfig.age_gc_re
 A closed network does not pull an image. The error is `wslc image is not cached`. `--net` is bridged. `policy` prints `wslc-network: blocked` or `wslc-network: bridged`, plus `wslc-mount`, `wslc-omit`, and `wslc-projection` when a grant contains a secret name. On Windows, `doctor --windows-backend wslc` prints `wslc-feature`, `wslc-dll`, and `wslc-components`. On other platforms it prints `wslc-error: wslc sdk is not linked` and exits 1. It does not open a session and does not pull. `sign-release.yml` does not ship a Windows archive, so a Windows build that wants this backend passes `--features wslc` and keeps `wslcsdk.dll` beside `workpen.exe`.
 
 ```text
-workpen run --windows-backend wslc --root <workspace> --wslc-image <image> -- -- <argv>
-workpen run --windows-backend mxc --root <workspace> -- -- <argv>
+workpen run --windows-backend wslc --root <workspace> --wslc-image <image> -- <argv>
+workpen run --windows-backend mxc --root <workspace> -- <argv>
 ```
 
 The first line is for a Linux program such as `sh`. `cmd`, `powershell`, `pwsh`, and a Windows program path stay on `mxc`. Do not start an unsandboxed child when the WSLC command exits 2.

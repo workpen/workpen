@@ -349,6 +349,10 @@ fn why_help_prints_usage_not_allowed() {
             "why help {args:?} must print why usage: {stdout}"
         );
         assert!(
+            stdout.contains("--json"),
+            "why help {args:?} must name --json: {stdout}"
+        );
+        assert!(
             !stdout.to_ascii_lowercase().contains("allowed"),
             "why help {args:?} must not print allowed: {stdout}"
         );

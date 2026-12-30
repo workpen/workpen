@@ -10776,7 +10776,7 @@ fn lock_named_mutex(name: &str) -> Result<Handle, KernelError> {
     if wait == WAIT_TIMEOUT {
         unsafe { CloseHandle(mutex) };
         return Err(KernelError::Apply(
-            "msys grant lock busy; child was not started".into(),
+            "msys grant lock busy; child was not started; wait for the other workpen Git jail to exit and retry".into(),
         ));
     }
     if wait != 0 && wait != 0x80 {
@@ -13804,7 +13804,7 @@ impl TempGrantFile {
 fn lock_temp_grant() -> Result<TempGrantLock, KernelError> {
     if MSYS_GRANT_HELD.with(|held| held.get()) {
         return Err(KernelError::Apply(
-            "temp grant lock taken while msys grant is held".into(),
+            "temp grant lock taken while msys grant is held; TEMP restore runs after that grant is dropped".into(),
         ));
     }
     let name = wide_os(OsStr::new(r"Local\workpen-temp-grant"));
@@ -13816,7 +13816,7 @@ fn lock_temp_grant() -> Result<TempGrantLock, KernelError> {
     if wait == WAIT_TIMEOUT {
         unsafe { CloseHandle(mutex) };
         return Err(KernelError::Apply(
-            "temp grant lock busy; child was not started".into(),
+            "temp grant lock busy; child was not started; wait for the other workpen temp grant to exit and retry".into(),
         ));
     }
     if wait != 0 && wait != 0x80 {
