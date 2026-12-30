@@ -1997,6 +1997,9 @@ mod tests {
     #[test]
     fn userspace_sleeper_survives_after_mxc() {
         if !super::probe_available() {
+            if std::env::var_os("WORKPEN_MXC_CI").is_some() {
+                panic!("WORKPEN_MXC_CI is set but the process container probe did not select Mxc");
+            }
             return;
         }
         let _lock = lock_mxc_container();
@@ -2015,6 +2018,9 @@ mod tests {
     #[test]
     fn mxc_git_usr_bin_printf_prints() {
         if !super::probe_available() {
+            if std::env::var_os("WORKPEN_MXC_CI").is_some() {
+                panic!("WORKPEN_MXC_CI is set but the process container probe did not select Mxc");
+            }
             return;
         }
         let printf = std::path::Path::new(r"C:\Program Files\Git\usr\bin\printf.exe");
@@ -2052,6 +2058,9 @@ mod tests {
     #[test]
     fn mxc_direct_ls_lists_a_workspace_file() {
         if !super::probe_available() {
+            if std::env::var_os("WORKPEN_MXC_CI").is_some() {
+                panic!("WORKPEN_MXC_CI is set but the process container probe did not select Mxc");
+            }
             return;
         }
         let ls = std::path::Path::new(r"C:\Program Files\Git\usr\bin\ls.exe");

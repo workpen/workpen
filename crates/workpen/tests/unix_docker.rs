@@ -9,16 +9,9 @@ use std::process::Command;
 
 use workpen::{KernelApply, WindowsBackend, process_jail};
 
-fn integration_enabled() -> bool {
-    std::env::var_os("WORKPEN_DOCKER_INTEGRATION").is_some()
-}
-
 #[test]
-#[ignore]
+#[ignore = "set WORKPEN_DOCKER_INTEGRATION=1"]
 fn docker_guest_echo_hides_a_file_outside_the_workspace() {
-    if !integration_enabled() {
-        return;
-    }
     let dir = tempfile::tempdir().expect("workspace");
     std::fs::write(dir.path().join("notes.txt"), b"VISIBLE_OK").expect("notes");
     let outside = tempfile::tempdir().expect("outside");

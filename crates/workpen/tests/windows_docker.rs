@@ -29,8 +29,20 @@ fn docker_run_child_dest_denies_cat_env_before_spawn() {
     }
 }
 
-fn integration_enabled() -> bool {
-    std::env::var_os("WORKPEN_DOCKER_INTEGRATION").is_some()
+#[test]
+fn docker_run_child_allows_cat_notes_before_spawn() {
+    let dir = tempfile::tempdir().expect("temp");
+    std::fs::write(dir.path().join("notes.txt"), "VISIBLE_OK").expect("notes");
+    let mut cmd = Command::new("bash");
+    cmd.args(["-lc", "cat notes.txt"]);
+    cmd.current_dir(dir.path());
+    match docker_jail(dir.path()).run_child(cmd) {
+        Err(KernelError::DestDeny(_)) => {
+            panic!("cat notes.txt must not be dest-denied")
+        }
+        Ok(_) | Err(KernelError::WindowsBackend(_)) => {}
+        other => panic!("unexpected docker notes cat: {other:?}"),
+    }
 }
 
 fn guest_body() -> &'static str {
@@ -52,11 +64,8 @@ fn assert_guest(stdout: &str, network: &str) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "set WORKPEN_DOCKER_INTEGRATION=1"]
 fn docker_integration_exclusion_hides_secret_and_blocks_network() {
-    if !integration_enabled() {
-        return;
-    }
     let dir = integration_tree();
     let mut cmd = Command::new("bash");
     cmd.args(["-lc", guest_body()]);
@@ -71,11 +80,8 @@ fn docker_integration_exclusion_hides_secret_and_blocks_network() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "set WORKPEN_DOCKER_INTEGRATION=1"]
 fn docker_integration_open_network_reaches_public() {
-    if !integration_enabled() {
-        return;
-    }
     let dir = integration_tree();
     let mut cmd = Command::new("bash");
     cmd.args(["-lc", guest_body()]);
@@ -89,11 +95,8 @@ fn docker_integration_open_network_reaches_public() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "set WORKPEN_DOCKER_INTEGRATION=1"]
 fn docker_integration_cleanup_removes_the_container() {
-    if !integration_enabled() {
-        return;
-    }
     let dir = integration_tree();
     let mut cmd = Command::new("bash");
     cmd.args(["-lc", "true"]);
