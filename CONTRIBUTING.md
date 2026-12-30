@@ -25,11 +25,12 @@ That runs fmt, clippy (`-D warnings`), rustdoc, tests with features
 `scripts/check_feature_graph.py`, `actionlint`, and
 `zizmor --min-severity=high .github/workflows`. On Windows (`OS` is
 `Windows_NT`) it also runs
-`cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests`
+`cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests`,
+`cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests`,
 and
 `cargo check -p workpen-cli --locked --features wslc --tests`,
 with `RUSTFLAGS="-D warnings"` like the other cargo lines. Linux and
-macOS skip both. CI installs
+macOS skip those three. CI installs
 `cargo-deny` 0.20.2. Install that pin before `make check`:
 
 ```bash
