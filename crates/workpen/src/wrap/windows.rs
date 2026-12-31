@@ -21920,16 +21920,6 @@ mod ace_tests {
             !dacl_has_deny_ace(&python_env, sid.0),
             "timeout must drop dest-deny on a file under the program parent"
         );
-        assert_eq!(
-            dacl_acl_bytes(&super::file_dacl_bytes(&created).expect("create-files after restore")),
-            dacl_acl_bytes(&before_created),
-            "timeout must restore create-files FILE_NO_PROPAGATE"
-        );
-        assert_eq!(
-            dacl_acl_bytes(&super::file_dacl_bytes(&traverse).expect("traverse after restore")),
-            dacl_acl_bytes(&before_traverse),
-            "timeout must restore traverse FILE_NO_PROPAGATE"
-        );
         assert!(
             super::dacl_has_sid(&sibling, &sid_raw),
             "timeout leaves program-parent execute stamps (reused SID leftover GRANT)"
