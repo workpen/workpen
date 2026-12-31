@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.19.9](https://github.com/workpen/workpen/compare/v0.19.8...v0.19.9) (2026-12-31)
+
+
+### Bug Fixes
+
+* restore overlapping Windows DACLs without dropping a live SID ([#744](https://github.com/workpen/workpen/issues/744)) ([18d6b3e](https://github.com/workpen/workpen/commit/18d6b3e3cbf3edced13e7c6ecee8754aaab6f2e2))
+* restore remaining Windows ACL guards after a TEMP error ([#747](https://github.com/workpen/workpen/issues/747)) ([19be865](https://github.com/workpen/workpen/commit/19be8654c80df799bc4b7de25b25ae2e1096ada4))
+* **windows:** skip execute ACE restore after a token timeout ([#753](https://github.com/workpen/workpen/issues/753)) ([3c83b6e](https://github.com/workpen/workpen/commit/3c83b6ea15d9a13aaffee0f6c5b64c689c09c943))
+* **windows:** start user Python under MXC and honor --timeout during grant ([#750](https://github.com/workpen/workpen/issues/750)) ([6bb2750](https://github.com/workpen/workpen/commit/6bb275099311a15df5e8b355f29a80e137d86a72))
+* **windows:** stop walking the Python parent after a token timeout ([#751](https://github.com/workpen/workpen/issues/751)) ([1037a6f](https://github.com/workpen/workpen/commit/1037a6fc0a6d4a9be163085f9ed1ecd2dcc20b63))
+* **wrap:** bound dest-deny directory listing ([#748](https://github.com/workpen/workpen/issues/748)) ([7b1111c](https://github.com/workpen/workpen/commit/7b1111c177ed0c1527ff75b25ee41924be77be4b))
+
 ## [0.19.8](https://github.com/workpen/workpen/compare/v0.19.7...v0.19.8) (2026-12-29)
 
 
