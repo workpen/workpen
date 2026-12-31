@@ -2432,6 +2432,23 @@ fn read_grant_level_done(
     }
 }
 
+thread_local! {
+    static WRAP_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+struct WrapDeadlineGuard;
+
+impl Drop for WrapDeadlineGuard {
+    fn drop(&mut self) {
+        WRAP_DEADLINE.with(|cell| cell.set(None));
+    }
+}
+
+fn arm_wrap_deadline(deadline: Option<Instant>) -> WrapDeadlineGuard {
+    WRAP_DEADLINE.with(|cell| cell.set(deadline));
+    WrapDeadlineGuard
+}
+
 #[cfg(test)]
 thread_local! {
     static GRANT_CHILD_STAMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2458,7 +2475,8 @@ fn grant_deadline_hit(deadline: Option<Instant>) -> bool {
     {
         return true;
     }
-    deadline.is_some_and(|end| Instant::now() >= end)
+    let wrap = WRAP_DEADLINE.with(|cell| cell.get());
+    deadline.or(wrap).is_some_and(|end| Instant::now() >= end)
 }
 
 fn remaining_after(
@@ -2474,8 +2492,49 @@ fn remaining_after(
     Ok(Some(limit.saturating_sub(started.elapsed())))
 }
 
+fn forget_registered_tree(dir_wide: &[u16]) {
+    let mut rows = tree_revokes().lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(index) = rows.iter().position(|item| item.dir.as_slice() == dir_wide) {
+        rows.remove(index);
+    }
+}
+
+/// Timeout restore still drops dest-deny and per-file ACE guards. It
+/// must not walk the program parent (a user Python tree is tens of
+/// thousands of files). Forget that tree journal; replaying it walks
+/// the same tree on the next `doctor`.
+fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
+    for guard in guards {
+        if guard.restored {
+            continue;
+        }
+        if guard.object_type == READ_TREE_REVOKE && guard.stamp_id.is_none() {
+            forget_registered_tree(&guard.path);
+            guard.mark_restored();
+        }
+    }
+}
+
+fn restore_timeout_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
+    skip_timeout_tree_revokes(guards);
+    restore_guards(guards)
+}
+
+#[cfg(test)]
+fn forget_timeout_test_journals(guards: &mut [AclRestore]) {
+    for guard in guards {
+        if let Some(path) = guard.journal.take() {
+            acl_journal::forget(&path);
+        }
+    }
+}
+
 fn restore_prepared(mut prepared: Prepared, err: KernelError) -> KernelError {
-    let restore = restore_guards(&mut prepared.acl_guards);
+    let restore = if matches!(err, KernelError::Timeout) {
+        restore_timeout_guards(&mut prepared.acl_guards)
+    } else {
+        restore_guards(&mut prepared.acl_guards)
+    };
     match combine_spawn_restore(Err(err), restore) {
         Err(combined) => combined,
         Ok(_) => unreachable!("combine_spawn_restore keeps spawn errors"),
@@ -6226,7 +6285,11 @@ fn spawn_write_restricted_io(
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
     let started = Instant::now();
     let deadline = timeout.map(|limit| started + limit);
+    let _deadline_guard = arm_wrap_deadline(deadline);
     let mut prepared = if policy.network_blocked() {
+        if grant_deadline_hit(deadline) {
+            return Err(KernelError::Timeout);
+        }
         prepare_network_blocked(policy)?
     } else if let Ok(program) = resolve_program(cmd.get_program()) {
         // Network-open `run_child` uses the same read-limited container
@@ -6313,14 +6376,29 @@ fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelErr
 }
 
 fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelError> {
+    if grant_deadline_hit(None) {
+        return Err(KernelError::Timeout);
+    }
     let _ = take_stamp_extra_denies();
     let _clear_extras = ClearStampExtras;
     let workspace = container_anchor(policy)?;
     let helper =
         windows_net::HelperFile::install(&workspace).map_err(prefix_apply("net helper"))?;
+    if grant_deadline_hit(None) {
+        return Err(KernelError::Timeout);
+    }
     let (package_sid, wfp_skipped) = cached_blocked_profile(helper.path())?;
+    if grant_deadline_hit(None) {
+        return Err(KernelError::Timeout);
+    }
     let mut prepared = prepare_write_restricted(policy)?;
+    if grant_deadline_hit(None) {
+        return Err(restore_prepared(prepared, KernelError::Timeout));
+    }
     for path in rw_grant_paths(policy) {
+        if grant_deadline_hit(None) {
+            return Err(restore_prepared(prepared, KernelError::Timeout));
+        }
         grant_package_root(policy, &path, package_sid, &mut prepared.acl_guards)?;
     }
     prepared
@@ -14872,7 +14950,11 @@ fn spawn_prepared(
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
     let result = spawn_prepared_child(&mut prepared, cmd, timeout, capture);
-    let restore = restore_guards(&mut prepared.acl_guards);
+    let restore = if matches!(&result, Ok((_, _, _, true)) | Err(KernelError::Timeout)) {
+        restore_timeout_guards(&mut prepared.acl_guards)
+    } else {
+        restore_guards(&mut prepared.acl_guards)
+    };
     match (result, restore) {
         (Ok((applied, status, output, timed_out)), Ok(())) => {
             Ok((applied, status, output, timed_out))
@@ -21665,6 +21747,61 @@ mod ace_tests {
             dacl_acl_bytes(&before_exe),
             "timeout must restore the program DACL"
         );
+    }
+
+    #[test]
+    fn grant_program_execute_timeout_restore_does_not_list_unstamped_siblings() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        let sibling = python.join("aaa.dll");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(&sibling, b"x").expect("dll");
+        std::fs::write(&program, b"MZ").expect("program");
+        for pack in 0..8 {
+            let dir = python.join("Lib").join(format!("p{pack:02}"));
+            std::fs::create_dir_all(&dir).expect("pack");
+            for file in 0..20 {
+                std::fs::write(dir.join(format!("m{file:02}.py")), b"x").expect("mod");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                super::set_grant_timeout_after_stamps(None);
+            }
+        }
+        let _clear = ClearHook;
+        super::set_grant_timeout_after_stamps(Some(1));
+        let err = super::grant_program_execute(
+            &policy,
+            &program,
+            sid.0,
+            &mut guards,
+            Some(Instant::now() + Duration::from_secs(60)),
+        )
+        .expect_err("stamp hook");
+        assert!(
+            matches!(err, super::KernelError::Timeout),
+            "deadline must stay Timeout, got {err}"
+        );
+        super::reset_read_grant_dir_reads();
+        super::restore_timeout_guards(&mut guards).expect("restore");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "timeout restore must not walk unstamped Python siblings"
+        );
+        super::forget_timeout_test_journals(&mut guards);
     }
 
     #[test]
