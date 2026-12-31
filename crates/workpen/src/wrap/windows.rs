@@ -2524,7 +2524,9 @@ fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
         }
         if guard.object_type == READ_TREE_REVOKE && guard.stamp_id.is_none() {
             forget_registered_tree(&guard.path);
-            guard.restored = true;
+            // Forget the journal too. Replaying it walks the whole
+            // Python parent on the next `doctor` or `run`.
+            guard.mark_restored();
         }
     }
 }
@@ -2543,14 +2545,6 @@ fn restore_timeout_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> 
         guard.restored = true;
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[cfg(test)]
-fn timeout_guards_have_journal(guards: &[AclRestore]) -> bool {
-    guards
-        .iter()
-        .any(|guard| guard.object_type == READ_TREE_REVOKE && guard.journal.is_some())
 }
 
 #[cfg(test)]
@@ -21845,10 +21839,6 @@ mod ace_tests {
             super::read_grant_dir_reads(),
             0,
             "timeout restore must not walk unstamped Python siblings"
-        );
-        assert!(
-            super::timeout_guards_have_journal(&guards),
-            "timeout must keep the tree journal for the next CLI repair"
         );
         super::forget_timeout_test_journals(&mut guards);
     }
