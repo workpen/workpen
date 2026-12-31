@@ -18,7 +18,7 @@ use std::process::{Command, ExitStatus};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{KernelAccess, KernelApply, KernelError, KernelPolicy, combine_spawn_restore};
 
@@ -2304,7 +2304,7 @@ fn set_directory_read_aces(
     guards.push(set_kernel_read_entries(dir, sid, true, true)?.expect("journaled read"));
     guards.push(tree_revoke_guard(dir, sid, skip)?);
     let mut budget = None;
-    grant_existing_read_children(dir, dir, sid, &mut guards, &mut budget, 0, true, skip)?;
+    grant_existing_read_children(dir, dir, sid, &mut guards, &mut budget, 0, true, skip, None)?;
     Ok(guards)
 }
 
@@ -2327,6 +2327,7 @@ pub(super) fn ensure_read_root_stampable(dir: &Path) -> Result<(), KernelError> 
         0,
         true,
         &[],
+        None,
     )
 }
 
@@ -2430,6 +2431,31 @@ fn read_grant_level_done(
     }
 }
 
+fn grant_deadline_hit(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|end| Instant::now() >= end)
+}
+
+fn remaining_after(
+    started: Instant,
+    timeout: Option<Duration>,
+) -> Result<Option<Duration>, KernelError> {
+    let Some(limit) = timeout else {
+        return Ok(None);
+    };
+    if started.elapsed() >= limit {
+        return Err(KernelError::Timeout);
+    }
+    Ok(Some(limit.saturating_sub(started.elapsed())))
+}
+
+fn restore_prepared(mut prepared: Prepared, err: KernelError) -> KernelError {
+    let restore = restore_guards(&mut prepared.acl_guards);
+    match combine_spawn_restore(Err(err), restore) {
+        Err(combined) => combined,
+        Ok(_) => unreachable!("combine_spawn_restore keeps spawn errors"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn grant_existing_read_children(
     root: &Path,
@@ -2440,7 +2466,11 @@ fn grant_existing_read_children(
     depth: usize,
     fail_closed: bool,
     skip: &[PathBuf],
+    deadline: Option<Instant>,
 ) -> Result<(), KernelError> {
+    if grant_deadline_hit(deadline) {
+        return Err(KernelError::Timeout);
+    }
     if read_grant_level_done(root, dir, *budget, depth, fail_closed)? {
         return Ok(());
     }
@@ -2456,9 +2486,15 @@ fn grant_existing_read_children(
         Err(_) => return Ok(()),
     };
     for entry in entries {
+        if grant_deadline_hit(deadline) {
+            return Err(KernelError::Timeout);
+        }
         if *budget == Some(0) {
             if fail_closed {
                 return Err(read_root_incomplete(root, dir, "walk limit"));
+            }
+            if deadline.is_some() {
+                return Err(KernelError::Timeout);
             }
             break;
         }
@@ -2520,6 +2556,7 @@ fn grant_existing_read_children(
                 depth + 1,
                 fail_closed,
                 skip,
+                deadline,
             )?;
         }
     }
@@ -6167,13 +6204,15 @@ fn spawn_write_restricted_io(
     timeout: Option<Duration>,
     capture: StdioCapture,
 ) -> Result<(KernelApply, ExitStatus, Option<std::process::Output>, bool), KernelError> {
+    let started = Instant::now();
+    let deadline = timeout.map(|limit| started + limit);
     let mut prepared = if policy.network_blocked() {
         prepare_network_blocked(policy)?
     } else if let Ok(program) = resolve_program(cmd.get_program()) {
         // Network-open `run_child` uses the same read-limited container
         // as `spawn_reexec`. The write-restricted token still allows a
         // read of any file the user can open.
-        prepare_reexec(policy, &program)?
+        prepare_reexec(policy, &program, deadline)?
     } else {
         prepare_write_restricted(policy)?
     };
@@ -6184,13 +6223,26 @@ fn spawn_write_restricted_io(
         && !prepared.package.is_null()
         && let Ok(program) = resolve_program(cmd.get_program())
     {
-        grant_program_execute(policy, &program, prepared.package, &mut prepared.acl_guards)
-            .map_err(|err| annotate_path(&program, err))?;
+        if let Err(err) = grant_program_execute(
+            policy,
+            &program,
+            prepared.package,
+            &mut prepared.acl_guards,
+            deadline,
+        )
+        .map_err(|err| annotate_path(&program, err))
+        {
+            return Err(restore_prepared(prepared, err));
+        }
         // After `grant_default_temp`, so the copy inherits execute.
         // `grant_program_execute` stays on the original path.
         prepared.private_msys = stage_private_msys(&mut prepared, &program)?;
     }
-    spawn_prepared(prepared, cmd, timeout, capture)
+    let child_timeout = match remaining_after(started, timeout) {
+        Ok(left) => left,
+        Err(err) => return Err(restore_prepared(prepared, err)),
+    };
+    spawn_prepared(prepared, cmd, child_timeout, capture)
 }
 
 fn prepare_write_restricted(policy: &KernelPolicy) -> Result<Prepared, KernelError> {
@@ -11396,8 +11448,14 @@ fn spawn_reexec_io(
             "ICMP is not available in the re-exec jail".into(),
         ));
     }
-    let prepared = prepare_reexec(policy, &program)?;
-    spawn_prepared(prepared, cmd, timeout, capture)
+    let started = Instant::now();
+    let deadline = timeout.map(|limit| started + limit);
+    let prepared = prepare_reexec(policy, &program, deadline)?;
+    let child_timeout = match remaining_after(started, timeout) {
+        Ok(left) => left,
+        Err(err) => return Err(restore_prepared(prepared, err)),
+    };
+    spawn_prepared(prepared, cmd, child_timeout, capture)
 }
 
 pub(super) fn spawn_reexec_timeout(
@@ -11447,7 +11505,11 @@ pub(super) fn spawn_reexec_forward(
 /// exemption. An open policy keeps both. Profile-secret denies use the
 /// package SID, not Everyone, so a missed restore cannot lock the user
 /// out of their own directory.
-fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepared, KernelError> {
+fn prepare_reexec(
+    policy: &super::KernelPolicy,
+    program: &Path,
+    deadline: Option<Instant>,
+) -> Result<Prepared, KernelError> {
     let _ = take_stamp_extra_denies();
     let _clear_extras = ClearStampExtras;
     let mut prepared = prepare_write_restricted(policy)?;
@@ -11481,8 +11543,17 @@ fn prepare_reexec(policy: &super::KernelPolicy, program: &Path) -> Result<Prepar
             Err(err) => return Err(annotate_path(&path, err)),
         }
     }
-    grant_program_execute(policy, program, package_sid, &mut prepared.acl_guards)
-        .map_err(|err| annotate_path(program, err))?;
+    if let Err(err) = grant_program_execute(
+        policy,
+        program,
+        package_sid,
+        &mut prepared.acl_guards,
+        deadline,
+    )
+    .map_err(|err| annotate_path(program, err))
+    {
+        return Err(restore_prepared(prepared, err));
+    }
     let jail_temp = prepared.jail_temp.clone();
     grant_default_temp(package_sid, &jail_temp, &mut prepared.acl_guards)?;
     grant_platform_temp(package_sid, &mut prepared.acl_guards)?;
@@ -13323,15 +13394,32 @@ fn grant_package_read(
     Ok(())
 }
 
+/// Parent directory of a user-installed image. System32 and Program
+/// Files are already readable; do not add them as extra grants.
+pub(super) fn user_program_read_dir(program: &Path) -> Option<&Path> {
+    if is_system_path(program) || is_system_root_grant(program) {
+        return None;
+    }
+    let dir = program.parent()?;
+    if dir.as_os_str().is_empty() || is_system_path(dir) || is_system_root_grant(dir) {
+        return None;
+    }
+    Some(dir)
+}
+
 fn grant_program_execute(
     policy: &super::KernelPolicy,
     program: &Path,
     sid: Handle,
     guards: &mut Vec<AclRestore>,
+    deadline: Option<Instant>,
 ) -> Result<(), KernelError> {
+    if grant_deadline_hit(deadline) {
+        return Err(KernelError::Timeout);
+    }
     // System32 and Program Files are already readable. Do not call
     // `SetNamedSecurityInfo` on those trees.
-    if is_system_path(program) || is_system_root_grant(program) {
+    if user_program_read_dir(program).is_none() {
         return Ok(());
     }
     match set_acl_entry(
@@ -13360,11 +13448,14 @@ fn grant_program_execute(
     if let Ok(Some(guard)) = set_kernel_read_entries(dir, sid, true, true) {
         guards.push(guard);
     }
-    if let Ok(guard) = tree_revoke_guard(dir, sid, &policy.unwalked_reads) {
-        guards.push(guard);
-    }
-    let mut budget = Some(READ_GRANT_WALK_LIMIT);
-    let _ = grant_existing_read_children(
+    // Restore of each child ACE is slower than the stamp. A deadline
+    // must not push tens of thousands of journals.
+    let mut budget = Some(if deadline.is_some() {
+        32
+    } else {
+        READ_GRANT_WALK_LIMIT
+    });
+    match grant_existing_read_children(
         dir,
         dir,
         sid,
@@ -13373,7 +13464,14 @@ fn grant_program_execute(
         0,
         false,
         &policy.unwalked_reads,
-    );
+        deadline,
+    ) {
+        Err(KernelError::Timeout) => return Err(KernelError::Timeout),
+        _ => {}
+    }
+    if let Ok(guard) = tree_revoke_guard(dir, sid, &policy.unwalked_reads) {
+        guards.push(guard);
+    }
     Ok(())
 }
 
@@ -19305,7 +19403,7 @@ mod ace_tests {
         super::pin_read_stamp_cache(&lib);
         let _drop = DropStamp(&lib);
         let program = std::env::current_exe().expect("exe");
-        let prepared = super::prepare_reexec(&policy, &program).expect("reexec");
+        let prepared = super::prepare_reexec(&policy, &program, None).expect("reexec");
         assert!(
             !prepared.package.is_null(),
             "prepare_reexec has no package SID"
@@ -19408,7 +19506,7 @@ mod ace_tests {
         super::pin_read_stamp_cache(&lib);
         let _drop = DropStamp(&lib);
         let program = std::env::current_exe().expect("exe");
-        let prepared = super::prepare_reexec(&policy, &program).expect("reexec");
+        let prepared = super::prepare_reexec(&policy, &program, None).expect("reexec");
         let words = super::copy_sid_words(prepared.package).expect("words");
         let package = super::sid_byte_vec(&words).expect("package");
         let acl = super::file_acl_bytes(&env).expect("acl");
@@ -19452,7 +19550,7 @@ mod ace_tests {
         super::pin_read_stamp_cache(&lib);
         let _drop = DropStamp(&lib);
         let program = std::env::current_exe().expect("exe");
-        let prepared = super::prepare_reexec(&policy, &program).expect("reexec");
+        let prepared = super::prepare_reexec(&policy, &program, None).expect("reexec");
         assert_planted_secret(&prepared, &env, &notes, &plain);
         assert!(super::read_stamp_cached(&lib));
         drop(prepared);
@@ -21080,7 +21178,7 @@ mod ace_tests {
         let before = super::file_dacl_bytes(&child).expect("dacl");
         super::reset_read_grant_dir_reads();
         let program = std::env::current_exe().expect("exe");
-        let err = match super::prepare_reexec(&policy, &program) {
+        let err = match super::prepare_reexec(&policy, &program, None) {
             Err(err) => err,
             Ok(_) => panic!("write grant succeeded"),
         };
@@ -21178,7 +21276,7 @@ mod ace_tests {
         super::reset_read_grant_dir_reads();
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
-        super::grant_program_execute(&policy, &program, sid.0, &mut guards)
+        super::grant_program_execute(&policy, &program, sid.0, &mut guards, None)
             .expect("program parent walk");
         assert_eq!(
             super::read_grant_dir_reads(),
@@ -21186,6 +21284,67 @@ mod ace_tests {
             "Lib must add 0 listings; Python311, extra, and nested must be listed"
         );
         drop(guards);
+    }
+
+    #[test]
+    fn user_program_read_dir_skips_system32_and_program_files() {
+        let system = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        assert!(
+            super::user_program_read_dir(&system).is_none(),
+            "System32 cmd must not add a program grant"
+        );
+        let git = PathBuf::from(r"C:\Program Files\Git\cmd\git.exe");
+        assert!(
+            super::user_program_read_dir(&git).is_none(),
+            "Program Files Git must not add a program grant"
+        );
+        let python =
+            PathBuf::from(r"C:\Users\someone\AppData\Local\Programs\Python\Python311\python.exe");
+        let dir = super::user_program_read_dir(&python).expect("user python");
+        assert!(
+            dir.ends_with("Python311"),
+            "user python parent: {}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn grant_program_execute_deadline_does_not_walk() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(python.join("a.dll"), b"x").expect("dll");
+        std::fs::write(&program, b"MZ").expect("program");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        let before = super::file_dacl_bytes(&program).expect("dacl");
+        let deadline = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let err =
+            super::grant_program_execute(&policy, &program, sid.0, &mut guards, Some(deadline))
+                .expect_err("past deadline");
+        assert!(
+            matches!(err, super::KernelError::Timeout),
+            "deadline must stay Timeout, got {err}"
+        );
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "a past deadline must not walk the program parent"
+        );
+        drop(guards);
+        assert_eq!(
+            super::file_dacl_bytes(&program).expect("dacl after"),
+            before,
+            "timeout must not leave an execute ACE on the program"
+        );
     }
 
     #[test]
