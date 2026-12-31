@@ -2536,7 +2536,7 @@ fn grant_existing_read_children(
         if let Some(left) = budget.as_mut() {
             *left -= 1;
         }
-        if skip_reparse(&path, root, fail_closed)?
+        if skip_reparse(&path, root, false)?
             || is_system_path(&path)
             || is_system_root_grant(&path)
             || read_grant_skipped(&path, skip)
@@ -2598,9 +2598,14 @@ fn skip_revoke_reparse(path: &Path) -> Result<bool, KernelError> {
     }
 }
 
-fn skip_reparse(path: &Path, _root: &Path, _fail_closed: bool) -> Result<bool, KernelError> {
+fn skip_reparse(path: &Path, root: &Path, fail_closed: bool) -> Result<bool, KernelError> {
     match path_is_reparse(path) {
         Ok(reparse) => Ok(reparse),
+        Err(err) if fail_closed => Err(read_root_incomplete(
+            root,
+            path,
+            &format!("cannot stat ({err})"),
+        )),
         Err(_) => Ok(true),
     }
 }
