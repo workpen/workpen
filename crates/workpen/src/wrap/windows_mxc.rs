@@ -2758,18 +2758,10 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         )
         .expect("mxc request");
         let files = request.filesystem.expect("filesystem");
-        let parent_key = parent
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
+        let parent_key = super::super::windows::normalize_win_path(parent);
         assert!(
             files.readonly_paths.iter().any(|path| {
-                let key = path
-                    .replace('/', "\\")
-                    .trim_end_matches('\\')
-                    .to_ascii_lowercase();
-                key == parent_key
+                super::super::windows::normalize_win_path(std::path::Path::new(path)) == parent_key
             }),
             "user python parent must be a readonly grant, got {:?}",
             files.readonly_paths

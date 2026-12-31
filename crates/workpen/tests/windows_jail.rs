@@ -564,6 +564,10 @@ fn user_local_python() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let programs = PathBuf::from(local).join("Programs").join("Python");
+        let pinned = programs.join("python.exe");
+        if pinned.is_file() {
+            candidates.push(pinned);
+        }
         if let Ok(entries) = fs::read_dir(&programs) {
             for entry in entries.flatten() {
                 let exe = entry.path().join("python.exe");
@@ -588,7 +592,9 @@ fn user_local_python() -> Option<PathBuf> {
             .to_string_lossy()
             .replace('/', "\\")
             .to_ascii_lowercase();
-        !text.contains(r"\program files") && !text.contains(r"\windows\")
+        !text.contains(r"\program files")
+            && !text.contains(r"\windows\")
+            && !text.contains(r"\windowsapps\")
     })
 }
 

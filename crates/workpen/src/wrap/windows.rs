@@ -13471,13 +13471,24 @@ fn resolved_program_path(path: &Path) -> PathBuf {
 
 /// Parent directory of a user-installed image. System32 and Program
 /// Files are already readable; do not add them as extra grants.
+fn is_windows_apps_path(path: &Path) -> bool {
+    normalize_win_path(path).contains(r"\windowsapps\")
+}
+
 pub(super) fn user_program_read_dir(program: &Path) -> Option<PathBuf> {
     let resolved = resolved_program_path(program);
-    if is_system_path(&resolved) || is_system_root_grant(&resolved) {
+    if is_system_path(&resolved)
+        || is_system_root_grant(&resolved)
+        || is_windows_apps_path(&resolved)
+    {
         return None;
     }
     let dir = resolved.parent()?;
-    if dir.as_os_str().is_empty() || is_system_path(dir) || is_system_root_grant(dir) {
+    if dir.as_os_str().is_empty()
+        || is_system_path(dir)
+        || is_system_root_grant(dir)
+        || is_windows_apps_path(dir)
+    {
         return None;
     }
     Some(dir.to_path_buf())
@@ -21389,6 +21400,12 @@ mod ace_tests {
         assert!(
             super::user_program_read_dir(&via_parent).is_none(),
             "`..` into Program Files Git must not add a program grant"
+        );
+        let store =
+            PathBuf::from(r"C:\Users\runneradmin\AppData\Local\Microsoft\WindowsApps\python.exe");
+        assert!(
+            super::user_program_read_dir(&store).is_none(),
+            "WindowsApps python must not add a program grant"
         );
         let python =
             PathBuf::from(r"C:\Users\someone\AppData\Local\Programs\Python\Python311\python.exe");
