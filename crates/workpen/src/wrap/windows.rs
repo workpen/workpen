@@ -21502,6 +21502,7 @@ mod ace_tests {
             .with_windows_backend(crate::WindowsBackend::Token);
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
+        let before_sib = super::file_dacl_bytes(&sibling).expect("dacl");
         super::reset_read_grant_dir_reads();
         super::grant_program_execute(&policy, &program, sid.0, &mut guards, None)
             .expect("grant through junction");
@@ -21509,7 +21510,17 @@ mod ace_tests {
             super::read_grant_dir_reads() > 0,
             "must stamp the resolved python parent, not skip via the junction name"
         );
+        assert_ne!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("dacl after grant")),
+            dacl_acl_bytes(&before_sib),
+            "resolved sibling must receive a package allow"
+        );
         super::restore_guards(&mut guards).expect("restore");
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("dacl after restore")),
+            dacl_acl_bytes(&before_sib),
+            "restore must drop the package allow"
+        );
     }
 
     #[test]
