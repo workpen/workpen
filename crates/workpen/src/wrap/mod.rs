@@ -5142,8 +5142,7 @@ fn walk_dest_denies(
         }
         visited += 1;
         if visited > walk.limit {
-            // limit+1 DirEntrys is enough to detect overflow. Drop them
-            // so a huge ordinary directory cannot keep N listings.
+            // A huge ordinary directory must not retain N DirEntrys.
             entries.clear();
             walk_cache_dest_denies(dir, policy, out, remaining, walk.limit, walk.missing)?;
             append_unwalked_aliases(dir, out, remaining, walk.limit)?;
@@ -5364,8 +5363,7 @@ fn walk_temp_dest_denies(
     Ok(())
 }
 
-/// Hardlinks of already dest-denied names. Streams file ids so one
-/// directory cannot keep an id-row per child. Dest-deny matches charge
+/// Hardlinks of already dest-denied names. Dest-deny matches charge
 /// `remaining`; ordinary names do not.
 fn append_unwalked_aliases(
     root: &Path,

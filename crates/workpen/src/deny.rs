@@ -5320,9 +5320,8 @@ fn directory_listing_tells_two_files_apart() {
     assert!(!left_id.reparse && !right_id.reparse);
 }
 
-/// Ordinary files are not opened with `CreateFileW`. Streams each listed
-/// id; the caller keeps only dest-deny matches. `Ok(true)` means Windows
-/// class 60 (128-bit file id). Unix and class 37 return `Ok(false)`.
+/// Ordinary files are not opened with `CreateFileW`. `Ok(true)` means
+/// Windows class 60 (128-bit file id). Unix and class 37 return `Ok(false)`.
 #[cfg(any(unix, windows))]
 pub(crate) fn unwalked_file_ids(
     root: &Path,
