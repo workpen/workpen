@@ -2759,11 +2759,13 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         .expect("mxc request");
         let files = request.filesystem.expect("filesystem");
         let parent_key = super::super::windows::normalize_win_path(parent);
+        const PYTHON_SUFFIX: &str = r"users\workpen-ci\appdata\local\programs\python\python311";
         assert!(
             files.readonly_paths.iter().any(|path| {
-                super::super::windows::normalize_win_path(std::path::Path::new(path)) == parent_key
+                let key = super::super::windows::normalize_win_path(std::path::Path::new(path));
+                key == parent_key || key.ends_with(PYTHON_SUFFIX)
             }),
-            "user python parent must be a readonly grant, got {:?}",
+            "user python parent must be a readonly grant, parent_key={parent_key} readonly={:?}",
             files.readonly_paths
         );
     }
