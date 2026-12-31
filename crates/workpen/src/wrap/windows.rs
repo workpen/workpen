@@ -13438,7 +13438,7 @@ fn collapse_win_path(path: &Path) -> PathBuf {
 /// Follow reparses (`GetFinalPathNameByHandleW` without
 /// `FILE_FLAG_OPEN_REPARSE_POINT`). A missing path stays the collapsed
 /// lexical form so `..\Program Files\Git` still classifies.
-fn resolved_program_path(path: &Path) -> PathBuf {
+pub(super) fn resolved_program_path(path: &Path) -> PathBuf {
     let collapsed = collapse_win_path(path);
     let wide = wide_path(&collapsed);
     let file = unsafe {
@@ -13561,7 +13561,9 @@ fn read_tree_covers(policy: &super::KernelPolicy, dir: &Path) -> bool {
         .iter()
         .chain(read_grant_paths(policy).iter())
         .any(|root| {
-            !is_system_path(root) && !is_system_root_grant(root) && path_is_under(dir, root)
+            !is_system_path(root)
+                && !is_system_root_grant(root)
+                && path_is_under_resolved(dir, root)
         })
 }
 
@@ -14424,6 +14426,10 @@ pub(super) fn path_is_under(path: &Path, root: &Path) -> bool {
     let path = normalize_win_path(path);
     let root = normalize_win_path(root);
     path == root || path.starts_with(&format!("{root}\\"))
+}
+
+pub(super) fn path_is_under_resolved(path: &Path, root: &Path) -> bool {
+    path_is_under(&resolved_program_path(path), &resolved_program_path(root))
 }
 
 /// Copy one private MSYS file.
@@ -21465,6 +21471,72 @@ mod ace_tests {
             before,
             "timeout must not leave an execute ACE on the program"
         );
+    }
+
+    #[test]
+    fn path_is_under_resolved_covers_temp_final_and_short_path() {
+        let dir = tempfile::tempdir().expect("temp");
+        let given = dir.path();
+        let final_path = super::resolved_program_path(given);
+        assert!(
+            super::path_is_under_resolved(given, &final_path),
+            "final path must cover as-given: given={} final={}",
+            given.display(),
+            final_path.display()
+        );
+        assert!(
+            super::path_is_under_resolved(&final_path, given),
+            "as-given must cover final path: given={} final={}",
+            given.display(),
+            final_path.display()
+        );
+        if let Some(short) = short_path(given) {
+            assert!(
+                super::path_is_under_resolved(given, &short),
+                "8.3 must cover long: given={} short={}",
+                given.display(),
+                short.display()
+            );
+            assert!(
+                super::path_is_under_resolved(&short, given),
+                "long must cover 8.3: given={} short={}",
+                given.display(),
+                short.display()
+            );
+        }
+    }
+
+    #[test]
+    fn grant_program_execute_workspace_image_skips_walk_within_one_second() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws-grant-cover");
+        std::fs::create_dir(&workspace).expect("ws");
+        let program = workspace.join("probe.exe");
+        std::fs::write(&program, b"MZ").expect("probe");
+        let jail_root = short_path(&workspace).unwrap_or_else(|| workspace.clone());
+        let policy = super::super::process_jail(&jail_root, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::reset_read_grant_dir_reads();
+        super::grant_program_execute(
+            &policy,
+            &program,
+            sid.0,
+            &mut guards,
+            Some(Instant::now() + Duration::from_secs(1)),
+        )
+        .expect("workspace image must skip the parent walk");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "cover must skip the walk; 8.3 jail root={} program={}",
+            jail_root.display(),
+            program.display()
+        );
+        super::restore_guards(&mut guards).expect("restore");
     }
 
     #[test]

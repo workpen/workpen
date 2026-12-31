@@ -879,7 +879,7 @@ fn filesystem_policy(
         let shown = dir.display().to_string();
         let covered = readwrite_paths
             .iter()
-            .any(|path| super::windows::path_is_under(&dir, std::path::Path::new(path)));
+            .any(|path| super::windows::path_is_under_resolved(&dir, std::path::Path::new(path)));
         if !covered && !readonly_paths.iter().any(|path| path == &shown) {
             readonly_paths.push(shown);
         }
