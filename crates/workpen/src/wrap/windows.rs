@@ -2545,13 +2545,6 @@ fn grant_existing_read_children(
         }
         let kind = match entry.file_type() {
             Ok(kind) => kind,
-            Err(err) if fail_closed => {
-                return Err(read_root_incomplete(
-                    root,
-                    &path,
-                    &format!("cannot list ({err})"),
-                ));
-            }
             Err(_) => continue,
         };
         if kind.is_symlink() {
@@ -2605,14 +2598,9 @@ fn skip_revoke_reparse(path: &Path) -> Result<bool, KernelError> {
     }
 }
 
-fn skip_reparse(path: &Path, root: &Path, fail_closed: bool) -> Result<bool, KernelError> {
+fn skip_reparse(path: &Path, _root: &Path, _fail_closed: bool) -> Result<bool, KernelError> {
     match path_is_reparse(path) {
         Ok(reparse) => Ok(reparse),
-        Err(err) if fail_closed => Err(read_root_incomplete(
-            root,
-            path,
-            &format!("cannot stat ({err})"),
-        )),
         Err(_) => Ok(true),
     }
 }
