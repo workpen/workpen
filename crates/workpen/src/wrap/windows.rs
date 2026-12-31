@@ -2449,18 +2449,6 @@ fn arm_wrap_deadline(deadline: Option<Instant>) -> WrapDeadlineGuard {
     WrapDeadlineGuard
 }
 
-fn wrap_wait_ms(cap: Dword) -> Result<Dword, KernelError> {
-    let Some(end) = WRAP_DEADLINE.with(|cell| cell.get()) else {
-        return Ok(cap);
-    };
-    let now = Instant::now();
-    if now >= end {
-        return Err(KernelError::Timeout);
-    }
-    let left = (end - now).as_millis().min(cap as u128);
-    Ok(left as Dword)
-}
-
 #[cfg(test)]
 thread_local! {
     static GRANT_CHILD_STAMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2511,12 +2499,10 @@ fn forget_registered_tree(dir_wide: &[u16]) {
     }
 }
 
-/// Timeout restore still drops temp grants. It must not walk the program
-/// parent (a user Python tree is tens of thousands of files). Live
-/// tree revoke only strips jail-born files. Journal replay has no clock
-/// and revokes this package SID on the whole tree, including stamps
-/// that have no per-file journal. Keep that journal. Drop must not
-/// forget it or walk now.
+/// Timeout restore still drops dest-deny and per-file ACE guards. It
+/// must not walk the program parent (a user Python tree is tens of
+/// thousands of files). Forget that tree journal; replaying it walks
+/// the same tree on the next `doctor`.
 fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
     for guard in guards {
         if guard.restored {
@@ -2524,8 +2510,6 @@ fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
         }
         if guard.object_type == READ_TREE_REVOKE && guard.stamp_id.is_none() {
             forget_registered_tree(&guard.path);
-            // Forget the journal too. Replaying it walks the whole
-            // Python parent on the next `doctor` or `run`.
             guard.mark_restored();
         }
     }
@@ -2533,18 +2517,7 @@ fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
 
 fn restore_timeout_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
     skip_timeout_tree_revokes(guards);
-    restore_temp_grant_guards(guards)?;
-    for guard in guards {
-        if guard.restored {
-            continue;
-        }
-        if guard.object_type == TEMP_GRANT {
-            continue;
-        }
-        // Keep any journal. Drop must not restore or forget it.
-        guard.restored = true;
-    }
-    Ok(())
+    restore_guards(guards)
 }
 
 #[cfg(test)]
@@ -10949,13 +10922,9 @@ fn lock_named_mutex(name: &str) -> Result<Handle, KernelError> {
     if mutex.is_null() {
         return Err(last_error("CreateMutexW msys grant"));
     }
-    let wait_ms = wrap_wait_ms(180_000)?;
-    let wait = unsafe { WaitForSingleObject(mutex, wait_ms) };
+    let wait = unsafe { WaitForSingleObject(mutex, 180_000) };
     if wait == WAIT_TIMEOUT {
         unsafe { CloseHandle(mutex) };
-        if WRAP_DEADLINE.with(|cell| cell.get()).is_some() {
-            return Err(KernelError::Timeout);
-        }
         return Err(KernelError::Apply(
             "msys grant lock busy; child was not started; wait for the other workpen Git jail to exit and retry".into(),
         ));
@@ -11579,7 +11548,6 @@ fn spawn_reexec_io(
     }
     let started = Instant::now();
     let deadline = timeout.map(|limit| started + limit);
-    let _deadline_guard = arm_wrap_deadline(deadline);
     let prepared = prepare_reexec(policy, &program, deadline)?;
     let child_timeout = match remaining_after(started, timeout) {
         Ok(left) => left,
@@ -13452,9 +13420,6 @@ fn grant_package_read(
     sid: Handle,
     guards: &mut Vec<AclRestore>,
 ) -> Result<(), KernelError> {
-    if grant_deadline_hit(None) {
-        return Err(KernelError::Timeout);
-    }
     // Do not call SetNamedSecurityInfo on System32 or Program Files.
     // A runner can block that write until the test is killed.
     if is_system_root_grant(path) {
@@ -14096,13 +14061,9 @@ fn lock_temp_grant() -> Result<TempGrantLock, KernelError> {
     if mutex.is_null() {
         return Err(last_error("CreateMutexW temp grant"));
     }
-    let wait_ms = wrap_wait_ms(30_000)?;
-    let wait = unsafe { WaitForSingleObject(mutex, wait_ms) };
+    let wait = unsafe { WaitForSingleObject(mutex, 30_000) };
     if wait == WAIT_TIMEOUT {
         unsafe { CloseHandle(mutex) };
-        if WRAP_DEADLINE.with(|cell| cell.get()).is_some() {
-            return Err(KernelError::Timeout);
-        }
         return Err(KernelError::Apply(
             "temp grant lock busy; child was not started; wait for the other workpen temp grant to exit and retry".into(),
         ));
