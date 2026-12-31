@@ -2636,7 +2636,12 @@ impl KernelPolicy {
                 DEST_DENY_WALK_LIMIT,
                 MissingDir::Fail,
             )?;
-            append_unwalked_aliases(path, &mut self.dest_denies)?;
+            append_unwalked_aliases(
+                path,
+                &mut self.dest_denies,
+                &mut remaining,
+                DEST_DENY_WALK_LIMIT,
+            )?;
         }
         Ok(self)
     }
@@ -4910,8 +4915,7 @@ const DEST_DENY_CACHE_DIR_NAMES: &[&str] =
 /// not descend `.git`. Cache directories stay on the glob-only walk.
 /// Ordinary files that are not dest-deny names do not consume the cap.
 /// A directory with more entries than the cap uses that glob-only walk,
-/// then records a hardlink of a secret name from file ids. That id pass
-/// is not charged to the cap, so the jail still starts. Walk failure,
+/// then records a hardlink of a secret name from file ids. Walk failure,
 /// or a cap exhausted by dest-deny matches, is [`KernelError::Root`].
 pub fn collect_workspace_dest_denies(
     workspace: &Path,
@@ -4972,11 +4976,22 @@ thread_local! {
     /// come back as `NotFound` on Windows. `None` uses the real type.
     static DEST_WALK_STAT_ERROR: std::cell::Cell<Option<DestWalkStatHook>> =
         const { std::cell::Cell::new(None) };
+    static DEST_WALK_LISTING_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn set_dest_walk_stat_error(hook: Option<fn(&Path) -> Option<std::io::Error>>) {
     DEST_WALK_STAT_ERROR.with(|slot| slot.set(hook));
+}
+
+#[cfg(test)]
+fn reset_dest_walk_listing_peak() {
+    DEST_WALK_LISTING_PEAK.with(|peak| peak.set(0));
+}
+
+#[cfg(test)]
+fn dest_walk_listing_peak() -> usize {
+    DEST_WALK_LISTING_PEAK.with(|peak| peak.get())
 }
 
 fn walk_entry_file_type(ent: &std::fs::DirEntry) -> std::io::Result<std::fs::FileType> {
@@ -5027,6 +5042,13 @@ fn take_walk_entry(
     match ent {
         Ok(ent) => {
             out.push(ent);
+            #[cfg(test)]
+            DEST_WALK_LISTING_PEAK.with(|peak| {
+                let n = out.len();
+                if n > peak.get() {
+                    peak.set(n);
+                }
+            });
             Ok(true)
         }
         Err(err) if missing == MissingDir::Skip && walk_error_is_missing(&err) => Ok(false),
@@ -5107,22 +5129,26 @@ fn walk_dest_denies(
         return Ok(());
     };
     let mut entries = Vec::new();
+    let mut visited = 0usize;
     for ent in rd {
         if !take_walk_entry(ent, dir, walk.missing, &mut entries)? {
             break;
         }
-    }
-    // One huge ordinary directory must not refuse the jail. Glob names
-    // still match. A hardlink of a secret name is recorded from file ids
-    // and is not charged to the cap.
-    let visited = entries
-        .iter()
-        .filter(|ent| !is_git_dir_name(entry_file_name(&ent.path())))
-        .count();
-    if visited > walk.limit {
-        walk_cache_dest_denies(dir, policy, out, remaining, walk.limit, walk.missing)?;
-        append_unwalked_aliases(dir, out)?;
-        return Ok(());
+        let Some(last) = entries.last() else {
+            continue;
+        };
+        if is_git_dir_name(entry_file_name(&last.path())) {
+            continue;
+        }
+        visited += 1;
+        if visited > walk.limit {
+            // limit+1 DirEntrys is enough to detect overflow. Drop them
+            // so a huge ordinary directory cannot keep N listings.
+            entries.clear();
+            walk_cache_dest_denies(dir, policy, out, remaining, walk.limit, walk.missing)?;
+            append_unwalked_aliases(dir, out, remaining, walk.limit)?;
+            return Ok(());
+        }
     }
     for ent in entries {
         let path = ent.path();
@@ -5338,31 +5364,37 @@ fn walk_temp_dest_denies(
     Ok(())
 }
 
-/// Walk a cache tree for dest-deny glob names only. Non-deny files are
-/// not charged to the entry cap. Does not follow directory symlinks.
-/// Does not canonicalize or hardlink-scan rustc artifacts (`nlink` in
-/// `target/debug/deps` is O(entries^2) and stalls `run --root` on a
-/// populated cargo tree).
-fn append_unwalked_aliases(root: &Path, denies: &mut Vec<DestDeny>) -> Result<(), KernelError> {
-    let listed = crate::deny::unwalked_file_ids(root).map_err(KernelError::Apply)?;
+/// Hardlinks of already dest-denied names. Streams file ids so one
+/// directory cannot keep an id-row per child. Dest-deny matches charge
+/// `remaining`; ordinary names do not.
+fn append_unwalked_aliases(
+    root: &Path,
+    denies: &mut Vec<DestDeny>,
+    remaining: &mut usize,
+    limit: usize,
+) -> Result<(), KernelError> {
     let mut ids: Vec<(u64, u128, String)> = Vec::new();
-    for (path, dev, ino) in &listed.entries {
-        if *ino == 0 || denies.iter().all(|deny| &deny.path != path) {
-            continue;
+    let mut listed: Vec<PathBuf> = Vec::new();
+    let wide = crate::deny::unwalked_file_ids(root, &mut |path, dev, ino| {
+        if ino == 0 || denies.iter().all(|deny| deny.path != *path) {
+            return Ok(());
         }
         let Some(name) = path.file_name() else {
-            continue;
+            return Ok(());
         };
-        ids.push((*dev, *ino, name.to_string_lossy().into_owned()));
-    }
+        listed.push(path.to_path_buf());
+        ids.push((dev, ino, name.to_string_lossy().into_owned()));
+        Ok(())
+    })
+    .map_err(KernelError::Apply)?;
     for deny in denies.iter() {
-        if listed.entries.iter().any(|(path, _, _)| path == &deny.path) {
+        if listed.iter().any(|path| path == &deny.path) {
             continue;
         }
-        let opened = if listed.wide {
+        let opened = if wide {
             #[cfg(windows)]
             {
-                crate::deny::loose_entry_id_extd(&deny.path).map(|(dev, ino)| (dev, ino))
+                crate::deny::loose_entry_id_extd(&deny.path)
             }
             #[cfg(not(windows))]
             {
@@ -5389,29 +5421,42 @@ fn append_unwalked_aliases(root: &Path, denies: &mut Vec<DestDeny>) -> Result<()
         ids.push((dev, ino, name));
     }
     let mut extra = Vec::new();
-    for (path, dev, ino) in listed.entries {
-        if ino == 0 || denies.iter().any(|deny| deny.path == path) {
-            continue;
+    crate::deny::unwalked_file_ids(root, &mut |path, dev, ino| {
+        if ino == 0 || denies.iter().any(|deny| deny.path == *path) {
+            return Ok(());
         }
         let Some((_, _, name)) = ids
             .iter()
             .find(|(seen_dev, seen_ino, _)| *seen_dev == dev && *seen_ino == ino)
         else {
-            continue;
+            return Ok(());
         };
+        if extra.len() > *remaining {
+            return Ok(());
+        }
         extra.push(DestDeny {
             kind: DestDenyKind::HardlinkSibling,
             display: path.display().to_string(),
-            path,
+            path: path.to_path_buf(),
             matched: Some(name.clone()),
         });
+        Ok(())
+    })
+    .map_err(KernelError::Apply)?;
+    if extra.len() > *remaining {
+        return Err(dest_deny_walk_cap(root, limit));
     }
     for deny in extra {
-        push_dest_deny(denies, deny);
+        record_dest_deny(root, denies, remaining, limit, deny)?;
     }
     Ok(())
 }
 
+/// Walk a cache tree for dest-deny glob names only. Non-deny files are
+/// not charged to the entry cap. Does not follow directory symlinks.
+/// Does not canonicalize or hardlink-scan rustc artifacts (`nlink` in
+/// `target/debug/deps` is O(entries^2) and stalls `run --root` on a
+/// populated cargo tree).
 fn walk_cache_dest_denies(
     dir: &Path,
     policy: &DenyPolicy,
@@ -8147,7 +8192,9 @@ mod combine_spawn_restore_tests {
 
 #[cfg(test)]
 mod dest_deny_walk_tests {
-    use super::collect_workspace_dest_denies_limited;
+    use super::{
+        collect_workspace_dest_denies_limited, dest_walk_listing_peak, reset_dest_walk_listing_peak,
+    };
     use crate::deny::DenyPolicy;
 
     /// Ordinary files do not consume the dest-deny cap. A `.env` beside
@@ -8209,6 +8256,36 @@ mod dest_deny_walk_tests {
         assert!(
             under.iter().any(|deny| deny.path == notes),
             "hardlink under the cap must stay denied: {under:?}"
+        );
+    }
+
+    #[test]
+    fn over_cap_directory_does_not_keep_every_listing() {
+        reset_dest_walk_listing_peak();
+        let dir = tempfile::tempdir().expect("temp");
+        let env = dir.path().join(".env");
+        std::fs::write(&env, b"SECRET=1\n").expect(".env");
+        for index in 0..20 {
+            std::fs::write(dir.path().join(format!("plain-{index}.txt")), b"ok\n").expect("plain");
+        }
+        let policy = DenyPolicy::default();
+        let over = collect_workspace_dest_denies_limited(dir.path(), &policy, 2)
+            .expect("over-cap walk must still return");
+        assert!(
+            over.iter().any(|deny| deny.path == env),
+            ".env must be denied past the cap: {over:?}"
+        );
+        assert!(
+            over.iter().all(|deny| deny
+                .path
+                .file_name()
+                .is_none_or(|name| name != "plain-0.txt")),
+            "ordinary files stay off the deny list: {over:?}"
+        );
+        let peak = dest_walk_listing_peak();
+        assert!(
+            peak <= 3,
+            "listing peak {peak} must stay near the cap (limit+1=3), not one DirEntry per child"
         );
     }
 }
