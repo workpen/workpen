@@ -5115,14 +5115,6 @@ fn win_handle_info(handle: *mut core::ffi::c_void) -> std::io::Result<WinHandleI
     })
 }
 
-/// One directory listing. `wide` is class 60 (128-bit file id).
-/// Class 37 and Unix keep `wide` false and store the id in the low 64 bits.
-#[derive(Clone, Debug)]
-pub(crate) struct UnwalkedIds {
-    pub wide: bool,
-    pub entries: Vec<(PathBuf, u64, u128)>,
-}
-
 /// File identity from the parent directory listing.
 ///
 /// `CreateFileW` on the file can fail while a scanner holds it without
@@ -5328,22 +5320,31 @@ fn directory_listing_tells_two_files_apart() {
     assert!(!left_id.reparse && !right_id.reparse);
 }
 
-/// Ordinary files are not opened with `CreateFileW`.
+/// Ordinary files are not opened with `CreateFileW`. `Ok(true)` means
+/// Windows class 60 (128-bit file id). Unix and class 37 return `Ok(false)`.
 #[cfg(any(unix, windows))]
-pub(crate) fn unwalked_file_ids(root: &Path) -> Result<UnwalkedIds, String> {
-    let mut out = UnwalkedIds {
-        wide: false,
-        entries: Vec::new(),
-    };
+pub(crate) fn unwalked_file_ids(
+    root: &Path,
+    visit: &mut dyn FnMut(&Path, u64, u128) -> Result<(), String>,
+) -> Result<bool, String> {
     #[cfg(unix)]
-    unwalked_file_ids_dir(root, &mut out)?;
+    {
+        unwalked_file_ids_dir(root, visit)?;
+        Ok(false)
+    }
     #[cfg(windows)]
-    unwalked_file_ids_dir(root, &mut out, None)?;
-    Ok(out)
+    {
+        let mut wide_id = false;
+        unwalked_file_ids_dir(root, visit, None, &mut wide_id)?;
+        Ok(wide_id)
+    }
 }
 
 #[cfg(unix)]
-fn unwalked_file_ids_dir(dir: &Path, out: &mut UnwalkedIds) -> Result<(), String> {
+fn unwalked_file_ids_dir(
+    dir: &Path,
+    visit: &mut dyn FnMut(&Path, u64, u128) -> Result<(), String>,
+) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let rd = std::fs::read_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     for ent in rd {
@@ -5361,11 +5362,11 @@ fn unwalked_file_ids_dir(dir: &Path, out: &mut UnwalkedIds) -> Result<(), String
             Err(_) => continue,
         };
         if meta.file_type().is_dir() {
-            unwalked_file_ids_dir(&path, out)?;
+            unwalked_file_ids_dir(&path, visit)?;
             continue;
         }
         if meta.file_type().is_file() && meta.ino() != 0 {
-            out.entries.push((path, meta.dev(), meta.ino() as u128));
+            visit(&path, meta.dev(), meta.ino() as u128)?;
         }
     }
     Ok(())
@@ -5385,8 +5386,9 @@ pub(crate) fn directory_info_class_rejected(status: u32) -> bool {
 #[cfg(windows)]
 fn unwalked_file_ids_dir(
     dir: &Path,
-    out: &mut UnwalkedIds,
+    visit: &mut dyn FnMut(&Path, u64, u128) -> Result<(), String>,
     class: Option<u32>,
+    wide_id: &mut bool,
 ) -> Result<(), String> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
@@ -5540,7 +5542,7 @@ fn unwalked_file_ids_dir(
             && directory_info_class_rejected(bits)
         {
             class_id = FILE_ID_EXTD;
-            out.wide = true;
+            *wide_id = true;
             volume = directory_volume(owned.0, true);
             continue;
         }
@@ -5605,7 +5607,7 @@ fn unwalked_file_ids_dir(
                 if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
                     subdirs.push(path);
                 } else if file_id != 0 {
-                    out.entries.push((path, volume, file_id));
+                    visit(&path, volume, file_id)?;
                 }
             }
             if next == 0 {
@@ -5616,7 +5618,7 @@ fn unwalked_file_ids_dir(
     }
     drop(owned);
     for sub in subdirs {
-        unwalked_file_ids_dir(&sub, out, Some(class_id))?;
+        unwalked_file_ids_dir(&sub, visit, Some(class_id), wide_id)?;
     }
     Ok(())
 }
