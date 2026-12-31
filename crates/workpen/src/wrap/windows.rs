@@ -168,6 +168,9 @@ const FILE_REPARSE_BODY: u32 = 0x4E50_4660;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore only puts the reparse
 /// buffer back. The descriptor lives on the following file guard.
 const REPARSE_COVER_ONLY: u32 = 0x4E50_4661;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore matches [`FILE_NO_PROPAGATE`].
+/// Timeout restore skips these unjournaled child execute stamps.
+const FILE_CHILD_STAMP: u32 = 0x4E50_4662;
 const FSCTL_GET_REPARSE_POINT: Dword = 0x0009_00A8;
 const FSCTL_SET_REPARSE_POINT: Dword = 0x0009_00A4;
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
@@ -940,7 +943,7 @@ impl AclRestore {
             // Delete this jail's SID from the live DACL. A snapshot of
             // the preimage would drop a SID another jail just added.
             if let Err(err) = revoke_sid_from_current_dacl(&self.path, self.object_type, sid) {
-                if self.object_type == FILE_NO_PROPAGATE && missing_create_files_dir(&err) {
+                if no_propagate_dacl(self.object_type) && missing_create_files_dir(&err) {
                     self.mark_restored();
                     return Ok(());
                 }
@@ -977,7 +980,7 @@ impl AclRestore {
             // The create-files directory was removed before restore.
             // Nothing remains to put back. A later DACL write that fails
             // still reports, so a live directory is not left open.
-            if self.object_type == FILE_NO_PROPAGATE && missing_create_files_dir(&err) {
+            if no_propagate_dacl(self.object_type) && missing_create_files_dir(&err) {
                 self.mark_restored();
                 return Ok(());
             }
@@ -1155,7 +1158,7 @@ fn apply_saved_dacl(path: &[u16], object_type: u32, dacl: Handle) -> Result<(), 
         };
         unsafe { CloseHandle(file) };
         err
-    } else if object_type == FILE_NO_PROPAGATE {
+    } else if no_propagate_dacl(object_type) {
         let dir = open_create_files_dir(path).map_err(|err| {
             let shown =
                 String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
@@ -1248,9 +1251,13 @@ fn revoke_sid_from_current_dacl(
     Ok(())
 }
 
+fn no_propagate_dacl(object_type: u32) -> bool {
+    object_type == FILE_NO_PROPAGATE || object_type == FILE_CHILD_STAMP
+}
+
 fn current_named_dacl(path: &[u16], object_type: u32) -> Result<(LocalMem, Handle), KernelError> {
     const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
-    if object_type == FILE_NO_PROPAGATE {
+    if no_propagate_dacl(object_type) {
         let dir = open_create_files_dir(path).map_err(|err| {
             let shown =
                 String::from_utf16_lossy(path.split(|unit| *unit == 0).next().unwrap_or(path));
@@ -1368,7 +1375,7 @@ fn same_journal_path(left: &[u16], right: &[u16]) -> bool {
 
 fn file_dacl_journal(record: &acl_journal::Record) -> bool {
     record.object_type == SE_FILE_OBJECT
-        || record.object_type == FILE_NO_PROPAGATE
+        || no_propagate_dacl(record.object_type)
         || record.object_type == FILE_REPARSE_NOFOLLOW
         || record.object_type == NPFS_RESTORE
         || record.object_type == SE_KERNEL_OBJECT
@@ -1653,7 +1660,7 @@ fn apply_journal_record(
             {
                 return Ok(true);
             }
-            if record.object_type == FILE_NO_PROPAGATE && missing_create_files_dir(&err) {
+            if no_propagate_dacl(record.object_type) && missing_create_files_dir(&err) {
                 return Ok(true);
             }
             return Err(err);
@@ -2499,10 +2506,12 @@ fn forget_registered_tree(dir_wide: &[u16]) {
     }
 }
 
-/// Timeout restore still drops dest-deny and per-file ACE guards. It
-/// must not walk the program parent (a user Python tree is tens of
-/// thousands of files). Forget that tree journal; replaying it walks
-/// the same tree on the next `doctor`.
+/// Timeout restore still drops dest-deny, write-deny, TEMP_GRANT, and
+/// journaled FILE_NO_PROPAGATE (traverse, create-files, directory stamps).
+/// FILE_CHILD_STAMP execute ACEs are not stripped on Timeout; a user
+/// program parent can be tens of thousands of files. The SID may be
+/// reused. Forget the tree journal; replaying it walks the same tree on
+/// the next `doctor`.
 fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
     for guard in guards {
         if guard.restored {
@@ -2510,6 +2519,8 @@ fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
         }
         if guard.object_type == READ_TREE_REVOKE && guard.stamp_id.is_none() {
             forget_registered_tree(&guard.path);
+            guard.mark_restored();
+        } else if guard.object_type == FILE_CHILD_STAMP {
             guard.mark_restored();
         }
     }
@@ -2760,8 +2771,13 @@ fn set_kernel_read_entries_at(
     // Child allows stay in this process without a journal file each.
     let revoke_sid = Some(sid_bytes(sid)?);
     // One tree record covers a kill. `remember` is the directory itself.
+    let object_type = if remember {
+        FILE_NO_PROPAGATE
+    } else {
+        FILE_CHILD_STAMP
+    };
     let journal = if remember {
-        journal_saved_dacl_sid(wide, FILE_NO_PROPAGATE, sd.0, None, revoke_sid.as_deref())?
+        journal_saved_dacl_sid(wide, object_type, sd.0, None, revoke_sid.as_deref())?
     } else {
         None
     };
@@ -2785,7 +2801,7 @@ fn set_kernel_read_entries_at(
     }
     Ok(Some(AclRestore {
         path: wide.to_vec(),
-        object_type: FILE_NO_PROPAGATE,
+        object_type,
         _sd: sd,
         dacl,
         restored: false,
@@ -21800,6 +21816,121 @@ mod ace_tests {
             super::read_grant_dir_reads(),
             0,
             "timeout restore must not walk unstamped Python siblings"
+        );
+        super::forget_timeout_test_journals(&mut guards);
+    }
+
+    #[test]
+    fn restore_timeout_guards_skips_execute_stamps_and_restores_dest_deny() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        let sibling = python.join("aaa.dll");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(workspace.join(".env"), b"SECRET=1\n").expect("env");
+        std::fs::write(python.join(".env"), b"SECRET=1\n").expect("python env");
+        std::fs::write(&sibling, b"x").expect("dll");
+        std::fs::write(&program, b"MZ").expect("program");
+        let created = workspace.join("out");
+        let traverse = workspace.join("hop");
+        std::fs::create_dir_all(&created).expect("create-files dir");
+        std::fs::create_dir_all(&traverse).expect("traverse dir");
+        for index in 0..8 {
+            std::fs::write(python.join(format!("z{index}.dll")), b"x").expect("dll");
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let env = workspace.join(".env");
+        let python_env = python.join(".env");
+        let before_env = super::file_dacl_bytes(&env).expect("env dacl");
+        let before_sib = super::file_dacl_bytes(&sibling).expect("sib dacl");
+        let before_created = super::file_dacl_bytes(&created).expect("create-files dacl");
+        let before_traverse = super::file_dacl_bytes(&traverse).expect("traverse dacl");
+        let mut guards = Vec::new();
+        guards.push(super::deny_dest_ace(&env, sid.0).expect("dest-deny"));
+        guards.push(super::deny_dest_ace(&python_env, sid.0).expect("python dest-deny"));
+        guards.push(
+            super::set_create_dir_aces(&created, sid.0, super::CREATE_IN_DIR)
+                .expect("create-files"),
+        );
+        guards.push(
+            super::set_security_aces(
+                &super::wide_path(&traverse),
+                super::SE_FILE_OBJECT,
+                sid.0,
+                &[(
+                    super::TRAVERSE_ONLY,
+                    super::GRANT_ACCESS,
+                    super::NO_INHERITANCE,
+                )],
+                false,
+                None,
+            )
+            .expect("traverse"),
+        );
+        assert_ne!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&env).expect("env after deny")),
+            dacl_acl_bytes(&before_env),
+            "dest-deny must change the workspace .env DACL"
+        );
+        assert!(
+            dacl_has_deny_ace(&python_env, sid.0),
+            "dest-deny must land on a file under the program parent"
+        );
+        assert_ne!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&created).expect("create-files after grant")),
+            dacl_acl_bytes(&before_created),
+            "create-files must change the directory DACL"
+        );
+        assert_ne!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&traverse).expect("traverse after grant")),
+            dacl_acl_bytes(&before_traverse),
+            "traverse must change the directory DACL"
+        );
+        super::grant_program_execute(&policy, &program, sid.0, &mut guards, None).expect("grant");
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        assert_ne!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib after grant")),
+            dacl_acl_bytes(&before_sib),
+            "execute grant must stamp the sibling"
+        );
+        assert!(
+            super::dacl_has_sid(&sibling, &sid_raw),
+            "execute grant must add this SID on the sibling"
+        );
+        super::reset_read_grant_dir_reads();
+        super::restore_timeout_guards(&mut guards).expect("restore");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "timeout restore must not walk unstamped siblings"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&env).expect("env after restore")),
+            dacl_acl_bytes(&before_env),
+            "timeout must restore dest-deny DACLs"
+        );
+        assert!(
+            !dacl_has_deny_ace(&python_env, sid.0),
+            "timeout must drop dest-deny on a file under the program parent"
+        );
+        assert!(
+            super::dacl_has_sid(&sibling, &sid_raw),
+            "timeout leaves program-parent execute stamps (reused SID leftover GRANT)"
+        );
+        assert!(
+            !super::dacl_has_sid(&created, &sid_raw),
+            "timeout must drop the create-files GRANT for this SID"
+        );
+        assert!(
+            !super::dacl_has_sid(&traverse, &sid_raw),
+            "timeout must drop the traverse GRANT for this SID"
         );
         super::forget_timeout_test_journals(&mut guards);
     }
