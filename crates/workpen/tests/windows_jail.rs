@@ -640,6 +640,11 @@ fn windows_token_user_python_timeout_returns() {
         let started = Instant::now();
         let result = policy.run_child_timeout_output(command, Duration::from_secs(3));
         let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "token wrap ignored --timeout while granting {}: {elapsed:?} ({result:?})",
+            python.display()
+        );
         match result {
             Ok((_, output, timed_out)) => {
                 let text = output_text(&output);
@@ -653,11 +658,6 @@ fn windows_token_user_python_timeout_returns() {
                 assert!(
                     elapsed >= Duration::from_millis(2500),
                     "Timeout must come from the 3s clock, not a 32-ACE cap: {elapsed:?}"
-                );
-                assert!(
-                    elapsed < Duration::from_secs(60),
-                    "token wrap ignored --timeout while granting {}: {elapsed:?}",
-                    python.display()
                 );
             }
             Err(err) => panic!("unexpected wrap error {err}"),

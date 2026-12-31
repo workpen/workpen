@@ -13509,10 +13509,8 @@ fn grant_program_execute(
         Err(err) if acl_is_access_denied(&err) => {}
         Err(err) => return Err(err),
     }
-    // Files and subdirectories that already exist get a direct allow.
-    // One sibling that cannot take the ACE, or a listing that fails,
-    // must not abort the spawn before CreateProcess.
-    if read_tree_covers(policy, program) {
+    // An incomplete parent grant must not spawn.
+    if read_tree_covers(policy, &dir) {
         return Ok(());
     }
     if inherited_allow_covers(&dir) {
@@ -13547,10 +13545,7 @@ fn grant_program_execute(
     }
 }
 
-fn read_tree_covers(policy: &super::KernelPolicy, program: &Path) -> bool {
-    let Some(dir) = program.parent() else {
-        return false;
-    };
+fn read_tree_covers(policy: &super::KernelPolicy, dir: &Path) -> bool {
     rw_grant_paths(policy)
         .iter()
         .chain(read_grant_paths(policy).iter())
@@ -21486,6 +21481,35 @@ mod ace_tests {
             "future deadline did not list the program parent"
         );
         drop(guards);
+    }
+
+    #[test]
+    fn grant_program_execute_junction_stamps_resolved_sibling() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let outside = root.path().join("Python311");
+        let sibling = outside.join("aaa.dll");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&outside).expect("python");
+        std::fs::write(outside.join("python.exe"), b"MZ").expect("program");
+        std::fs::write(&sibling, b"x").expect("dll");
+        let link = workspace.join("py");
+        make_dir_junction(&link, &outside);
+        let program = link.join("python.exe");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::reset_read_grant_dir_reads();
+        super::grant_program_execute(&policy, &program, sid.0, &mut guards, None)
+            .expect("grant through junction");
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "must stamp the resolved python parent, not skip via the junction name"
+        );
+        super::restore_guards(&mut guards).expect("restore");
     }
 
     #[test]
