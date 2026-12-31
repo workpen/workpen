@@ -2499,10 +2499,11 @@ fn forget_registered_tree(dir_wide: &[u16]) {
     }
 }
 
-/// Timeout restore still drops dest-deny and per-file ACE guards. It
-/// must not walk the program parent (a user Python tree is tens of
-/// thousands of files). Forget that tree journal; replaying it walks
-/// the same tree on the next `doctor`.
+/// Timeout restore still drops dest-deny, write-deny, and TEMP_GRANT.
+/// FILE_NO_PROPAGATE stamps are a dead AppContainer SID after Timeout;
+/// do not strip them (a user program parent can be tens of thousands of
+/// files). Forget the tree journal; replaying it walks the same tree on
+/// the next `doctor`.
 fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
     for guard in guards {
         if guard.restored {
@@ -2510,6 +2511,8 @@ fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
         }
         if guard.object_type == READ_TREE_REVOKE && guard.stamp_id.is_none() {
             forget_registered_tree(&guard.path);
+            guard.mark_restored();
+        } else if guard.object_type == FILE_NO_PROPAGATE {
             guard.mark_restored();
         }
     }
@@ -21800,6 +21803,75 @@ mod ace_tests {
             super::read_grant_dir_reads(),
             0,
             "timeout restore must not walk unstamped Python siblings"
+        );
+        super::forget_timeout_test_journals(&mut guards);
+    }
+
+    #[test]
+    fn restore_timeout_guards_skips_execute_stamps_and_restores_dest_deny() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        let sibling = python.join("aaa.dll");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(workspace.join(".env"), b"SECRET=1\n").expect("env");
+        std::fs::write(python.join(".env"), b"SECRET=1\n").expect("python env");
+        std::fs::write(&sibling, b"x").expect("dll");
+        std::fs::write(&program, b"MZ").expect("program");
+        for index in 0..8 {
+            std::fs::write(python.join(format!("z{index}.dll")), b"x").expect("dll");
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let env = workspace.join(".env");
+        let python_env = python.join(".env");
+        let before_env = super::file_dacl_bytes(&env).expect("env dacl");
+        let before_sib = super::file_dacl_bytes(&sibling).expect("sib dacl");
+        let mut guards = Vec::new();
+        guards.push(super::deny_dest_ace(&env, sid.0).expect("dest-deny"));
+        guards.push(super::deny_dest_ace(&python_env, sid.0).expect("python dest-deny"));
+        assert_ne!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&env).expect("env after deny")),
+            dacl_acl_bytes(&before_env),
+            "dest-deny must change the workspace .env DACL"
+        );
+        assert!(
+            dacl_has_deny_ace(&python_env, sid.0),
+            "dest-deny must land on a file under the program parent"
+        );
+        super::grant_program_execute(&policy, &program, sid.0, &mut guards, None).expect("grant");
+        let after_grant_sib = super::file_dacl_bytes(&sibling).expect("sib after grant");
+        assert_ne!(
+            dacl_acl_bytes(&after_grant_sib),
+            dacl_acl_bytes(&before_sib),
+            "execute grant must stamp the sibling"
+        );
+        super::reset_read_grant_dir_reads();
+        super::restore_timeout_guards(&mut guards).expect("restore");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "timeout restore must not walk unstamped siblings"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&env).expect("env after restore")),
+            dacl_acl_bytes(&before_env),
+            "timeout must restore dest-deny DACLs"
+        );
+        assert!(
+            !dacl_has_deny_ace(&python_env, sid.0),
+            "timeout must drop dest-deny on a file under the program parent"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib after restore")),
+            dacl_acl_bytes(&after_grant_sib),
+            "timeout must not restore FILE_NO_PROPAGATE sibling stamps"
         );
         super::forget_timeout_test_journals(&mut guards);
     }
