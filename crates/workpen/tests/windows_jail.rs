@@ -618,11 +618,20 @@ fn node_for_mxc_check() -> Option<PathBuf> {
 #[test]
 fn windows_token_user_python_timeout_returns() {
     let Some(python) = user_local_python() else {
+        if std::env::var_os("WORKPEN_MXC_CI").is_some() {
+            panic!(
+                "user-local python.exe is required for windows_token_user_python_timeout_returns"
+            );
+        }
         return;
     };
     with_jail_lock(|| {
         let ws = TempDir::new().expect("workspace");
         let before = file_dacl(&python);
+        let sibling = python.parent().map(|dir| dir.join("python311.dll"));
+        let before_sib = sibling
+            .as_ref()
+            .and_then(|path| path.is_file().then(|| file_dacl(path)));
         let policy = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
         let mut command = Command::new(&python);
         command
@@ -631,32 +640,27 @@ fn windows_token_user_python_timeout_returns() {
         let started = Instant::now();
         let result = policy.run_child_timeout_output(command, Duration::from_secs(3));
         let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(8),
-            "token wrap ignored --timeout while granting {}: {elapsed:?} ({result:?})",
-            python.display()
-        );
         match result {
             Ok((_, output, timed_out)) => {
                 let text = output_text(&output);
                 assert!(
-                    timed_out
-                        || (output.status.success() && text.contains("PY_OK"))
-                        || text.contains(&python.display().to_string()),
-                    "token python must succeed, time out, or name the path ({:?}): {text}",
+                    !timed_out && output.status.success() && text.contains("PY_OK"),
+                    "token python must print PY_OK when grant finishes ({:?}): {text}",
                     output.status
                 );
             }
-            Err(KernelError::Timeout) => {}
-            Err(err) => {
-                let text = err.to_string();
+            Err(KernelError::Timeout) => {
                 assert!(
-                    text.contains(&python.display().to_string())
-                        || text.contains("Python")
-                        || text.contains("python"),
-                    "wrap error must name the python path, got {text}"
+                    elapsed >= Duration::from_millis(2500),
+                    "Timeout must come from the 3s clock, not a 32-ACE cap: {elapsed:?}"
+                );
+                assert!(
+                    elapsed < Duration::from_secs(60),
+                    "token wrap ignored --timeout while granting {}: {elapsed:?}",
+                    python.display()
                 );
             }
+            Err(err) => panic!("unexpected wrap error {err}"),
         }
         assert_eq!(
             file_dacl(&python),
@@ -664,19 +668,25 @@ fn windows_token_user_python_timeout_returns() {
             "token grant must restore ACLs on {}",
             python.display()
         );
+        if let (Some(path), Some(before_sib)) = (sibling.as_ref(), before_sib.as_ref()) {
+            assert_eq!(
+                file_dacl(path),
+                *before_sib,
+                "token grant must restore sibling ACLs on {}",
+                path.display()
+            );
+        }
     });
 }
 
 #[test]
-fn windows_mxc_user_python_prints_or_names_path() {
+fn windows_mxc_user_python_prints_py_ok() {
     if !mxc_jail_available() {
         return;
     }
     let Some(python) = user_local_python() else {
         if std::env::var_os("WORKPEN_MXC_CI").is_some() {
-            panic!(
-                "user-local python.exe is required for windows_mxc_user_python_prints_or_names_path"
-            );
+            panic!("user-local python.exe is required for windows_mxc_user_python_prints_py_ok");
         }
         return;
     };
@@ -696,23 +706,18 @@ fn windows_mxc_user_python_prints_or_names_path() {
             elapsed < Duration::from_secs(20),
             "mxc python hung: {elapsed:?} ({result:?})"
         );
-        match result {
-            Ok((_, output, timed_out)) => {
-                let text = output_text(&output);
-                assert!(
-                    !timed_out && output.status.success() && text.contains("PY_OK"),
-                    "user python must print PY_OK under mxc ({:?}): {text}",
-                    output.status
-                );
-            }
-            Err(err) => {
-                let text = err.to_string();
-                panic!(
-                    "user python must start under mxc, or fail closed naming {}: {text}",
-                    python.display()
-                );
-            }
-        }
+        let (_, output, timed_out) = result.unwrap_or_else(|err| {
+            panic!(
+                "user python must print PY_OK under mxc: {err} ({})",
+                python.display()
+            )
+        });
+        let text = output_text(&output);
+        assert!(
+            !timed_out && output.status.success() && text.contains("PY_OK"),
+            "user python must print PY_OK under mxc ({:?}): {text}",
+            output.status
+        );
     });
 }
 

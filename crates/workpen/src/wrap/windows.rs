@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2362,6 +2362,7 @@ fn read_stamp_revoke_dir(dir: &Path) -> Result<Option<std::fs::ReadDir>, KernelE
 #[cfg(test)]
 pub(super) fn reset_read_grant_dir_reads() {
     READ_GRANT_DIR_READS.with(|slot| slot.set(0));
+    set_grant_timeout_after_stamps(None);
 }
 
 #[cfg(test)]
@@ -2431,7 +2432,32 @@ fn read_grant_level_done(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static GRANT_CHILD_STAMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GRANT_TIMEOUT_AFTER_STAMPS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_grant_timeout_after_stamps(after: Option<usize>) {
+    GRANT_CHILD_STAMPS.with(|cell| cell.set(0));
+    GRANT_TIMEOUT_AFTER_STAMPS.with(|cell| cell.set(after));
+}
+
+#[cfg(test)]
+fn grant_child_stamps() -> usize {
+    GRANT_CHILD_STAMPS.with(|cell| cell.get())
+}
+
 fn grant_deadline_hit(deadline: Option<Instant>) -> bool {
+    #[cfg(test)]
+    if GRANT_TIMEOUT_AFTER_STAMPS
+        .with(|cell| cell.get())
+        .is_some_and(|after| GRANT_CHILD_STAMPS.with(|cell| cell.get()) >= after)
+    {
+        return true;
+    }
     deadline.is_some_and(|end| Instant::now() >= end)
 }
 
@@ -2493,9 +2519,6 @@ fn grant_existing_read_children(
             if fail_closed {
                 return Err(read_root_incomplete(root, dir, "walk limit"));
             }
-            if deadline.is_some() {
-                return Err(KernelError::Timeout);
-            }
             break;
         }
         let entry = match entry {
@@ -2540,7 +2563,11 @@ fn grant_existing_read_children(
         }
         if !sid.is_null() {
             match set_kernel_read_entries(&path, sid, inherit_new, false) {
-                Ok(Some(guard)) => guards.push(guard),
+                Ok(Some(guard)) => {
+                    guards.push(guard);
+                    #[cfg(test)]
+                    GRANT_CHILD_STAMPS.with(|cell| cell.set(cell.get() + 1));
+                }
                 Ok(None) => {}
                 Err(err) if !fail_closed || acl_is_access_denied(&err) => {}
                 Err(err) => return Err(err),
@@ -13394,17 +13421,66 @@ fn grant_package_read(
     Ok(())
 }
 
+fn collapse_win_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Follow reparses (`GetFinalPathNameByHandleW` without
+/// `FILE_FLAG_OPEN_REPARSE_POINT`). A missing path stays the collapsed
+/// lexical form so `..\Program Files\Git` still classifies.
+fn resolved_program_path(path: &Path) -> PathBuf {
+    let collapsed = collapse_win_path(path);
+    let wide = wide_path(&collapsed);
+    let file = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if file.is_null() || file == INVALID_HANDLE_VALUE {
+        return collapsed;
+    }
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { GetFinalPathNameByHandleW(file, buf.as_mut_ptr(), buf.len() as Dword, 0) };
+    unsafe { CloseHandle(file) };
+    if n == 0 || n as usize >= buf.len() {
+        return collapsed;
+    }
+    buf.truncate(n as usize);
+    let resolved = strip_dos_prefix(&buf);
+    if resolved.is_empty() {
+        return collapsed;
+    }
+    PathBuf::from(OsString::from_wide(&resolved))
+}
+
 /// Parent directory of a user-installed image. System32 and Program
 /// Files are already readable; do not add them as extra grants.
-pub(super) fn user_program_read_dir(program: &Path) -> Option<&Path> {
-    if is_system_path(program) || is_system_root_grant(program) {
+pub(super) fn user_program_read_dir(program: &Path) -> Option<PathBuf> {
+    let resolved = resolved_program_path(program);
+    if is_system_path(&resolved) || is_system_root_grant(&resolved) {
         return None;
     }
-    let dir = program.parent()?;
+    let dir = resolved.parent()?;
     if dir.as_os_str().is_empty() || is_system_path(dir) || is_system_root_grant(dir) {
         return None;
     }
-    Some(dir)
+    Some(dir.to_path_buf())
 }
 
 fn grant_program_execute(
@@ -13419,9 +13495,9 @@ fn grant_program_execute(
     }
     // System32 and Program Files are already readable. Do not call
     // `SetNamedSecurityInfo` on those trees.
-    if user_program_read_dir(program).is_none() {
+    let Some(dir) = user_program_read_dir(program) else {
         return Ok(());
-    }
+    };
     match set_acl_entry(
         program,
         sid,
@@ -13439,40 +13515,36 @@ fn grant_program_execute(
     if read_tree_covers(policy, program) {
         return Ok(());
     }
-    let Some(dir) = program.parent() else {
-        return Ok(());
-    };
-    if is_system_path(dir) || is_system_root_grant(dir) || inherited_allow_covers(dir) {
+    if inherited_allow_covers(&dir) {
         return Ok(());
     }
-    if let Ok(Some(guard)) = set_kernel_read_entries(dir, sid, true, true) {
+    if let Ok(Some(guard)) = set_kernel_read_entries(&dir, sid, true, true) {
         guards.push(guard);
     }
-    // Restore of each child ACE is slower than the stamp. A deadline
-    // must not push tens of thousands of journals.
-    let mut budget = Some(if deadline.is_some() {
-        32
-    } else {
-        READ_GRANT_WALK_LIMIT
-    });
+    // Journal before child ACEs so a crash during the walk still
+    // revokes the package SID. Timeout restore uses this record too.
+    if let Ok(guard) = tree_revoke_guard(&dir, sid, &policy.unwalked_reads) {
+        guards.push(guard);
+    }
+    if grant_deadline_hit(deadline) {
+        return Err(KernelError::Timeout);
+    }
+    let mut budget = Some(READ_GRANT_WALK_LIMIT);
     match grant_existing_read_children(
-        dir,
-        dir,
+        &dir,
+        &dir,
         sid,
         guards,
         &mut budget,
         0,
-        false,
+        true,
         &policy.unwalked_reads,
         deadline,
     ) {
-        Err(KernelError::Timeout) => return Err(KernelError::Timeout),
-        _ => {}
+        Err(KernelError::Timeout) => Err(KernelError::Timeout),
+        Err(err) => Err(err),
+        Ok(()) => Ok(()),
     }
-    if let Ok(guard) = tree_revoke_guard(dir, sid, &policy.unwalked_reads) {
-        guards.push(guard);
-    }
-    Ok(())
 }
 
 fn read_tree_covers(policy: &super::KernelPolicy, program: &Path) -> bool {
@@ -20839,6 +20911,13 @@ mod ace_tests {
         }
     }
 
+    fn dacl_acl_bytes(sd: &[u8]) -> &[u8] {
+        assert!(sd.len() >= 20, "security descriptor too small");
+        let offset = u32::from_le_bytes(sd[16..20].try_into().expect("dacl offset")) as usize;
+        assert!(offset < sd.len(), "dacl offset {offset} in {}", sd.len());
+        &sd[offset..]
+    }
+
     fn make_dir_junction(link: &Path, target: &Path) {
         let output = std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
@@ -21298,6 +21377,24 @@ mod ace_tests {
             super::user_program_read_dir(&git).is_none(),
             "Program Files Git must not add a program grant"
         );
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let wow = PathBuf::from(&root).join("SysWOW64").join("cmd.exe");
+        assert!(
+            super::user_program_read_dir(&wow).is_none(),
+            "SysWOW64 cmd must not add a program grant"
+        );
+        if let Some(x86) = std::env::var_os("ProgramFiles(x86)") {
+            let img = PathBuf::from(x86).join("Git").join("cmd").join("git.exe");
+            assert!(
+                super::user_program_read_dir(&img).is_none(),
+                "Program Files (x86) must not add a program grant"
+            );
+        }
+        let via_parent = PathBuf::from(r"C:\Windows\System32\..\Program Files\Git\cmd\git.exe");
+        assert!(
+            super::user_program_read_dir(&via_parent).is_none(),
+            "`..` into Program Files Git must not add a program grant"
+        );
         let python =
             PathBuf::from(r"C:\Users\someone\AppData\Local\Programs\Python\Python311\python.exe");
         let dir = super::user_program_read_dir(&python).expect("user python");
@@ -21306,6 +21403,17 @@ mod ace_tests {
             "user python parent: {}",
             dir.display()
         );
+        let tmp = tempfile::tempdir().expect("temp");
+        let link = tmp.path().join("syslink");
+        let system32 = PathBuf::from(root).join("System32");
+        if system32.is_dir() {
+            make_dir_junction(&link, &system32);
+            let via_junction = link.join("cmd.exe");
+            assert!(
+                super::user_program_read_dir(&via_junction).is_none(),
+                "junction into System32 must not add a program grant"
+            );
+        }
     }
 
     #[test]
@@ -21344,6 +21452,149 @@ mod ace_tests {
             super::file_dacl_bytes(&program).expect("dacl after"),
             before,
             "timeout must not leave an execute ACE on the program"
+        );
+    }
+
+    #[test]
+    fn grant_program_execute_future_deadline_walks_past_32_children() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(&program, b"MZ").expect("program");
+        for index in 0..40 {
+            std::fs::write(python.join(format!("f{index}.dll")), b"x").expect("dll");
+        }
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        super::grant_program_execute(
+            &policy,
+            &program,
+            sid.0,
+            &mut guards,
+            Some(Instant::now() + Duration::from_secs(60)),
+        )
+        .expect("60s deadline must walk past 32 children");
+        assert!(
+            super::read_grant_dir_reads() > 0,
+            "future deadline did not list the program parent"
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn grant_program_execute_timeout_restores_a_stamped_sibling() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        let sibling = python.join("aaa.dll");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(&sibling, b"x").expect("dll");
+        std::fs::write(&program, b"MZ").expect("program");
+        for index in 0..8 {
+            std::fs::write(python.join(format!("z{index}.dll")), b"x").expect("dll");
+        }
+        // tree_revoke `since` is this second. Files created in the same
+        // second would look like jail-born children.
+        std::thread::sleep(Duration::from_millis(1100));
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut guards = Vec::new();
+        let before_sib = super::file_dacl_bytes(&sibling).expect("dacl");
+        let before_exe = super::file_dacl_bytes(&program).expect("exe dacl");
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                super::set_grant_timeout_after_stamps(None);
+            }
+        }
+        let _clear = ClearHook;
+        super::set_grant_timeout_after_stamps(Some(1));
+        let err = super::grant_program_execute(
+            &policy,
+            &program,
+            sid.0,
+            &mut guards,
+            Some(Instant::now() + Duration::from_secs(60)),
+        )
+        .expect_err("stamp hook");
+        assert!(
+            matches!(err, super::KernelError::Timeout),
+            "deadline must stay Timeout, got {err}"
+        );
+        assert!(
+            super::grant_child_stamps() >= 1 || super::read_grant_dir_reads() > 0,
+            "must enter the parent walk before Timeout"
+        );
+        super::restore_guards(&mut guards).expect("restore");
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("dacl after")),
+            dacl_acl_bytes(&before_sib),
+            "timeout must restore the sibling DACL"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&program).expect("exe after")),
+            dacl_acl_bytes(&before_exe),
+            "timeout must restore the program DACL"
+        );
+    }
+
+    #[test]
+    fn prepare_reexec_timeout_restores_dest_deny() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        let sibling = python.join("aaa.dll");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(workspace.join(".env"), b"SECRET=1\n").expect("env");
+        std::fs::write(&sibling, b"x").expect("dll");
+        std::fs::write(&program, b"MZ").expect("program");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        assert!(
+            policy
+                .dest_denies()
+                .iter()
+                .any(|deny| deny.path.ends_with(".env")),
+            "workspace .env must be dest-denied"
+        );
+        let env = workspace.join(".env");
+        let before_env = super::file_dacl_bytes(&env).expect("env dacl");
+        let before_sib = super::file_dacl_bytes(&sibling).expect("sib dacl");
+        let deadline = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let err = match super::prepare_reexec(&policy, &program, Some(deadline)) {
+            Err(err) => err,
+            Ok(_) => panic!("past deadline must not finish prepare_reexec"),
+        };
+        assert!(
+            matches!(err, super::KernelError::Timeout),
+            "deadline must stay Timeout after dest-deny, got {err}"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&env).expect("env after")),
+            dacl_acl_bytes(&before_env),
+            "timeout must restore dest-deny DACLs"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib after")),
+            dacl_acl_bytes(&before_sib),
+            "timeout must restore program-parent DACLs"
         );
     }
 

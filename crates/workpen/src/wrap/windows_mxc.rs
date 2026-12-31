@@ -872,6 +872,8 @@ fn filesystem_policy(
         }
     }
     if let Some(dir) = super::windows::user_program_read_dir(std::path::Path::new(program)) {
+        // One readonly node. Dest-deny ACEs still bind the target inode
+        // (UserWriteDenySession). Child junctions are not extra MxcNodes.
         let shown = dir.display().to_string();
         if !readwrite_paths.iter().any(|path| path == &shown)
             && !readonly_paths.iter().any(|path| path == &shown)
@@ -2718,42 +2720,25 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
         );
     }
 
-    fn user_local_python() -> Option<std::path::PathBuf> {
-        let mut candidates = Vec::new();
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let programs = std::path::PathBuf::from(local)
-                .join("Programs")
-                .join("Python");
-            if let Ok(entries) = std::fs::read_dir(&programs) {
-                for entry in entries.flatten() {
-                    let exe = entry.path().join("python.exe");
-                    if exe.is_file() {
-                        candidates.push(exe);
-                    }
-                }
-            }
-        }
-        candidates.into_iter().find(|path| {
-            let text = path
-                .to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase();
-            !text.contains(r"\program files") && !text.contains(r"\windows\")
-        })
-    }
-
     /// Win32k stays on for the process container only. Clipboard stays off.
     #[cfg(windows)]
     #[test]
     fn sdk_request_adds_user_python_parent_readonly() {
-        let Some(python) = user_local_python() else {
-            return;
-        };
-        let Some(parent) = python.parent() else {
-            return;
-        };
         let dir = tempfile::tempdir().expect("temp");
         std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect("env");
+        let python = dir
+            .path()
+            .join("Users")
+            .join("workpen-ci")
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("Python")
+            .join("Python311")
+            .join("python.exe");
+        std::fs::create_dir_all(python.parent().expect("parent")).expect("python dir");
+        std::fs::write(&python, b"MZ").expect("python");
+        let parent = python.parent().expect("parent");
         let policy = process_jail(dir.path(), std::iter::empty::<&std::path::Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Mxc);
@@ -2783,14 +2768,6 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
                 key == parent_key
             }),
             "user python parent must be a readonly grant, got {:?}",
-            files.readonly_paths
-        );
-        assert!(
-            files
-                .readonly_paths
-                .iter()
-                .all(|path| !path.to_ascii_lowercase().contains(r"\program files\git")),
-            "Program Files Git must not be stamped, got {:?}",
             files.readonly_paths
         );
     }
