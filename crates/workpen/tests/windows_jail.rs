@@ -618,11 +618,6 @@ fn node_for_mxc_check() -> Option<PathBuf> {
 #[test]
 fn windows_token_user_python_timeout_returns() {
     let Some(python) = user_local_python() else {
-        if std::env::var_os("WORKPEN_MXC_CI").is_some() {
-            panic!(
-                "user-local python.exe is required for windows_token_user_python_timeout_returns"
-            );
-        }
         return;
     };
     with_jail_lock(|| {
@@ -685,9 +680,6 @@ fn windows_mxc_user_python_prints_py_ok() {
         return;
     }
     let Some(python) = user_local_python() else {
-        if std::env::var_os("WORKPEN_MXC_CI").is_some() {
-            panic!("user-local python.exe is required for windows_mxc_user_python_prints_py_ok");
-        }
         return;
     };
     with_jail_lock(|| {

@@ -14409,7 +14409,7 @@ fn note_mapped_msys(path: &Path) {
     let _ = writeln!(file, "MAPPED={}", path.display());
 }
 
-fn path_is_under(path: &Path, root: &Path) -> bool {
+pub(super) fn path_is_under(path: &Path, root: &Path) -> bool {
     let path = normalize_win_path(path);
     let root = normalize_win_path(root);
     path == root || path.starts_with(&format!("{root}\\"))

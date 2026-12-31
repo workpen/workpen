@@ -874,10 +874,13 @@ fn filesystem_policy(
     if let Some(dir) = super::windows::user_program_read_dir(std::path::Path::new(program)) {
         // One readonly node. Dest-deny ACEs still bind the target inode
         // (UserWriteDenySession). Child junctions are not extra MxcNodes.
+        // A workspace image's resolved parent must not overlay the RW
+        // grant as readonly (GetFinalPathNameByHandleW vs as-given path).
         let shown = dir.display().to_string();
-        if !readwrite_paths.iter().any(|path| path == &shown)
-            && !readonly_paths.iter().any(|path| path == &shown)
-        {
+        let covered = readwrite_paths
+            .iter()
+            .any(|path| super::windows::path_is_under(&dir, std::path::Path::new(path)));
+        if !covered && !readonly_paths.iter().any(|path| path == &shown) {
             readonly_paths.push(shown);
         }
     }
@@ -2726,7 +2729,8 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
     fn sdk_request_adds_user_python_parent_readonly() {
         let dir = tempfile::tempdir().expect("temp");
         std::fs::write(dir.path().join(".env"), b"SECRET=1\n").expect("env");
-        let python = dir
+        let python_root = tempfile::tempdir().expect("python root");
+        let python = python_root
             .path()
             .join("Users")
             .join("workpen-ci")
@@ -2768,6 +2772,57 @@ printf 'nope\\n' > \"$parent/outside.txt\" && echo OUTSIDE_OK || echo OUTSIDE_DE
                 key == parent_key
             }),
             "user python parent must be a readonly grant, got {:?}",
+            files.readonly_paths
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sdk_request_workspace_image_does_not_add_readonly_parent() {
+        let dir = tempfile::tempdir().expect("temp");
+        let program = dir.path().join("sleeper.exe");
+        std::fs::write(&program, b"MZ").expect("exe");
+        let verbatim = std::path::PathBuf::from(format!(
+            r"\\?\{}",
+            dir.path()
+                .display()
+                .to_string()
+                .trim_end_matches(['\\', '/'])
+        ));
+        let policy = process_jail(&verbatim, std::iter::empty::<&std::path::Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Mxc);
+        let mut cmd = std::process::Command::new(&program);
+        cmd.current_dir(dir.path());
+        let request = super::sdk_container_request(
+            &policy,
+            &cmd,
+            None,
+            super::process_containment(),
+            program.as_os_str(),
+            None,
+        )
+        .expect("mxc request");
+        let files = request.filesystem.expect("filesystem");
+        let ws_key = super::super::windows::normalize_win_path(dir.path());
+        assert!(
+            files
+                .readwrite_paths
+                .iter()
+                .any(
+                    |path| super::super::windows::normalize_win_path(std::path::Path::new(path))
+                        == ws_key
+                ),
+            "workspace must stay read-write, got rw={:?} ro={:?}",
+            files.readwrite_paths,
+            files.readonly_paths
+        );
+        assert!(
+            files.readonly_paths.iter().all(|path| {
+                super::super::windows::normalize_win_path(std::path::Path::new(path)) != ws_key
+            }),
+            "workspace image must not add a readonly parent, got rw={:?} ro={:?}",
+            files.readwrite_paths,
             files.readonly_paths
         );
     }
