@@ -3808,11 +3808,45 @@ fn dir_contains(
     // and the directory is not walked.
     let dirs = spellings_of(dir, cache);
     let children = child_spellings(&path_path, &dirs);
-    dirs.iter().any(|dir_text| {
+    if dirs.iter().any(|dir_text| {
         children
             .iter()
             .any(|child| path_text_under(dir_text, child))
-    })
+    }) {
+        return true;
+    }
+    // 8.3 can shorten more than the leaf, so no stored spelling is a
+    // prefix of the child. The nearest directory that exists is opened
+    // instead. A `..` climb resolves to a different directory and misses.
+    ancestor_is_listed(&path_path, &dirs)
+}
+
+fn ancestor_is_listed(path: &Path, dirs: &[String]) -> bool {
+    let mut current = path.to_path_buf();
+    loop {
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        if parent.as_os_str().is_empty() {
+            return false;
+        }
+        let Some(opened) = opened_final_path(parent) else {
+            current = parent.to_path_buf();
+            continue;
+        };
+        let mut texts = vec![
+            collapsed_prefix_text(parent),
+            collapsed_prefix_text(&opened),
+        ];
+        if let Some(short) = short_path(&opened).or_else(|| short_path(parent)) {
+            texts.push(collapsed_prefix_text(&short));
+        }
+        if !texts.iter().any(|text| dirs.iter().any(|dir| dir == text)) {
+            return false;
+        }
+        let child = collapsed_prefix_text(path);
+        return texts.iter().any(|text| path_text_under(text, &child));
+    }
 }
 
 fn cover_row_contains(path: &[u16], sid: &[u8]) -> bool {
