@@ -494,6 +494,7 @@ unsafe extern "system" {
         cch_file_path: Dword,
         dw_flags: Dword,
     ) -> Dword;
+    fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, size: u32) -> u32;
     fn LCMapStringW(
         locale: u32,
         flags: Dword,
@@ -3640,6 +3641,71 @@ fn sid_words_eq(words: &[u32], bytes: &[u8]) -> bool {
     sid_byte_vec(words).is_ok_and(|owned| owned == bytes)
 }
 
+fn path_text_under(dir: &str, path: &str) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
+    path == dir || path.starts_with(&format!("{dir}\\"))
+}
+
+fn push_spelling(out: &mut Vec<String>, text: String) {
+    if text.is_empty() || out.iter().any(|have| have == &text) {
+        return;
+    }
+    out.push(text);
+}
+
+/// `""` when `path` is `dir`. `"\\rest"` when `path` is a child of `dir`.
+fn spelling_suffix<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    if path == dir {
+        return Some("");
+    }
+    let rest = path.strip_prefix(dir)?;
+    rest.starts_with('\\').then_some(rest)
+}
+
+/// Spellings of a directory this process can open. The 8.3 form comes
+/// from [`short_path`] and is not used when that call fails. This does
+/// not walk the directory.
+fn directory_spellings(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    push_spelling(&mut out, normalize_win_path(dir));
+    let collapsed = collapse_win_path(dir);
+    push_spelling(&mut out, normalize_win_path(&collapsed));
+    let Some(opened) = opened_final_path(&collapsed) else {
+        return out;
+    };
+    push_spelling(&mut out, normalize_win_path(&opened));
+    push_spelling(&mut out, normalize_win_path(&collapse_win_path(&opened)));
+    if let Some(short) = short_path(&opened).or_else(|| short_path(&collapsed)) {
+        push_spelling(&mut out, normalize_win_path(&short));
+    }
+    out
+}
+
+/// Given and collapsed forms, plus the same suffix on every other
+/// directory spelling. The child path is not opened.
+fn child_spellings(path: &Path, dirs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    push_spelling(&mut out, normalize_win_path(path));
+    push_spelling(&mut out, normalize_win_path(&collapse_win_path(path)));
+    let known = out.clone();
+    for child in &known {
+        for dir in dirs {
+            let Some(suffix) = spelling_suffix(child, dir) else {
+                continue;
+            };
+            for other in dirs {
+                if other == dir {
+                    continue;
+                }
+                push_spelling(&mut out, format!("{other}{suffix}"));
+            }
+        }
+    }
+    out
+}
+
 fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
     let dir = units_to_path(dir);
     let path = units_to_path(path);
@@ -3649,16 +3715,24 @@ fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
         return false;
     }
     // Same spelling, including a child. Do not open the path.
-    if path_text == dir_text || path_text.starts_with(&format!("{dir_text}\\")) {
+    if path_text_under(&dir_text, &path_text) {
         return true;
     }
-    // 8.3 versus the final name. A live path still opens.
-    if path_is_under_resolved(&path, &dir) {
+    let dir_collapsed = normalize_win_path(&collapse_win_path(&dir));
+    let path_collapsed = normalize_win_path(&collapse_win_path(&path));
+    if path_text_under(&dir_collapsed, &path_collapsed) {
         return true;
     }
-    // A deleted child cannot be opened. Compare its collapsed form
-    // with the directory's final path.
-    path_is_under(&collapse_win_path(&path), &resolved_program_path(&dir))
+    // Either spelling of the child under either spelling of the
+    // directory. Open the directory only. A missing child is not opened
+    // and the directory is not walked.
+    let dirs = directory_spellings(&dir);
+    let children = child_spellings(&path, &dirs);
+    dirs.iter().any(|dir_text| {
+        children
+            .iter()
+            .any(|child| path_text_under(dir_text, child))
+    })
 }
 
 fn cover_row_contains(path: &[u16], sid: &[u8]) -> bool {
@@ -13861,12 +13935,10 @@ fn collapse_win_path(path: &Path) -> PathBuf {
     out
 }
 
-/// Follow reparses (`GetFinalPathNameByHandleW` without
-/// `FILE_FLAG_OPEN_REPARSE_POINT`). A missing path stays the collapsed
-/// lexical form so `..\Program Files\Git` still classifies.
-pub(super) fn resolved_program_path(path: &Path) -> PathBuf {
-    let collapsed = collapse_win_path(path);
-    let wide = wide_path(&collapsed);
+/// Final path when `path` itself can be opened. `None` when `CreateFileW`
+/// fails. A failed name query still returns `path`: the directory opened.
+fn opened_final_path(path: &Path) -> Option<PathBuf> {
+    let wide = wide_path(path);
     let file = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -13879,20 +13951,40 @@ pub(super) fn resolved_program_path(path: &Path) -> PathBuf {
         )
     };
     if file.is_null() || file == INVALID_HANDLE_VALUE {
-        return collapsed;
+        return None;
     }
     let mut buf = vec![0u16; 32768];
     let n = unsafe { GetFinalPathNameByHandleW(file, buf.as_mut_ptr(), buf.len() as Dword, 0) };
     unsafe { CloseHandle(file) };
     if n == 0 || n as usize >= buf.len() {
-        return collapsed;
+        return Some(path.to_path_buf());
     }
     buf.truncate(n as usize);
     let resolved = strip_dos_prefix(&buf);
     if resolved.is_empty() {
-        return collapsed;
+        return Some(path.to_path_buf());
     }
-    PathBuf::from(OsString::from_wide(&resolved))
+    Some(PathBuf::from(OsString::from_wide(&resolved)))
+}
+
+/// 8.3 path from `GetShortPathNameW`. `None` when the directory cannot
+/// be opened or the name does not fit.
+fn short_path(path: &Path) -> Option<PathBuf> {
+    let wide = wide_path(path);
+    let mut buf = vec![0u16; 32768];
+    let wrote = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if wrote == 0 || wrote as usize >= buf.len() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..wrote as usize])))
+}
+
+/// Follow reparses (`GetFinalPathNameByHandleW` without
+/// `FILE_FLAG_OPEN_REPARSE_POINT`). A missing path stays the collapsed
+/// lexical form so `..\Program Files\Git` still classifies.
+pub(super) fn resolved_program_path(path: &Path) -> PathBuf {
+    let collapsed = collapse_win_path(path);
+    opened_final_path(&collapsed).unwrap_or(collapsed)
 }
 
 /// Parent directory of a user-installed image. System32 and Program
@@ -19499,20 +19591,6 @@ mod ace_tests {
         assert_ne!(ok, 0, "write basic {}", std::io::Error::last_os_error());
     }
 
-    fn short_path(path: &Path) -> Option<PathBuf> {
-        use std::os::windows::ffi::OsStringExt;
-        unsafe extern "system" {
-            fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, size: u32) -> u32;
-        }
-        let wide = super::wide_path(path);
-        let mut buf = vec![0u16; 1024];
-        let wrote = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-        if wrote == 0 || wrote as usize >= buf.len() {
-            return None;
-        }
-        Some(PathBuf::from(OsString::from_wide(&buf[..wrote as usize])))
-    }
-
     #[test]
     fn token_unwalked_read_is_reused_while_the_directory_is_unchanged() {
         let root = tempfile::tempdir().expect("temp");
@@ -19831,7 +19909,7 @@ mod ace_tests {
         assert_unwalked_apply(err, &dotdot, "user profile");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&dotdot));
-        if let Some(short) = short_path(&profile)
+        if let Some(short) = super::short_path(&profile)
             && super::normalize_win_path(&short) != super::normalize_win_path(&profile)
         {
             super::super::push_unwalked_read_for_test(&mut policy, &short);
@@ -21908,7 +21986,7 @@ mod ace_tests {
             given.display(),
             final_path.display()
         );
-        if let Some(short) = short_path(given) {
+        if let Some(short) = super::short_path(given) {
             assert!(
                 super::path_is_under_resolved(given, &short),
                 "8.3 must cover long: given={} short={}",
@@ -21925,6 +22003,47 @@ mod ace_tests {
     }
 
     #[test]
+    fn wide_dir_contains_missing_child_matches_short_and_long() {
+        let dir = tempfile::tempdir().expect("temp");
+        let given = dir.path().to_path_buf();
+        let Some(short) = super::short_path(&given) else {
+            return;
+        };
+        let long = super::resolved_program_path(&given);
+        let short_child = short.join("missing-child.txt");
+        let long_child = long.join("missing-child.txt");
+        let given_child = given.join("missing-child.txt");
+        assert!(
+            !short_child.exists() && !long_child.exists() && !given_child.exists(),
+            "the child must not exist"
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&short), &super::wide_path(&long_child)),
+            "short dir must contain the long missing child: dir={} child={}",
+            short.display(),
+            long_child.display()
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&long), &super::wide_path(&short_child)),
+            "long dir must contain the short missing child: dir={} child={}",
+            long.display(),
+            short_child.display()
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&given), &super::wide_path(&short_child)),
+            "temp dir must contain the short missing child: dir={} child={}",
+            given.display(),
+            short_child.display()
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&short), &super::wide_path(&given_child)),
+            "short dir must contain the temp missing child: dir={} child={}",
+            short.display(),
+            given_child.display()
+        );
+    }
+
+    #[test]
     fn grant_program_execute_workspace_image_skips_walk_within_one_second() {
         super::reset_read_grant_dir_reads();
         let root = tempfile::tempdir().expect("temp");
@@ -21934,7 +22053,7 @@ mod ace_tests {
         let sibling = workspace.join("aaa.dll");
         std::fs::write(&program, b"MZ\0aaa.dll\0").expect("probe");
         std::fs::write(&sibling, b"x").expect("dll");
-        let jail_root = short_path(&workspace).unwrap_or_else(|| workspace.clone());
+        let jail_root = super::short_path(&workspace).unwrap_or_else(|| workspace.clone());
         let policy = super::super::process_jail(&jail_root, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token);
@@ -22753,13 +22872,17 @@ mod ace_tests {
         let extra = root.path().join("read-root");
         std::fs::create_dir_all(&workspace).expect("ws");
         std::fs::create_dir_all(&extra).expect("extra");
-        std::fs::write(extra.join("f0.txt"), b"x").expect("file");
-        std::fs::write(extra.join("f1.txt"), b"y").expect("file");
+        let child0 = extra.join("f0.txt");
+        let child1 = extra.join("f1.txt");
+        std::fs::write(&child0, b"x").expect("file");
+        std::fs::write(&child1, b"y").expect("file");
         let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token)
             .with_read_root(&extra)
             .expect("read root");
+        let before0 = super::file_dacl_bytes(&child0).expect("f0 dacl");
+        let before1 = super::file_dacl_bytes(&child1).expect("f1 dacl");
         super::reset_read_grant_dir_reads();
         super::set_grant_timeout_after_stamps(Some(1));
         let _clear = ClearStampHook;
@@ -22775,6 +22898,17 @@ mod ace_tests {
             super::read_grant_dir_reads(),
             1,
             "prepare_network_blocked timeout must not list the read root again"
+        );
+        assert_eq!(super::grant_child_stamps(), 1, "one child must be stamped");
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&child0).expect("f0 after")),
+            dacl_acl_bytes(&before0),
+            "timeout must restore the first child DACL"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&child1).expect("f1 after")),
+            dacl_acl_bytes(&before1),
+            "timeout must restore the second child DACL"
         );
     }
 
