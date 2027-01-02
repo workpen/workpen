@@ -3680,54 +3680,47 @@ pub(super) fn directory_spellings_calls() -> usize {
 }
 
 /// Spellings of a directory this process can open. The 8.3 form comes
-/// from [`short_path`] and is not used when that call fails. This does
-/// not walk the directory and does not open a child.
+/// from [`short_path`] and is not used when that call fails. Stored
+/// text uses [`collapsed_prefix_text`] (strip, then collapse, then
+/// normalize). This does not walk the directory and does not open a child.
 fn directory_spellings(dir: &Path) -> Vec<String> {
     #[cfg(test)]
     DIRECTORY_SPELLINGS_CALLS.with(|slot| slot.set(slot.get().saturating_add(1)));
     let mut out = Vec::new();
-    push_spelling(&mut out, normalize_win_path(dir));
+    // `normalize` alone would cache `c:\foo\..\bar` for `\\?\c:\foo\..\bar`.
+    push_spelling(&mut out, collapsed_prefix_text(dir));
+    // Keep `\\?\` on the open. Spellings of the opened path are still
+    // stripped before collapse.
     let collapsed = collapse_win_path(dir);
-    push_spelling(&mut out, normalize_win_path(&collapsed));
     let Some(opened) = opened_final_path(&collapsed) else {
         return out;
     };
-    push_spelling(&mut out, normalize_win_path(&opened));
-    push_spelling(&mut out, normalize_win_path(&collapse_win_path(&opened)));
+    push_spelling(&mut out, collapsed_prefix_text(&opened));
     if let Some(short) = short_path(&opened).or_else(|| short_path(&collapsed)) {
-        push_spelling(&mut out, normalize_win_path(&short));
+        push_spelling(&mut out, collapsed_prefix_text(&short));
     }
     out
 }
 
-/// `text` after `..` is removed. A grafted suffix is not a child
-/// spelling until this runs, so `dir\..\outside` does not match.
-fn collapsed_spelling(text: &str) -> String {
-    normalize_win_path(&collapse_win_path(Path::new(text)))
-}
-
-/// Given and collapsed forms, plus the same suffix on every other
-/// directory spelling. Grafted spellings are collapsed so a `..` suffix
-/// cannot climb out. The child path is not opened.
+/// Strip, collapse, then normalize, then graft that suffix onto every
+/// other directory spelling. A `..` suffix cannot climb out. The child
+/// path is not opened.
 fn child_spellings(path: &Path, dirs: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut seeds = Vec::new();
-    push_spelling(&mut seeds, normalize_win_path(path));
-    push_spelling(&mut seeds, normalize_win_path(&collapse_win_path(path)));
-    for child in &seeds {
-        // The uncollapsed seed is only for the suffix. `..` in that
-        // seed must not survive as a child spelling.
-        push_spelling(&mut out, collapsed_spelling(child));
-        for dir in dirs {
-            let Some(suffix) = spelling_suffix(child, dir) else {
+    let child = collapsed_prefix_text(path);
+    push_spelling(&mut out, child.clone());
+    for dir in dirs {
+        let Some(suffix) = spelling_suffix(&child, dir) else {
+            continue;
+        };
+        for other in dirs {
+            if other == dir {
                 continue;
-            };
-            for other in dirs {
-                if other == dir {
-                    continue;
-                }
-                push_spelling(&mut out, collapsed_spelling(&format!("{other}{suffix}")));
             }
+            push_spelling(
+                &mut out,
+                collapsed_prefix_text(Path::new(&format!("{other}{suffix}"))),
+            );
         }
     }
     out
@@ -3739,7 +3732,8 @@ fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
 
 /// Strip `\\?\`, collapse `..`, then normalize again.
 ///
-/// The prefix check compares this text. The path is not opened.
+/// The prefix check and the spelling cache compare this text. The path
+/// is not opened.
 fn collapsed_prefix_text(path: &Path) -> String {
     let stripped = normalize_win_path(path);
     normalize_win_path(&collapse_win_path(Path::new(&stripped)))
@@ -22182,6 +22176,14 @@ mod ace_tests {
             "a verbatim climb-out must be outside: dir={} child={}",
             given.display(),
             outside.display()
+        );
+        let cached = super::directory_spellings(&outside);
+        let dir_text = super::collapsed_prefix_text(given);
+        assert!(
+            cached
+                .iter()
+                .all(|text| !super::path_text_under(&dir_text, text)),
+            "a cached spelling put the climb-out back inside: dir={dir_text} spellings={cached:?}"
         );
         let inside_text = inside.display().to_string();
         if inside_text.starts_with(r"\\?\") && !inside_text.contains("..") {
