@@ -3699,7 +3699,32 @@ fn directory_spellings(dir: &Path) -> Vec<String> {
     if let Some(short) = short_path(&opened).or_else(|| short_path(&collapsed)) {
         push_spelling(&mut out, collapsed_prefix_text(&short));
     }
+    // 8.3 can rename only the leaf (`TMPLDA~1` for `.tmplDAcnT`) while
+    // the parent stays `RUNNER~1`. Cross the parents and leaves so that
+    // mixed spelling is stored. Do not cross a `..` leaf.
+    let base = out.clone();
+    push_leaf_crossings(&mut out, &base);
     out
+}
+
+fn push_leaf_crossings(out: &mut Vec<String>, spellings: &[String]) {
+    let mut parents = Vec::new();
+    let mut leaves = Vec::new();
+    for text in spellings {
+        let Some((parent, leaf)) = text.rsplit_once('\\') else {
+            continue;
+        };
+        if parent.is_empty() || leaf.is_empty() || leaf.contains("..") {
+            continue;
+        }
+        push_spelling(&mut parents, parent.to_string());
+        push_spelling(&mut leaves, leaf.to_string());
+    }
+    for parent in &parents {
+        for leaf in &leaves {
+            push_spelling(out, format!("{parent}\\{leaf}"));
+        }
+    }
 }
 
 /// Strip, collapse, then normalize, then graft that suffix onto every
