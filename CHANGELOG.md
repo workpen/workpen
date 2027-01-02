@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.10](https://github.com/workpen/workpen/compare/v0.19.9...v0.19.10) (2027-01-02)
+
+
+### Bug Fixes
+
+* **windows:** drop execute ACEs left after a token timeout ([#756](https://github.com/workpen/workpen/issues/756)) ([1327486](https://github.com/workpen/workpen/commit/1327486fe420944526f2c923b228544cf53c59ec))
+* **windows:** match short and verbatim paths on a token flush ([#758](https://github.com/workpen/workpen/issues/758)) ([76d1e3f](https://github.com/workpen/workpen/commit/76d1e3fe1d71a61337496692623f6fb921a9c591))
+
 ## [0.19.9](https://github.com/workpen/workpen/compare/v0.19.8...v0.19.9) (2026-12-31)
 
 
