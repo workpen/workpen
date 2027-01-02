@@ -132,6 +132,7 @@ const FILE_READ_EXECUTE: Dword = 0x0012_00A9;
 /// Files and directories already inside one read root. Not a full disk.
 /// Stopping at this cap is not a complete grant. The caller gets an
 /// error and the child does not start.
+#[cfg(test)]
 const READ_GRANT_WALK_LIMIT: usize = 65_536;
 const READ_GRANT_DEPTH_LIMIT: usize = 64;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -169,8 +170,11 @@ const FILE_REPARSE_BODY: u32 = 0x4E50_4660;
 /// buffer back. The descriptor lives on the following file guard.
 const REPARSE_COVER_ONLY: u32 = 0x4E50_4661;
 /// Not a Windows `SE_OBJECT_TYPE`. Restore matches [`FILE_NO_PROPAGATE`].
-/// Timeout restore skips these unjournaled child execute stamps.
+/// One unjournaled execute ACE. There is no journal file for this child.
 const FILE_CHILD_STAMP: u32 = 0x4E50_4662;
+/// Not a Windows `SE_OBJECT_TYPE`. Restore removes the one
+/// [`InheritedAllow`] row recorded in `hold_since`.
+const INHERIT_HOLD: u32 = 0x4E50_4663;
 const FSCTL_GET_REPARSE_POINT: Dword = 0x0009_00A8;
 const FSCTL_SET_REPARSE_POINT: Dword = 0x0009_00A4;
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
@@ -853,7 +857,36 @@ struct AclRestore {
     stamp_id: Option<u64>,
     /// SID this jail added. Restore deletes it from the live DACL.
     revoke_sid: Option<Vec<u8>>,
+    /// `since` of the [`InheritedAllow`] row this sentinel pushed.
+    /// `None` on every other guard. Matching `since` keeps the stamper's
+    /// earlier row.
+    hold_since: Option<std::time::SystemTime>,
 }
+
+thread_local! {
+    /// Set only while `Drop` restores an `INHERIT_HOLD` sentinel.
+    /// That guard is the only one that can pop its row, and `Drop`
+    /// does not retry.
+    static INHERIT_HOLD_DROPPING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct InheritHoldDropFlag;
+
+impl Drop for InheritHoldDropFlag {
+    fn drop(&mut self) {
+        INHERIT_HOLD_DROPPING.with(|flag| flag.set(false));
+    }
+}
+
+fn arm_inherit_hold_drop() -> InheritHoldDropFlag {
+    INHERIT_HOLD_DROPPING.with(|flag| flag.set(true));
+    InheritHoldDropFlag
+}
+
+fn inherit_hold_dropping() -> bool {
+    INHERIT_HOLD_DROPPING.with(|flag| flag.get())
+}
+
 impl AclRestore {
     fn restore(&mut self) -> Result<(), KernelError> {
         if self.restored {
@@ -924,10 +957,17 @@ impl AclRestore {
             self.mark_restored();
             return Ok(());
         }
+        if self.object_type == INHERIT_HOLD {
+            return self.pop_inherit_hold();
+        }
         if let Some(sid) = self.revoke_sid.as_deref() {
             // Same SID in this process, or an old snapshot journal, still
-            // needs this ACE. Drop only this record.
-            if other_live_same_sid_holder(&self.path, self.journal.as_deref(), None, sid) {
+            // needs this ACE. Drop only this record. A journal already
+            // parked on the deferred list is not a live holder: forgetting
+            // this file would leave doctor with only the directory record.
+            if other_live_same_sid_holder(&self.path, self.journal.as_deref(), None, sid)
+                && same_sid_holder_outside_deferred(&self.path, self.journal.as_deref(), sid)
+            {
                 let only_attr = self.restore_attributes.is_some()
                     && !other_live_attr_holder(&self.path, self.journal.as_deref());
                 if only_attr {
@@ -940,10 +980,15 @@ impl AclRestore {
                 self.mark_restored();
                 return Ok(());
             }
+            // The directory ACE pops its own row. Parking it would keep that row.
+            if self.object_type != FILE_NO_PROPAGATE && cover_row_contains(&self.path, sid) {
+                self.park_cover();
+                return Ok(());
+            }
             // Delete this jail's SID from the live DACL. A snapshot of
             // the preimage would drop a SID another jail just added.
             if let Err(err) = revoke_sid_from_current_dacl(&self.path, self.object_type, sid) {
-                if no_propagate_dacl(self.object_type) && missing_create_files_dir(&err) {
+                if acl_target_already_gone(self.object_type, &err) {
                     self.mark_restored();
                     return Ok(());
                 }
@@ -1063,6 +1108,65 @@ impl AclRestore {
             acl_journal::forget(&path);
         }
     }
+
+    /// Keep the ACE and the journal file. `Drop` must not restore again
+    /// and must not delete the journal before the SID delete.
+    fn park_cover(&mut self) {
+        if let Some(sid) = self.revoke_sid.clone() {
+            deferred_covers()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(DeferredCover {
+                    path: self.path.clone(),
+                    object_type: self.object_type,
+                    revoke_sid: sid,
+                    journal: self.journal.clone(),
+                });
+        }
+        self.restored = true;
+    }
+
+    fn pop_inherit_hold(&mut self) -> Result<(), KernelError> {
+        let Some(since) = self.hold_since else {
+            self.restored = true;
+            return Ok(());
+        };
+        let Some(sid) = self.revoke_sid.as_deref() else {
+            self.restored = true;
+            return Ok(());
+        };
+        let removed = {
+            let mut allows = inherited_allows()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let index = allows.iter().position(|item| {
+                item.dir.as_slice() == self.path.as_slice()
+                    && item.since == since
+                    && sid_words_eq(&item.sid, sid)
+            });
+            index.map(|index| allows.remove(index))
+        };
+        let Some(item) = removed else {
+            self.restored = true;
+            return Ok(());
+        };
+        if let Err(err) = flush_deferred_covers(Some(&item.dir)) {
+            if inherit_hold_dropping() {
+                // Putting the row back would keep later SID-deletes.
+                // The sentinel is about to be destroyed.
+                self.restored = true;
+                let _ = flush_deferred_covers(None);
+                return Err(err);
+            }
+            inherited_allows()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(item);
+            return Err(err);
+        }
+        self.restored = true;
+        Ok(())
+    }
 }
 impl Drop for AclRestore {
     fn drop(&mut self) {
@@ -1080,6 +1184,7 @@ impl Drop for AclRestore {
         }
         // Another jail may be restoring the same shared directory.
         let _hold = lock_msys_grant();
+        let _inherit_drop = (self.object_type == INHERIT_HOLD).then(arm_inherit_hold_drop);
         if let Err(err) = self.restore() {
             eprintln!("workpen: {err}");
         }
@@ -1397,17 +1502,35 @@ fn other_live_same_sid_holder(
     ignore_pid: Option<u32>,
     sid: &[u8],
 ) -> bool {
+    same_sid_holder_except(path, own, ignore_pid, sid, &[])
+}
+
+fn same_sid_holder_except(
+    path: &[u16],
+    own: Option<&Path>,
+    ignore_pid: Option<u32>,
+    sid: &[u8],
+    ignore_files: &[PathBuf],
+) -> bool {
     acl_journal::read_records().into_iter().any(|record| {
         file_dacl_journal(&record)
             && same_journal_path(&record.path, path)
             && ignore_pid.is_none_or(|pid| record.pid != pid)
             && acl_journal::pid_is_running(record.pid)
             && own.is_none_or(|own| record.file != own)
+            && ignore_files
+                .iter()
+                .all(|skip| normalize_win_path(skip) != normalize_win_path(&record.file))
             && match record.sid.as_deref() {
                 None => true,
                 Some(other) => other == sid,
             }
     })
+}
+
+fn same_sid_holder_outside_deferred(path: &[u16], own: Option<&Path>, sid: &[u8]) -> bool {
+    let ignore = deferred_journal_files();
+    same_sid_holder_except(path, own, None, sid, &ignore)
 }
 
 fn other_live_attr_holder(path: &[u16], own: Option<&Path>) -> bool {
@@ -1485,6 +1608,7 @@ fn join_live_world_deny(path: &Path) -> Result<Option<AclRestore>, KernelError> 
         cover: None,
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     }))
 }
 
@@ -1856,6 +1980,12 @@ fn restore_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
         {
             first = Some(err);
         }
+    }
+    // A pop earlier in this vec can run before a later import parks.
+    if let Err(err) = flush_deferred_covers(None)
+        && first.is_none()
+    {
+        first = Some(err);
     }
     match first {
         Some(err) => Err(err),
@@ -2282,6 +2412,7 @@ fn set_create_dir_aces(
         cover: None,
         revoke_sid,
         stamp_id: None,
+        hold_since: None,
     })
 }
 
@@ -2301,18 +2432,34 @@ fn set_directory_read_aces(
     dir: &Path,
     sid: Handle,
     skip: &[PathBuf],
-) -> Result<Vec<AclRestore>, KernelError> {
-    if is_system_path(dir) || is_system_root_grant(dir) || inherited_allow_covers(dir) {
-        return Ok(Vec::new());
+    guards: &mut Vec<AclRestore>,
+) -> Result<(), KernelError> {
+    if is_system_path(dir) || is_system_root_grant(dir) {
+        return Ok(());
     }
-    let mut guards = Vec::new();
+    if inherited_allow_covers(dir) {
+        guards.push(push_inherit_hold(dir, sid)?);
+        return Ok(());
+    }
+    let start = guards.len();
     // The directory DACL is journaled. Files already inside share one
     // revoke record so a killed process does not leave those allows.
     guards.push(set_kernel_read_entries(dir, sid, true, true)?.expect("journaled read"));
-    guards.push(tree_revoke_guard(dir, sid, skip)?);
-    let mut budget = None;
-    grant_existing_read_children(dir, dir, sid, &mut guards, &mut budget, 0, true, skip, None)?;
-    Ok(guards)
+    if let Err(err) = (|| -> Result<(), KernelError> {
+        guards.push(tree_revoke_guard(dir, sid, skip)?);
+        let mut budget = None;
+        grant_existing_read_children(dir, dir, sid, guards, &mut budget, 0, true, skip, None)?;
+        Ok(())
+    })() {
+        // Timeout keeps the partial stamps so the caller can SID-delete
+        // them without listing the rest of the tree.
+        if !matches!(err, KernelError::Timeout) {
+            let mut partial = guards.split_off(start);
+            let _ = restore_guards(&mut partial);
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Fail before a child starts when this directory's existing files
@@ -2508,10 +2655,9 @@ fn forget_registered_tree(dir_wide: &[u16]) {
 
 /// Timeout restore still drops dest-deny, write-deny, TEMP_GRANT, and
 /// journaled FILE_NO_PROPAGATE (traverse, create-files, directory stamps).
-/// FILE_CHILD_STAMP execute ACEs are not stripped on Timeout; a user
-/// program parent can be tens of thousands of files. The SID may be
-/// reused. Forget the tree journal; replaying it walks the same tree on
-/// the next `doctor`.
+/// A no-stamp read tree is not listed. `restored` stops `restore` and
+/// `Drop` from walking it. The journal file stays until the child
+/// restores succeed, so a failed delete can still be replayed.
 fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
     for guard in guards {
         if guard.restored {
@@ -2519,16 +2665,25 @@ fn skip_timeout_tree_revokes(guards: &mut [AclRestore]) {
         }
         if guard.object_type == READ_TREE_REVOKE && guard.stamp_id.is_none() {
             forget_registered_tree(&guard.path);
-            guard.mark_restored();
-        } else if guard.object_type == FILE_CHILD_STAMP {
-            guard.mark_restored();
+            guard.restored = true;
         }
     }
 }
 
 fn restore_timeout_guards(guards: &mut [AclRestore]) -> Result<(), KernelError> {
     skip_timeout_tree_revokes(guards);
-    restore_guards(guards)
+    let result = restore_guards(guards);
+    if result.is_ok() {
+        for guard in guards.iter_mut() {
+            if guard.object_type == READ_TREE_REVOKE
+                && guard.stamp_id.is_none()
+                && let Some(path) = guard.journal.take()
+            {
+                acl_journal::forget(&path);
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -2810,6 +2965,7 @@ fn set_kernel_read_entries_at(
         cover: None,
         revoke_sid,
         stamp_id: None,
+        hold_since: None,
     }))
 }
 
@@ -2928,6 +3084,7 @@ fn tree_revoke_guard(dir: &Path, sid: Handle, skip: &[PathBuf]) -> Result<AclRes
         cover: None,
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     })
 }
 
@@ -3036,6 +3193,7 @@ fn write_tree_revoke_guard(
         cover: None,
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     })
 }
 
@@ -3456,6 +3614,138 @@ fn inherited_allows() -> &'static Mutex<Vec<InheritedAllow>> {
     ALLOWS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+struct DeferredCover {
+    path: Vec<u16>,
+    object_type: u32,
+    revoke_sid: Vec<u8>,
+    journal: Option<PathBuf>,
+}
+
+fn deferred_covers() -> &'static Mutex<Vec<DeferredCover>> {
+    static DEFERRED: OnceLock<Mutex<Vec<DeferredCover>>> = OnceLock::new();
+    DEFERRED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn deferred_journal_files() -> Vec<PathBuf> {
+    deferred_covers()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .filter_map(|guard| guard.journal.clone())
+        .collect()
+}
+
+fn sid_words_eq(words: &[u32], bytes: &[u8]) -> bool {
+    sid_byte_vec(words).is_ok_and(|owned| owned == bytes)
+}
+
+fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
+    let dir = normalize_win_path(&units_to_path(dir));
+    let path = normalize_win_path(&units_to_path(path));
+    !dir.is_empty() && (path == dir || path.starts_with(&format!("{dir}\\")))
+}
+
+fn cover_row_contains(path: &[u16], sid: &[u8]) -> bool {
+    inherited_allows()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .any(|item| sid_words_eq(&item.sid, sid) && wide_dir_contains(&item.dir, path))
+}
+
+/// `scope` is the popped row's directory. `None` is the flush after
+/// every guard in the vec has been visited.
+fn flush_deferred_covers(scope: Option<&[u16]>) -> Result<(), KernelError> {
+    let scope = scope.map(|wide| wide.to_vec());
+    let (ignore, guards) = {
+        let mut list = deferred_covers()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let ignore = list
+            .iter()
+            .filter_map(|guard| guard.journal.clone())
+            .collect::<Vec<_>>();
+        let guards = std::mem::take(&mut *list);
+        (ignore, guards)
+    };
+    let mut put_back = Vec::new();
+    let mut failed: Option<KernelError> = None;
+    for guard in guards {
+        let in_scope = scope
+            .as_deref()
+            .is_none_or(|dir| wide_dir_contains(dir, &guard.path));
+        if !in_scope || cover_row_contains(&guard.path, &guard.revoke_sid) {
+            put_back.push(guard);
+            continue;
+        }
+        if same_sid_holder_except(
+            &guard.path,
+            guard.journal.as_deref(),
+            None,
+            &guard.revoke_sid,
+            &ignore,
+        ) {
+            put_back.push(guard);
+            continue;
+        }
+        if let Err(err) =
+            revoke_sid_from_current_dacl(&guard.path, guard.object_type, &guard.revoke_sid)
+        {
+            if acl_target_already_gone(guard.object_type, &err) {
+                if let Some(path) = &guard.journal {
+                    acl_journal::forget(path);
+                }
+                continue;
+            }
+            // One sharing violation must not skip the next file.
+            put_back.push(guard);
+            if failed.is_none() {
+                failed = Some(err);
+            }
+            continue;
+        }
+        if let Some(path) = &guard.journal {
+            acl_journal::forget(path);
+        }
+    }
+    deferred_covers()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .extend(put_back);
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn push_inherit_hold(dir: &Path, sid: Handle) -> Result<AclRestore, KernelError> {
+    let wide = wide_path(dir);
+    let revoke_sid = sid_bytes(sid)?;
+    let sid_copy = copy_sid_words(sid)?;
+    let since = std::time::SystemTime::now();
+    inherited_allows()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(InheritedAllow {
+            dir: wide.clone(),
+            sid: sid_copy,
+            since,
+        });
+    Ok(AclRestore {
+        path: wide,
+        object_type: INHERIT_HOLD,
+        _sd: LocalMem(ptr::null_mut()),
+        dacl: ptr::null_mut(),
+        restored: false,
+        restore_attributes: None,
+        journal: None,
+        cover: None,
+        revoke_sid: Some(revoke_sid),
+        stamp_id: None,
+        hold_since: Some(since),
+    })
+}
+
 fn copy_sid_words(sid: Handle) -> Result<Vec<u32>, KernelError> {
     let len = unsafe { GetLengthSid(sid) };
     if len == 0 || len > 256 {
@@ -3483,7 +3773,7 @@ fn strip_inherited_allows(dir_wide: &[u16]) -> Result<(), KernelError> {
         };
         allows.remove(index)
     };
-    let result = strip_born_children(&item);
+    let result = strip_born_children(&item).and_then(|_| flush_deferred_covers(Some(&item.dir)));
     if result.is_err() {
         inherited_allows()
             .lock()
@@ -3709,6 +3999,7 @@ fn create_files_restore_skips_a_missing_directory() {
         cover: None,
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     };
     restore
         .restore()
@@ -3865,6 +4156,7 @@ fn restore_guards_restores_later_guards_after_temp_error() {
             journal: None,
             cover: None,
             stamp_id: None,
+            hold_since: None,
             revoke_sid: None,
         },
     ];
@@ -4112,6 +4404,7 @@ fn create_files_sid_restore_skips_a_missing_directory() {
         cover: None,
         revoke_sid: Some(bytes),
         stamp_id: None,
+        hold_since: None,
     };
     restore
         .restore()
@@ -4625,6 +4918,7 @@ fn repair_keeps_the_only_attr_while_another_jail_is_live() {
         cover: None,
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     };
     guard.restore().expect("overlap");
     assert!(guard.restored);
@@ -6161,6 +6455,14 @@ fn missing_create_files_dir(err: &KernelError) -> bool {
         || text.contains("open create-files directory failed (win32 3)")
 }
 
+/// A deleted import or create-files directory has nothing left to revoke.
+fn acl_target_already_gone(object_type: u32, err: &KernelError) -> bool {
+    if no_propagate_dacl(object_type) && missing_create_files_dir(err) {
+        return true;
+    }
+    (object_type == SE_FILE_OBJECT || object_type == FILE_REPARSE_NOFOLLOW) && win32_missing(err)
+}
+
 fn last_error(op: &str) -> KernelError {
     // SAFETY: GetLastError has no preconditions.
     let err = unsafe { GetLastError() };
@@ -6423,7 +6725,13 @@ fn prepare_network_blocked(policy: &KernelPolicy) -> Result<Prepared, KernelErro
     grant_traverse_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     grant_create_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     for path in read_grant_paths(policy) {
-        grant_package_read(policy, &path, package_sid, &mut prepared.acl_guards)?;
+        if let Err(err) = grant_package_read(policy, &path, package_sid, &mut prepared.acl_guards) {
+            // `Drop` lists a no-stamp read tree. Timeout restore does not.
+            if matches!(err, KernelError::Timeout) {
+                return Err(restore_prepared(prepared, err));
+            }
+            return Err(err);
+        }
     }
     let mut deny_paths = dest_deny_paths(policy);
     for path in take_stamp_extra_denies() {
@@ -6617,6 +6925,7 @@ fn grant_directory_object(
         cover: None,
         revoke_sid,
         stamp_id: None,
+        hold_since: None,
     })
 }
 
@@ -6769,6 +7078,7 @@ fn null_directory_dacl(
         cover: None,
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     }))
 }
 
@@ -7142,6 +7452,7 @@ fn grant_npfs_inherit_inner(file: Handle, sid: Handle) -> Result<Option<AclResto
         cover: None,
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     }))
 }
 
@@ -11638,8 +11949,14 @@ fn prepare_reexec(
     grant_traverse_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     grant_create_dirs(policy, package_sid, &mut prepared.acl_guards)?;
     for path in read_grant_paths(policy) {
-        grant_package_read(policy, &path, package_sid, &mut prepared.acl_guards)
-            .map_err(|err| annotate_path(&path, err))?;
+        if let Err(err) = grant_package_read(policy, &path, package_sid, &mut prepared.acl_guards) {
+            let err = annotate_path(&path, err);
+            // `Drop` lists a no-stamp read tree. Timeout restore does not.
+            if matches!(err, KernelError::Timeout) {
+                return Err(restore_prepared(prepared, err));
+            }
+            return Err(err);
+        }
     }
     let mut deny_paths = dest_deny_paths(policy);
     for path in take_stamp_extra_denies() {
@@ -12880,6 +13197,7 @@ fn stamp_tree_revoke_guard(
         cover: None,
         revoke_sid: None,
         stamp_id: Some(id),
+        hold_since: None,
     })
 }
 
@@ -13483,9 +13801,14 @@ fn grant_package_read(
         .grants()
         .first()
         .is_some_and(|grant| grant.path.as_path() == path);
-    let result = if path.is_dir() && !anchor {
-        set_directory_read_aces(path, sid, &policy.unwalked_reads)
-    } else if path.is_dir() {
+    if path.is_dir() && !anchor {
+        return match set_directory_read_aces(path, sid, &policy.unwalked_reads, guards) {
+            Ok(()) => Ok(()),
+            Err(err) if acl_is_access_denied(&err) && is_system_path(path) => Ok(()),
+            Err(err) => Err(err),
+        };
+    }
+    let result = if path.is_dir() {
         set_grant_aces(
             path,
             sid,
@@ -13596,51 +13919,29 @@ fn grant_program_execute(
     let Some(dir) = user_program_read_dir(program) else {
         return Ok(());
     };
-    match set_acl_entry(
-        program,
-        sid,
-        FILE_READ_EXECUTE,
-        GRANT_ACCESS,
-        NO_INHERITANCE,
-    ) {
-        Ok(guard) => guards.push(guard),
-        Err(err) if acl_is_access_denied(&err) => {}
-        Err(err) => return Err(err),
-    }
-    // An incomplete parent grant must not spawn.
+    // A read or read-write grant already put the allow on existing
+    // children. A new child journal would delete that ACE on timeout.
     if read_tree_covers(policy, &dir) {
+        guards.push(push_inherit_hold(&dir, sid)?);
         return Ok(());
+    }
+    let mut paths = vec![program.to_path_buf()];
+    paths.extend(imported_sibling_dlls(program, None));
+    for path in paths {
+        match set_acl_entry(&path, sid, FILE_READ_EXECUTE, GRANT_ACCESS, NO_INHERITANCE) {
+            Ok(guard) => guards.push(guard),
+            Err(err) if acl_is_access_denied(&err) => {}
+            Err(err) => return Err(err),
+        }
     }
     if inherited_allow_covers(&dir) {
+        guards.push(push_inherit_hold(&dir, sid)?);
         return Ok(());
     }
-    if let Ok(Some(guard)) = set_kernel_read_entries(&dir, sid, true, true) {
+    if let Some(guard) = set_kernel_read_entries(&dir, sid, true, true)? {
         guards.push(guard);
     }
-    // Journal before child ACEs so a crash during the walk still
-    // revokes the package SID. Timeout restore uses this record too.
-    if let Ok(guard) = tree_revoke_guard(&dir, sid, &policy.unwalked_reads) {
-        guards.push(guard);
-    }
-    if grant_deadline_hit(deadline) {
-        return Err(KernelError::Timeout);
-    }
-    let mut budget = Some(READ_GRANT_WALK_LIMIT);
-    match grant_existing_read_children(
-        &dir,
-        &dir,
-        sid,
-        guards,
-        &mut budget,
-        0,
-        true,
-        &policy.unwalked_reads,
-        deadline,
-    ) {
-        Err(KernelError::Timeout) => Err(KernelError::Timeout),
-        Err(err) => Err(err),
-        Ok(()) => Ok(()),
-    }
+    Ok(())
 }
 
 fn read_tree_covers(policy: &super::KernelPolicy, dir: &Path) -> bool {
@@ -13921,6 +14222,7 @@ fn jail_temp_remove_guard(dir: &Path) -> AclRestore {
         cover: None,
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     }
 }
 
@@ -13973,6 +14275,7 @@ fn temp_grant_guard(key: &str) -> AclRestore {
         cover: None,
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     }
 }
 
@@ -14657,7 +14960,7 @@ fn stage_private_msys(
     let dest_exe = bin.join(name);
     let dest_dll = bin.join("msys-2.0.dll");
     let mut sources = vec![program.to_path_buf(), dll.clone()];
-    sources.extend(imported_sibling_dlls(program, &dll));
+    sources.extend(imported_sibling_dlls(program, Some(&dll)));
     let mut copied = Vec::new();
     for source in sources {
         let Some(file_name) = source.file_name() else {
@@ -14762,16 +15065,21 @@ fn msys_program_arg(token: &std::ffi::OsStr) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Sibling DLLs the image needs besides `msys-2.0.dll`.
+/// Sibling DLLs named in the image.
 /// `ls.exe` imports `msys-intl-8.dll`, which imports `msys-iconv-2.dll`.
 /// The runtime DLL is not scanned. Its string table is not a load list.
-fn imported_sibling_dlls(program: &Path, msys_dll: &Path) -> Vec<PathBuf> {
+/// `skip_runtime` is the MSYS copy path. The program-parent grant passes
+/// `None` so `msys-2.0.dll` beside a user image is still granted.
+fn imported_sibling_dlls(program: &Path, skip_runtime: Option<&Path>) -> Vec<PathBuf> {
     let Some(dir) = program.parent() else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut queue = vec![program.to_path_buf()];
-    let mut seen = vec![program.to_path_buf(), msys_dll.to_path_buf()];
+    let mut seen = vec![program.to_path_buf()];
+    if let Some(runtime) = skip_runtime {
+        seen.push(runtime.to_path_buf());
+    }
     while let Some(path) = queue.pop() {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
@@ -14783,7 +15091,7 @@ fn imported_sibling_dlls(program: &Path, msys_dll: &Path) -> Vec<PathBuf> {
             let name = String::from_utf8_lossy(chunk);
             if !name.to_ascii_lowercase().ends_with(".dll")
                 || name.as_bytes().contains(&b'\\')
-                || name.eq_ignore_ascii_case("msys-2.0.dll")
+                || (skip_runtime.is_some() && name.eq_ignore_ascii_case("msys-2.0.dll"))
             {
                 continue;
             }
@@ -16466,6 +16774,7 @@ fn reparse_cover_guard(path: &Path, cover: ReparseCover) -> AclRestore {
         cover: Some(cover),
         revoke_sid: None,
         stamp_id: None,
+        hold_since: None,
     }
 }
 
@@ -17388,6 +17697,7 @@ fn set_reparse_aces(
         cover: None,
         revoke_sid,
         stamp_id: None,
+        hold_since: None,
     })
 }
 
@@ -17531,6 +17841,7 @@ fn set_security_aces(
         cover: None,
         revoke_sid,
         stamp_id: None,
+        hold_since: None,
     })
 }
 
@@ -21459,11 +21770,11 @@ mod ace_tests {
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
         super::grant_program_execute(&policy, &program, sid.0, &mut guards, None)
-            .expect("program parent walk");
+            .expect("program parent");
         assert_eq!(
             super::read_grant_dir_reads(),
-            3,
-            "Lib must add 0 listings; Python311, extra, and nested must be listed"
+            0,
+            "program parent must not list"
         );
         drop(guards);
     }
@@ -21604,13 +21915,18 @@ mod ace_tests {
         let workspace = root.path().join("ws-grant-cover");
         std::fs::create_dir(&workspace).expect("ws");
         let program = workspace.join("probe.exe");
-        std::fs::write(&program, b"MZ").expect("probe");
+        let sibling = workspace.join("aaa.dll");
+        std::fs::write(&program, b"MZ\0aaa.dll\0").expect("probe");
+        std::fs::write(&sibling, b"x").expect("dll");
         let jail_root = short_path(&workspace).unwrap_or_else(|| workspace.clone());
         let policy = super::super::process_jail(&jail_root, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token);
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
+        let before_prog = super::file_dacl_bytes(&program).expect("prog dacl");
+        let before_sib = super::file_dacl_bytes(&sibling).expect("sib dacl");
+        let before_dir = super::file_dacl_bytes(&workspace).expect("dir dacl");
         super::reset_read_grant_dir_reads();
         super::grant_program_execute(
             &policy,
@@ -21627,6 +21943,25 @@ mod ace_tests {
             jail_root.display(),
             program.display()
         );
+        assert!(
+            guards.iter().all(|guard| guard.journal.is_none()),
+            "read_tree_covers must not journal the image or an import"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&program).expect("prog after")),
+            dacl_acl_bytes(&before_prog),
+            "read_tree_covers must not write an image ACE"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib after")),
+            dacl_acl_bytes(&before_sib),
+            "read_tree_covers must not write an import ACE"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&workspace).expect("dir after")),
+            dacl_acl_bytes(&before_dir),
+            "cover must skip the directory ACE"
+        );
         super::restore_guards(&mut guards).expect("restore");
     }
 
@@ -21640,6 +21975,7 @@ mod ace_tests {
         std::fs::create_dir_all(&workspace).expect("ws");
         std::fs::create_dir_all(&python).expect("python");
         std::fs::write(&program, b"MZ").expect("program");
+        let sibling = python.join("f0.dll");
         for index in 0..40 {
             std::fs::write(python.join(format!("f{index}.dll")), b"x").expect("dll");
         }
@@ -21648,6 +21984,8 @@ mod ace_tests {
             .with_windows_backend(crate::WindowsBackend::Token);
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
+        let before_sib = super::file_dacl_bytes(&sibling).expect("sib dacl");
+        let before_dir = super::file_dacl_bytes(&python).expect("dir dacl");
         super::grant_program_execute(
             &policy,
             &program,
@@ -21655,12 +21993,36 @@ mod ace_tests {
             &mut guards,
             Some(Instant::now() + Duration::from_secs(60)),
         )
-        .expect("60s deadline must walk past 32 children");
-        assert!(
-            super::read_grant_dir_reads() > 0,
-            "future deadline did not list the program parent"
+        .expect("60s deadline must not list");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "a future deadline must not list the program parent"
         );
-        drop(guards);
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        assert!(
+            !super::dacl_has_sid(&sibling, &sid_raw),
+            "a non-import sibling must not gain this SID"
+        );
+        assert!(
+            super::dacl_has_sid(&python, &sid_raw),
+            "the directory ACE is the container when no cover row exists"
+        );
+        super::restore_guards(&mut guards).expect("restore");
+        assert!(
+            !super::dacl_has_sid(&python, &sid_raw),
+            "restore must drop the directory ACE"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&python).expect("dir restored")),
+            dacl_acl_bytes(&before_dir),
+            "restore must put the directory DACL back"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib restored")),
+            dacl_acl_bytes(&before_sib),
+            "restore must leave the non-import sibling unchanged"
+        );
     }
 
     #[test]
@@ -21683,23 +22045,34 @@ mod ace_tests {
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
         let before_sib = super::file_dacl_bytes(&sibling).expect("dacl");
+        let before_dir = super::file_dacl_bytes(&outside).expect("dir dacl");
         super::reset_read_grant_dir_reads();
         super::grant_program_execute(&policy, &program, sid.0, &mut guards, None)
             .expect("grant through junction");
-        assert!(
-            super::read_grant_dir_reads() > 0,
-            "must stamp the resolved python parent, not skip via the junction name"
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "program parent must not list the resolved python parent"
         );
-        assert_ne!(
-            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("dacl after grant")),
-            dacl_acl_bytes(&before_sib),
-            "resolved sibling must receive a package allow"
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        assert!(
+            !super::dacl_has_sid(&sibling, &sid_raw),
+            "a non-import sibling must not gain this SID"
+        );
+        assert!(
+            super::dacl_has_sid(&outside, &sid_raw),
+            "the directory ACE must land on the resolved parent"
         );
         super::restore_guards(&mut guards).expect("restore");
         assert_eq!(
             dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("dacl after restore")),
             dacl_acl_bytes(&before_sib),
-            "restore must drop the package allow"
+            "restore must leave the non-import sibling unchanged"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&outside).expect("dir after restore")),
+            dacl_acl_bytes(&before_dir),
+            "restore must drop the directory ACE on the resolved parent"
         );
     }
 
@@ -21718,9 +22091,6 @@ mod ace_tests {
         for index in 0..8 {
             std::fs::write(python.join(format!("z{index}.dll")), b"x").expect("dll");
         }
-        // tree_revoke `since` is this second. Files created in the same
-        // second would look like jail-born children.
-        std::thread::sleep(Duration::from_millis(1100));
         let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token);
@@ -21728,35 +22098,30 @@ mod ace_tests {
         let mut guards = Vec::new();
         let before_sib = super::file_dacl_bytes(&sibling).expect("dacl");
         let before_exe = super::file_dacl_bytes(&program).expect("exe dacl");
-        struct ClearHook;
-        impl Drop for ClearHook {
-            fn drop(&mut self) {
-                super::set_grant_timeout_after_stamps(None);
-            }
-        }
-        let _clear = ClearHook;
-        super::set_grant_timeout_after_stamps(Some(1));
-        let err = super::grant_program_execute(
+        super::grant_program_execute(
             &policy,
             &program,
             sid.0,
             &mut guards,
             Some(Instant::now() + Duration::from_secs(60)),
         )
-        .expect_err("stamp hook");
-        assert!(
-            matches!(err, super::KernelError::Timeout),
-            "deadline must stay Timeout, got {err}"
+        .expect("grant returns before timeout restore");
+        assert_eq!(
+            super::grant_child_stamps(),
+            0,
+            "the stamp hook must not fire"
         );
-        assert!(
-            super::grant_child_stamps() >= 1 || super::read_grant_dir_reads() > 0,
-            "must enter the parent walk before Timeout"
+        super::reset_read_grant_dir_reads();
+        super::restore_timeout_guards(&mut guards).expect("restore");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "timeout restore must not list"
         );
-        super::restore_guards(&mut guards).expect("restore");
         assert_eq!(
             dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("dacl after")),
             dacl_acl_bytes(&before_sib),
-            "timeout must restore the sibling DACL"
+            "a non-import sibling must stay unchanged"
         );
         assert_eq!(
             dacl_acl_bytes(&super::file_dacl_bytes(&program).expect("exe after")),
@@ -21784,31 +22149,17 @@ mod ace_tests {
                 std::fs::write(dir.join(format!("m{file:02}.py")), b"x").expect("mod");
             }
         }
-        std::thread::sleep(Duration::from_millis(1100));
         let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token);
         let sid = RestrictedSid::new().expect("sid");
         let mut guards = Vec::new();
-        struct ClearHook;
-        impl Drop for ClearHook {
-            fn drop(&mut self) {
-                super::set_grant_timeout_after_stamps(None);
-            }
-        }
-        let _clear = ClearHook;
-        super::set_grant_timeout_after_stamps(Some(1));
-        let err = super::grant_program_execute(
-            &policy,
-            &program,
-            sid.0,
-            &mut guards,
-            Some(Instant::now() + Duration::from_secs(60)),
-        )
-        .expect_err("stamp hook");
-        assert!(
-            matches!(err, super::KernelError::Timeout),
-            "deadline must stay Timeout, got {err}"
+        super::reset_read_grant_dir_reads();
+        super::grant_program_execute(&policy, &program, sid.0, &mut guards, None).expect("grant");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "grant must not list the unstamped Lib tree"
         );
         super::reset_read_grant_dir_reads();
         super::restore_timeout_guards(&mut guards).expect("restore");
@@ -21895,14 +22246,9 @@ mod ace_tests {
         );
         super::grant_program_execute(&policy, &program, sid.0, &mut guards, None).expect("grant");
         let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
-        assert_ne!(
-            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib after grant")),
-            dacl_acl_bytes(&before_sib),
-            "execute grant must stamp the sibling"
-        );
         assert!(
-            super::dacl_has_sid(&sibling, &sid_raw),
-            "execute grant must add this SID on the sibling"
+            !super::dacl_has_sid(&sibling, &sid_raw),
+            "a non-import sibling must not gain this SID"
         );
         super::reset_read_grant_dir_reads();
         super::restore_timeout_guards(&mut guards).expect("restore");
@@ -21920,9 +22266,14 @@ mod ace_tests {
             !dacl_has_deny_ace(&python_env, sid.0),
             "timeout must drop dest-deny on a file under the program parent"
         );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib after restore")),
+            dacl_acl_bytes(&before_sib),
+            "timeout must not leave an execute ACE on a non-import sibling"
+        );
         assert!(
-            super::dacl_has_sid(&sibling, &sid_raw),
-            "timeout leaves program-parent execute stamps (reused SID leftover GRANT)"
+            !super::dacl_has_sid(&sibling, &sid_raw),
+            "timeout must not leave this SID on a non-import sibling"
         );
         assert!(
             !super::dacl_has_sid(&created, &sid_raw),
@@ -21933,6 +22284,340 @@ mod ace_tests {
             "timeout must drop the traverse GRANT for this SID"
         );
         super::forget_timeout_test_journals(&mut guards);
+
+        let stamped_root = tempfile::tempdir().expect("stamped");
+        let stamped = stamped_root.path().join("tree");
+        std::fs::create_dir(&stamped).expect("tree");
+        let files = ["a.txt", "b.txt", "c.txt"];
+        for name in files {
+            std::fs::write(stamped.join(name), b"x").expect(name);
+        }
+        let before_files: Vec<_> = files
+            .iter()
+            .map(|name| super::file_dacl_bytes(&stamped.join(name)).expect("dacl"))
+            .collect();
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                super::set_grant_timeout_after_stamps(None);
+            }
+        }
+        let _clear = ClearHook;
+        super::set_grant_timeout_after_stamps(Some(1));
+        let mut partial = Vec::new();
+        let err = super::set_directory_read_aces(&stamped, sid.0, &[], &mut partial)
+            .expect_err("stamp hook");
+        assert!(
+            matches!(err, super::KernelError::Timeout),
+            "stamp hook must stay Timeout, got {err}"
+        );
+        assert_eq!(super::grant_child_stamps(), 1, "one child must be stamped");
+        let stamped_count = files
+            .iter()
+            .filter(|name| super::dacl_has_sid(&stamped.join(name), &sid_raw))
+            .count();
+        assert_eq!(
+            stamped_count, 1,
+            "exactly one existing file gained this SID"
+        );
+        super::reset_read_grant_dir_reads();
+        super::restore_timeout_guards(&mut partial).expect("stamp restore");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "timeout restore must not list the unstamped files"
+        );
+        for (index, name) in files.iter().enumerate() {
+            assert_eq!(
+                dacl_acl_bytes(&super::file_dacl_bytes(&stamped.join(name)).expect("restored")),
+                dacl_acl_bytes(&before_files[index]),
+                "{name} must match its pre-grant DACL"
+            );
+        }
+        super::forget_timeout_test_journals(&mut partial);
+    }
+
+    #[test]
+    fn grant_program_execute_import_scan_second_restore_drops_the_sid() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        let sibling = python.join("aaa.dll");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(&program, b"MZ\0aaa.dll\0").expect("program");
+        std::fs::write(&sibling, b"x").expect("dll");
+        // A file created this second is born into the allow, and the
+        // directory pop removes that ACE.
+        std::thread::sleep(Duration::from_millis(1100));
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        let before = super::file_dacl_bytes(&sibling).expect("dacl");
+        let mut first = Vec::new();
+        super::grant_program_execute(&policy, &program, sid.0, &mut first, None).expect("first");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "import scan must not list"
+        );
+        assert_ne!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("after first")),
+            dacl_acl_bytes(&before),
+            "aaa.dll must be granted when the image names it"
+        );
+        let after_dir = super::file_dacl_bytes(&python).expect("dir");
+        let mut second = Vec::new();
+        super::grant_program_execute(&policy, &program, sid.0, &mut second, None).expect("second");
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&python).expect("dir after second")),
+            dacl_acl_bytes(&after_dir),
+            "inherited_allow_covers must not write a second directory ACE"
+        );
+        assert!(
+            second
+                .iter()
+                .any(|guard| guard.object_type == super::INHERIT_HOLD),
+            "the second jail must push a cover row"
+        );
+        super::restore_timeout_guards(&mut first).expect("first restore");
+        assert!(
+            super::dacl_has_sid(&sibling, &sid_raw),
+            "the second jail's row must keep the import ACE"
+        );
+        super::restore_timeout_guards(&mut second).expect("second restore");
+        assert!(
+            !super::dacl_has_sid(&sibling, &sid_raw),
+            "the last restore must drop the import ACE"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("final")),
+            dacl_acl_bytes(&before),
+            "the import DACL must match the pre-grant bytes"
+        );
+        for guard in first.iter().chain(second.iter()) {
+            if let Some(path) = &guard.journal {
+                assert!(
+                    !path.exists(),
+                    "parked journal was not forgotten: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grant_program_execute_import_keeps_a_live_read_root_stamp() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        let sibling = python.join("aaa.dll");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(&program, b"MZ\0aaa.dll\0").expect("program");
+        std::fs::write(&sibling, b"x").expect("dll");
+        std::thread::sleep(Duration::from_millis(1100));
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        let before = super::file_dacl_bytes(&sibling).expect("dacl");
+        let mut read_guards = Vec::new();
+        super::set_directory_read_aces(&python, sid.0, &[], &mut read_guards).expect("stamp");
+        assert!(
+            super::dacl_has_sid(&sibling, &sid_raw),
+            "the read root must stamp aaa.dll"
+        );
+        let mut program_guards = Vec::new();
+        super::grant_program_execute(&policy, &program, sid.0, &mut program_guards, None)
+            .expect("import");
+        assert!(
+            program_guards
+                .iter()
+                .any(|guard| guard.object_type == super::INHERIT_HOLD),
+            "inherited_allow_covers must push a row"
+        );
+        assert!(
+            program_guards
+                .iter()
+                .all(|guard| guard.object_type != super::FILE_NO_PROPAGATE),
+            "inherited_allow_covers must not write a directory ACE"
+        );
+        let import = program_guards.iter().find(|guard| {
+            super::normalize_win_path(&super::units_to_path(&guard.path))
+                == super::normalize_win_path(&sibling)
+        });
+        assert!(
+            import.is_some_and(|guard| guard.journal.is_some()),
+            "the import must be journaled while the read-root row is live"
+        );
+        super::restore_timeout_guards(&mut program_guards).expect("program timeout");
+        assert!(
+            super::dacl_has_sid(&sibling, &sid_raw),
+            "program timeout must not remove the read-root stamp"
+        );
+        super::reset_read_grant_dir_reads();
+        super::restore_timeout_guards(&mut read_guards).expect("read timeout");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "read-root timeout must not list"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("final")),
+            dacl_acl_bytes(&before),
+            "the last read-root pop must restore aaa.dll"
+        );
+    }
+
+    #[test]
+    fn read_root_timeout_keeps_a_live_import_journal() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let python = root.path().join("Python311");
+        let program = python.join("python.exe");
+        let sibling = python.join("aaa.dll");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&python).expect("python");
+        std::fs::write(&program, b"MZ\0aaa.dll\0").expect("program");
+        std::fs::write(&sibling, b"x").expect("dll");
+        std::thread::sleep(Duration::from_millis(1100));
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        let before = super::file_dacl_bytes(&sibling).expect("dacl");
+        let mut read_guards = Vec::new();
+        super::set_directory_read_aces(&python, sid.0, &[], &mut read_guards).expect("stamp");
+        let mut program_guards = Vec::new();
+        super::grant_program_execute(&policy, &program, sid.0, &mut program_guards, None)
+            .expect("import");
+        super::restore_timeout_guards(&mut read_guards).expect("read timeout");
+        assert!(
+            super::dacl_has_sid(&sibling, &sid_raw),
+            "a live import journal must keep the stamp"
+        );
+        super::restore_timeout_guards(&mut program_guards).expect("program timeout");
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("final")),
+            dacl_acl_bytes(&before),
+            "the import restore must drop the ACE once the row is gone"
+        );
+    }
+
+    #[test]
+    fn outer_read_root_pop_keeps_an_inner_file() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let python = root.path().join("Python311");
+        let lib = python.join("Lib");
+        let file = lib.join("encodings.py");
+        std::fs::create_dir_all(&lib).expect("lib");
+        std::fs::write(&file, b"x").expect("file");
+        std::thread::sleep(Duration::from_millis(1100));
+        let sid = RestrictedSid::new().expect("sid");
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        let before = super::file_dacl_bytes(&file).expect("dacl");
+        let mut outer = Vec::new();
+        super::set_directory_read_aces(&python, sid.0, &[], &mut outer).expect("outer");
+        let mut inner = Vec::new();
+        super::set_directory_read_aces(&lib, sid.0, &[], &mut inner).expect("inner");
+        assert!(
+            super::dacl_has_sid(&file, &sid_raw),
+            "the file must be stamped"
+        );
+        super::reset_read_grant_dir_reads();
+        super::restore_timeout_guards(&mut outer).expect("outer pop");
+        assert_eq!(super::read_grant_dir_reads(), 0, "outer pop must not list");
+        assert!(
+            super::dacl_has_sid(&file, &sid_raw),
+            "the inner row must keep the file"
+        );
+        super::reset_read_grant_dir_reads();
+        super::restore_timeout_guards(&mut inner).expect("inner pop");
+        assert_eq!(super::read_grant_dir_reads(), 0, "inner pop must not list");
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&file).expect("final")),
+            dacl_acl_bytes(&before),
+            "the inner pop must restore the file"
+        );
+    }
+
+    #[test]
+    fn workspace_program_writes_no_import_journal() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        std::fs::create_dir(&workspace).expect("ws");
+        let program = workspace.join("probe.exe");
+        let sibling = workspace.join("aaa.dll");
+        let plain = workspace.join("plain.txt");
+        std::fs::write(&program, b"MZ\0aaa.dll\0").expect("probe");
+        std::fs::write(&sibling, b"dll").expect("dll");
+        std::fs::write(&plain, b"plain").expect("plain");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token);
+        let sid = RestrictedSid::new().expect("sid");
+        let mut root_guards = Vec::new();
+        super::grant_package_root(&policy, &workspace, sid.0, &mut root_guards).expect("propagate");
+        let mut stamps = Vec::new();
+        super::set_directory_read_aces(&workspace, sid.0, &[], &mut stamps).expect("stamp");
+        let before_sib = super::file_dacl_bytes(&sibling).expect("sib");
+        let before_plain = super::file_dacl_bytes(&plain).expect("plain");
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        assert!(
+            super::dacl_has_sid(&sibling, &sid_raw),
+            "cover must allow aaa.dll"
+        );
+        assert!(
+            super::dacl_has_sid(&plain, &sid_raw),
+            "cover must allow plain.txt"
+        );
+        super::reset_read_grant_dir_reads();
+        let mut program_guards = Vec::new();
+        super::grant_program_execute(&policy, &program, sid.0, &mut program_guards, None)
+            .expect("workspace program");
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "workspace program must not list"
+        );
+        assert_eq!(program_guards.len(), 1, "only the cover row is new");
+        assert_eq!(program_guards[0].object_type, super::INHERIT_HOLD);
+        assert!(program_guards[0].journal.is_none(), "no import journal");
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib after")),
+            dacl_acl_bytes(&before_sib),
+            "read_tree_covers must not write an import ACE"
+        );
+        super::restore_timeout_guards(&mut program_guards).expect("program timeout");
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib kept")),
+            dacl_acl_bytes(&before_sib),
+            "program timeout must not remove the covered import"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&plain).expect("plain kept")),
+            dacl_acl_bytes(&before_plain),
+            "program timeout must not remove the covered file"
+        );
+        super::restore_timeout_guards(&mut stamps).expect("stamps");
+        drop(root_guards);
     }
 
     #[test]
@@ -21980,6 +22665,159 @@ mod ace_tests {
             dacl_acl_bytes(&super::file_dacl_bytes(&sibling).expect("sib after")),
             dacl_acl_bytes(&before_sib),
             "timeout must restore program-parent DACLs"
+        );
+    }
+
+    struct ClearStampHook;
+
+    impl Drop for ClearStampHook {
+        fn drop(&mut self) {
+            super::set_grant_timeout_after_stamps(None);
+        }
+    }
+
+    /// `Some(0)` times out inside the read-root walk before `read_grant_dir`.
+    /// `prepare_reexec` must restore that partial without listing.
+    #[test]
+    fn prepare_reexec_read_root_timeout_does_not_list() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let extra = root.path().join("read-root");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&extra).expect("extra");
+        let child = extra.join("f0.txt");
+        std::fs::write(&child, b"x").expect("file");
+        std::fs::write(extra.join("f1.txt"), b"y").expect("file");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root(&extra)
+            .expect("read root");
+        let before_dir = super::file_dacl_bytes(&extra).expect("dir dacl");
+        let before_file = super::file_dacl_bytes(&child).expect("file dacl");
+        super::reset_read_grant_dir_reads();
+        super::set_grant_timeout_after_stamps(Some(0));
+        let _clear = ClearStampHook;
+        let program = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32")
+            .join("cmd.exe");
+        let err = match super::prepare_reexec(&policy, &program, None) {
+            Err(err) => err,
+            Ok(_) => panic!("read-root timeout must not finish prepare_reexec"),
+        };
+        assert!(
+            matches!(err, super::KernelError::Timeout),
+            "read-root timeout must stay Timeout, got {err}"
+        );
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            0,
+            "prepare_reexec timeout must not list the read root"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&extra).expect("dir after")),
+            dacl_acl_bytes(&before_dir),
+            "timeout restore must put the read-root directory DACL back"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&child).expect("file after")),
+            dacl_acl_bytes(&before_file),
+            "timeout must not leave a child ACE"
+        );
+    }
+
+    /// `Some(1)` passes the checks before the walk, then times out after
+    /// one child stamp. The grant lists once. Restore must not list again.
+    #[test]
+    fn prepare_network_blocked_read_root_timeout_lists_once() {
+        super::reset_read_grant_dir_reads();
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("ws");
+        let extra = root.path().join("read-root");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&extra).expect("extra");
+        std::fs::write(extra.join("f0.txt"), b"x").expect("file");
+        std::fs::write(extra.join("f1.txt"), b"y").expect("file");
+        let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_windows_backend(crate::WindowsBackend::Token)
+            .with_read_root(&extra)
+            .expect("read root");
+        super::reset_read_grant_dir_reads();
+        super::set_grant_timeout_after_stamps(Some(1));
+        let _clear = ClearStampHook;
+        let err = match super::prepare_network_blocked(&policy) {
+            Err(err) => err,
+            Ok(_) => panic!("read-root timeout must not finish prepare_network_blocked"),
+        };
+        assert!(
+            matches!(err, super::KernelError::Timeout),
+            "read-root timeout must stay Timeout, got {err}"
+        );
+        assert_eq!(
+            super::read_grant_dir_reads(),
+            1,
+            "prepare_network_blocked timeout must not list the read root again"
+        );
+    }
+
+    #[test]
+    fn inherit_hold_drop_clears_the_next_file_when_one_delete_fails() {
+        let _lock = super::hold_acl_journal_test_lock().expect("journal lock");
+        let root = tempfile::tempdir().expect("temp");
+        let dir = root.path().join("pkg");
+        std::fs::create_dir(&dir).expect("dir");
+        let gone = dir.join("gone.dll");
+        let keep = dir.join("keep.dll");
+        std::fs::write(&gone, b"a").expect("gone");
+        std::fs::write(&keep, b"b").expect("keep");
+        let sid = RestrictedSid::new().expect("sid");
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        let hold = super::push_inherit_hold(&dir, sid.0).expect("hold");
+        let mut gone_guard = super::set_acl_entry(
+            &gone,
+            sid.0,
+            super::FILE_READ_EXECUTE,
+            super::GRANT_ACCESS,
+            super::NO_INHERITANCE,
+        )
+        .expect("gone ace");
+        let mut keep_guard = super::set_acl_entry(
+            &keep,
+            sid.0,
+            super::FILE_READ_EXECUTE,
+            super::GRANT_ACCESS,
+            super::NO_INHERITANCE,
+        )
+        .expect("keep ace");
+        assert!(
+            super::dacl_has_sid(&keep, &sid_raw),
+            "keep.dll must be granted"
+        );
+        let gone_journal = gone_guard.journal.clone().expect("gone journal");
+        let keep_journal = keep_guard.journal.clone().expect("keep journal");
+        gone_guard.restore().expect("park gone");
+        keep_guard.restore().expect("park keep");
+        std::fs::remove_file(&gone).expect("delete gone.dll");
+        drop(gone_guard);
+        drop(keep_guard);
+        drop(hold);
+        assert!(
+            !super::dacl_has_sid(&keep, &sid_raw),
+            "the second file kept the package SID after the sentinel drop"
+        );
+        assert!(
+            !gone_journal.exists(),
+            "a missing import journal must be forgotten"
+        );
+        assert!(
+            !keep_journal.exists(),
+            "the cleared import journal must be forgotten"
+        );
+        assert!(
+            !super::cover_row_contains(&super::wide_path(&keep), &sid_raw),
+            "the dropped sentinel must not put the cover row back"
         );
     }
 
