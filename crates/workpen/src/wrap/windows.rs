@@ -3664,10 +3664,27 @@ fn spelling_suffix<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
     rest.starts_with('\\').then_some(rest)
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_SPELLINGS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_directory_spellings_calls() {
+    DIRECTORY_SPELLINGS_CALLS.with(|slot| slot.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn directory_spellings_calls() -> usize {
+    DIRECTORY_SPELLINGS_CALLS.with(|slot| slot.get())
+}
+
 /// Spellings of a directory this process can open. The 8.3 form comes
 /// from [`short_path`] and is not used when that call fails. This does
-/// not walk the directory.
+/// not walk the directory and does not open a child.
 fn directory_spellings(dir: &Path) -> Vec<String> {
+    #[cfg(test)]
+    DIRECTORY_SPELLINGS_CALLS.with(|slot| slot.set(slot.get().saturating_add(1)));
     let mut out = Vec::new();
     push_spelling(&mut out, normalize_win_path(dir));
     let collapsed = collapse_win_path(dir);
@@ -3717,24 +3734,53 @@ fn child_spellings(path: &Path, dirs: &[String]) -> Vec<String> {
 }
 
 fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
-    let dir = units_to_path(dir);
-    let path = units_to_path(path);
-    let dir_text = normalize_win_path(&dir);
+    dir_contains(dir, path, None)
+}
+
+fn directory_cache_key(dir: &[u16]) -> String {
+    normalize_win_path(&units_to_path(dir))
+}
+
+/// `cache` reuses spellings already opened for this flush. `None` opens
+/// on this call. The child path is not opened and the directory is not
+/// walked.
+fn spellings_of(dir: &[u16], cache: Option<&mut HashMap<String, Vec<String>>>) -> Vec<String> {
+    let path = units_to_path(dir);
+    let Some(cache) = cache else {
+        return directory_spellings(&path);
+    };
+    let key = normalize_win_path(&path);
+    if let Some(found) = cache.get(&key) {
+        return found.clone();
+    }
+    let spelled = directory_spellings(&path);
+    cache.insert(key, spelled.clone());
+    spelled
+}
+
+fn dir_contains(
+    dir: &[u16],
+    path: &[u16],
+    cache: Option<&mut HashMap<String, Vec<String>>>,
+) -> bool {
+    let dir_path = units_to_path(dir);
+    let path_path = units_to_path(path);
+    let dir_text = normalize_win_path(&dir_path);
     if dir_text.is_empty() {
         return false;
     }
     // Collapse `..` before the prefix check. `dir\..\outside` is not
     // inside `dir`. Do not open the path.
-    let dir_collapsed = normalize_win_path(&collapse_win_path(&dir));
-    let path_collapsed = normalize_win_path(&collapse_win_path(&path));
+    let dir_collapsed = normalize_win_path(&collapse_win_path(&dir_path));
+    let path_collapsed = normalize_win_path(&collapse_win_path(&path_path));
     if path_text_under(&dir_collapsed, &path_collapsed) {
         return true;
     }
     // Either spelling of the child under either spelling of the
     // directory. Open the directory only. A missing child is not opened
     // and the directory is not walked.
-    let dirs = directory_spellings(&dir);
-    let children = child_spellings(&path, &dirs);
+    let dirs = spellings_of(dir, cache);
+    let children = child_spellings(&path_path, &dirs);
     dirs.iter().any(|dir_text| {
         children
             .iter()
@@ -3750,10 +3796,40 @@ fn cover_row_contains(path: &[u16], sid: &[u8]) -> bool {
         .any(|item| sid_words_eq(&item.sid, sid) && wide_dir_contains(&item.dir, path))
 }
 
+fn cover_row_contains_cached(
+    path: &[u16],
+    sid: &[u8],
+    cache: &mut HashMap<String, Vec<String>>,
+) -> bool {
+    let dirs: Vec<Vec<u16>> = inherited_allows()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .filter(|item| sid_words_eq(&item.sid, sid))
+        .map(|item| item.dir.clone())
+        .collect();
+    for dir in &dirs {
+        if dir_contains(dir, path, Some(cache)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `scope` is the popped row's directory. `None` is the flush after
 /// every guard in the vec has been visited.
 fn flush_deferred_covers(scope: Option<&[u16]>) -> Result<(), KernelError> {
     let scope = scope.map(|wide| wide.to_vec());
+    // One open per directory for this flush. The scope directory is
+    // opened here, then reused for every file. With no scope, inherited
+    // directories are cached by normalized text as files name them.
+    let mut spelling_cache: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(dir) = scope.as_deref() {
+        let key = directory_cache_key(dir);
+        if !key.is_empty() {
+            spelling_cache.insert(key, directory_spellings(&units_to_path(dir)));
+        }
+    }
     let (ignore, guards) = {
         let mut list = deferred_covers()
             .lock()
@@ -3768,10 +3844,13 @@ fn flush_deferred_covers(scope: Option<&[u16]>) -> Result<(), KernelError> {
     let mut put_back = Vec::new();
     let mut failed: Option<KernelError> = None;
     for guard in guards {
-        let in_scope = scope
-            .as_deref()
-            .is_none_or(|dir| wide_dir_contains(dir, &guard.path));
-        if !in_scope || cover_row_contains(&guard.path, &guard.revoke_sid) {
+        let in_scope = match scope.as_deref() {
+            None => true,
+            Some(dir) => dir_contains(dir, &guard.path, Some(&mut spelling_cache)),
+        };
+        if !in_scope
+            || cover_row_contains_cached(&guard.path, &guard.revoke_sid, &mut spelling_cache)
+        {
             put_back.push(guard);
             continue;
         }
@@ -22081,6 +22160,111 @@ mod ace_tests {
             long.display(),
             stayed.display()
         );
+    }
+
+    #[test]
+    fn wide_dir_contains_spelling_opens_once_per_flush() {
+        let root = tempfile::tempdir().expect("temp");
+        let dir = root.path().join("long spelling cache directory");
+        std::fs::create_dir(&dir).expect("dir");
+        let Some(short) = super::short_path(&dir) else {
+            return;
+        };
+        let long = super::resolved_program_path(&dir);
+        let short_text = super::normalize_win_path(&short);
+        let long_text = super::normalize_win_path(&long);
+        let given_text = super::normalize_win_path(&dir);
+        if short_text == long_text && short_text == given_text {
+            return;
+        }
+        let scope = if long_text != short_text {
+            long.clone()
+        } else {
+            dir.clone()
+        };
+        let scope_text = super::normalize_win_path(&scope);
+        let mut alt: Vec<std::path::PathBuf> = Vec::new();
+        for candidate in [short.clone(), dir.clone(), long.clone()] {
+            let text = super::normalize_win_path(&candidate);
+            if text != scope_text
+                && !alt
+                    .iter()
+                    .any(|have| super::normalize_win_path(have) == text)
+            {
+                alt.push(candidate);
+            }
+        }
+        assert!(
+            !alt.is_empty(),
+            "short name differs but every spelling matched the scope"
+        );
+        let first = alt[0].join("missing-a.txt");
+        let second = if alt.len() > 1 {
+            alt[1].join("missing-b.txt")
+        } else {
+            alt[0].join("missing-b.txt")
+        };
+        let collapsed_under = |dir: &Path, path: &Path| {
+            let root = super::normalize_win_path(&super::collapse_win_path(dir));
+            let child = super::normalize_win_path(&super::collapse_win_path(path));
+            child == root || child.starts_with(&format!("{root}\\"))
+        };
+        assert!(
+            !collapsed_under(&scope, &first) && !collapsed_under(&scope, &second),
+            "both files must miss the scope prefix so each one would open it"
+        );
+        assert!(
+            !first.exists() && !second.exists(),
+            "the children must not exist"
+        );
+        let sid = RestrictedSid::isolated(0x5C11).expect("sid");
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        struct SavedDeferred(Vec<super::DeferredCover>);
+        impl Drop for SavedDeferred {
+            fn drop(&mut self) {
+                let mut list = super::deferred_covers()
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                list.clear();
+                list.append(&mut self.0);
+            }
+        }
+        let _saved = SavedDeferred({
+            let mut list = super::deferred_covers()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            std::mem::take(&mut *list)
+        });
+        {
+            let mut list = super::deferred_covers()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for path in [&first, &second] {
+                list.push(super::DeferredCover {
+                    path: super::wide_path(path),
+                    object_type: super::SE_FILE_OBJECT,
+                    revoke_sid: sid_raw.clone(),
+                    journal: None,
+                });
+            }
+        }
+        let _journal = super::hold_acl_journal_test_lock().expect("journal lock");
+        super::reset_directory_spellings_calls();
+        let flushed = super::flush_deferred_covers(Some(&super::wide_path(&scope)));
+        let opens = super::directory_spellings_calls();
+        let left = super::deferred_covers()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len();
+        assert_eq!(
+            opens, 1,
+            "two deferred files must open the scope directory once, got {opens}"
+        );
+        assert_eq!(
+            left, 0,
+            "both missing files must stay in scope and be dropped"
+        );
+        flushed.expect("flush");
     }
 
     #[test]
