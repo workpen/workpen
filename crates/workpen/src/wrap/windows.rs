@@ -2835,21 +2835,18 @@ fn skip_reparse(path: &Path, root: &Path, fail_closed: bool) -> Result<bool, Ker
     }
 }
 
+/// As-given and the final path name the same directory. One direction
+/// is also true for a child, so equality needs both.
+fn same_resolved_dir(left: &Path, right: &Path) -> bool {
+    path_is_under_resolved(left, right) && path_is_under_resolved(right, left)
+}
+
 fn inherited_allow_covers(dir: &Path) -> bool {
-    let want = normalize_win_path(dir);
     inherited_allows()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .iter()
-        .any(|item| {
-            let units: Vec<u16> = item
-                .dir
-                .iter()
-                .copied()
-                .take_while(|unit| *unit != 0)
-                .collect();
-            normalize_win_path(&PathBuf::from(OsString::from_wide(&units))) == want
-        })
+        .any(|item| same_resolved_dir(dir, &units_to_path(&item.dir)))
 }
 
 /// One object. `inherit_new` is for a directory: a file created later
@@ -3640,9 +3637,15 @@ fn sid_words_eq(words: &[u32], bytes: &[u8]) -> bool {
 }
 
 fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
-    let dir = normalize_win_path(&units_to_path(dir));
-    let path = normalize_win_path(&units_to_path(path));
-    !dir.is_empty() && (path == dir || path.starts_with(&format!("{dir}\\")))
+    let dir = units_to_path(dir);
+    let path = units_to_path(path);
+    if normalize_win_path(&dir).is_empty() {
+        return false;
+    }
+    if same_resolved_dir(&path, &dir) {
+        return true;
+    }
+    path_is_under_resolved(&path, &dir)
 }
 
 fn cover_row_contains(path: &[u16], sid: &[u8]) -> bool {
