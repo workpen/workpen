@@ -29,8 +29,10 @@ That runs fmt, clippy (`-D warnings`), rustdoc, tests with features
 `cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests`,
 and
 `cargo check -p workpen-cli --locked --features wslc --tests`,
-with `RUSTFLAGS="-D warnings"` like the other cargo lines. Linux and
-macOS skip those three. CI installs
+with `RUSTFLAGS="-D warnings"` like the other cargo lines. It then
+runs the two Windows lib tests the `windows-latest` job runs: the
+working-directory fold test, and the four `psec_pool` tests. Linux and
+macOS skip that block. The `windows-11-arm` jail stays in CI. CI installs
 `cargo-deny` 0.20.2. Install that pin before `make check`:
 
 ```bash

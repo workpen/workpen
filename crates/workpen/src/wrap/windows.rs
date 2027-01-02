@@ -494,6 +494,7 @@ unsafe extern "system" {
         cch_file_path: Dword,
         dw_flags: Dword,
     ) -> Dword;
+    fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, size: u32) -> u32;
     fn LCMapStringW(
         locale: u32,
         flags: Dword,
@@ -3640,25 +3641,212 @@ fn sid_words_eq(words: &[u32], bytes: &[u8]) -> bool {
     sid_byte_vec(words).is_ok_and(|owned| owned == bytes)
 }
 
+fn path_text_under(dir: &str, path: &str) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
+    path == dir || path.starts_with(&format!("{dir}\\"))
+}
+
+fn push_spelling(out: &mut Vec<String>, text: String) {
+    if text.is_empty() || out.iter().any(|have| have == &text) {
+        return;
+    }
+    out.push(text);
+}
+
+/// `""` when `path` is `dir`. `"\\rest"` when `path` is a child of `dir`.
+fn spelling_suffix<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    if path == dir {
+        return Some("");
+    }
+    let rest = path.strip_prefix(dir)?;
+    rest.starts_with('\\').then_some(rest)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_SPELLINGS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_directory_spellings_calls() {
+    DIRECTORY_SPELLINGS_CALLS.with(|slot| slot.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn directory_spellings_calls() -> usize {
+    DIRECTORY_SPELLINGS_CALLS.with(|slot| slot.get())
+}
+
+/// Spellings of a directory this process can open. The 8.3 form comes
+/// from [`short_path`] and is not used when that call fails. Stored
+/// text uses [`collapsed_prefix_text`] (strip, then collapse, then
+/// normalize). This does not walk the directory and does not open a child.
+fn directory_spellings(dir: &Path) -> Vec<String> {
+    #[cfg(test)]
+    DIRECTORY_SPELLINGS_CALLS.with(|slot| slot.set(slot.get().saturating_add(1)));
+    let mut out = Vec::new();
+    // `normalize` alone would cache `c:\foo\..\bar` for `\\?\c:\foo\..\bar`.
+    push_spelling(&mut out, collapsed_prefix_text(dir));
+    // Keep `\\?\` on the open. Spellings of the opened path are still
+    // stripped before collapse.
+    let collapsed = collapse_win_path(dir);
+    let Some(opened) = opened_final_path(&collapsed) else {
+        return out;
+    };
+    push_spelling(&mut out, collapsed_prefix_text(&opened));
+    if let Some(short) = short_path(&opened).or_else(|| short_path(&collapsed)) {
+        push_spelling(&mut out, collapsed_prefix_text(&short));
+    }
+    // 8.3 can rename only the leaf (`TMPLDA~1` for `.tmplDAcnT`) while
+    // the parent stays `RUNNER~1`. Cross the parents and leaves so that
+    // mixed spelling is stored. Do not cross a `..` leaf.
+    let base = out.clone();
+    push_leaf_crossings(&mut out, &base);
+    out
+}
+
+fn push_leaf_crossings(out: &mut Vec<String>, spellings: &[String]) {
+    let mut parents = Vec::new();
+    let mut leaves = Vec::new();
+    for text in spellings {
+        let Some((parent, leaf)) = text.rsplit_once('\\') else {
+            continue;
+        };
+        if parent.is_empty() || leaf.is_empty() || leaf.contains("..") {
+            continue;
+        }
+        push_spelling(&mut parents, parent.to_string());
+        push_spelling(&mut leaves, leaf.to_string());
+    }
+    for parent in &parents {
+        for leaf in &leaves {
+            push_spelling(out, format!("{parent}\\{leaf}"));
+        }
+    }
+}
+
+/// Strip, collapse, then normalize, then graft that suffix onto every
+/// other directory spelling. A `..` suffix cannot climb out. The child
+/// path is not opened.
+fn child_spellings(path: &Path, dirs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let child = collapsed_prefix_text(path);
+    push_spelling(&mut out, child.clone());
+    for dir in dirs {
+        let Some(suffix) = spelling_suffix(&child, dir) else {
+            continue;
+        };
+        for other in dirs {
+            if other == dir {
+                continue;
+            }
+            push_spelling(
+                &mut out,
+                collapsed_prefix_text(Path::new(&format!("{other}{suffix}"))),
+            );
+        }
+    }
+    out
+}
+
 fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
-    let dir = units_to_path(dir);
-    let path = units_to_path(path);
-    let dir_text = normalize_win_path(&dir);
-    let path_text = normalize_win_path(&path);
+    dir_contains(dir, path, None)
+}
+
+/// Strip `\\?\`, collapse `..`, then normalize again.
+///
+/// The prefix check and the spelling cache compare this text. The path
+/// is not opened.
+fn collapsed_prefix_text(path: &Path) -> String {
+    let stripped = normalize_win_path(path);
+    normalize_win_path(&collapse_win_path(Path::new(&stripped)))
+}
+
+fn directory_cache_key(dir: &[u16]) -> String {
+    normalize_win_path(&units_to_path(dir))
+}
+
+/// `cache` reuses spellings already opened for this flush. `None` opens
+/// on this call. The child path is not opened and the directory is not
+/// walked.
+fn spellings_of(dir: &[u16], cache: Option<&mut HashMap<String, Vec<String>>>) -> Vec<String> {
+    let path = units_to_path(dir);
+    let Some(cache) = cache else {
+        return directory_spellings(&path);
+    };
+    let key = normalize_win_path(&path);
+    if let Some(found) = cache.get(&key) {
+        return found.clone();
+    }
+    let spelled = directory_spellings(&path);
+    cache.insert(key, spelled.clone());
+    spelled
+}
+
+fn dir_contains(
+    dir: &[u16],
+    path: &[u16],
+    cache: Option<&mut HashMap<String, Vec<String>>>,
+) -> bool {
+    let dir_path = units_to_path(dir);
+    let path_path = units_to_path(path);
+    let dir_text = normalize_win_path(&dir_path);
     if dir_text.is_empty() {
         return false;
     }
-    // Same spelling, including a child. Do not open the path.
-    if path_text == dir_text || path_text.starts_with(&format!("{dir_text}\\")) {
+    // Strip `\\?\` before collapse, then normalize again. A verbatim
+    // `scope\..\outside` must not stay under `scope`. Do not open the path.
+    let dir_collapsed = collapsed_prefix_text(&dir_path);
+    let path_collapsed = collapsed_prefix_text(&path_path);
+    if path_text_under(&dir_collapsed, &path_collapsed) {
         return true;
     }
-    // 8.3 versus the final name. A live path still opens.
-    if path_is_under_resolved(&path, &dir) {
+    // Either spelling of the child under either spelling of the
+    // directory. Open the directory only. A missing child is not opened
+    // and the directory is not walked.
+    let dirs = spellings_of(dir, cache);
+    let children = child_spellings(&path_path, &dirs);
+    if dirs.iter().any(|dir_text| {
+        children
+            .iter()
+            .any(|child| path_text_under(dir_text, child))
+    }) {
         return true;
     }
-    // A deleted child cannot be opened. Compare its collapsed form
-    // with the directory's final path.
-    path_is_under(&collapse_win_path(&path), &resolved_program_path(&dir))
+    // 8.3 can shorten more than the leaf, so no stored spelling is a
+    // prefix of the child. The nearest directory that exists is opened
+    // instead. A `..` climb resolves to a different directory and misses.
+    ancestor_is_listed(&path_path, &dirs)
+}
+
+fn ancestor_is_listed(path: &Path, dirs: &[String]) -> bool {
+    let mut current = path.to_path_buf();
+    loop {
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        if parent.as_os_str().is_empty() {
+            return false;
+        }
+        let Some(opened) = opened_final_path(parent) else {
+            current = parent.to_path_buf();
+            continue;
+        };
+        let mut texts = vec![
+            collapsed_prefix_text(parent),
+            collapsed_prefix_text(&opened),
+        ];
+        if let Some(short) = short_path(&opened).or_else(|| short_path(parent)) {
+            texts.push(collapsed_prefix_text(&short));
+        }
+        if !texts.iter().any(|text| dirs.iter().any(|dir| dir == text)) {
+            return false;
+        }
+        let child = collapsed_prefix_text(path);
+        return texts.iter().any(|text| path_text_under(text, &child));
+    }
 }
 
 fn cover_row_contains(path: &[u16], sid: &[u8]) -> bool {
@@ -3669,10 +3857,40 @@ fn cover_row_contains(path: &[u16], sid: &[u8]) -> bool {
         .any(|item| sid_words_eq(&item.sid, sid) && wide_dir_contains(&item.dir, path))
 }
 
+fn cover_row_contains_cached(
+    path: &[u16],
+    sid: &[u8],
+    cache: &mut HashMap<String, Vec<String>>,
+) -> bool {
+    let dirs: Vec<Vec<u16>> = inherited_allows()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .filter(|item| sid_words_eq(&item.sid, sid))
+        .map(|item| item.dir.clone())
+        .collect();
+    for dir in &dirs {
+        if dir_contains(dir, path, Some(cache)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `scope` is the popped row's directory. `None` is the flush after
 /// every guard in the vec has been visited.
 fn flush_deferred_covers(scope: Option<&[u16]>) -> Result<(), KernelError> {
     let scope = scope.map(|wide| wide.to_vec());
+    // One open per directory for this flush. The scope directory is
+    // opened here, then reused for every file. With no scope, inherited
+    // directories are cached by normalized text as files name them.
+    let mut spelling_cache: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(dir) = scope.as_deref() {
+        let key = directory_cache_key(dir);
+        if !key.is_empty() {
+            spelling_cache.insert(key, directory_spellings(&units_to_path(dir)));
+        }
+    }
     let (ignore, guards) = {
         let mut list = deferred_covers()
             .lock()
@@ -3687,10 +3905,13 @@ fn flush_deferred_covers(scope: Option<&[u16]>) -> Result<(), KernelError> {
     let mut put_back = Vec::new();
     let mut failed: Option<KernelError> = None;
     for guard in guards {
-        let in_scope = scope
-            .as_deref()
-            .is_none_or(|dir| wide_dir_contains(dir, &guard.path));
-        if !in_scope || cover_row_contains(&guard.path, &guard.revoke_sid) {
+        let in_scope = match scope.as_deref() {
+            None => true,
+            Some(dir) => dir_contains(dir, &guard.path, Some(&mut spelling_cache)),
+        };
+        if !in_scope
+            || cover_row_contains_cached(&guard.path, &guard.revoke_sid, &mut spelling_cache)
+        {
             put_back.push(guard);
             continue;
         }
@@ -13861,12 +14082,10 @@ fn collapse_win_path(path: &Path) -> PathBuf {
     out
 }
 
-/// Follow reparses (`GetFinalPathNameByHandleW` without
-/// `FILE_FLAG_OPEN_REPARSE_POINT`). A missing path stays the collapsed
-/// lexical form so `..\Program Files\Git` still classifies.
-pub(super) fn resolved_program_path(path: &Path) -> PathBuf {
-    let collapsed = collapse_win_path(path);
-    let wide = wide_path(&collapsed);
+/// Final path when `path` itself can be opened. `None` when `CreateFileW`
+/// fails. A failed name query still returns `path`: the directory opened.
+fn opened_final_path(path: &Path) -> Option<PathBuf> {
+    let wide = wide_path(path);
     let file = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -13879,20 +14098,40 @@ pub(super) fn resolved_program_path(path: &Path) -> PathBuf {
         )
     };
     if file.is_null() || file == INVALID_HANDLE_VALUE {
-        return collapsed;
+        return None;
     }
     let mut buf = vec![0u16; 32768];
     let n = unsafe { GetFinalPathNameByHandleW(file, buf.as_mut_ptr(), buf.len() as Dword, 0) };
     unsafe { CloseHandle(file) };
     if n == 0 || n as usize >= buf.len() {
-        return collapsed;
+        return Some(path.to_path_buf());
     }
     buf.truncate(n as usize);
     let resolved = strip_dos_prefix(&buf);
     if resolved.is_empty() {
-        return collapsed;
+        return Some(path.to_path_buf());
     }
-    PathBuf::from(OsString::from_wide(&resolved))
+    Some(PathBuf::from(OsString::from_wide(&resolved)))
+}
+
+/// 8.3 path from `GetShortPathNameW`. `None` when the directory cannot
+/// be opened or the name does not fit.
+fn short_path(path: &Path) -> Option<PathBuf> {
+    let wide = wide_path(path);
+    let mut buf = vec![0u16; 32768];
+    let wrote = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if wrote == 0 || wrote as usize >= buf.len() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..wrote as usize])))
+}
+
+/// Follow reparses (`GetFinalPathNameByHandleW` without
+/// `FILE_FLAG_OPEN_REPARSE_POINT`). A missing path stays the collapsed
+/// lexical form so `..\Program Files\Git` still classifies.
+pub(super) fn resolved_program_path(path: &Path) -> PathBuf {
+    let collapsed = collapse_win_path(path);
+    opened_final_path(&collapsed).unwrap_or(collapsed)
 }
 
 /// Parent directory of a user-installed image. System32 and Program
@@ -19499,20 +19738,6 @@ mod ace_tests {
         assert_ne!(ok, 0, "write basic {}", std::io::Error::last_os_error());
     }
 
-    fn short_path(path: &Path) -> Option<PathBuf> {
-        use std::os::windows::ffi::OsStringExt;
-        unsafe extern "system" {
-            fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, size: u32) -> u32;
-        }
-        let wide = super::wide_path(path);
-        let mut buf = vec![0u16; 1024];
-        let wrote = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-        if wrote == 0 || wrote as usize >= buf.len() {
-            return None;
-        }
-        Some(PathBuf::from(OsString::from_wide(&buf[..wrote as usize])))
-    }
-
     #[test]
     fn token_unwalked_read_is_reused_while_the_directory_is_unchanged() {
         let root = tempfile::tempdir().expect("temp");
@@ -19831,7 +20056,7 @@ mod ace_tests {
         assert_unwalked_apply(err, &dotdot, "user profile");
         assert_eq!(super::read_grant_dir_reads(), 0);
         assert!(!super::read_stamp_cached(&dotdot));
-        if let Some(short) = short_path(&profile)
+        if let Some(short) = super::short_path(&profile)
             && super::normalize_win_path(&short) != super::normalize_win_path(&profile)
         {
             super::super::push_unwalked_read_for_test(&mut policy, &short);
@@ -21908,7 +22133,7 @@ mod ace_tests {
             given.display(),
             final_path.display()
         );
-        if let Some(short) = short_path(given) {
+        if let Some(short) = super::short_path(given) {
             assert!(
                 super::path_is_under_resolved(given, &short),
                 "8.3 must cover long: given={} short={}",
@@ -21925,6 +22150,218 @@ mod ace_tests {
     }
 
     #[test]
+    fn wide_dir_contains_missing_child_matches_short_and_long() {
+        let dir = tempfile::tempdir().expect("temp");
+        let given = dir.path().to_path_buf();
+        let Some(short) = super::short_path(&given) else {
+            return;
+        };
+        let long = super::resolved_program_path(&given);
+        let short_child = short.join("missing-child.txt");
+        let long_child = long.join("missing-child.txt");
+        let given_child = given.join("missing-child.txt");
+        assert!(
+            !short_child.exists() && !long_child.exists() && !given_child.exists(),
+            "the child must not exist"
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&short), &super::wide_path(&long_child)),
+            "short dir must contain the long missing child: dir={} child={}",
+            short.display(),
+            long_child.display()
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&long), &super::wide_path(&short_child)),
+            "long dir must contain the short missing child: dir={} child={}",
+            long.display(),
+            short_child.display()
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&given), &super::wide_path(&short_child)),
+            "temp dir must contain the short missing child: dir={} child={}",
+            given.display(),
+            short_child.display()
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&short), &super::wide_path(&given_child)),
+            "short dir must contain the temp missing child: dir={} child={}",
+            short.display(),
+            given_child.display()
+        );
+    }
+
+    #[test]
+    fn wide_dir_contains_climbed_short_child_is_outside_long_dir() {
+        let dir = tempfile::tempdir().expect("temp");
+        let given = dir.path().to_path_buf();
+        let Some(short) = super::short_path(&given) else {
+            return;
+        };
+        let long = super::resolved_program_path(&given);
+        let outside = short.join("..").join("outside.txt");
+        let inside = long.join("inside.txt");
+        assert!(!inside.exists(), "inside.txt must not exist");
+        assert!(
+            !super::wide_dir_contains(&super::wide_path(&long), &super::wide_path(&outside)),
+            "a short spelling that climbs out must not match the long dir: dir={} child={}",
+            long.display(),
+            outside.display()
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&short), &super::wide_path(&inside)),
+            "short dir must still contain a missing long child: dir={} child={}",
+            short.display(),
+            inside.display()
+        );
+        let stayed = short.join("foo").join("..").join("bar.txt");
+        assert!(!stayed.exists(), "foo\\..\\bar must not exist");
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&long), &super::wide_path(&stayed)),
+            "foo\\..\\bar under the directory must still match: dir={} child={}",
+            long.display(),
+            stayed.display()
+        );
+    }
+
+    #[test]
+    fn wide_dir_contains_verbatim_climb_out_is_outside() {
+        let dir = tempfile::tempdir().expect("temp");
+        let given = dir.path();
+        let shown = given.display().to_string();
+        let outside = PathBuf::from(format!(r"\\?\{shown}\..\outside.txt"));
+        let inside = PathBuf::from(format!(r"\\?\{shown}\inside.txt"));
+        assert!(
+            !super::wide_dir_contains(&super::wide_path(given), &super::wide_path(&outside)),
+            "a verbatim climb-out must be outside: dir={} child={}",
+            given.display(),
+            outside.display()
+        );
+        let cached = super::directory_spellings(&outside);
+        let dir_text = super::collapsed_prefix_text(given);
+        assert!(
+            cached
+                .iter()
+                .all(|text| !super::path_text_under(&dir_text, text)),
+            "a cached spelling put the climb-out back inside: dir={dir_text} spellings={cached:?}"
+        );
+        let inside_text = inside.display().to_string();
+        if inside_text.starts_with(r"\\?\") && !inside_text.contains("..") {
+            assert!(!inside.exists(), "inside.txt must not exist");
+            assert!(
+                super::wide_dir_contains(&super::wide_path(given), &super::wide_path(&inside)),
+                "a verbatim child that stays inside must match: dir={} child={}",
+                given.display(),
+                inside.display()
+            );
+        }
+    }
+
+    #[test]
+    fn wide_dir_contains_spelling_opens_once_per_flush() {
+        let root = tempfile::tempdir().expect("temp");
+        let dir = root.path().join("long spelling cache directory");
+        std::fs::create_dir(&dir).expect("dir");
+        let Some(short) = super::short_path(&dir) else {
+            return;
+        };
+        let long = super::resolved_program_path(&dir);
+        let short_text = super::normalize_win_path(&short);
+        let long_text = super::normalize_win_path(&long);
+        let given_text = super::normalize_win_path(&dir);
+        if short_text == long_text && short_text == given_text {
+            return;
+        }
+        let scope = if long_text != short_text {
+            long.clone()
+        } else {
+            dir.clone()
+        };
+        let scope_text = super::normalize_win_path(&scope);
+        let mut alt: Vec<std::path::PathBuf> = Vec::new();
+        for candidate in [short.clone(), dir.clone(), long.clone()] {
+            let text = super::normalize_win_path(&candidate);
+            if text != scope_text
+                && !alt
+                    .iter()
+                    .any(|have| super::normalize_win_path(have) == text)
+            {
+                alt.push(candidate);
+            }
+        }
+        assert!(
+            !alt.is_empty(),
+            "short name differs but every spelling matched the scope"
+        );
+        let first = alt[0].join("missing-a.txt");
+        let second = if alt.len() > 1 {
+            alt[1].join("missing-b.txt")
+        } else {
+            alt[0].join("missing-b.txt")
+        };
+        let collapsed_under = |dir: &Path, path: &Path| {
+            let root = super::normalize_win_path(&super::collapse_win_path(dir));
+            let child = super::normalize_win_path(&super::collapse_win_path(path));
+            child == root || child.starts_with(&format!("{root}\\"))
+        };
+        assert!(
+            !collapsed_under(&scope, &first) && !collapsed_under(&scope, &second),
+            "both files must miss the scope prefix so each one would open it"
+        );
+        assert!(
+            !first.exists() && !second.exists(),
+            "the children must not exist"
+        );
+        let sid = RestrictedSid::isolated(0x5C11).expect("sid");
+        let sid_raw = super::sid_bytes(sid.0).expect("sid bytes");
+        struct SavedDeferred(Vec<super::DeferredCover>);
+        impl Drop for SavedDeferred {
+            fn drop(&mut self) {
+                let mut list = super::deferred_covers()
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                list.clear();
+                list.append(&mut self.0);
+            }
+        }
+        let _saved = SavedDeferred({
+            let mut list = super::deferred_covers()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            std::mem::take(&mut *list)
+        });
+        {
+            let mut list = super::deferred_covers()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for path in [&first, &second] {
+                list.push(super::DeferredCover {
+                    path: super::wide_path(path),
+                    object_type: super::SE_FILE_OBJECT,
+                    revoke_sid: sid_raw.clone(),
+                    journal: None,
+                });
+            }
+        }
+        let _journal = super::hold_acl_journal_test_lock().expect("journal lock");
+        super::reset_directory_spellings_calls();
+        let flushed = super::flush_deferred_covers(Some(&super::wide_path(&scope)));
+        let opens = super::directory_spellings_calls();
+        let left = super::deferred_covers()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len();
+        assert_eq!(
+            opens, 1,
+            "two deferred files must open the scope directory once, got {opens}"
+        );
+        assert_eq!(
+            left, 0,
+            "both missing files must stay in scope and be dropped"
+        );
+        flushed.expect("flush");
+    }
+
+    #[test]
     fn grant_program_execute_workspace_image_skips_walk_within_one_second() {
         super::reset_read_grant_dir_reads();
         let root = tempfile::tempdir().expect("temp");
@@ -21934,7 +22371,7 @@ mod ace_tests {
         let sibling = workspace.join("aaa.dll");
         std::fs::write(&program, b"MZ\0aaa.dll\0").expect("probe");
         std::fs::write(&sibling, b"x").expect("dll");
-        let jail_root = short_path(&workspace).unwrap_or_else(|| workspace.clone());
+        let jail_root = super::short_path(&workspace).unwrap_or_else(|| workspace.clone());
         let policy = super::super::process_jail(&jail_root, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token);
@@ -22753,13 +23190,17 @@ mod ace_tests {
         let extra = root.path().join("read-root");
         std::fs::create_dir_all(&workspace).expect("ws");
         std::fs::create_dir_all(&extra).expect("extra");
-        std::fs::write(extra.join("f0.txt"), b"x").expect("file");
-        std::fs::write(extra.join("f1.txt"), b"y").expect("file");
+        let child0 = extra.join("f0.txt");
+        let child1 = extra.join("f1.txt");
+        std::fs::write(&child0, b"x").expect("file");
+        std::fs::write(&child1, b"y").expect("file");
         let policy = super::super::process_jail(&workspace, std::iter::empty::<&Path>())
             .expect("jail")
             .with_windows_backend(crate::WindowsBackend::Token)
             .with_read_root(&extra)
             .expect("read root");
+        let before0 = super::file_dacl_bytes(&child0).expect("f0 dacl");
+        let before1 = super::file_dacl_bytes(&child1).expect("f1 dacl");
         super::reset_read_grant_dir_reads();
         super::set_grant_timeout_after_stamps(Some(1));
         let _clear = ClearStampHook;
@@ -22775,6 +23216,17 @@ mod ace_tests {
             super::read_grant_dir_reads(),
             1,
             "prepare_network_blocked timeout must not list the read root again"
+        );
+        assert_eq!(super::grant_child_stamps(), 1, "one child must be stamped");
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&child0).expect("f0 after")),
+            dacl_acl_bytes(&before0),
+            "timeout must restore the first child DACL"
+        );
+        assert_eq!(
+            dacl_acl_bytes(&super::file_dacl_bytes(&child1).expect("f1 after")),
+            dacl_acl_bytes(&before1),
+            "timeout must restore the second child DACL"
         );
     }
 

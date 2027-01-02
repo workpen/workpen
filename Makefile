@@ -4,7 +4,7 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
 
-check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizmor; Windows also: cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests; cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests; cargo check -p workpen-cli --locked --features wslc --tests
+check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizmor; Windows also: cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests; cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests; cargo check -p workpen-cli --locked --features wslc --tests; cargo test -p workpen --locked --features gc,nono,mxc,docker --lib wrap::windows_mxc::tests::working_directory_folds_slashes_to_the_grant -- --exact; cargo test -p workpen --locked --features gc,nono,mxc,docker --lib -- --exact wrap::psec_pool::tests::two_threads_install_the_pool_once wrap::psec_pool::tests::two_threads_hold_the_install_lock wrap::psec_pool::tests::create_security_environment_accepts_both_x64_prologues wrap::psec_pool::tests::x64_pool_hook_still_checks_the_prologue
 	@command -v cargo-deny >/dev/null || { \
 		printf '%s\n' 'cargo-deny 0.20.2 is required, same as CI: cargo install cargo-deny --version 0.20.2 --locked'; \
 		exit 1; \
@@ -33,10 +33,12 @@ check: ## fmt, clippy, test, deny, trigger lock, feature graph, actionlint, zizm
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker,jail-corpus --test jail_corpus
 	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features nono,docker --test unix_docker
 ifeq ($(OS),Windows_NT)
-	# MXC SDK compile (windows-latest), then jail-corpus and wslc. Linux and macOS do not run these.
+	# MXC SDK compile (windows-latest), then jail-corpus and wslc, then the two windows-latest lib tests. Linux and macOS do not run these.
 	RUSTFLAGS="-D warnings" cargo check -p workpen -p workpen-cli --locked --features gc,nono,mxc,docker --tests
 	RUSTFLAGS="-D warnings" cargo check -p workpen --locked --features nono,mxc,jail-corpus --tests
 	RUSTFLAGS="-D warnings" cargo check -p workpen-cli --locked --features wslc --tests
+	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features gc,nono,mxc,docker --lib wrap::windows_mxc::tests::working_directory_folds_slashes_to_the_grant -- --exact
+	RUSTFLAGS="-D warnings" cargo test -p workpen --locked --features gc,nono,mxc,docker --lib -- --exact wrap::psec_pool::tests::two_threads_install_the_pool_once wrap::psec_pool::tests::two_threads_hold_the_install_lock wrap::psec_pool::tests::create_security_environment_accepts_both_x64_prologues wrap::psec_pool::tests::x64_pool_hook_still_checks_the_prologue
 endif
 	cargo deny check
 	python3 scripts/test_workflow_triggers.py
