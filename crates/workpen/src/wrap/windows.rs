@@ -3683,14 +3683,24 @@ fn directory_spellings(dir: &Path) -> Vec<String> {
     out
 }
 
+/// `text` after `..` is removed. A grafted suffix is not a child
+/// spelling until this runs, so `dir\..\outside` does not match.
+fn collapsed_spelling(text: &str) -> String {
+    normalize_win_path(&collapse_win_path(Path::new(text)))
+}
+
 /// Given and collapsed forms, plus the same suffix on every other
-/// directory spelling. The child path is not opened.
+/// directory spelling. Grafted spellings are collapsed so a `..` suffix
+/// cannot climb out. The child path is not opened.
 fn child_spellings(path: &Path, dirs: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    push_spelling(&mut out, normalize_win_path(path));
-    push_spelling(&mut out, normalize_win_path(&collapse_win_path(path)));
-    let known = out.clone();
-    for child in &known {
+    let mut seeds = Vec::new();
+    push_spelling(&mut seeds, normalize_win_path(path));
+    push_spelling(&mut seeds, normalize_win_path(&collapse_win_path(path)));
+    for child in &seeds {
+        // The uncollapsed seed is only for the suffix. `..` in that
+        // seed must not survive as a child spelling.
+        push_spelling(&mut out, collapsed_spelling(child));
         for dir in dirs {
             let Some(suffix) = spelling_suffix(child, dir) else {
                 continue;
@@ -3699,7 +3709,7 @@ fn child_spellings(path: &Path, dirs: &[String]) -> Vec<String> {
                 if other == dir {
                     continue;
                 }
-                push_spelling(&mut out, format!("{other}{suffix}"));
+                push_spelling(&mut out, collapsed_spelling(&format!("{other}{suffix}")));
             }
         }
     }
@@ -3710,14 +3720,11 @@ fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
     let dir = units_to_path(dir);
     let path = units_to_path(path);
     let dir_text = normalize_win_path(&dir);
-    let path_text = normalize_win_path(&path);
     if dir_text.is_empty() {
         return false;
     }
-    // Same spelling, including a child. Do not open the path.
-    if path_text_under(&dir_text, &path_text) {
-        return true;
-    }
+    // Collapse `..` before the prefix check. `dir\..\outside` is not
+    // inside `dir`. Do not open the path.
     let dir_collapsed = normalize_win_path(&collapse_win_path(&dir));
     let path_collapsed = normalize_win_path(&collapse_win_path(&path));
     if path_text_under(&dir_collapsed, &path_collapsed) {
@@ -22040,6 +22047,39 @@ mod ace_tests {
             "short dir must contain the temp missing child: dir={} child={}",
             short.display(),
             given_child.display()
+        );
+    }
+
+    #[test]
+    fn wide_dir_contains_climbed_short_child_is_outside_long_dir() {
+        let dir = tempfile::tempdir().expect("temp");
+        let given = dir.path().to_path_buf();
+        let Some(short) = super::short_path(&given) else {
+            return;
+        };
+        let long = super::resolved_program_path(&given);
+        let outside = short.join("..").join("outside.txt");
+        let inside = long.join("inside.txt");
+        assert!(!inside.exists(), "inside.txt must not exist");
+        assert!(
+            !super::wide_dir_contains(&super::wide_path(&long), &super::wide_path(&outside)),
+            "a short spelling that climbs out must not match the long dir: dir={} child={}",
+            long.display(),
+            outside.display()
+        );
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&short), &super::wide_path(&inside)),
+            "short dir must still contain a missing long child: dir={} child={}",
+            short.display(),
+            inside.display()
+        );
+        let stayed = short.join("foo").join("..").join("bar.txt");
+        assert!(!stayed.exists(), "foo\\..\\bar must not exist");
+        assert!(
+            super::wide_dir_contains(&super::wide_path(&long), &super::wide_path(&stayed)),
+            "foo\\..\\bar under the directory must still match: dir={} child={}",
+            long.display(),
+            stayed.display()
         );
     }
 
