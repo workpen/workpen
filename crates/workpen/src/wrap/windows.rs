@@ -2836,8 +2836,12 @@ fn skip_reparse(path: &Path, root: &Path, fail_closed: bool) -> Result<bool, Ker
 }
 
 /// As-given and the final path name the same directory. One direction
-/// is also true for a child, so equality needs both.
+/// is also true for a child, so equality needs both. Equal strings
+/// skip `CreateFile`.
 fn same_resolved_dir(left: &Path, right: &Path) -> bool {
+    if normalize_win_path(left) == normalize_win_path(right) {
+        return true;
+    }
     path_is_under_resolved(left, right) && path_is_under_resolved(right, left)
 }
 
@@ -3639,13 +3643,22 @@ fn sid_words_eq(words: &[u32], bytes: &[u8]) -> bool {
 fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
     let dir = units_to_path(dir);
     let path = units_to_path(path);
-    if normalize_win_path(&dir).is_empty() {
+    let dir_text = normalize_win_path(&dir);
+    let path_text = normalize_win_path(&path);
+    if dir_text.is_empty() {
         return false;
     }
-    if same_resolved_dir(&path, &dir) {
+    // Same spelling, including a child. Do not open the path.
+    if path_text == dir_text || path_text.starts_with(&format!("{dir_text}\\")) {
         return true;
     }
-    path_is_under_resolved(&path, &dir)
+    // 8.3 versus the final name. A live path still opens.
+    if path_is_under_resolved(&path, &dir) {
+        return true;
+    }
+    // A deleted child cannot be opened. Compare its collapsed form
+    // with the directory's final path.
+    path_is_under(&collapse_win_path(&path), &resolved_program_path(&dir))
 }
 
 fn cover_row_contains(path: &[u16], sid: &[u8]) -> bool {
