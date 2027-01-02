@@ -634,6 +634,14 @@ fn windows_token_user_python_timeout_returns() {
             .as_ref()
             .and_then(|path| path.is_file().then(|| file_dacl(path)));
         let policy = token_jail(ws.path(), std::iter::empty::<&Path>()).expect("jail");
+        let prefix_granted = python.parent().is_some_and(|prefix| {
+            policy.grants().iter().any(|grant| {
+                matches!(
+                    grant.access,
+                    workpen::KernelAccess::Read | workpen::KernelAccess::ReadWrite
+                ) && prefix.starts_with(&grant.path)
+            })
+        });
         let mut command = Command::new(&python);
         command
             .args(["-c", "print('PY_OK')"])
@@ -648,12 +656,14 @@ fn windows_token_user_python_timeout_returns() {
         );
         match result {
             Ok((_, output, timed_out)) => {
-                let text = output_text(&output);
-                assert!(
-                    !timed_out && output.status.success() && text.contains("PY_OK"),
-                    "token python must print PY_OK when grant finishes ({:?}): {text}",
-                    output.status
-                );
+                if prefix_granted {
+                    let text = output_text(&output);
+                    assert!(
+                        !timed_out && output.status.success() && text.contains("PY_OK"),
+                        "token python must print PY_OK when the prefix is a read grant ({:?}): {text}",
+                        output.status
+                    );
+                }
             }
             Err(KernelError::Timeout) => {
                 assert!(
@@ -677,6 +687,70 @@ fn windows_token_user_python_timeout_returns() {
                 path.display()
             );
         }
+    });
+}
+
+#[test]
+fn windows_token_timeout_denies_a_non_import_sibling() {
+    with_jail_lock(|| {
+        let ws = TempDir::new().expect("workspace");
+        let outside = TempDir::new().expect("outside");
+        let program = outside.path().join("cmd.exe");
+        fs::copy(r"C:\Windows\System32\cmd.exe", &program).expect("copy cmd");
+        let sibling = outside.path().join("sibling.dll");
+        let marker = b"WORKPEN755-SIBLING-MARKER";
+        fs::write(&sibling, marker).expect("sibling");
+        let image = fs::read(&program).expect("image");
+        assert!(
+            !image
+                .split(|byte| *byte == 0)
+                .any(|chunk| chunk == b"sibling.dll"),
+            "sibling.dll is an import of this cmd.exe copy"
+        );
+        let policy = token_jail(ws.path(), std::iter::empty::<&Path>())
+            .expect("jail")
+            .with_network(false);
+        let mut command = Command::new(&program);
+        command.args(["/d", "/c", "for /l %a in (1,1,100000000) do rem"]);
+        let started = Instant::now();
+        let (applied, output, timed_out) = policy
+            .spawn_reexec_timeout_output(command, Duration::from_secs(8))
+            .unwrap_or_else(|err| panic!("copy of cmd.exe must start: {err}"));
+        assert!(
+            timed_out,
+            "grant must finish and the child must time out ({applied:?}): {}",
+            output_text(&output)
+        );
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "timeout returned before the child could be running: {:?}",
+            started.elapsed()
+        );
+        let creates = reexec_profile_creates();
+        let mut read = Command::new(r"C:\Windows\System32\cmd.exe");
+        read.arg("/d").arg("/c").arg("type").arg(&sibling);
+        let (_applied, output) = policy
+            .spawn_reexec_output(read)
+            .expect("second jail must start");
+        assert_eq!(
+            reexec_profile_creates(),
+            creates,
+            "the second prepare must reuse the package SID"
+        );
+        let text = output_text(&output);
+        assert!(
+            !output.status.success(),
+            "System32 cmd read the sibling: {text}"
+        );
+        assert!(
+            text.contains("Access is denied"),
+            "expected win32 5 reading {}, got {text}",
+            sibling.display()
+        );
+        assert!(
+            !text.contains("WORKPEN755-SIBLING-MARKER"),
+            "sibling bytes were readable: {text}"
+        );
     });
 }
 
