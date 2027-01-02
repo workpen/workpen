@@ -3737,6 +3737,14 @@ fn wide_dir_contains(dir: &[u16], path: &[u16]) -> bool {
     dir_contains(dir, path, None)
 }
 
+/// Strip `\\?\`, collapse `..`, then normalize again.
+///
+/// The prefix check compares this text. The path is not opened.
+fn collapsed_prefix_text(path: &Path) -> String {
+    let stripped = normalize_win_path(path);
+    normalize_win_path(&collapse_win_path(Path::new(&stripped)))
+}
+
 fn directory_cache_key(dir: &[u16]) -> String {
     normalize_win_path(&units_to_path(dir))
 }
@@ -3769,10 +3777,10 @@ fn dir_contains(
     if dir_text.is_empty() {
         return false;
     }
-    // Collapse `..` before the prefix check. `dir\..\outside` is not
-    // inside `dir`. Do not open the path.
-    let dir_collapsed = normalize_win_path(&collapse_win_path(&dir_path));
-    let path_collapsed = normalize_win_path(&collapse_win_path(&path_path));
+    // Strip `\\?\` before collapse, then normalize again. A verbatim
+    // `scope\..\outside` must not stay under `scope`. Do not open the path.
+    let dir_collapsed = collapsed_prefix_text(&dir_path);
+    let path_collapsed = collapsed_prefix_text(&path_path);
     if path_text_under(&dir_collapsed, &path_collapsed) {
         return true;
     }
@@ -22160,6 +22168,31 @@ mod ace_tests {
             long.display(),
             stayed.display()
         );
+    }
+
+    #[test]
+    fn wide_dir_contains_verbatim_climb_out_is_outside() {
+        let dir = tempfile::tempdir().expect("temp");
+        let given = dir.path();
+        let shown = given.display().to_string();
+        let outside = PathBuf::from(format!(r"\\?\{shown}\..\outside.txt"));
+        let inside = PathBuf::from(format!(r"\\?\{shown}\inside.txt"));
+        assert!(
+            !super::wide_dir_contains(&super::wide_path(given), &super::wide_path(&outside)),
+            "a verbatim climb-out must be outside: dir={} child={}",
+            given.display(),
+            outside.display()
+        );
+        let inside_text = inside.display().to_string();
+        if inside_text.starts_with(r"\\?\") && !inside_text.contains("..") {
+            assert!(!inside.exists(), "inside.txt must not exist");
+            assert!(
+                super::wide_dir_contains(&super::wide_path(given), &super::wide_path(&inside)),
+                "a verbatim child that stays inside must match: dir={} child={}",
+                given.display(),
+                inside.display()
+            );
+        }
     }
 
     #[test]
